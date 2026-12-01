@@ -1,7 +1,7 @@
 # Base images are pinned to multi-architecture index digests, which
 # Dependabot refreshes. The Rust tag must name the rust-toolchain.toml version;
 # scripts/check-container-toolchain.rb enforces this in CI.
-FROM rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS builder
+FROM rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS builder
 
 ARG LEANI_GIT_COMMIT=unknown
 WORKDIR /source
