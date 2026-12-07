@@ -17,10 +17,8 @@ use std::{
 };
 
 use async_trait::async_trait;
-use discv5::{
-    ConfigBuilder, Discv5, Enr, ListenConfig,
-    enr::{CombinedKey, CombinedPublicKey, EnrPublicKey, NodeId},
-};
+use discv5::{ConfigBuilder, Discv5, Enr, ListenConfig};
+use enr::{CombinedKey, CombinedPublicKey, EnrPublicKey, NodeId};
 use futures::{AsyncReadExt, AsyncWriteExt, StreamExt, future, stream};
 use helios_consensus_core::{
     consensus_spec::MainnetConsensusSpec,
