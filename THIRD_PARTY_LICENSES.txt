@@ -9491,7 +9491,7 @@ pairing 0.23.0 — https://github.com/zkcrypto/pairing
 parking 2.2.1 — https://github.com/smol-rs/parking
 paste 1.0.15 — https://github.com/dtolnay/paste
 pin-project-internal 1.1.13 — https://github.com/taiki-e/pin-project
-pin-project-lite 0.2.17 — https://github.com/taiki-e/pin-project-lite
+pin-project-lite 0.2.19 — https://github.com/taiki-e/pin-project-lite
 pin-project 1.1.13 — https://github.com/taiki-e/pin-project
 polling 3.11.0 — https://github.com/smol-rs/polling
 portable-atomic 1.14.0 — https://github.com/taiki-e/portable-atomic
@@ -9505,7 +9505,7 @@ seq-macro 0.3.6 — https://github.com/dtolnay/seq-macro
 serde 1.0.229 — https://github.com/serde-rs/serde
 serde_core 1.0.229 — https://github.com/serde-rs/serde
 serde_derive 1.0.229 — https://github.com/serde-rs/serde
-serde_json 1.0.154 — https://github.com/serde-rs/json
+serde_json 1.0.157 — https://github.com/serde-rs/json
 serde_path_to_error 0.1.20 — https://github.com/dtolnay/path-to-error
 simd_cesu8 1.2.0 — https://github.com/seancroach/simd_cesu8
 syn 1.0.109 — https://github.com/dtolnay/syn
