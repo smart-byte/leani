@@ -17777,14 +17777,20 @@ fn query_snapshot_id(epoch: [u8; 16], instance: &str, collection: &str, boundary
 // unattested rows instead of every row at or below the attested block. The
 // literals 1 and 0 are `finality_i64` of Attested and Unattested: a partial
 // index is only usable for the literal of its WHERE clause.
-/// Promote a processor's unattested coverage at or below a block.
-const ATTESTED_COVERAGE_PROMOTION: &str = "UPDATE processor_coverage SET finality = 1
+/// Promote a processor's unattested coverage at or below a block, through the
+/// partial index of unattested rows, which SQLite's planner otherwise passes
+/// over for the primary key.
+const ATTESTED_COVERAGE_PROMOTION: &str =
+    "UPDATE processor_coverage INDEXED BY processor_coverage_unattested SET finality = 1
      WHERE instance = ? AND block_number <= ? AND finality = 0";
 /// Promote a processor's unattested output at or below a block.
 const ATTESTED_OUTPUT_PROMOTION: &str = "UPDATE output_entity_meta SET finality = 1
      WHERE instance = ? AND block_number <= ? AND finality = 0";
-/// Promote unattested canonical blocks at or below a block.
-const ATTESTED_CANONICAL_PROMOTION: &str = "UPDATE canonical_blocks SET finality = 1
+/// Promote unattested canonical blocks at or below a block, through the
+/// partial index of unattested rows, which SQLite's planner otherwise passes
+/// over for the primary key.
+const ATTESTED_CANONICAL_PROMOTION: &str =
+    "UPDATE canonical_blocks INDEXED BY canonical_blocks_unattested SET finality = 1
      WHERE chain_id = ? AND block_number <= ? AND finality = 0";
 
 /// Promote a processor's coverage up to a block to confirmed, through the
@@ -17812,8 +17818,11 @@ const CONFIRMED_CANONICAL_PROMOTION: &str = "UPDATE canonical_blocks SET finalit
 // Finalized promotions hold the writer, so each searches the partial index of
 // unfinalized rows instead of the whole retained window. The literal 3 is
 // `finality_i64(Finality::Finalized)`.
-/// Mark a processor's unfinalized undo records at or below a block finalized.
-const FINALIZED_UNDO_PROMOTION: &str = "UPDATE undo_journal SET finalized = 1
+/// Mark a processor's unfinalized undo records at or below a block finalized,
+/// through the partial index of unfinalized rows, which SQLite's planner
+/// otherwise passes over for the primary key.
+const FINALIZED_UNDO_PROMOTION: &str =
+    "UPDATE undo_journal INDEXED BY undo_journal_unfinalized SET finalized = 1
      WHERE instance = ? AND block_number <= ? AND finalized = 0";
 /// Promote a processor's unfinalized output at or below a block.
 const FINALIZED_OUTPUT_PROMOTION: &str = "UPDATE output_entity_meta SET finality = 3

@@ -11,10 +11,8 @@ use std::{
 };
 
 use alloy_primitives::{Address, B256};
-use discv5::{
-    ConfigBuilder, Discv5, Enr, ListenConfig,
-    enr::{CombinedKey, CombinedPublicKey, EnrPublicKey, NodeId},
-};
+use discv5::{ConfigBuilder, Discv5, Enr, ListenConfig};
+use enr::{CombinedKey, CombinedPublicKey, EnrPublicKey, NodeId};
 use futures::StreamExt;
 use leani_primitives::{
     BlockHash, BlockNumber, Capability, CapabilitySet, ChainId, SourceId, SourceKind, TrustModel,

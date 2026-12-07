@@ -11,7 +11,8 @@ publish = false
 [dependencies]
 alloy-primitives.workspace = true
 async-trait.workspace = true
-discv5 = { git = "https://github.com/sigp/discv5", rev = "7663c00", features = ["libp2p"] }
+discv5.workspace = true
+enr.workspace = true
 futures.workspace = true
 helios-consensus-core.workspace = true
 leani-chain = { path = "../chain" }
