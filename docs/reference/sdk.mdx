@@ -90,12 +90,17 @@ its hello arrives. An established stream that sends nothing, heartbeats
 included, for three `heartbeatIntervalMs` while its iterator waits fails with a
 `TransportError`; time spent handling a record does not count. A lease renewal
 that fails with a retryable error is retried with backoff while the lease
-holds; one that fails otherwise, or keeps failing until the lease would lapse,
-ends the session at once, and the iterator throws its error. The lanes of
-`subscribe()` reconnect after either, and after any other retryable error. A
+holds. If renewal fails permanently or runs out of time, the session ends
+and the iterator throws. When a final retry times out, the iterator reports
+the last retryable HTTP error since the previous successful renewal, if
+there was one. A delayed timer skips renewal once the lease has expired.
+The lanes of `subscribe()` reconnect after retryable failures. A
 stream record over 65 MiB fails the session with a non-retryable
 `invalid_response` error. A backfill stream can request smaller batches with
-`batching.maximumEncodedBytes`; `streamLive()` takes no batching option, so a
+`batching.maximumEncodedBytes`. On subscription creation and when opening
+a history stream, an omitted `targetEncodedBytes` falls to that maximum
+if the inherited target is larger. An explicit target above the maximum
+is invalid. `streamLive()` takes no batching option, so a
 live stream's batches follow the node's
 `api.delivery.live_batches.maximum_encoded_bytes`. Always close delivery
 sessions in `finally`. Commit
@@ -111,6 +116,13 @@ discardUnacknowledged: true })` deletes a failed or cancelled one whose
 consumer has not acknowledged every record. See
 [durable delivery](/docs/concepts/durable-delivery/) for lease and reset semantics.
 
+A history progress unit is indivisible. If you request smaller batches on
+reconnect, acknowledge the batches you receive before waiting for a terminal
+error. If the stream returns `single_progress_unit_exceeds_delivery_batch_limit`,
+reopen it with the original subscription limits. A reconnect cannot raise
+the limits set at creation. If a single block exceeds those limits, use
+a new subscription with larger limits for the remaining work.
+
 ## Run a history subscription in one call
 
 `runBackfill(client, request, options)` in `@smart-byte/leani-sdk/backfill`
@@ -120,12 +132,16 @@ runs an application-owned subscription to its end; `request` must name its
 completion, closes the session, and deletes the subscription. It resolves with
 the `outcome` (`completed`, `cancelled`, or `failed`), the `subscription` as it
 ended, the `completion` record it received, if it streamed one, and the
-`deletion`. Creation is idempotent by `idempotencyKey`: running the identical
-request again, as after a crash, resumes the same subscription after its last
-acknowledged batch, and the node refuses a different request under the same
-key. A batch applied but not acknowledged is delivered again, so `onBatch`
-must be idempotent. A subscription already complete when created is deleted
-without opening its stream.
+`deletion`. Until deletion, repeating the identical request with the same
+`idempotencyKey` resumes after the last acknowledged batch. The node refuses
+a different request under that key. A batch applied but not acknowledged is
+delivered again, so `onBatch` must be idempotent. A subscription already
+complete when created is deleted without opening its stream.
+
+If the process stops after deletion but before saving the result, repeating
+the request creates a fresh stream. Scope cursors to `streamId`. Deduplicate
+facts by their application keys across streams. A `fill_missing` request can
+skip blocks the node still covers or publish them again if coverage expired.
 
 After a lost connection or consumer session, or while another connection
 still holds the consumer's session, it waits a backoff of 1 second, doubling

@@ -129,9 +129,11 @@ processor, so they refuse a keyed instance. With `history_mode = "on_demand"`,
 its history comes from the `backfill` command instead, which applies an
 ordered processor's history contiguously from `start_block` upward: each range
 must start at the block after the last one applied, and the command refuses
-any other start. Finalized-coverage compaction is block-local only, so a keyed
-instance keeps one coverage row per block it applies, without bound, as other
-ordered processors do.
+any other start. A finalized history commit records its blocks as one compact
+interval that lists their hashes, keyed instances included. Compaction of
+blocks the live lane applied is block-local only, so a keyed instance keeps
+one coverage row per block its live lane applies, as other ordered processors
+do.
 
 `publish = "finalized"` holds unfinalized changes in the store until
 verified finality promotes them. The stream then contains only finalized
@@ -391,6 +393,120 @@ verification_segment_blocks = 8192
 addresses = ["0x1111111111111111111111111111111111111111"]
 tokens = ["0x2222222222222222222222222222222222222222"]
 complete_from_start = true
+```
+
+## account-state 1.0.0
+
+Exact account and storage state from the block access lists (EIP-7928) of
+verified blocks. A block access list holds the post-value of every balance,
+nonce, code, and storage slot its block changed, so applying the lists in
+order from `start_block` gives each kept key its exact value from the first
+block that changes it. Before that block the value is unknown, never zero:
+the entity is absent, or its field is `null`. It declares the `StateDiffs`
+capability, which P2P sources supply from the chain's first Amsterdam block
+on, and a `retro_bal` history source for the blocks a corpus `leani archive generate corpus`
+regenerated holds, from genesis on (see
+[Keep an address's state history from genesis](/docs/guides/address-state-history/)).
+A corpus that keeps only some accounts serves filtered lists, complete for
+those accounts; the processor refuses them when its settings name another
+account (in `accounts`, `contracts`, or as the contract of `slots`, `mappings`
+or `tokens`), and always with `all_accounts`.
+A block without a list fails the processor. Clients must keep the lists for at
+least 14,299 epochs (about 63 days); older ones may be gone from every peer,
+which bounds how far back a new instance can start from P2P alone.
+
+Settings choose what to keep. `all_accounts` keeps every account a block
+changes; `accounts` lists accounts; `contracts` keeps every slot those
+contracts write; `slots` lists single slots; `mappings` lists Solidity mapping
+entries, whose slot is `keccak256(key ++ slot)`, such as ERC-20 balances
+(`slot` is the mapping's declared slot, or an ERC-7201 namespace base; a key
+is a 0x word, an address left-padded); `tokens` lists ERC-20s with their
+balance mapping's slot, and keeps the balance of every holder a `Transfer`
+log names: the log teaches the holder's slot, and from then on every block
+access list that writes the slot sets the balance, with or without a log. A
+holder whose slot no block has written since then has no balance yet: a
+`Transfer` that leaves the sender's slot untouched, as some test tokens emit,
+teaches nothing about its value. `owners` lists accounts to follow
+everywhere: their balance, nonce and code, and every slot of any contract that
+a mapping key names them in, such as their ERC-20 balances and the allowances
+they gave or got. Regenerated diffs (`leani.retro-bal.account.v1`) attribute
+slots through the KECCAK256 preimages they carry. Block access lists from
+peers carry none, so their slots are matched against keys guessed for each
+owner: at the first 256 declared positions, in Solidity's and Vyper's order,
+and in OpenZeppelin's ERC-7201 namespaces; in blocks whose list names the
+owner's account, also two levels deep with each account the list names, as
+an allowance is keyed. A slot it keeps takes every later write of a peer's
+list, whatever key that write hashes, and a regenerated block's writes when
+it removes the contract's code, such as a destruction's zeros. A peer's list
+misses the first write of a key it cannot guess: an approval to a spender
+the block never touches, a key three levels deep, a packed key.
+With `history = true` it also keeps a
+version after every block that changed a key, so reads at a past block are
+one lookup. With `sampling` (`{ blocks = n }`, `"daily"` or `"weekly"`, in
+UTC with weeks from Monday) a backfill keeps only the last block of each
+period and the first and last block of each `retro_bal` file, each key at its
+value as of that block; a read between samples answers as of the sample
+before, which is what the stored values and the HTTP state route give (its
+block reads need `history = true`). JSON-RPC state methods do not read a
+sampled instance. Live blocks still apply one by one, and `tokens` cannot be
+sampled.
+A backfill reads only the blocks that change a kept key: a `retro_bal`
+corpus leaves the others out and lists their hashes. Code is stored once by
+hash.
+
+Collections: `account-state.accounts` (by address: `balance`, `nonce`,
+`codeHash`, each `null` until known, `asOfBlock`, `coverageFrom`),
+`account-state.storage` (by contract and slot: `value`),
+`account-state.token-balances` (by token and holder: `balance`),
+`account-state.token-holders` (the holder of each learned slot), their
+`*-versions`, and `account-state.code`. The
+`account-state-v1` query extension serves `/accounts/{address}`,
+`/accounts/{address}/blocks/{block}`, `/storage/{contract}/{slot}`,
+`/storage/{contract}/{slot}/blocks/{block}`,
+`/token-balances/{token}/{holder}` with its `/blocks/{block}`, and
+`/code/{hash}` (alias
+`/v1/q/state`), and JSON-RPC state reads answer from it first (see
+[state reads](/docs/reference/ethereum-json-rpc/#state-reads)).
+
+Shares, not balances, are what storage holds for rebasing tokens; their
+`balanceOf` needs `eth_call`.
+
+```toml
+[[processors]]
+id = "account-state"
+instance = "sepolia-state"
+version = "1.0.0"
+start_block = 11856337
+
+[processors.state]
+mode = "checkpointed"
+
+[processors.output]
+mode = "latest"
+
+[processors.delivery]
+mode = "window"
+
+[processors.checkpoint]
+mode = "automatic"
+keep = 3
+
+[processors.undo]
+mode = "unfinalized"
+safety_blocks = 256
+
+[processors.coverage]
+verification_segment_blocks = 8192
+
+[processors.settings]
+all_accounts = true
+contracts = ["0x7b79995e5f793a07bc00c21412e50ecae098e7f9"]
+mappings = [
+  { contract = "0x2222222222222222222222222222222222222222", slot = "0x0", keys = ["0x1111111111111111111111111111111111111111"] },
+]
+# WETH9 keeps balanceOf at slot 3.
+tokens = [{ contract = "0x7b79995e5f793a07bc00c21412e50ecae098e7f9", slot = "0x3" }]
+history = true
 ```
 
 ## block-summary 1.3.0

@@ -157,6 +157,7 @@ describe('canned data', () => {
 
   test('tracked standard processor catalog includes every built-in factory', () => {
     expect(processorCatalog.processors.map((processor) => processor.id)).toEqual([
+      'account-state',
       'blobs-money',
       'block-summary',
       'erc20-balances',

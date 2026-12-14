@@ -111,6 +111,13 @@ manages checkpoints and publication around that transaction.
 
 The example implements `change_json` and `entity_json` to expose typed JSON
 through delivery and the generic collection API.
+
+From Amsterdam on, a processor that declares `Capability::StateDiffs` also
+gets each block's access list in `frame.state_diffs`: one `StateDiff` per
+account the block touched, whose `account_changes()` returns the post-values
+of its balance, nonce, code, and storage slots by transaction. Values the
+block did not change are absent, so a value is known only from the first
+block that changes it. The `account-state` processor is a complete example.
 For your own transformation, change the summary type, mapping, and rendering
 together. Change the schema/version when the durable representation changes.
 

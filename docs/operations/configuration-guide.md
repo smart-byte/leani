@@ -70,18 +70,22 @@ quorum result. The checkpoint is the trust root. PublicNode
 transports in the compact profile's managed transport pool; they do not provide
 execution blocks or Uniswap data. `init` writes that pool plus every responding
 checkpoint provider that also serves the Beacon light-client API, without
-duplicates. Leani queries the pool concurrently and verifies every response
-locally from the pinned checkpoint. After the first verified response it waits
-about two seconds for the others, then follows the highest finalized slot that
-`minimum_agreement` endpoints have reached or passed. With the compact
-profile's default agreement of one, the most recent verified finality wins,
-and a stalled transport does not hold up node startup. Listing endpoints in
-the compact document replaces the managed defaults, which lets operators use
-only self-hosted transports.
+duplicates. The node follows consensus P2P peers from the pinned checkpoint;
+the pool serves the checkpoint's bootstrap when no peer does, and the
+finality the node follows while peers fail. With `kind = "beacon_api"` in the
+compact `[finality]`, Leani follows the pool alone: it queries the pool
+concurrently and verifies every response locally from the pinned checkpoint.
+After the first verified response it waits about two seconds for the others,
+then follows the highest finalized slot that `minimum_agreement` endpoints
+have reached or passed. With the compact profile's default agreement of one,
+the most recent verified finality wins, and a stalled transport does not hold
+up node startup. Listing endpoints in the compact document replaces the
+managed defaults, which lets operators use only self-hosted transports.
 Compact Ethereum Mainnet configurations expand to:
 
 | Concern | Default |
 |---|---|
+| finality | consensus P2P from the checkpoint, the managed Beacon API pool behind it |
 | execution | native P2P, one-peer availability floor, 16-peer healthy target, 100-peer cap |
 | history | public Xatu source, on-demand processor scheduling |
 | processor | selected built-in feed, unattested publication, checkpointed state, 256-block undo safety |
@@ -211,9 +215,8 @@ GB of it in 57 such arenas. Over a 100,000-block `blobs-money` backfill from
 Xatu, glibc reached 1.5 GiB and kept it. The container image preloads
 jemalloc, which returns freed memory: the same backfill held 711 MiB and fell
 to 130 MiB when it finished. `deploy/leani.service` sets `MALLOC_ARENA_MAX=2`,
-which held it at 0.8–1.0 GiB. Wherever you run the binary yourself, set
-`MALLOC_ARENA_MAX=2` or preload jemalloc (Debian's `libjemalloc2` with
-`LD_PRELOAD=libjemalloc.so.2`).
+which held it at 0.8–1.0 GiB. The `leani` binary uses jemalloc itself on Unix, so
+`MALLOC_ARENA_MAX` and `LD_PRELOAD` are not needed for it.
 
 `[budgets.history_material]` is the sole budget for shared immutable source
 frames and acquisition reorder buffers. Chunks read ahead of the one a job is
@@ -223,22 +226,40 @@ reserved: a chunk that another job joins, or that its reading job pauses and
 leaves while others wait for it, becomes read-ahead with the frames it already
 holds, so read-ahead can hold more than half. `[budgets.history_pipeline]` is
 separate: `maximum_active_chunks` caps physical history reads node-wide and
-`maximum_mapped_bytes` caps processor-owned mapped deltas across every active
-job. A job reads only its own planned chunks, so a backfill subscription
+`maximum_mapped_bytes` caps the mapped deltas admitted for commit across
+all active jobs. Before admission, each job can hold at most one result
+per historical mapper. All jobs together can hold one additional result
+beyond that mapper count. Each result must fit the byte limit by itself.
+The node uses `budgets.mapper_concurrency` mappers for history. With
+live P2P it reserves one for live work and leaves at least one for history.
+A job reads only its own planned chunks, so a backfill subscription
 smaller than `maximum_active_chunks` source chunks leaves read slots idle; the
 node logs a hint with a size that fills them, once per processor, and
 `leani_history_material_active_acquisitions` against
 `leani_history_material_active_acquisitions_limit` shows the slots in use. Its nested `commit` table flushes a contiguous SQLite transaction at the
 first configured block, domain-change, stable-encoded-byte, or elapsed-time
-limit: by default 128 blocks, 10,000 changes, 16 MiB, or 50 ms. A batch
-publishes its blocks' delivery changes in the same transaction. Blocks not
-yet finalized, or that the live lane already applied or holds, commit one at a
-time, as do the blocks of a batch whose reducer reads windowed output or
-rewrites it unchanged. A source error or invalid frame ends a batch after the
-blocks before it commit.
+limit: by default 1,024 blocks, 10,000 changes, 16 MiB, or 50 ms. A batch
+publishes its blocks' delivery changes in the same transaction. The runtime
+uses the measured change count and size to estimate how many blocks will
+fit next. If a batch exceeds either limit, it retries a fitting prefix.
+Blocks not yet finalized or already applied commit one at a time, as do
+the blocks of a batch whose reducer reads windowed output or rewrites it
+unchanged. A deferred live block needs its own frame even on sparse history.
+A source error or invalid frame ends a batch after the blocks before it
+commit.
 `target_writer_hold`, 250 ms by default, controls the adaptive block limit:
 the runtime halves the current limit when observed p95 historical writer hold
 time exceeds the target and cautiously grows it again below half the target.
+For processors that read chain state, the initial limit is at most 64 blocks.
+A full batch below half the target at p95 lets the limit double up to the
+configured maximum. A single hold above twice the target reduces the next
+limit to the number of blocks that would fit at the measured rate, at least
+one. This keeps a transition to cold archive reads from taking several
+oversized commits to detect. The target cannot bound a single slow read.
+For these processors the runtime also closes a batch once its mapped
+payload reaches 256 KiB. This counts the data the processor kept after
+filtering. The block that crosses the target stays in the batch, even
+when it fills one on its own.
 A hold includes the commit's WAL sync, which a smaller batch does not shorten,
 so on a disk whose syncs are slow a low target shrinks batches to a block or
 two, and every commit rewrites the same pages for little data. On a Hetzner
@@ -247,8 +268,8 @@ target ran a `rollup-txs` backfill from Xatu at 53 blocks/s and wrote 104 KiB
 per block; the 250 ms target ran it at 799 blocks/s and wrote 11 KiB per
 block. A job holds at most `maximum_buffered_frames_per_acquisition` frames
 of `[budgets.history_material]`, 1,024 by default, that it has not committed,
-so a longer `maximum_delay` makes acquisition wait instead of filling larger
-batches: a one-second delay ran the same backfill at 127 blocks/s when the
+so neither a longer `maximum_delay` nor a block limit above that fills larger
+batches; acquisition waits instead: a one-second delay ran the same backfill at 127 blocks/s when the
 default was 128 frames, and at 743 blocks/s with 1,024. A single
 mapped delta or single-block commit that exceeds its byte limit fails
 immediately because waiting cannot make that item fit. A backfill that reuses
@@ -317,9 +338,13 @@ history ceiling until they are deleted (see the runbook's
 ## Sources and finality
 
 `[[sources.history]]` requires `id`, `kind`, `priority`, and `trust`.
-Supported kinds are `xatu`, `era_e`, `archive`, `json_rpc`, and `aws_public`.
-`xatu` reads public Parquet history; validation refuses `parquet`, which no
-source reads. `archive` requires `manifest`; `era_e` accepts an `https` or
+Supported kinds are `xatu`, `era_e`, `archive`, `retro_bal`, `json_rpc`, and
+`aws_public`. `xatu` reads public Parquet history; validation refuses
+`parquet`, which no source reads. `archive` requires `manifest`, and so does
+`retro_bal`, the `manifest.json` of a corpus `leani archive generate corpus` wrote, which
+supplies only `StateDiffs` (see
+[Keep an address's state history from genesis](/docs/guides/address-state-history/));
+both are trusted datasets. `era_e` accepts an `https` or
 `file` `endpoint` ending in `/`, and `aws_public` an `https` bucket mirror. A plain `http` endpoint is accepted on loopback, or elsewhere
 only with `allow_insecure_http = true` on that source, which accepts a mirror
 whose catalog and archive bytes anyone on the path can replace. `xatu`
@@ -381,6 +406,105 @@ So for blocks the eraE mirror covers, a backfill reads verified complete
 blocks; for later blocks, Xatu; and P2P fills what neither serves. Put Xatu
 first when bandwidth, not completeness, limits a backfill: its projections
 transfer fewer bytes per block for processors that read a few columns.
+
+### Keep a local eraE archive current
+
+`leani erae export` writes eraE files from execution P2P into a folder, one
+per complete era of 8,192 blocks whose last block is finalized, and adds each
+to the folder's `checksums_sha256.txt`. The folder then serves as an `era_e`
+endpoint, through `file:` or any web server, with the same layout and catalog
+as the public mirror:
+
+```toml
+[[sources.history]]
+id = "local-erae"
+kind = "era_e"
+priority = 5
+trust = "trusted_dataset"
+endpoint = "file:///srv/erae/"
+```
+
+A web server may store an era file as pieces, `<file>.0000`, `<file>.0001`
+and on, all but the last of one size: a CDN caches files only up to a size,
+Cloudflare 512 MB on most plans, and recent era files pass 1 GB. The catalog
+then lists the pieces with their SHA-256, as `sha256sum` prints them, in
+place of the file, and Leani reads them as the file:
+
+```sh
+split -b 268435456 -a 4 -d mainnet-03222-6a137e7d.erae mainnet-03222-6a137e7d.erae.
+```
+
+The export proves every block as a P2P backfill does: the header chain back
+from the configured verified finality, and each block's transactions,
+withdrawals, and receipts against its header. It needs a merged Ethereum
+chain, such as Mainnet or Sepolia, `[finality]` of kind `beacon_api` or `consensus_p2p`, and a `data_dir` of its
+own: it refuses a data directory a running node holds, whose P2P identity it
+would share. A copy of the node's configuration with another `data_dir`
+works; the export reads only its chain, finality, execution P2P, and budget
+settings, and runs `budgets.history_pipeline.maximum_active_chunks` chunks of
+an era at once.
+
+```sh
+leani --config export.toml erae export --out /srv/erae
+```
+
+- **Where it starts.** An empty folder starts at the first era wholly after
+  the chain's merge: era 1897 on Mainnet (block 15,540,224), era 212 on
+  Sepolia. Files are named after the chain, as the public mirrors name them
+  (`mainnet-…`, `sepolia-…`). A folder with a catalog continues after
+  its highest era and leaves gaps as they are, so the folder of a downloaded
+  mirror continues at era 2993. Era files already there are never opened for
+  writing, and may be read-only; the catalog is replaced through a rename, so
+  it may not be. A catalog locked with `chflags uchg` needs `chflags nouchg`
+  first, and the export names it when it cannot replace it.
+- **Where it stops.** At the newest finalized era, or at `--to-era`, which may
+  not name a later one. Exit status 0 means the folder holds every era up to
+  there. A new era
+  completes about every 27 hours, so a daily run adds at most one.
+- **Cost.** Eras from February 2026 hold 0.9 to 1 GB each and took about a
+  minute each, at 130 blocks per second; catching up from the public mirror's
+  last era to the head extrapolates to about 4 hours and 215 GB. A run first
+  proves the header chain from the finalized head back to its first era,
+  which took 3 to 14 minutes for 1.9 million blocks; its later eras reuse
+  that proof. Each chunk in flight holds its blocks until the chunks before
+  it are written: 8 chunks peaked at 2.6 GB, so lower
+  `budgets.history_pipeline.maximum_active_chunks` on a smaller machine.
+- **Interruptions.** An era file appears whole or not at all, and the catalog
+  gains its line only after the file is synced. A run that fails or is
+  stopped leaves nothing of the era in progress, and the next run writes it
+  again; an era file whose catalog line cannot be written is removed. Only a
+  run killed between the two leaves the file without a line, and the next run
+  replaces it. A second export of the same folder is refused while the first
+  runs.
+- **Amsterdam.** Blocks from the Amsterdam fork on are written with the same
+  records as earlier ones: the header's bytes carry the hash of its block
+  access list, and the body and receipts keep their encodings. The lists
+  themselves are not in the file, as eraE defines no record for them.
+
+A daily launchd job on macOS, in `~/Library/LaunchAgents/dev.leani.erae.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.leani.erae</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/leani</string>
+    <string>--config</string><string>/srv/leani/export.toml</string>
+    <string>erae</string><string>export</string>
+    <string>--out</string><string>/srv/erae</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict><key>Hour</key><integer>4</integer><key>Minute</key><integer>0</integer></dict>
+  <key>StandardErrorPath</key><string>/srv/leani/erae-export.log</string>
+</dict>
+</plist>
+```
+
+Load it with `launchctl load ~/Library/LaunchAgents/dev.leani.erae.plist`. On
+Linux, a systemd timer or a cron entry runs the same command.
 
 ### Sizing for bandwidth, memory, and disk
 
@@ -482,8 +606,10 @@ defaults. The first start needs a checkpoint at most 14 days old; later starts
 bootstrap from the newest verified anchor the node persisted (see the
 runbook's [checkpoint lifecycle](/docs/operations/runbook/#checkpoint-lifecycle)).
 Enabled finality requires a recent 32-byte checkpoint root other than all
-zeros. `consensus_p2p` also requires its non-zero finalized beacon slot and a
-`finality.minimum_peers` of at most 24, the consensus peers dialed at once.
+zeros. `consensus_p2p`, the default, also requires its non-zero finalized
+beacon slot and a `finality.minimum_peers` of at most 24, the consensus peers
+dialed at once; its optional `endpoints` serve the checkpoint's bootstrap when
+no peer does, and the finality it follows while peers fail.
 `beacon_api` requires one or more endpoints, each transport listed once, and
 `minimum_agreement` within their count. Disabling finality is suitable for bounded finalized-dataset
 backfills, not verified head following: the live lane includes a block only
@@ -833,6 +959,29 @@ complete/reclaimable. Deletion remains explicit.
 strictly. `doctor` constructs every configured processor, so malformed ABI,
 address, pool, or custom settings fail before source or store I/O.
 
+### Unavailable input
+
+A reducer that reads chain state can meet a block whose state the node
+cannot read yet, as [Call any contract](/docs/guides/contract-calls/#when-state-is-not-there-yet)
+describes. `on_unavailable_input` says what the processor's live lane does
+then:
+
+```toml
+[[processors]]
+id = "example-chain-call"
+on_unavailable_input = "wait" # the default
+```
+
+- `wait`: the lane pauses at the block and tries it again by itself, with no
+  time limit; the blocks after it apply in order once it does.
+- `skip`: the lane sets the block aside, applies the blocks after it, and
+  fills the block once its input is there. Its changes then reach consumers
+  after those of later blocks, so the node accepts `skip` only for a
+  block-local processor with block-versioned delivery and refuses to start
+  any other with it. A lane sets at most 1,024 blocks aside, then waits.
+
+The blocks set aside are kept in the store, so they survive a restart.
+
 ### Live gap fill
 
 After downtime the live lane resumes at the newest verified finalized anchor,
@@ -1034,6 +1183,14 @@ A pass deletes at most `maximum_delete_changes`. A pass that deletes that many
 is followed at once by the next, and a stream that pauses at its limit is
 pruned at once, without waiting for `interval`.
 
+A paused backfill can trigger this pass independently of live indexing.
+Under pressure the pass can prune acknowledged changes before their normal
+replay age, even for a small batch. It still protects required consumers
+and keeps the most recent block. Leave enough room in the stream and node
+limits for the retained finalized window and the next block. Lowering a
+subscription's unacknowledged byte limit only controls how far the job
+can run ahead of its consumer.
+
 ### Checkpoint and undo
 
 `[processors.checkpoint] mode` is `none` or `automatic`. Automatic mode
@@ -1108,7 +1265,10 @@ browser:
   cannot be repointed, so health probes and scrapers that call the node by
   IP keep working. List every name clients use to reach the API, such as a
   compose service name or the name a reverse proxy forwards, without a
-  scheme or port: `allowed_hosts = ["leani", "indexer.internal"]`.
+  scheme or port: `allowed_hosts = ["leani", "indexer.internal"]`. The
+  Etherscan-style API on the JSON-RPC listener of a node with `[archive]`
+  follows the same rule with `rpc.allowed_hosts`: its requests are GETs,
+  which carry no `Origin`.
 - Browsers send an `Origin` header on CORS requests, such as `fetch()` calls
   to another origin, event streams, and WebSocket upgrades, and on POST and
   DELETE requests. They send none on navigations or on no-cors GET and HEAD
@@ -1117,9 +1277,16 @@ browser:
   other origin gets 403. A browser application served from another origin,
   including one behind the same reverse proxy, needs its origin in
   `api.allowed_origins` or `rpc.allowed_origins`, such as
-  `["https://app.example"]`. The node sets no CORS headers; a cross-origin
-  application still needs a proxy that adds them and allows the
-  `content-type` and `x-leani-request` request headers.
+  `["https://app.example"]`; an extension wallet calls from its extension's
+  origin, such as `chrome-extension://<id>`, and `moz-extension://*`,
+  `chrome-extension://*` or `safari-web-extension://*` allows every
+  extension of that browser, for a browser that gives an extension another
+  id in each installation. JSON-RPC grants an origin that
+  may call its CORS preflight, for GET and POST with a `content-type` header,
+  and names it on every response, so a page of that origin reads the
+  answers. The native API sets no CORS headers; a cross-origin application
+  of it still needs a proxy that adds them and allows the `content-type` and
+  `x-leani-request` request headers.
 - The native API refuses, with 403 `cross_site_request`, a GET or HEAD
   without an `Origin` that the browser's Fetch Metadata marks as coming from
   another site's page (`Sec-Fetch-Site: cross-site` or `same-site`) and not
@@ -1262,6 +1429,51 @@ add at most `max_websocket_connections` × `max_response_bytes`.
 `max_outbound_bytes` must be at least `max_subscription_event_bytes` and at
 most 4,294,967,295 bytes.
 
+### State reads
+
+`eth_getBalance`, `eth_getTransactionCount`, `eth_getCode`, `eth_getStorageAt`,
+and `eth_call` answer from an `account-state` processor and from
+`rpc.proof_endpoints`:
+
+```toml
+[rpc]
+proof_endpoints = ["https://sepolia.example/rpc"]
+```
+
+Each endpoint is asked for `eth_getProof` and `eth_getCode` at a retained
+block, at most 10 calls per second, in order, and its answer counts only when
+its Merkle proof leads to the state root of the block leani verified. An
+endpoint must serve state at recent blocks: some public ones prove only their
+tip. An endpoint learns every address and slot it is asked to prove, so use
+your own for private reads. Without either, the methods answer `-32004` with
+`evm_state_unavailable`.
+See [state reads](/docs/reference/ethereum-json-rpc/#state-reads).
+
+`rpc.state_from_peers` asks execution P2P peers for the state of recent blocks
+over `snap/1` or `snap/2`, before any proof endpoint. Unset, it is on when an
+`[archive]` table is configured and off otherwise; `false` turns it off. Peers
+learn the hashed addresses and slots asked about, as proof endpoints learn
+them.
+
+`eth_sendRawTransaction` hands each signed transaction to
+`rpc.transaction_relays`, at most 10 calls per second each, in order, until
+one answers with its hash within 5 seconds, and answers with the first
+refusal when none does, so a later relay can take what an earlier one
+refuses:
+
+```toml
+[rpc]
+transaction_relays = ["https://rpc.example/private"]
+```
+
+A relay sees every transaction before any block includes it; a private
+relay keeps it out of the public mempool until a builder includes it.
+Without relays, each transaction goes to the node's execution peers, which
+relay it to the public mempool. The method answers `-32004` with
+`transaction_peers_unavailable` (retryable) when no peer is connected, and with
+`transaction_relays_not_configured` when the node has neither relays nor
+execution peers.
+
 `rpc.transaction_locator` is deprecated and ignored: nothing reads it. The
 node still accepts it, with a warning in its log and in `leani doctor`;
 remove it.
@@ -1305,6 +1517,59 @@ are resent after reconnect.
 explicit sync flush after every NDJSON record, so batches and heartbeats are
 observable immediately by streaming decoders. Set it to `"none"` to disable
 compression for that lane.
+
+## Archive mode
+
+`[archive]` makes JSON-RPC answer state reads, `eth_call`, gas estimates,
+access lists and traces at every block a retro-BAL corpus holds, so a node that
+serves an archive needs no processors. It is experimental. Its keys:
+
+- `corpus`: a directory that `leani archive generate corpus` wrote, keeping
+  every account. Path, no default.
+- `periods`: a directory of period files and bases that `leani archive generate`
+  compacted from the corpus. Path, no default.
+- `index`: a directory of index bundles that `leani archive generate index`
+  wrote for the remote corpus and its periods. Path, no default; it needs
+  `remote`.
+- `locator`: a directory of transaction and block hash locators, which answer
+  lookups by hash. Path, no default.
+- `logs`: a logs corpus that `leani archive generate logs` wrote, which answers
+  `eth_getLogs` for named contracts. Path, no default.
+- `remote`: a table, `[archive.remote]`, for an archive on a web server. No
+  default; without it, the node reads only the local directories above.
+- `local`: a table, `[archive.local]`, for what a node keeps of a remote archive
+  on disk. No default.
+
+A node needs `corpus`, `remote`, or both. `[archive.remote]` has these keys:
+
+- `url`: string, required. The archive directory's URL, ending in `/`; `https`,
+  or `http` on a loopback host.
+- `signers`: array of Ethereum addresses, required, at least one. Each address
+  named once; their EIP-191 signatures of `release.json` are trusted.
+- `threshold`: integer, default `1`. How many distinct signers must have signed
+  a release; at least one and at most the number of `signers`.
+- `index`: boolean, default `true`. Whether the node keeps the index bundles the
+  server lists in its data directory, fetching each release's once. `false`
+  fetches none.
+
+`[archive.local]` has one key:
+
+- `max_disk`: size, required and above zero, such as `"20GiB"`. The disk for
+  what reads fetched from the remote archive and the blocks history sources
+  sent, kept in `archive/` in the data directory. Past it, the least recently
+  used ranges go first.
+
+```toml
+[archive]
+corpus = "/srv/leani/corpus"
+
+[archive.remote]
+url = "https://archive.example.org/v1/"
+signers = ["0x0000000000000000000000000000000000000001"]
+
+[archive.local]
+max_disk = "20GiB"
+```
 
 ## Pre-launch schema policy
 

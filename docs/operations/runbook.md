@@ -437,8 +437,13 @@ archive availability or a slow P2P catch-up cannot delay cleanup; its warning
 counts them in `discarded_pending_deltas`. `processors[].pendingDeltas`
 exposes any durable rows that remain afterward.
 
-`finality.kind = "consensus_p2p"` is the self-contained profile. Configure both
-the independently obtained checkpoint root and its finalized beacon slot.
+`finality.kind = "consensus_p2p"` is the default and the self-contained
+profile. Configure both the independently obtained checkpoint root and its
+finalized beacon slot. Its `finality.endpoints` back it: when no peer serves
+the checkpoint's bootstrap, the bootstrap comes from an endpoint and is
+verified against the checkpoint, and while peers fail a finality probe the
+node follows the endpoints, asking peers first again on the next probe.
+Leave them empty to follow peers alone.
 The node uses the signed bootnode ENRs embedded for its chain, Mainnet,
 Sepolia, or Hoodi, unless `finality.bootnodes` overrides them, binds discv5 to
 `finality.discovery_port` (`0` selects an ephemeral port), performs the
@@ -446,8 +451,10 @@ mandatory Status exchange, and locally verifies bootstrap, sync-committee,
 BLS, finality, and execution-payload proofs. Permit outbound TCP and UDP; an
 inbound UDP mapping improves discovery but is not a trust requirement.
 
-`finality.kind = "beacon_api"` remains available when HTTP consensus
-transports are operationally preferable. Configure
+`finality.kind = "beacon_api"` follows the endpoints alone, when HTTP
+consensus transports are operationally preferable or consensus peers are
+unreachable. A rollup's `[l1_anchor.finality]` uses it, since its batches are
+read from the endpoints' blobs. Configure
 `finality.minimum_agreement` above one when independent transports are
 available. Each poll waits about two seconds after the first verified endpoint
 for the others, then follows the highest finalized slot that
@@ -574,10 +581,15 @@ execution block number and hash, the configured checkpoint it was verified
 from, and a format `version`. It holds no secrets. Only anchors at an epoch's
 first slot are written, because Beacon nodes serve bootstraps for
 epoch-boundary blocks, so the file trails finality by about one epoch. An
-older anchor never replaces a newer one.
+older anchor never replaces a newer one, and one verified from the same
+checkpoint that contradicts it, naming a lower block at a later slot or
+another hash for the same block, never replaces it either.
 
-Every start, and every restart of the network lanes, bootstraps from the
-persisted anchor instead of the configured checkpoint when both hold:
+The node follows verified finality through one subscription, which its
+network lanes and its archive's tail share. A restart of the network lanes
+takes the newest verified finalized block from it. The subscription
+bootstraps on every start, and again after it fails, from the persisted
+anchor instead of the configured checkpoint when both hold:
 
 - the anchor was verified from the configured checkpoint, so it is newer by
   construction; and
@@ -792,27 +804,6 @@ release that supports the fork before its mainnet activation. Upgraded
 within 14 days, the node resumes from its persisted finality anchor; later,
 it needs a fresh `finality.checkpoint`.
 
-### Live lane disconnected during a finality apply
-
-Symptom: right after finality advances, the live lane reports itself
-disconnected with `no sync-committee-attested execution head above block …
-for … seconds`, live readiness drops, and no block is included, although the
-finality sources are healthy. It is most likely every 1,000 finalized blocks,
-when each processor with automatic checkpoints copies its whole state into a
-recovery checkpoint, and with large processor states.
-
-Cause: both finality sources verify and publish attested heads only while
-the node reads their finality stream, and the node applies each verified
-finality update, checkpoints included, before it reads the next. An apply that
-takes longer than about 36 seconds leaves the live lane without a new attested
-head for its 48-second grace, four slots.
-
-What to expect: nothing is lost or reverted. When the apply completes, the
-next attested head arrives, the lane catches up on the blocks produced
-meanwhile, and readiness returns. This is a known limitation of this
-release; a later release publishes attested heads independently of finality
-applies.
-
 ### Finality contradicts the followed chain
 
 When verified finality names another block at a height than the retained
@@ -995,6 +986,7 @@ replays from there instead of skipping blocks or failing.
 | `delivery_spool_hard_limit`, `physical_store_hard_limit`, `artifact_store_hard_limit`, `pending_delta_hard_limit` | paused | Consumers acknowledge or storage frees up. |
 | `unfinalized_gap_waiting_for_finality` | paused | Finality reaches the first unapplied block, which then comes from the history source. No retained frame can serve that block, for example because it was retained without this processor's material. |
 | `finalized_gap_waiting_for_history_source`, `finalized_gap_recovery_unavailable`, `finalized_gap_recovery_incomplete` | paused | A history source can serve the finalized gap. |
+| `processor_input_unavailable` | paused | What the reducer reads is available: chain state past the archive that no peer proved yet, a different unfinalized block at the same height in the state provider, a block not attested yet or covered by no release yet, or an archive read that failed on the network. The lane tries its first unapplied block again after 2, 4, 8, 16 and 32 seconds, then once a minute, and at once after a reorg or an attestation of that block or one above it; the blocks behind it apply in order after it. It has no time limit: `liveGap.waitsFor` in `/v1/network/status` says what it waits for, which for a block older than the 128 blocks peers keep state for is the next archive release. A processor with `on_unavailable_input = "skip"` is not paused: it sets the block aside, reports it under `deferredBlocks`, and pauses only once it set 1,024 blocks aside. A node with no peers and no proof endpoints for state fails the lane instead. |
 | `operator_reset_pending_replay` | paused | The replay after an operator reset reaches the live tip. |
 | `startup_reconciliation_replay` | paused | The replay of retained frames that [startup reconciliation](#crash-or-interrupted-commit) started reaches the live tip, normally before live blocks resume. |
 | `hot_cold_handoff_failed` | paused | The processor's automatic cold backfill or its overlap verification failed; the handoff is recorded as failed. A block-local lane replays and resumes at once. An ordered lane resumes once a later backfill passes its gap. A start's backfill runs only to the finalized head, so restart the node once `chainFinalizedHead` in `/v1/network/status` has reached the lane's `liveGap`; an earlier restart leaves the lane paused. |

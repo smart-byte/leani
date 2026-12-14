@@ -92,10 +92,11 @@ const result = await runBackfill(
 console.log(`history ${result.outcome}`);
 ```
 
-The idempotency key makes a rerun after a crash resume the same subscription
-after its last acknowledged batch. The request must be identical, consumer
-lease and credential included: the node refuses a different request under the
-same key. After a lost connection, it backs off and opens the stream again,
+Until deletion, rerunning the identical request with the same idempotency key
+resumes after the last acknowledged batch. The request must match, including
+the consumer lease and credential. After deletion the same key starts a fresh
+stream. Use application keys to deduplicate changes across streams.
+After a lost connection, the SDK backs off and opens the stream again,
 unless the subscription ended meanwhile. A failed subscription is retried from
 its committed progress up to `maxRetries` times, then its error is thrown,
 leaving it failed; pass `onFailure: "discard"` to delete it instead, or

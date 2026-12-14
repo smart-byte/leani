@@ -32,11 +32,15 @@ locator or recent material.
 
 ## What it refuses
 
-Without execution state and an EVM, arbitrary `eth_call`, `eth_getBalance`,
-`eth_getCode`, `eth_getStorageAt`, `eth_estimateGas`, and debug/trace methods are
-not honest implementations. They fail explicitly. Derived balances or prices
-are processor products with documented scope; they are not substitutes for
-arbitrary historical Ethereum state.
+`eth_call`, `eth_getBalance`, `eth_getCode`, and `eth_getStorageAt` answer only
+from state leani can verify: post-values from the block access lists of
+verified blocks, which the `account-state` processor keeps from Amsterdam on,
+or Merkle proofs against a verified block's state root from
+`rpc.proof_endpoints`. Any other key fails explicitly, never as a guessed
+zero. `eth_estimateGas`, `eth_createAccessList` and `debug_traceCall` run on
+the same state. Derived
+balances or prices are processor products with documented scope; they are not
+substitutes for arbitrary historical Ethereum state.
 
 Keep an execution provider for unsupported methods and as an independent
 fallback.

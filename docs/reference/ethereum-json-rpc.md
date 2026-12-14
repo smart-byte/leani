@@ -9,35 +9,29 @@ audience:
 status: preview
 ---
 
-Status: metadata, bounded recent-material HTTP, and live WebSocket profiles
-are implemented. Canonical header/transaction/receipt bytes are decoded into
-Alloy RPC types. Bounded on-demand number/range queries are implemented for
-configured sources that declare every required capability complete.
-
 ## 1. Product promise
 
-Leani can replace a paid RPC for the common methods its configured sources can
-answer exactly. It is not a full execution/archive node.
-
-Three answer paths exist:
-
-- **Recent:** serve from the rolling raw block/receipt cache.
-- **On-demand:** fetch the relevant historical chunk from Xatu/EraE/another backend, answer slowly, and discard it.
-- **Materialized:** serve from an operator-enabled durable index.
-
-The response should expose a non-standard diagnostic header or companion method indicating source, finality, and whether an answer was recent, on-demand, or materialized.
+Leani serves recent blocks from the rolling cache, historical blocks on
+demand from configured sources and indexed values from durable processors.
+[Archive mode](/docs/guides/archive-mode/) adds historical state and EVM
+execution over a configured corpus. A corpus can cover only part of the
+chain. Check `leani_archiveStatus` for its bounds. Block bodies, receipts,
+hash lookups and trie proofs have separate source requirements.
 
 ## 2. Method matrix
 
-The currently shipped `leani-evm-free-v1` profile implements
+The `leani-evm-free-v1` profile implements
 `web3_clientVersion`, `net_version`, `eth_chainId`, `eth_blockNumber`,
 `eth_syncing`, `eth_config`, and `leani_getCapabilities` over HTTP,
 including JSON-RPC batches and notifications. The WebSocket endpoint also
 accepts regular calls and implements `newHeads` and filtered `logs`
 subscriptions from post-commit live events. Methods needing raw blocks,
 receipts, or logs return the explicit server error `-32004` until that
-material is present; state/EVM methods remain unsupported. The capability
-response is the machine-readable authority for a running node.
+material is present. A node with the `account-state` processor, `rpc.proof_endpoints`,
+`rpc.state_from_peers` (on by default with an `[archive]` table), or an
+`[archive]` table reports the `leani-state-v1` profile instead, which adds the
+[state reads](#state-reads). The capability response is the
+machine-readable authority for a running node.
 
 `eth_config` follows final EIP-7910: it accepts no parameters and returns
 `current`, `next`, and `last` fork configurations with JSON-number blob
@@ -79,12 +73,11 @@ without upstream access when their scope and fields cover the query. Decoded
 processor entities alone are not a lossless raw-log store: enable on-demand
 history or retain suitable raw material for historical RPC.
 
-`eth_blockNumber`, `latest`, and `eth_syncing.currentBlock` report the
-canonical tip: the newest delivered block at any level, `unattested`
-included, as an Ethereum RPC's `latest` (see
-[finality levels](/docs/concepts/coverage-finality-and-reorgs/#finality-levels-and-publish-modes)). They report it independently of raw-frame pruning, or the highest block the
-progress processor has finalized when that is higher or no tip is known, as
-on a node without live following. A node that knows no block
+`eth_blockNumber`, `latest`, and `eth_syncing.currentBlock` use the highest
+of the canonical tip (including `unattested` blocks), the progress processor's
+finalized height and the archive head, independently of raw-frame pruning.
+See [finality levels](/docs/concepts/coverage-finality-and-reorgs/#finality-levels-and-publish-modes).
+A node that knows no block
 reports `0x0`, as a fresh Ethereum client does; `eth_blockNumber` never
 fails for want of a head. A reported head can lag the network, while
 disconnected or on a historical-only node; consult `eth_syncing`, which
@@ -96,12 +89,21 @@ byte/frame/concurrency/timeout limits, validates ordered parent-linked frames,
 and fails over only at the whole-request boundary. Frames are discarded after
 serialization. A range crossing into the recent window must have an exact
 parent-hash handoff. Hash-only transaction/receipt history still requires a
-durable locator and therefore remains recent-only by default.
+durable locator and therefore remains recent-only by default; a node serving
+an archive answers it from the archive's locator, its own or the one the
+archive's release publishes, for the blocks the locator holds.
+For `eth_getLogs` with `blockHash` and state reads by hash, the archive can
+verify the locator's candidate against the full block hash in the corpus.
+A log source that covers the filter is still required.
 
 | Method | EVM-free support | Default behavior | Caveat |
 |---|---|---|---|
 | `web3_clientVersion` | Exact | Local | — |
 | `net_version` | Exact | Local | — |
+| `net_listening` | `true` | Local | — |
+| `net_peerCount` | Exact | Execution peers with a session open | `0x0` on a node without execution P2P |
+| `eth_accounts` | Empty | Local | The node holds no keys |
+| `web3_sha3` | Exact | Local | Keccak-256 of the given bytes |
 | `eth_chainId` | Exact | Local | — |
 | `eth_blockNumber` | Exact for the known canonical chain | Canonical tip or finalized coverage | `0x0` before any block is known; never an unfinalized processor cursor |
 | `eth_syncing` | Exact for this node | Canonical head and live readiness | A disconnected or historical-only node does not claim live readiness |
@@ -113,20 +115,141 @@ durable locator and therefore remains recent-only by default.
 | `eth_getTransactionReceipt` | Exact with receipt locator | Recent; optional index | Same lookup issue |
 | `eth_getBlockReceipts` | Exact with receipts | Recent/on-demand by block | Excellent fit for P2P/EraE |
 | `eth_getLogs` | Exact with complete logs | Recent/on-demand/materialized | Filtered datasets are trusted for completeness |
-| `eth_feeHistory` | Not shipped | Explicit unavailable error | Requires a separately tested client-compatible policy |
-| `eth_gasPrice` | Planned | Unsupported | Client policy semantics differ |
-| `eth_maxPriorityFeePerGas` | Planned | Unsupported | Client policy semantics differ |
+| `eth_feeHistory` | Exact with bodies and receipts | Recent/on-demand | Up to 1,024 blocks and 100 percentiles, as Geth caps them |
+| `eth_maxPriorityFeePerGas` | Geth's suggestion | Retained recent blocks | The 60th percentile of the three lowest tips of each of the last 20 blocks, without tips under 2 wei or the fee recipient's own transactions, at most 500 gwei; a block without such tips counts the previous suggestion |
+| `eth_gasPrice` | Geth's suggestion | Retained recent blocks | The `eth_maxPriorityFeePerGas` tip plus the head's base fee |
 | `eth_subscribe(newHeads)` | Exact | Live | Replacement heads are emitted after branch commit |
 | `eth_subscribe(logs)` | Exact | Live | Reorged logs emit `removed: true` before replacements |
-| filter polling methods | Feasible | Later | Stateful server-side filters |
-| `eth_sendRawTransaction` | Feasible transport | Optional | P2P broadcast or fallback, not indexing core |
-| `eth_getBalance` | Not general | Unsupported | Requires executed state, including internal effects |
-| `eth_getTransactionCount` | Not general | Unsupported | Contract nonces/internal creation require execution |
-| `eth_getCode` | No | Unsupported | Requires state |
-| `eth_getStorageAt` | No | Unsupported | Requires state |
-| `eth_call` | No | Unsupported/optional forward | Requires historical code/storage and EVM |
-| `eth_estimateGas` | No | Unsupported/optional forward | Requires EVM |
-| debug/trace methods | No from receipts | Unsupported | May be served only by a trace-capable dataset/backend |
+| `eth_subscribe(newPendingTransactions)` | This node's own | Sent transactions | Names the hash of each transaction this node sends; it follows no mempool, and whole transactions (`true`) are refused |
+| `eth_getRawTransactionByHash`, `eth_getRawTransactionBy*AndIndex` | Exact with body | As `eth_getTransactionBy*` | The transaction's EIP-2718 bytes, checked against its hash |
+| `eth_getHeaderByNumber`, `eth_getHeaderByHash` | Exact | As `eth_getBlockBy*` | The block's header as `eth_getBlockBy*` renders it, without its body |
+| `eth_newFilter`, `eth_newBlockFilter`, `eth_getFilterChanges`, `eth_getFilterLogs`, `eth_uninstallFilter` | Exact | As `eth_getLogs` and the canonical chain | A filter answers the blocks after the one it was made at, lasts 5 minutes without a poll, and a listener keeps 128. Logs a reorg removed are not named again: `eth_subscribe(logs)` names them |
+| `eth_newPendingTransactionFilter` | This node's own | Sent transactions | Names the transactions this node sent; it follows no mempool |
+| `eth_sendRawTransaction` | Relayed, or sent to peers | `rpc.transaction_relays`, else execution peers | With relays, handed to the first that answers with its hash within 5 seconds; when none does, the first refusal is passed on. Without relays, a node with execution peers sends it to each, whole, after refusing a nonce below the sender's; a peer acknowledges nothing, so only a block shows that the chain took it, and with no peer connected the call fails as retryable with `transaction_peers_unavailable`. Refused for blob and unprotected (pre-EIP-155) transactions. A sent transaction reads as pending until its sender's latest nonce passes it |
+| `eth_sendRawTransactionSync` | As `eth_sendRawTransaction`, then the receipt | Retained blocks | EIP-7966: waits for a retained block to include the transaction, 20 seconds or the milliseconds given as a second parameter, at most 60 seconds; then error `4` whose data is the transaction's hash |
+| `eth_blobBaseFee` | Exact | The newest block's header | The blob base fee of the newest block |
+| `eth_getBalance` | Exact for indexed, archived or proven keys | [State reads](#state-reads) | Unknown keys fail, never zero |
+| `eth_getTransactionCount` | Exact for indexed, archived or proven keys | [State reads](#state-reads) | — |
+| `eth_getCode` | Exact for indexed, archived or proven keys | [State reads](#state-reads) | Proven code must hash to the proven code hash |
+| `eth_getStorageAt` | Exact for indexed, archived or proven keys | [State reads](#state-reads) | — |
+| `eth_getAccountInfo` | As the individual state reads | [State reads](#state-reads) | Takes an address and optional block, returns `balance`, `nonce` and `code` |
+| `eth_getProof` | Exact, proven | Retained blocks consensus attested | From peers or proof endpoints, passed on only once it leads to the block's verified state root; at most 256 keys. At `latest` it is the newest attested block while the head is not attested yet. Peers keep about the last 128 blocks' state |
+| `eth_call` | Exact on indexed, archived or proven state | [State reads](#state-reads), retained or archived blocks | Fails when a key it reads cannot be indexed, archived or proven |
+| `eth_getBlockAccessList` / `eth_getBlockAccessListRaw` | Exact | Retained recent frames with state diffs | From Amsterdam on; regenerated lists fail with `block_access_list_not_retained` |
+| `eth_estimateGas` | Exact on indexed, archived or proven state | As `eth_call` | Searched as Geth does: 21,000 first for a plain transfer to an account without code, at most what the sender can pay at the call's fee cap, then optimistic, then to within 1.5 % |
+| `eth_simulateV1` | Exact on indexed, archived or proven state, as `eth_call` | As `eth_call` | Up to 16 consecutive blocks and 64 calls; each call sees the calls and blocks before it. Block overrides (number, time, gas limit, fee recipient, prevRandao, base fee, block hashes) and state overrides per block; `validation` checks nonces, balances and fees as the block would. Blocks are 12 seconds apart unless timed, name the base block's state root, and run no system calls; their fee recipient defaults to the base block's. `traceTransfers` is refused |
+| `eth_createAccessList` | Exact on indexed, archived or proven state | As `eth_call` | Geth's access list tracer, grown until a run with the list touches nothing new |
+| `debug_traceCall` | Exact on indexed, archived or proven state | As `eth_call` | `callTracer`, `prestateTracer` (with `diffMode`) and the struct logger, which answers `-32005` once its logs pass `max_response_bytes`; `stateOverrides` as `eth_call`'s |
+| `debug_traceTransaction`, `debug_traceBlockByNumber` | Archive mode | Archived blocks | The tracers of `debug_traceCall`; a transaction runs on the state before it |
+| `trace_transaction`, `trace_block` | Archive mode | Archived blocks | Parity flat call traces, without calls to precompiles; `trace_block` ends with the block's and its uncles' rewards before the merge |
+| `ots_getApiLevel`, `erigon_getHeaderByNumber`, `ots_hasCode`, `ots_getBlockDetails`, `ots_getBlockDetailsByHash`, `ots_getBlockTransactions`, `ots_getTransactionError`, `ots_traceTransaction`, `ots_getInternalOperations`, `ots_getTransactionBySenderAndNonce`, `ots_getContractCreator`, `ots_searchTransactionsBefore`, `ots_searchTransactionsAfter` | Archive mode | Archived blocks | What the Otterscan explorer asks of a node, at API level 8. The two searches list the transactions an address sent and those that changed its balance, code or a slot attributed to it, up to the archive's last block and 25 a page: a call that changed nothing of a contract's own account is not listed for it |
+| `leani_getAddressActivity` | Archive mode | Archived blocks | An address's balance, nonce, code and attributed slot changes, paged by whole blocks |
+| `leani_getContractDiffs` | Archive mode | Archived blocks | Takes an address, inclusive start and end blocks and an optional `{"slot":"0x…"}` with a 32-byte slot. Resume from `nextBlock` until it is null |
+| `leani_getStorageHistory` | Archive mode | Archived blocks | One slot's value before a range and its changes in it, paged by whole blocks, or with `{"step"}` its value after each sampled block |
+| `leani_callRange` | Archive mode | Archived blocks | Takes a call, inclusive start and end, a step or options (`step`, `blocks`, or `onTouch` with optional `slot`) and optional state overrides. Up to 10,000 results or errors |
+
+Enable Otterscan methods with `--otterscan` on `leani archive serve` or
+`rpc.otterscan = true`. The Etherscan-style account API has a separate
+`--account-api` or `rpc.account_api = true` switch.
+
+The node serializes overlapping `eth_getFilterChanges` calls on one filter.
+Poll serially to receive pages in order. A slow poller can drain several pages with
+`eth_getFilterChanges`. Each page covers up to the configured log range
+or 1,024 block hashes. Response size and log count limits can split a
+block across polls. Dense pages shorten the next scan. When matches
+become sparse, the scan grows again within the configured range.
+Pending transaction filters also page through retained
+hashes in send order. If even one item cannot fit, the poll fails without
+advancing. `eth_getLogs` and `eth_getFilterLogs` still require the complete
+result to fit. A log filter ending at `safe` or `finalized` waits
+for that head. When the verified head or a block hash is unavailable, an
+error leaves the cursor unchanged. HTTP filters expire after five minutes
+without a poll. Use a durable processor subscription for crash recovery.
+
+### Pinned HTTP reads
+
+POST a single JSON-RPC request or a batch to `/fork/{block}` with a decimal
+or hexadecimal height. `eth_blockNumber` returns that height. Supported block
+selectors resolve `latest`, `pending`, `safe` and `finalized` to it, including
+omitted default bounds on `eth_getLogs`. An explicit block number or hash
+can select another height. This endpoint provides no private chain or
+writable overlay. Transaction submission and polling filters return
+`-32601`. Network, synchronization and archive status describe the running
+node. A successful GET checks the path syntax only. Query the data you
+need to verify coverage.
+
+### State reads
+
+**Experimental.** State reads, calls, gas estimates, access lists and traces
+may change before 1.0, formats and answers included, without a migration: a
+later version may need an `account-state` instance to be indexed again.
+
+From the chain's first Amsterdam block, every block header commits to a block
+access list (EIP-7928): the post-value of each balance, nonce, code, and
+storage slot the block changed. Leani fetches the list over eth/71, accepts it
+only when it hashes to the verified header's `block_access_list_hash`, and
+delivers it as `StateDiffs` material. State methods answer from two places,
+in order:
+
+1. **The index.** An `account-state` processor keeps the values it is
+   configured for: accounts, whole contracts, single slots, mapping entries,
+   or the slots whose keys name its `owners`.
+   A key is known from the first block on or after the processor's start that
+   changed it; with `history = true` a read at an earlier reduced block uses
+   that block's version. `latest` is the newest block the processor reduced.
+   An instance with `sampling` set answers no state method, since its values
+   hold only at sampled blocks. `eth_call` still reads code by hash from it.
+2. **Proofs.** For any other key, `rpc.proof_endpoints` are asked for
+   `eth_getProof` (and `eth_getCode`) at a retained block; the answer counts
+   only when its Merkle proof leads to the state root of a block consensus
+   attested, so an endpoint can withhold state but not forge it. With
+   `rpc.state_from_peers`, which a node with an `[archive]` has unless it is
+   set to `false`, execution P2P peers that serve `snap/1` or `snap/2`
+   are asked first, and the endpoints only for a read no peer answers within
+   half a second, the first answer that checks out counting. Peers are asked for the
+   trie nodes on each key's path and for code by its hash;
+   their answers count the same way. Peers keep the state of about the last
+   128 blocks and learn the hashed addresses and slots asked about. A proven account is kept and
+   brought to later blocks by replaying their block access lists, without a
+   new proof; the same replay answers for a block the endpoint has not seen
+   yet from a proof at one of its two parents. Replay needs the retained
+   blocks' lists, which the node fetches only while no processor runs and state
+   comes from peers (`rpc.state_from_peers`). While the tip is neither attested nor has its list, as
+   before Amsterdam, `latest` is the newest attested block.
+
+With an `[archive]` table, an archive answers between the two, for every
+block up to its corpus's last: the key's last change at or before the block,
+from the corpus's era files, its periods and a base. Calls,
+gas estimates, access lists and traces at those blocks run on it too; see
+[Serve archive JSON-RPC from a corpus](/docs/guides/archive-mode/).
+
+A key neither place holds fails with `-32004` and reason `state_not_indexed`,
+`state_proof_unavailable`, or `block_not_retained`. It never reads as zero.
+A read whose block a reorg replaces meanwhile fails with `block_reorged`.
+State reads, including those in range calls, have a 60-second deadline.
+On timeout they fail with `-32004` and reason `state_read_timeout`.
+If the node cannot read a required file within the advertised range, finds
+invalid data or loses a read worker, it returns `-32603` with reason
+`archive_read_failed`. The `detail` field gives a short explanation. The
+same code can indicate a temporary I/O failure or a persistent problem
+with the archive. Check the node before retrying repeatedly.
+
+`eth_call` runs evm2 on the block's header and the same state, fetching what a
+run lacked and running again until nothing is missing, up to 4,096 rounds and
+24,000 accounts and slots; it skips the nonce and base-fee checks and charges
+no fees, as other clients' `eth_call` does, and a call whose caller cannot pay
+the value it sends fails. If `gasPrice`, `maxFeePerGas` and
+`maxPriorityFeePerGas` are all zero or omitted, `BASEFEE` returns zero.
+A native processor call with the canonical header reads the block's base
+fee even though its gas price is zero. A revert answers code `3` with the
+revert data.
+`eth_estimateGas`, `eth_createAccessList` and `debug_traceCall` run the same
+way. `eth_call`, `eth_estimateGas` and `eth_createAccessList` take a state
+override as their third parameter, and `debug_traceCall` as `stateOverrides`
+in its options, as Geth does: an account's `balance`, `nonce` and `code`, and
+`state`, which replaces its storage, or `stateDiff`, which sets the slots it
+names. Code at a precompile's address, `movePrecompileToAddress` and block
+overrides are refused with `-32602`.
 
 “On-demand” cannot make every hash-only lookup cheap. Block-number/range queries map naturally to chunked archives. Transaction-hash queries need a locator service or a compact local `tx_hash -> block_number` index.
 
@@ -144,6 +267,16 @@ ends its subscription, and an `eth_subscribe` notification opens one whose
 ID the client never learns. A batch answers only its calls with IDs, and a
 batch of only notifications gets no response at all (HTTP 204).
 
+A batch over HTTP answers its calls in the order it names them. It runs
+up to 50 of them at once when every call is a lookup of bounded size:
+`eth_getTransactionByHash`, `eth_getTransactionReceipt`, `eth_getBalance`,
+`eth_getTransactionCount`, `eth_getCode`, `eth_getAccountInfo`, `eth_getStorageAt`, `eth_call`,
+`eth_blockNumber`, `eth_chainId`, `net_version`, and `eth_getBlockByNumber`
+or `eth_getBlockByHash` without full transactions. A batch with any other
+call runs its calls one after another: a call that sends a transaction or
+works a filter depends on those before it, and answers that may each fill
+the response would all be held at once.
+
 Block numbers and transaction indexes are QUANTITY values: `0x` and one or
 more hexadecimal digits, without leading zeros except in `0x0`, at most 64
 bits. Anything else, such as `0x+1`, `0x01`, or `0x`, gets `-32602`.
@@ -157,7 +290,18 @@ Wherever a block number is accepted, including `fromBlock` and `toBlock` of
 | `finalized` | the newest canonical block the node has verified as finalized |
 | `safe` | the newest canonical block at `confirmed` or above; without `[confirmation]`, the same block as `finalized` |
 | `earliest` | block 0 |
-| `pending` | none: Leani builds no pending block, so `-32004` (`pending_block_unavailable`) |
+| `pending` | for state reads and calls, the `latest` state, except that `eth_getTransactionCount` counts the transactions this node sent with `eth_sendRawTransaction` that no retained block includes yet; elsewhere none: Leani builds no pending block, so `-32004` (`pending_block_unavailable`) |
+
+On a node that follows its chain, `latest` names the newest block only
+while that block is at most two minutes old. Past that, as when the node's
+peers or endpoints stopped answering, a read at `latest` (a block, state, a
+fee, a log range open at either end) fails with `-32004` (`head_stale`,
+retryable, with `head_age_seconds`), and `eth_syncing` reports the node
+behind with `leani.reason` `head_stale`: a wallet retries instead of taking a
+stopped head for the chain's. `eth_blockNumber` still answers the last
+block the node knows, and reads by number or hash are unaffected. A node
+that follows no chain, such as an archive served with `--no-live`, names its
+last block as `latest` at any age.
 
 Until the node has verified a finalized block, `finalized` and `safe` fail
 with `-32004` (`finalized_block_unavailable`). With `[confirmation]` active,
@@ -182,7 +326,11 @@ that lookup does not know the hash. This applies to `eth_getBlockByNumber`,
 index past the last transaction of a block it serves. `latest` resolves the
 canonical tip and may fetch its raw material on demand; without a known tip
 it fails with `block_not_retained`. `earliest` names block 0, so it requires
-retained or historical material for block 0.
+retained or historical material for block 0. A block with uncles reads their
+headers from a history source that holds block bodies, an eraE source, and
+checks them against its own header; without one it fails with
+`ommer_bodies_not_retained` in `eth_getBlockByNumber`, `eth_getBlockByHash`
+and `trace_block`.
 
 `eth_getLogs` with `blockHash` returns only logs of the block with that
 hash. If a reorg replaces that block between resolving the hash and reading
@@ -210,6 +358,7 @@ error, not plain text: `-32005` with a `null` ID, and `error.data` holding
 | Request body or WebSocket message | 1 MiB | — | HTTP 413 with a `-32005` error; a longer WebSocket message ends the connection |
 | Calls per batch | 100 | `rpc.max_batch_requests` | one `-32600` error object for the whole batch |
 | Response bytes | 16 MiB | `rpc.max_response_bytes` | `-32005` for the call that passes the limit, or whose `eth_getLogs` result would, and for every later call in the batch, which do not run; later notifications still run |
+| `eth_getLogs` block range | 1,024 blocks; 10,000 for a query that names its contracts on a node that reads a logs corpus | — | `-32004` with `reason` `requested_range_exceeds_rpc_limit` |
 | `eth_getLogs` results | 10,000 | `rpc.max_log_results` | `-32005` "query returned more than 10000 results. Try with this block range [0x…, 0x…]." |
 | Filter addresses | 1,000 | `rpc.max_log_addresses` | `-32602` |
 | Alternatives per topic position | 1,000 | `rpc.max_log_topic_alternatives` | `-32602` |
@@ -390,8 +539,11 @@ Xatu currently publishes `canonical_execution_balance_diffs` and native transfer
 
 Therefore:
 
-- `idx_getNativeBalance` may be offered when a `STATE_DIFFS` backend is configured and sufficiently current;
-- standard `eth_getBalance` remains unsupported until the node has an exact state source;
+- from Amsterdam, block access lists are that exact state source: the
+  `account-state` processor keeps native balances, and `eth_getBalance` answers
+  from it (see [state reads](#state-reads));
+- before Amsterdam, a balance needs a proof endpoint for the block or a trusted
+  executed-state dataset;
 - responses must report backend lag and trust.
 
 ## 6. NFT balances

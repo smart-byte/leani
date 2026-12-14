@@ -23,14 +23,18 @@ const LABELS: Record<string, string> = {
   'robinhood-mainnet': 'Robinhood Chain',
 };
 
-const chains = entries.map((entry) => {
+// Chain entries no source follows yet, which the site does not list.
+const UNLISTED = new Set(['bsc-mainnet']);
+
+const chains = entries.flatMap((entry) => {
   const name = /^name = "([^"]+)"/m.exec(entry)?.[1] ?? '';
+  if (UNLISTED.has(name)) return [];
   const family = /^family = "([^"]+)"/m.exec(entry)?.[1] as Family;
   const label = LABELS[name];
   if (!label || !(family in FAMILY_LABELS)) {
     throw new Error(`site/src/lib/chains.ts names no display name or family for chain entry "${name}"`);
   }
-  return { label, family, testnet: /-(sepolia|hoodi)$/.test(name) };
+  return [{ label, family, testnet: /-(sepolia|hoodi)$/.test(name) }];
 });
 const mainnets = chains.filter((chain) => !chain.testnet);
 

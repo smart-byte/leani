@@ -1,0 +1,204 @@
+---
+title: Keep an address's state history from genesis
+description: Re-execute Ethereum history into regenerated block access lists and index every balance and storage slot of the addresses you follow, without an archive node.
+section: guides
+order: 18
+audience:
+  - operator
+  - app-developer
+status: preview
+---
+
+**Experimental.** The `account-state` processor and the `retro_bal` history
+source may change before 1.0, formats and answers included, without a
+migration: a later version may need an `account-state` instance to be
+indexed again.
+
+A wallet, portfolio, or tax tool needs an address's balances after every
+block that changed them: its ether, nonce and code, and the storage that other
+contracts keep for it, such as its ERC-20 balances and the allowances it gave.
+An archive node answers that by keeping every state of every account, about
+two terabytes. Leani keeps only the keys of the addresses you follow, often a
+few megabytes, and computes them from the blocks themselves.
+
+From Amsterdam on, every block's header commits to its
+[block access list](https://eips.ethereum.org/EIPS/eip-7928), which lists
+every value the block wrote, and P2P peers serve those lists. Before
+Amsterdam no block carries one, so `leani archive generate corpus` regenerates them: it
+re-executes the chain from genesis and writes each block's list, with the
+KECCAK256 preimages that say which mapping key a storage slot belongs to, to a
+corpus of `*.erarb` files. The `account-state` processor then reads the corpus
+like any other history.
+
+## 1. Replay the chain
+
+```bash
+leani archive generate corpus --state ./replay-state --corpus ./corpus --to-block 3000000 \
+  --owner 0x16d8b56abc0ff7d252d8be1df5d08ceae305be64
+```
+
+The replay reads blocks from the public eraE mirror, executes them, and checks
+each against its header: gas used, receipts root (from Byzantium), logs bloom,
+and requests hash. Blocks after the last one the mirror holds come over
+execution P2P, their headers proven back from the newest finalized block that
+the verified finality (`beacon_api` or `consensus_p2p`) of the configuration
+names (`leani --config leani.toml archive generate corpus ...`). The replay then uses that
+node's P2P identity and peer store, so run it while the node is stopped, or
+give it a configuration with its own `data_dir`. Without `--to-block` the
+replay runs to the newest finalized block. It uses every available core
+(`--threads` sets how many): some recover senders, one thread executes each
+block's transactions in order, and others execute them ahead of their turn.
+A result executed ahead is kept where everything its execution read still
+holds, so the outcome is the same on any number of threads. `--state` holds the latest value of
+every account and slot
+as sorted, compressed runs that the replay merges as it goes, so it stays
+close to the size of the live state, which grows to about a hundred gigabytes
+near the chain's tip. The replay resumes from it after a restart, and a corpus
+it wrote past the last saved block is cut back to it. `--repack` merges the
+runs into one copy of each key when the run ends, and `--stats` writes a CSV
+line per executed block with what its whole access list held, reads
+included. Each `--owner` keeps
+only what concerns that address: every change of the address itself, its
+storage included, and every slot of another contract whose mapping key is that
+address, together with the preimages that prove it. A kept slot
+stays kept in later blocks with those preimages, also where the block that
+writes it hashes no key, as a contract's destruction does. Each `--contract`
+keeps every change of a contract itself, as
+[contract calls](/docs/guides/contract-calls/) need. Without `--owner` and
+`--contract`, the corpus keeps every account's changes; that corpus can serve
+any address later.
+
+`--base` starts a new state from a base that `leani archive generate base` built
+instead of from genesis: the state takes the base's accounts, slots and code
+and the hashes of its last 256 blocks, and the corpus starts after the base's
+last block. The base must be listed in the `periods.json` next to it, which
+holds its root. Mainnet's state at the start of 2023, 195 million accounts and
+889 million slots, imported in 39 minutes. Such a replay keeps every account,
+so it takes no `--owner` or `--contract`, whose slots a corpus attributes from
+genesis on:
+
+```bash
+leani archive generate corpus --state ./replay-state --corpus ./corpus-2026 \
+  --base ./periods/mainnet-base-02946.erarb
+```
+
+Run again with `--base` before it has written a block, it continues the
+state it imported; a state at any other block continues without `--base`.
+
+A corpus keeps one set of owners and contracts, recorded in its manifest:
+following an address
+the corpus was not written for needs a replay from genesis with a new state
+directory and corpus. An owner must be an ordinary address: the zero address
+and other numbers below 2^64 cannot be told apart from a mapping's position,
+so `account-state` lists them in `accounts` instead. Measure on a small range
+first: replaying the first 30,000 blocks downloads a few megabytes and takes
+seconds.
+
+## 2. Index the corpus
+
+Add the corpus as a history source and an `account-state` processor with
+`owners`:
+
+```toml
+[[sources.history]]
+id = "corpus"
+kind = "retro_bal"
+priority = 10
+trust = "trusted_dataset"
+manifest = "corpus/manifest.json"
+
+[[processors]]
+id = "account-state"
+instance = "wallet-state"
+version = "1.0.0"
+history_control = "node_owned"
+history_mode = "on_demand"
+start_block = 0
+
+[processors.settings]
+owners = ["0x16d8b56abc0ff7d252d8be1df5d08ceae305be64"]
+history = true
+```
+
+A corpus written with `--owner` or `--contract` serves its lists as filtered
+material, complete only for the accounts it keeps whole. `account-state`
+refuses it when its settings name another account: in `accounts`,
+`contracts`, or as the contract of `slots`, `mappings` or `tokens`; with
+`all_accounts`, it refuses any filtered corpus.
+
+From a corpus that keeps every account, a request reads only the keys of the
+addresses the processor names. An `account-state` that keeps only `slots`
+asks for those slots alone, so following a token's total supply over years
+reads a few hundred megabytes, not every write to the token. The backfill then
+maps and stores only the blocks that change a kept key; coverage still holds
+every block's hash.
+
+When a series at fixed points is enough, `sampling` takes history at the last
+block of each period, with each key at its value as of that block:
+
+```toml
+[processors.settings]
+slots = [{ contract = "0xdac17f958d2ee523a2206206994597c13d831ec7", slot = "0x1" }]
+history = true
+sampling = "daily" # or "weekly", or { blocks = 1000 }
+```
+
+Days and weeks are UTC, weeks starting on Monday. The corpus also samples the
+first and last block of each of its files, 8,192 blocks apart, and a source
+other than a corpus sends every block, so history can hold points between
+period ends. A read between two samples answers as of the sample before, which
+is what the HTTP state route gives. JSON-RPC state methods do not read a
+sampled instance. Live blocks still apply one by one, and sampling cannot be combined with `tokens`,
+whose holders come from every block's `Transfer` logs.
+
+The processor needs the `state`, `output`, `delivery`, `checkpoint` and
+`undo` sections every processor takes; see
+[processor contracts](/docs/reference/processor-contracts/#account-state-100).
+Then run `leani backfill --from-block 0 --to-block 3000000`, and query an
+account as of any block it changed:
+
+```bash
+curl -s http://127.0.0.1:18080/v1/q/state/accounts/0x16d8b56abc0ff7d252d8be1df5d08ceae305be64/blocks/2999999
+```
+
+Storage slots attributed to the address are under
+`/v1/q/state/storage/{contract}/{slot}`. Block 0 holds the genesis
+allocation, so a value is known from the first block that set it.
+
+JSON-RPC state reads answer from the same index (see
+[state reads](/docs/reference/ethereum-json-rpc/#state-reads)), so a wallet or
+portfolio tool pointed at the node's RPC endpoint reads the address's past
+balances with `eth_getBalance` at any block:
+
+```bash
+curl -s http://127.0.0.1:18545 -H 'Content-Type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x16d8b56abc0ff7d252d8be1df5d08ceae305be64","0x2dc6bf"]}'
+```
+
+## 3. What to trust
+
+Before Amsterdam no header commits to a block's access list, so a corpus is a
+trusted dataset: as trustworthy as whoever executed the blocks. Executing them
+yourself makes that you. The replay keeps no state trie and does not recompute
+state roots: a mistake that changes no gas, receipt or log, such as a wrong
+block reward, stays undetected until a later block depends on it. Compare a
+few values with `eth_getProof` against the state root that each block record
+carries to check a corpus you did not write.
+
+Slots are attributed through preimages that hash 32-byte words, as Solidity
+and Vyper hash mapping keys. A balance kept in a plain variable, a packed key,
+or a rebasing token's shares is not attributed to the address it belongs to.
+On a corpus that keeps every account, `account-state` attributes a slot in
+the blocks whose preimages explain it, and follows a destroyed contract's
+zeros on its own; a later write that hashes no mapping key, such as a
+contract storing to a slot number it read back from storage, is missed. A
+corpus written with `--owner` carries each kept slot's preimages into such
+writes.
+
+From Amsterdam on, the lists come from peers without preimages, and a
+replay writes none into the eras after the fork either, so such an era and
+its reads file are the same files whether a replay or the lists wrote them. `account-state` keeps
+following the owners: it matches each written slot
+against keys guessed for them, and keeps every later write to a slot it
+already holds. A slot whose first write it cannot guess, such as an approval
+to a spender the block never touches, stays unknown rather than wrong.

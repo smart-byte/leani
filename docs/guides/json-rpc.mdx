@@ -49,5 +49,10 @@ The full historical configuration examples use RPC port 8545. Use the
 Do not infer the port or supported data from a different tutorial.
 
 See the [RPC method matrix](/docs/reference/ethereum-json-rpc/) before moving an
-existing application. Arbitrary `eth_call`, account-state queries, and execution
-simulation are outside the EVM-free core.
+existing application. State reads and `eth_call` need the `account-state`
+processor, `rpc.proof_endpoints`, `rpc.state_from_peers` or an `[archive]` table (see
+[state reads](/docs/reference/ethereum-json-rpc/#state-reads)), as do
+`eth_estimateGas`, `eth_createAccessList` and `debug_traceCall`.
+`eth_sendRawTransaction` uses `rpc.transaction_relays` when it is set. Without
+relays it sends each transaction to public execution peers, so set a private
+relay to keep it out of the public mempool.

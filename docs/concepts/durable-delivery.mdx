@@ -30,6 +30,46 @@ destination's sequence key makes the mutation idempotent, and its committed
 cursor proves what it already applied. Leani's acknowledgement separately tells
 the node what delivery history a required consumer still fences from pruning.
 
+## Backfill batches
+
+Scope each saved sequence and cursor to its stream ID. A retry or reconnect
+keeps that stream. Deleting the subscription frees its idempotency key.
+Reusing the key creates a new stream that can deliver the same facts again.
+For example, to apply a swap only once across runs, key it by chain, block
+hash and log index. Commit those rows and the stream position together.
+
+A history transaction can publish several progress units. Each unit covers
+whole blocks, including blocks with no matching events. The node respects
+the subscription's event, processed-block and uncompressed byte limits
+when it places these boundaries. Size includes the event envelopes, their
+cursors, and JSON array framing. The node can group adjacent units in one
+delivery. The consumer acknowledges the end of the delivery.
+
+When a block-local processor fills gaps and publishes finalized blocks
+independently, it can commit full queryable output in the same batches.
+Each row retains its own block metadata. Subscriptions with latest or
+windowed output and recomputations with retained output commit one block
+at a time.
+
+The work-ahead limits bound what the node may commit before the consumer
+acknowledges it. A transaction counts in full even if it publishes several
+progress units. The writer sizes the next transaction from the remaining
+block allowance and observed bytes per block. If the next block would
+exceed the available delivery space, the writer can retry the prefix that
+fits before reducing any later blocks.
+Acknowledgements release the consumer's allowance immediately. Retained
+bytes still count against the stream and node storage limits until pruning.
+When the consumer falls behind, the job releases the source and keeps
+at most one mapped block while it waits.
+
+Choose event and byte limits that fit the busiest single block. If a
+block exceeds either limit, the job fails before committing the transaction.
+Consume and acknowledge any earlier work, then create a subscription with
+a larger limit for the remaining range. A block and its progress record
+must also fit the node's total and history delivery budgets. If the
+indivisible record exceeds one of those budgets, the operator must raise
+that budget before retrying. Pruning alone cannot make enough room.
+
 ## Leases and reset requirements
 
 A durable consumer has a stable ID, a role, an acknowledgement, and a finite

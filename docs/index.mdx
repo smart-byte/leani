@@ -39,8 +39,10 @@ The tutorials use a source checkout; Leani is also published as release
 archives, a Homebrew formula, and the npm SDK (see
 [published releases](/docs/getting-started/install/#published-releases)).
 
-Leani does not maintain EVM state. Arbitrary `eth_call`, native account balances,
-and transaction simulation need an execution provider. Read
+Leani keeps no full EVM state. From Amsterdam on, the `account-state` processor
+keeps exact balances and storage from verified block access lists, and JSON-RPC
+answers state reads and `eth_call` from them or from proof endpoints it checks;
+other state, tracing, and gas estimation need an execution provider. Read
 [known limitations](/docs/operations/preview-limitations/) before connecting a
 production application.
 

@@ -1,0 +1,379 @@
+---
+title: Index contract calls
+description: Run contract calls in a native processor using an archive or contract state kept from genesis. Pair swap logs with the pool's closing price and liquidity.
+section: guides
+order: 19
+audience:
+  - processor-author
+status: preview
+---
+
+import CodeExample from '@docs/components/docs/CodeExample.astro';
+import SourceLink from '@docs/components/docs/SourceLink.astro';
+
+**Experimental.** The `leani-evm` library and the corpora `leani archive generate corpus`
+writes may change before 1.0, formats and answers included, without a
+migration: a later version may need a corpus to be written again.
+
+A native processor can use `leani-evm` to call a contract's view functions
+in its reducer. Choose where the EVM gets its state.
+
+- **On an archive node**, [use `ChainCalls`](#call-any-contract-on-an-archive-node)
+  to start at a block the archive covers. A log can tell you which contract
+  to call or whose balance to read. For example, [pair swaps with the
+  pool's closing price and liquidity](#pair-swaps-with-the-pools-state).
+- **With a corpus of state changes**, use `ContractState` to keep the
+  contracts you name in the processor's working state from genesis.
+  Include every contract the call can reach.
+
+Both approaches execute the call locally. A call at block N sees the
+state after all transactions in N, even if an earlier log triggered it.
+
+## Keep the contracts' state
+
+A call reads the state of every contract it touches, including slots no
+block since your start wrote, so the processor keeps each contract from
+genesis. Before Amsterdam only a corpus that
+[`leani archive generate corpus`](/docs/guides/address-state-history/) regenerated holds that
+history. Replay with `--contract` for each contract a call runs on:
+
+```bash
+leani archive generate corpus --state ./replay-state --corpus ./corpus \
+  --contract 0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2
+```
+
+From Amsterdam on, P2P peers serve every block's access list. A corpus
+written with `--contract` or `--owner` serves its lists filtered to the
+accounts it keeps whole, and the library refuses a list that may lack a write
+of one of its contracts.
+
+## Apply each block and call
+
+`ContractState` names the contracts and the working-state namespace that
+holds them. In `map`, `writes` takes the block's writes to the contracts; in
+`reduce`, `apply` stores them, and `call` runs a call on the state after the
+block:
+
+<CodeExample example="contract-call-transform" />
+
+The processor declares `state.requirement()` as its data requirement, starts
+at block 0, and reduces in order. This example calls once per block that
+writes one of its contracts; a processor can call as often as it needs, with
+the calldata an ABI encoder builds.
+
+## Configure the processor
+
+<CodeExample example="contract-call-config" />
+
+## What a call cannot read
+
+A call on kept state fails, the same way on every run, when it reads:
+
+- an account that is not one of the contracts. The sender is an empty
+  account unless it is one of them, and precompiles need no state;
+- a block hash, or a header field besides the number and timestamp, which a
+  block's state diffs do not carry;
+- the state of a processor that did not start at genesis;
+- the state at a block above the one being reduced. The reducer's chain state
+  fails that read with an input error, since the block may not exist yet or
+  may be reorganized away.
+
+Before Spurious Dragon (block 2,675,000 on Mainnet), a processor's call treats
+an account that holds no balance, nonce or code as absent, which the chain
+does only from that fork on. A call whose result depends on that, such as the
+gas of a value transfer, which costs 25,000 more when its recipient is absent,
+can differ from the chain's before it. `ChainCalls`, which runs calls on an
+archive's state, returns an error for such a block instead.
+
+The example stops at the block whose call fails. Add the contract the error
+names to `contracts`, replay a corpus that keeps it, and re-index. Each call
+may use up to 50 million gas and loads the keys it reads in rounds: a round
+runs the call on what it has loaded and loads every key it lacked. Wasm
+processors cannot call contracts.
+
+Complete files: <SourceLink path="examples/contract-calls/src/main.rs" label="Rust implementation and test" />
+and <SourceLink path="examples/contract-calls/node.toml" label="node configuration" />.
+
+## Call any contract on an archive node
+
+On a node with an `[archive]` table, a reducer reads the chain's state after
+any block the archive holds, up to the block being reduced, through its
+transaction's `chain_state()`, in
+`leani serve` and in standalone backfills alike. `leani_evm::ChainCalls`
+runs a call on it: no contracts to name and no state to keep, since each
+account, slot and block hash the call reads loads from the archive in
+rounds, a round's keys at once. A repeated call first loads the accounts
+and slots it read last time. It checks code against the account's code
+hash before caching it and looks up block hashes for this execution.
+Implement `Processor::reads_chain_state` to return `true` so the node
+rejects a missing archive when it loads the processor. Before committing,
+the store checks the reduced block's hash against the chain state
+provider. If the provider lacks that block, the store compares parent
+hashes when both are known. A disagreement rejects a finalized batch.
+While following the head, the affected processor waits for matching input.
+
+When a call reaches unknown state, the EVM uses temporary values to
+discover other keys it can load in parallel. A missing tick bitmap can
+make a swap look like it needs to search thousands of empty ticks.
+`ChainCalls` stops after a small group of missing keys and runs the call
+again with their actual values. Consecutive full groups grow so a wide
+getter can still load many slots at once. Only an execution with every
+read resolved supplies the result or a revert. If a split scan hits a
+key or round limit, the node retries once without splitting. If a call
+started with remembered keys and still hits a limit, the node repeats
+the same process from a cold start. Each attempt has the same limits.
+
+For independent calls at the same height, split the inputs with
+`calls.chunks(ChainCalls::MAX_BATCH_CALLS)` and pass each group to
+`self.calls.call_batch(state, block, header, group).await?`. Pass `None`
+when there is no header. Each group can run up to 16 calls with
+overlapping archive reads. Identical inputs share one execution within
+the group. Results follow input order, including any reverts. A failed
+state read or an exhausted discovery budget cancels the group and
+aborts reduction. Use separate calls when one depends on a previous
+result. When using `call` or `call_with_header` directly, propagate
+`CallError::State` and `CallError::Limit` out of the reducer. A worker
+with remembered keys can finish a call that a cold worker cannot
+resolve within the same number of rounds.
+
+For repeated reads of the same account or slot, the node reuses short
+windows of post-block values in the current archive release. This happens
+automatically for native and Wasm processors. A first read fetches one
+value. Nearby reads can grow a window up to 256 blocks. The node can
+keep several windows for the same key when jobs read different heights
+or a processor compares a balance with an earlier one. One-off reads
+use a separate cache so a stream of different recipients leaves space
+for frequently read slots. If a batch outgrows that cache, a short
+fingerprint can still suggest reading ahead. Only a value for the exact
+key and height can satisfy a read. Windows stop at era boundaries and
+never include the mutable tail. An indexed slot lookup checks the most
+recent file that can contain its value before requesting filters from
+earlier files.
+Individual RPC requests can check several files in parallel.
+
+If different logs lead to different calls, a native processor can use
+`Processor::preload_chain_state` to warm a remote archive before reduction.
+For example, build a `balanceOf` call from a swap recipient and pass it to
+`self.calls.preload(state, frame, &call).await` using the same `ChainCalls`
+instance as the reducer. For several independent calls, use
+`self.calls.preload_batch(state, frame, &calls).await`. Put the calls the
+reducer is most likely to make first. For example, filter for the swap
+event and take distinct recipients before collecting up to
+`ChainCalls::MAX_PRELOAD_CALLS` (256) inputs. Up to four calls can warm
+at once, or eight when the list spans multiple reduction batches.
+
+The mapper sizes its initial read allowance from the logs in each
+frame. A call such as Multicall3 can discover hundreds of slots even
+in a block without logs. The helper uses that key count to ask for
+more room within the same read limits. A processor that knows its
+keys directly can use `state.hint_preload_reads(total)` before reading
+them. The hint does not fetch any data.
+
+After discovering the keys, the helper can warm them again without running
+the EVM. It checks how many distinct blocks contained the call in the last
+16 heights. Frequent calls can refresh once per 16 blocks, less frequent
+ones once per 64 or 256. Large key sets skip this step.
+
+Preparation can be skipped or cancelled. Always run the call in the
+reducer to get its result. A balance read this way is the balance at the
+end of the block, even if a later transaction changed it again.
+
+<CodeExample example="chain-call-transform" />
+
+The archive can be the one leani publishes, read by byte range, with the
+block headers from its eraE mirror, so the node needs no state, no corpus
+and no endpoint of its own:
+
+<CodeExample example="chain-call-config" />
+
+The example binary also registers the built-in processors. Give every
+call a distinct name. The processor uses the block number and name as
+the output key and publishes the decoded result or error in
+`example.chain_call.put` changes.
+
+```bash
+cargo run --release -p leani-chain-call-example -- --config examples/chain-calls/node.toml \
+  backfill --from-block 26400000 --to-block 26540000
+```
+
+A node first downloads the index bundles its archive's server lists, 235 MB
+for Mainnet, and keeps them in its data directory: with them a cold read
+skips the round trips that open each file. `index = false` under
+`[archive.remote]` does without them, which suits a short run on a fresh
+data directory.
+
+These measurements predate index bundles and reuse of post-block values.
+They used the published Mainnet archive from a 194 Mbit/s line on a fresh
+data directory. Every answer matched a hosted archive RPC.
+
+| Calls | When | Time |
+| --- | --- | --- |
+| USDC `totalSupply()` and one `balanceOf` | after every block, 10,000 blocks | 17 s: 590 blocks a second |
+| the same | once a day, 140,000 blocks | 15 s, nearly all of it the headers |
+| Aave v3's supplied value: 204 calls in one Multicall3, 1,400 accounts and slots | the first block | 12 s |
+| the same | once a day, 140,000 blocks | 33 s: 1.2 s a sample |
+| the same | after every block | 0.13 s a block |
+
+Reusing archive values saves reads, but the EVM still executes at every
+requested block. A contract may depend on the block number, timestamp or
+other inputs even when its storage is unchanged. For coarser results,
+declare a sampling period in blocks, days or weeks. History can then
+leave out all but the last block of each period.
+
+<CodeExample example="chain-call-sampling" />
+
+The reducer still asks whether a block ends a period, because history also
+sends the ends of each range it reads, and every live block is sent.
+
+When filling missing materialized history, the node can read just those
+headers if the processor requires only headers, samples every 256 blocks
+or more and keeps no output window. This requires a trusted dataset such
+as the eraE mirror, a gap eligible for compact coverage and an archive that
+holds the hashes for the whole gap. The archive supplies the intervening hashes,
+saving about 650 bytes of header data per skipped Mainnet block.
+
+An application subscription still maps every block for coverage and
+delivery progress. Sampling limits which blocks execute the calls.
+Samples by day or week also read every header. For a one-off query across
+distant heights, use [`leani_callRange`](/docs/guides/archive-mode/#ask-over-ranges)
+with an explicit block list or step.
+
+A call reads the block's other header fields, its base fee, fee recipient,
+gas limit, `prevrandao` and blob base fee, when the processor hands
+`ChainCalls::call_with_header` the block's header with its canonical bytes,
+which eraE files and peers send; the example does. Without them such a read
+fails the call as above. A
+call may take 1,024 rounds and load 65,536 accounts and slots, and Wasm
+processors [read chain state](/docs/guides/wasm-processors/#the-contract)
+key by key but run no calls.
+
+When comparing results with `eth_call`, check whether the contract reads
+`BASEFEE` or `GASPRICE`. With a canonical header, a processor call sees
+the block's base fee and a gas price of zero. An RPC call with all fee
+fields zero or omitted sees a base fee of zero. For example, to check a
+getter that reads only `BASEFEE` on a block with a positive base fee,
+pass that block's `baseFeePerGas` as `gasPrice` to `eth_call`. This also
+changes `GASPRICE`, so a contract reading both can still return a
+different result.
+
+### Pair swaps with the pool's state
+
+Run the chain-call example with `serve` and two processor instances.
+Use `uniswap-observations` with a v3 pool and `example-chain-call` with
+the same pool as its target. Give each instance its own
+[`application_subscriptions` delivery configuration](/docs/guides/backfill-while-following-live/#run-a-history-subscription-in-one-call).
+Keep an eraE source for the call headers. For the Mainnet USDC/WETH
+0.05% pool, replace the example's call settings with
+
+```toml
+[processors.settings]
+every = 1
+
+[[processors.settings.calls]]
+name = "slot0"
+to = "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640"
+data = "0x3850c7bd"
+
+[[processors.settings.calls]]
+name = "liquidity"
+to = "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640"
+data = "0x1a686502"
+```
+
+Submit the same bounded range to each instance with separate idempotency
+keys. Each stream has its own cursor. Persist events before acknowledging
+them and join by chain and block hash, even if a call arrives first. Keep
+each swap's log index and each call's name in the destination key.
+
+The calls see the **end of the block**. Compare the first two ABI words
+of `slot0()` (the square root price and signed tick) with the final swap
+in log order. Earlier swaps in that block may have different prices.
+Minting or burning liquidity after a swap can change the final liquidity.
+For state at a particular transaction use transaction-level replay.
+
+### Past the archive's last block
+
+The published archive ends at its newest finished era, up to a day behind
+the chain. In `leani serve`, a node that follows its chain answers a
+reducer's reads at the blocks it retains past the archive as
+[`leani archive serve`](/docs/guides/archive-mode/) answers state there: the
+execution peers it follows, unless `rpc.state_from_peers` is `false`, then
+each `rpc.proof_endpoints` endpoint, prove every account and slot against
+the state root of the canonical block at that number, and an answer counts
+only when its proof checks out. Peers learn the hashed addresses and slots
+asked about. With neither, such a read fails with `state_not_indexed`. The block a reorg replaced and the block that took its
+number each read their own state. A standalone backfill follows no chain,
+so there a block past the archive's last still fails the read.
+
+Measured on Mainnet with state from peers: two calls after each of 133
+blocks at the head, every answer a hosted RPC's, each reduce 14 to 18
+seconds after its slot began.
+
+- Only a block consensus attested has a state root that backs a proof. A
+  processor that calls contracts while it follows the head sets
+  `minimum_finality` to `Finality::Attested` in its requirement, which
+  holds the node's live lane to attested heads. Without it a reduce at an
+  unattested block waits with `block_not_attested` until the block is
+  attested. From a chain's Amsterdam fork on, a block's access list brings
+  an attested parent's proofs to it, and an unattested block answers too.
+- Peers keep the state of about the last 128 blocks. Before Amsterdam the
+  blocks between the archive's last and those have no state: a reduce at
+  one of them waits until a release covers it.
+  From Amsterdam on the node's tail holds them.
+
+### When state is not there yet
+
+A read the node cannot answer now but may answer later does not fail the
+processor. That is a proof no peer gave within a few seconds, a block not
+attested yet, a block no release covers yet, and a read of the archive that
+failed on the network or ran out of time. The read returns
+`ProcessorError::Unavailable`, which the reducer hands on as the example
+does, and the node tries the block again:
+
+- Following the head, the processor's lane pauses at the block with the
+  reason `processor_input_unavailable`, and the node's other processors go
+  on. The lane tries the block again by itself after 2, 4, 8, 16 and 32
+  seconds, then once a minute, and at once after a reorg or an attestation.
+  The blocks that arrive meanwhile wait behind it and apply in order once
+  it does, so nothing is skipped. It waits as long as it takes and needs no
+  reset: a block that fell out of the 128 blocks peers keep state for
+  applies once the next archive release holds it, up to a day later.
+  `/v1/network/status` shows the lane's `pauseReason` and, under `liveGap`,
+  the block it waits at, since when (`sinceUnixMs`) and what for
+  (`waitsFor`), such as "it waits for the next archive release".
+- With `on_unavailable_input = "skip"` on the processor, the lane sets the
+  block aside instead, applies the blocks after it as they arrive, and
+  fills the block by itself, with the same waits, once its state can be
+  read; a reorg takes the blocks it replaced off the list. The changes of a
+  filled block reach consumers after those of later blocks, so the node
+  accepts the setting only for a block-local processor whose changes are
+  delivered block-versioned (`DeliveryOrdering::BlockVersionedIdempotent`),
+  as the example's are, and refuses to start an ordered or canonically
+  delivered one with it. A lane sets at most 1,024 blocks aside and waits
+  at the next one after that. `/v1/network/status` reports them under
+  `deferredBlocks`: how many, the lowest, since when and what it waits for.
+
+  ```toml
+  [[processors]]
+  id = "example-chain-call"
+  on_unavailable_input = "skip" # default: "wait"
+  ```
+- In a backfill, the job commits the blocks before the missing input
+  and retries the affected block for up to two minutes, with the same
+  delays as source retries. A batch already stored as one external
+  artifact stays together. The job can keep its buffered frames for
+  the first retry up to the batch delay or 50 ms, whichever is shorter.
+  Longer waits release the source slots. When the reducer propagates
+  a state read error, the node can retry that key and height outside
+  the SQLite writer. The regular commit runs the reducer again with its
+  ordered working state and checks the result before publishing it.
+  If the input stays unavailable,
+  the job fails with the reason and resumes like any failed backfill.
+
+What waiting cannot heal still fails the reduce: a node with no peers and no
+proof endpoints to ask (`state_not_indexed`), a standalone backfill past the
+archive's last block, bytes the archive refuses, and a call that reverts,
+which is the call's answer.
+
+Complete files: <SourceLink path="examples/chain-calls/src/main.rs" label="Rust implementation and test" />
+and <SourceLink path="examples/chain-calls/node.toml" label="node configuration" />.
