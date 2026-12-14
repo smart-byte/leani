@@ -12,7 +12,7 @@ use tracing::info;
 use super::{
     generate::lock_archive,
     read_corpus,
-    release::{release_held, replace_synced},
+    release::{read_pointer, release_held, replace_synced},
     verify::verify,
 };
 use crate::process::Exit;
@@ -108,15 +108,47 @@ pub(super) fn sign(key_file: &Path, files: &[PathBuf]) -> Result<Exit> {
     sign_held(key_file, files)
 }
 
+fn signature_path(file: &Path) -> PathBuf {
+    let mut path = file.to_owned();
+    path.as_mut_os_string()
+        .push(leani_archive::SIGNATURE_SUFFIX);
+    path
+}
+
+/// Check a local signed file without opening the corpus. A named network
+/// additionally requires a release bound to that network's genesis.
+pub(super) fn verify_signatures(
+    file: &Path,
+    trust: &leani_archive::Trust,
+    network: Option<&str>,
+) -> Result<Exit> {
+    let bytes = read_pointer(file, leani_archive::RELEASE_LIMIT)?;
+    let signatures = read_pointer(&signature_path(file), leani_archive::SIGNATURE_LIMIT)?;
+    trust
+        .verify_signatures(&bytes, &signatures)
+        .map_err(anyhow::Error::msg)?;
+    if let Some(network) = network {
+        let chain = leani_chain::ChainRegistry::standard().get(network)?;
+        let release = leani_archive::Expected {
+            chain_id: chain.chain_id,
+            genesis_hash: Some(chain.genesis_hash),
+        }
+        .parse_release(&bytes)
+        .map_err(anyhow::Error::msg)?;
+        info!(network, sequence = release.sequence, block = release.head.block, hash = %release.head.hash, "verified release signatures");
+    } else {
+        info!(file = %file.display(), "verified signatures");
+    }
+    Ok(Exit::Success)
+}
+
 /// [`sign`] for a caller that holds the locks of `files`' directories already.
 pub(super) fn sign_held(key_file: &Path, files: &[PathBuf]) -> Result<Exit> {
     let key = read_key(key_file)?;
     for file in files {
         let contents = fs::read(file).with_context(|| format!("read {}", file.display()))?;
         let (signer, line) = leani_archive::sign_manifest(&contents, &key)?;
-        let mut path = PathBuf::from(file.clone().into_os_string());
-        path.as_mut_os_string()
-            .push(leani_archive::SIGNATURE_SUFFIX);
+        let path = signature_path(file);
         let kept = match fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),

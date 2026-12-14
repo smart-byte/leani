@@ -15,6 +15,22 @@ use super::{
 };
 use crate::process::Exit;
 
+/// Bound reads of release metadata before parsing or recovering signatures.
+pub(super) fn read_pointer(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(limit as u64 + 1).read_to_end(&mut bytes))
+        .with_context(|| format!("read {}", path.display()))?;
+    ensure!(
+        bytes.len() <= limit,
+        "{} exceeds {limit} bytes",
+        path.display()
+    );
+    Ok(bytes)
+}
+
 /// Write `release.json` in `corpus`, the release of its whole eras up to its
 /// anchor, with `periods` and `logs` cut to them, each manifest copied next
 /// to itself under the name its digest gives it. Copies of earlier releases

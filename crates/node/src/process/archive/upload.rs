@@ -13,6 +13,8 @@ use hmac::{Hmac, KeyInit as _, Mac as _};
 use sha2::{Digest as _, Sha256};
 use url::Url;
 
+use super::release::read_pointer;
+
 /// The payload hash a request sends instead of hashing its body, which TLS
 /// carries intact.
 const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
@@ -675,21 +677,6 @@ async fn named_indexes(bucket: &Bucket, bytes: &[u8]) -> Result<Option<BTreeSet<
             .map(|name| format!("periods/{name}"))
             .collect(),
     ))
-}
-
-fn read_pointer(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    use std::io::Read as _;
-
-    let mut bytes = Vec::new();
-    fs::File::open(path)
-        .and_then(|file| file.take(limit as u64 + 1).read_to_end(&mut bytes))
-        .with_context(|| format!("read {}", path.display()))?;
-    ensure!(
-        bytes.len() <= limit,
-        "{} exceeds {limit} bytes",
-        path.display()
-    );
-    Ok(bytes)
 }
 
 /// Both generations must verify if the publisher stops between the two

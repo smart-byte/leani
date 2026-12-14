@@ -854,6 +854,23 @@ While a `generate` runs on an archive, `leani archive release`, `sign`,
 second for its lock, then fail with `another archive generate runs` and the
 directory.
 
+### Check a release offline
+
+Save `release.json` and `release.json.sig` side by side. Use addresses from
+an independent channel. The addresses in a signature file identify the
+signers who produced it, but cannot tell you whom to trust.
+
+```sh
+leani archive verify-signatures --network mainnet \
+  --signer "$FIRST" --signer "$SECOND" --threshold 2 ./release.json
+```
+
+The command fails if too few distinct trusted signers signed those bytes
+or the release belongs to another chain. It reads at most 64 KiB of content
+and 4 KiB of signatures. Omit `--network` to authenticate another small file
+signed with `archive sign`. Check freshness and the last trusted head
+separately. Use `archive verify` for the underlying data.
+
 ### Rotate or revoke a publisher
 
 The key in `--key-file` signs every generation. A co-signature covers only
