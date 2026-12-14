@@ -863,6 +863,9 @@ record, and documented RPC contracts.
 
 ### Fixed
 
+- Archive publishers check the previous head, chain and sequence and use
+  conditional writes for releases, signatures and the eraE catalog. Following
+  refreshes a missing signature or a changed set of signers between eras.
 - Readers validate the signature threshold when reopening a cached archive release.
 - `eth_simulateV1` skips the unrelated account reads that preceded a
   simulation on a remote archive, even for an empty block.

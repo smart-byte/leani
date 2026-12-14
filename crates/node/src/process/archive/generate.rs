@@ -293,9 +293,6 @@ const PUBLISH_CHECKS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 /// Files [`Publish::pass`] uploads at once.
 const PUBLISH_UPLOADS: usize = 8;
 
-/// The copy of the last `release.json` a run uploaded, next to it.
-const SENT_RELEASE: &str = ".uploaded-release.json";
-
 impl Publish {
     /// Publish the archive in `dir`: check the files the bucket lacks,
     /// release and sign it, upload those files, the eraE files of `erae`'s
@@ -331,13 +328,7 @@ impl Publish {
         }
         release_held(dir, periods.as_deref(), logs.as_deref(), locator.as_deref())?;
         let release_path = dir.join(leani_archive::RELEASE);
-        let sent = dir.join(SENT_RELEASE);
-        let released = fs::read(&release_path)
-            .with_context(|| format!("read {}", release_path.display()))?
-            != fs::read(&sent).unwrap_or_default();
-        if released {
-            sign_held(&self.key_file, std::slice::from_ref(&release_path))?;
-        }
+        sign_held(&self.key_file, std::slice::from_ref(&release_path))?;
         let layout = leani_archive::Layout {
             corpus: dir,
             periods: periods.as_deref(),
@@ -360,17 +351,8 @@ impl Publish {
                 );
             }
         }
-        let (went_up, held) = upload::upload_release(
-            &self.bucket,
-            layout,
-            &mut uploaded,
-            released,
-            PUBLISH_UPLOADS,
-        )
-        .await?;
-        if released {
-            fs::copy(&release_path, &sent).with_context(|| format!("write {}", sent.display()))?;
-        }
+        let (went_up, held, released) =
+            upload::upload_release(&self.bucket, layout, &mut uploaded, PUBLISH_UPLOADS).await?;
         info!(
             bucket = %self.bucket.url(),
             uploaded = went_up,

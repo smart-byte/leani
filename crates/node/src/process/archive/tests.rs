@@ -687,6 +687,55 @@ fn signed_remote_fixture(directory: &Path) -> (PathBuf, String) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn publication_rotates_signers_and_repairs_a_missing_signature_between_eras() {
+    let dir = tempfile::tempdir().expect("directory");
+    let (corpus, old) = signed_remote_fixture(dir.path());
+    let (endpoint, objects, puts) = super::upload::tests::bucket().await;
+    let publish = Publish {
+        bucket: super::upload::tests::sepolia(&endpoint),
+        key_file: dir.path().join("publisher.key"),
+        long_runs: Vec::new(),
+    };
+    let pass = async || {
+        assert!(matches!(
+            publish.pass(&corpus, None).await.expect("publish"),
+            Exit::Success
+        ));
+    };
+    let release = fs::read(corpus.join(leani_archive::RELEASE)).expect("release");
+    let signature = "leani-archive/v1/ethereum-sepolia/release.json.sig";
+    let signers = || {
+        let held = objects.lock().expect("objects");
+        leani_archive::manifest_signers(
+            &release,
+            std::str::from_utf8(&held[signature]).expect("sig"),
+        )
+    };
+    pass().await;
+    let old = old.parse::<alloy_primitives::Address>().expect("signer");
+    assert_eq!(signers(), [old]);
+    let (new, line) = leani_archive::sign_manifest(&release, &[7; 32]).expect("sign");
+    fs::write(&publish.key_file, alloy_primitives::hex::encode([7; 32])).expect("rotate");
+    pass().await;
+    let mut both = vec![old, new];
+    both.sort();
+    assert_eq!(signers(), both, "the rollover needs both signatures");
+    fs::write(corpus.join("release.json.sig"), format!("{line}\n")).expect("retire");
+    pass().await;
+    assert_eq!(signers(), [new]);
+    objects.lock().expect("objects").remove(signature);
+    pass().await;
+    assert_eq!(signers(), [new], "repair the missing signature");
+    puts.lock().expect("puts").clear();
+    pass().await;
+    assert!(puts.lock().expect("puts").is_empty(), "unchanged");
+    assert_eq!(
+        fs::read(corpus.join(leani_archive::RELEASE)).expect("head"),
+        release
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_preload_leaves_one_archive_open_for_the_reducer() {
     use leani_processor_api::ChainState as _;
     use std::sync::atomic::{AtomicUsize, Ordering};

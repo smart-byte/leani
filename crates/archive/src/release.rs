@@ -56,7 +56,14 @@ pub struct ReleaseHead {
 }
 
 impl ReleaseHead {
-    fn check_previous(self, previous: Self) -> Result<(), ArchiveError> {
+    /// Check the finalized height and hash before publishing or accepting
+    /// a release. Advancing to a later height also needs an ancestry check
+    /// wherever the archive lists the old height.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on regression or disagreement at the same height.
+    pub fn check_previous(self, previous: Self) -> Result<(), ArchiveError> {
         if self.block < previous.block
             || (self.block == previous.block && self.hash != previous.hash)
         {
@@ -75,6 +82,15 @@ pub struct ReleasePart {
     pub name: String,
     pub bytes: u64,
     pub digest: B256,
+}
+
+impl ReleasePart {
+    /// Check a fetched manifest before using its listing. A mismatch in
+    /// either length or digest means the bytes cannot stand for this part.
+    #[must_use]
+    pub fn matches(&self, bytes: &[u8]) -> bool {
+        bytes.len() as u64 == self.bytes && leani_retro_bal::digest(bytes) == self.digest
+    }
 }
 
 /// Which manifest a part of a release is.
