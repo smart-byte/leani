@@ -1,0 +1,36 @@
+[package]
+name = "leani-retro-bal"
+description = "History source over corpora of regenerated Ethereum block access lists"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[dependencies]
+rayon.workspace = true
+alloy-primitives.workspace = true
+alloy-rlp.workspace = true
+alloy-trie = { workspace = true, features = ["ethereum"] }
+async-trait.workspace = true
+blake3.workspace = true
+futures.workspace = true
+hex.workspace = true
+leani-primitives = { path = "../primitives" }
+leani-source-api = { path = "../source-api" }
+postcard.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+alloy-eip7928.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

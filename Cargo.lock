@@ -4885,6 +4885,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "leani-retro-bal"
+version = "0.2.0-rc.3"
+dependencies = [
+ "alloy-eip7928",
+ "alloy-primitives",
+ "alloy-rlp",
+ "alloy-trie",
+ "async-trait",
+ "blake3",
+ "futures",
+ "hex",
+ "leani-primitives",
+ "leani-source-api",
+ "postcard",
+ "rayon",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "zstd 0.14.3",
+]
+
+[[package]]
 name = "leani-rpc"
 version = "0.2.0-rc.3"
 dependencies = [
