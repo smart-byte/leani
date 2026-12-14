@@ -31,6 +31,7 @@ import { text, utf8 } from "./bytes";
 import * as ffi from "./ffi";
 import { Json, Jsonable } from "./json";
 import { Reader, Writer } from "./postcard";
+import { U256 } from "./u256";
 
 export { ABI_VERSION, Block, BlockRef, Capability, Header, Log, Manifest, Receipt, Some, Transaction, Withdrawal } from "./abi";
 export { bigEndian32, bigEndian64, concat, equal, hex, indexOf, parseHex, text, utf8 } from "./bytes";
@@ -77,6 +78,15 @@ export class Entry {
   constructor(
     public key: Uint8Array,
     public value: Uint8Array,
+  ) {}
+}
+
+/** An account's balance, nonce and code hash after a block: an account the chain does not hold has no balance, nonce 0 and the empty code's hash. */
+export class ChainAccount {
+  constructor(
+    public balance: U256,
+    public nonce: u64,
+    public codeHash: Uint8Array,
   ) {}
 }
 
@@ -165,6 +175,36 @@ export class Store {
   remove(collection: string, kind: string, key: Uint8Array): void {
     this.delete(collection, key);
     this.emitDelete(kind, key);
+  }
+
+  /**
+   * `address`'s balance, nonce and code hash after block `block`, from the
+   * chain's state on a node with an archive. A module that calls a chain
+   * state method declares it by importing the call: a node without an
+   * archive refuses to load it. A read the node cannot answer, such as of a
+   * block past its archive's last, fails the block; a block-local processor
+   * may read chain state, which a block alone decides.
+   */
+  chainAccount(address: Uint8Array, block: u64): ChainAccount {
+    const account = ffi.chain(ffi.CHAIN_ACCOUNT, block, address, new Uint8Array(32))!;
+    let nonce: u64 = 0;
+    for (let index = 32; index < 40; index++) nonce = (nonce << 8) | account[index];
+    return new ChainAccount(new U256(account.slice(0, 32)), nonce, account.slice(40));
+  }
+
+  /** `address`'s storage `slot` after block `block`, as `chainAccount` reads an account. */
+  chainStorage(address: Uint8Array, slot: Uint8Array, block: u64): Uint8Array {
+    return ffi.chain(ffi.CHAIN_STORAGE, block, address, slot)!;
+  }
+
+  /** `address`'s code after block `block`, empty without code, as `chainAccount` reads an account. */
+  chainCode(address: Uint8Array, block: u64): Uint8Array {
+    return ffi.chain(ffi.CHAIN_CODE, block, address, new Uint8Array(32))!;
+  }
+
+  /** The hash of block `number`: `null` for a block the chain's state does not hold. */
+  chainBlockHash(number: u64): Uint8Array | null {
+    return ffi.chain(ffi.CHAIN_BLOCK_HASH, number, new Uint8Array(20), new Uint8Array(32));
   }
 }
 

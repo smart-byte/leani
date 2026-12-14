@@ -48,6 +48,17 @@ declare function host_write(operation: u32, name: usize, nameLen: usize, key: us
 @external("leani", "emit")
 declare function host_emit(kind: usize, kindLen: usize, key: usize, keyLen: usize, deleted: u32, payload: usize, payloadLen: usize): void;
 
+/** Returns the length of what was read, or -1 for a block hash the state does not hold. */
+// @ts-ignore: decorator
+@external("leani", "chain")
+declare function host_chain(read: u32, block: u64, address: usize, slot: usize): i32;
+
+/** What `leani.chain` reads of the chain's state after a block. */
+export const CHAIN_ACCOUNT: u32 = 0;
+export const CHAIN_STORAGE: u32 = 1;
+export const CHAIN_CODE: u32 = 2;
+export const CHAIN_BLOCK_HASH: u32 = 3;
+
 /** The `leani.write` operation codes. */
 export const PUT: u32 = 0;
 export const DELETE: u32 = 1;
@@ -86,6 +97,14 @@ export function write(operation: u32, name: string, key: Uint8Array, value: Uint
 export function emit(kind: string, key: Uint8Array, deleted: bool, payload: Uint8Array): void {
   const encoded = utf8(kind);
   host_emit(encoded.dataStart, encoded.length, key.dataStart, key.length, deleted ? 1 : 0, payload.dataStart, payload.length);
+}
+
+/** `address` is 20 bytes and `slot` 32, whatever `read` takes of them. */
+export function chain(read: u32, block: u64, address: Uint8Array, slot: Uint8Array): Uint8Array | null {
+  if (address.length != 20) throw new Error(`an address is 20 bytes, not ${address.length}`);
+  if (slot.length != 32) throw new Error(`a slot is 32 bytes, not ${slot.length}`);
+  const len = host_chain(read, block, address.dataStart, slot.dataStart);
+  return len < 0 ? null : take(len);
 }
 
 export function keccak(bytes: Uint8Array): Uint8Array {

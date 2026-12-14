@@ -9,8 +9,9 @@
 
 use std::{collections::HashMap, fmt, sync::LazyLock};
 
+use leani_primitives::{Address, BlockNumber};
 use leani_processor_api::{ChangeOperation, DomainChange, ProcessorError, ReducerTransaction};
-use leani_wasm_guest::{Manifest, WriteOperation};
+use leani_wasm_guest::{ChainRead, Manifest, WriteOperation};
 use wasmi::{
     Caller, Config, EnforcedLimits, Engine, Extern, ExternType, Instance, Linker, Memory, Module,
     Store, StoreLimits, StoreLimitsBuilder, TrapCode, TypedResumableCall, Val, ValType,
@@ -30,7 +31,7 @@ pub(crate) static ENGINE: LazyLock<Engine> = LazyLock::new(|| {
 
 static LINKER: LazyLock<Linker<HostState>> = LazyLock::new(linker);
 
-const IMPORTS: [&str; 9] = [
+const IMPORTS: [&str; 10] = [
     "output",
     "fail",
     "log",
@@ -40,7 +41,11 @@ const IMPORTS: [&str; 9] = [
     "scan",
     "write",
     "emit",
+    CHAIN,
 ];
+/// The import that reads the chain's state: a module that imports it
+/// declares that its `reduce` does.
+const CHAIN: &str = "chain";
 /// Entry points and their number of `i32` parameters; each returns an `i32`.
 const ENTRY_POINTS: [(&str, usize); 4] = [
     ("leani_alloc", 1),
@@ -94,6 +99,12 @@ pub(crate) fn check_interface(module: &Module) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+pub(crate) fn reads_chain_state(module: &Module) -> bool {
+    module
+        .imports()
+        .any(|import| import.module() == "leani" && import.name() == CHAIN)
 }
 
 pub(crate) fn describe(
@@ -185,11 +196,20 @@ struct HostState {
     changes: Vec<DomainChange>,
     change_bytes: usize,
     host_calls: u64,
+    chain_reads: u64,
     log_bytes: usize,
 }
 
 #[derive(Debug)]
 enum Request {
+    /// `read` of the chain's state after `block`: of `address`, and of its
+    /// `slot` for a storage read.
+    Chain {
+        read: ChainRead,
+        block: u64,
+        address: [u8; 20],
+        slot: [u8; 32],
+    },
     Read {
         state: bool,
         name: String,
@@ -251,6 +271,7 @@ fn instantiate(
             changes: Vec::new(),
             change_bytes: 0,
             host_calls: 0,
+            chain_reads: 0,
             log_bytes: 0,
         },
     );
@@ -346,12 +367,71 @@ async fn flush(
     Ok(())
 }
 
+/// Refuse a scan whose rows total more bytes than the guest's memory, which
+/// a result cannot be copied into. The store returns all rows at once, so
+/// the total is only known after they are read.
+fn check_scan_bytes(entries: &[(Vec<u8>, Vec<u8>)], memory: u64) -> Result<(), ProcessorError> {
+    let bytes: usize = entries
+        .iter()
+        .map(|(key, value)| key.len() + value.len())
+        .sum();
+    if u64::try_from(bytes).unwrap_or(u64::MAX) > memory {
+        return Err(guest_error(
+            "reduce",
+            &format!("a scan returns {bytes} bytes, more than the {memory}-byte limit"),
+        ));
+    }
+    Ok(())
+}
+
 async fn serve(
     request: Request,
     transaction: &mut dyn ReducerTransaction,
     state: &mut HostState,
 ) -> Result<i32, ProcessorError> {
     let value = match request {
+        Request::Chain {
+            read,
+            block,
+            address,
+            slot,
+        } => {
+            let chain = transaction.chain_state().ok_or_else(|| {
+                ProcessorError::Input(
+                    "the node has no chain state: it reads none without an [archive]".to_owned(),
+                )
+            })?;
+            let (address, block) = (Address::new(address), BlockNumber(block));
+            match read {
+                ChainRead::Account => {
+                    let account = chain.account(address, block).await?;
+                    Some(
+                        [
+                            account.balance.as_slice(),
+                            &account.nonce.to_be_bytes(),
+                            &account.code_hash,
+                        ]
+                        .concat(),
+                    )
+                }
+                ChainRead::Storage => Some(chain.storage(address, slot, block).await?.to_vec()),
+                ChainRead::Code => {
+                    let code = chain.code(address, block).await?;
+                    let limit = state.limits.value_bytes;
+                    if u64::try_from(code.len()).unwrap_or(u64::MAX) > limit {
+                        return Err(guest_error(
+                            "reduce",
+                            &format!(
+                                "{address}'s code is {} bytes, more than the {limit}-byte limit",
+                                code.len()
+                            ),
+                        ));
+                    }
+                    Some(code)
+                }
+                ChainRead::BlockHash => chain.block_hash(block).await?.map(|hash| hash.0.to_vec()),
+            }
+        }
         Request::Read {
             state: true,
             name,
@@ -369,6 +449,7 @@ async fn serve(
             } else {
                 transaction.scan_prefix(&name, &prefix, limit).await?
             };
+            check_scan_bytes(&entries, state.limits.memory_bytes)?;
             Some(
                 postcard::to_allocvec(&entries)
                     .map_err(|error| ProcessorError::State(error.to_string()))?,
@@ -642,6 +723,43 @@ fn linker() -> Linker<HostState> {
         )
         .expect("define leani.emit");
     linker
+        .func_wrap(
+            "leani",
+            CHAIN,
+            |mut caller: Caller<'_, HostState>, kind: u32, block: u64, address: u32, slot: u32| {
+                reducing(&mut caller)?;
+                let read = ChainRead::try_from(kind).map_err(|code| {
+                    wasmi::Error::new(format!("unknown chain state read {code}"))
+                })?;
+                let state = caller.data_mut();
+                state.chain_reads += 1;
+                if state.chain_reads > state.limits.chain_reads {
+                    return Err(wasmi::Error::new(format!(
+                        "a block may make at most {} chain state reads",
+                        state.limits.chain_reads
+                    )));
+                }
+                let address = match read {
+                    ChainRead::BlockHash => [0; 20],
+                    _ => read_array(&mut caller, address, "an address")?,
+                };
+                let slot = match read {
+                    ChainRead::Storage => read_array(&mut caller, slot, "a slot")?,
+                    _ => [0; 32],
+                };
+                suspend::<i32>(
+                    &mut caller,
+                    Request::Chain {
+                        read,
+                        block,
+                        address,
+                        slot,
+                    },
+                )
+            },
+        )
+        .expect("define leani.chain");
+    linker
 }
 
 fn suspend<T>(caller: &mut Caller<'_, HostState>, request: Request) -> Result<T, wasmi::Error> {
@@ -717,6 +835,17 @@ fn read(
         .read(&*caller, address(pointer), &mut bytes)
         .map_err(|_| wasmi::Error::new(format!("{what} lies outside the module's memory")))?;
     Ok(bytes)
+}
+
+/// The `N` guest bytes at `pointer`.
+fn read_array<const N: usize>(
+    caller: &mut Caller<'_, HostState>,
+    pointer: u32,
+    what: &str,
+) -> Result<[u8; N], wasmi::Error> {
+    let len = u32::try_from(N).unwrap_or(u32::MAX);
+    let bytes = read(caller, pointer, len, u64::MAX, what)?;
+    Ok(std::array::from_fn(|at| bytes[at]))
 }
 
 fn read_name(

@@ -161,6 +161,17 @@ record, and documented RPC contracts.
   changed back to `"wait"`, and `leani doctor` and the processor admin
   endpoint reject `"skip"` on a processor that cannot skip, as the node does
   at startup.
+- Experimental: Wasm processors read that chain state in `reduce`: an
+  account's balance, nonce and code hash, a storage slot, code and a block
+  hash after a block, through `chain_account`, `chain_storage`, `chain_code`
+  and `chain_block_hash` of the Rust guest SDK's `Store` and their camel-case
+  twins in the TypeScript one. A module that calls one imports `leani.chain`,
+  which declares it: a node without `[archive]` refuses to load the module,
+  and an ad-hoc run refuses it, where its blocks would fail. A block may make
+  4,096 such reads, the new `chain_reads` limit; modules built before load and
+  hash as they did. `examples/wasm-processors/chain-reads` reads an account
+  and chosen slots after every block in both languages. A native processor
+  declares the same with `Processor::reads_chain_state`.
 - Experimental: `ChainCalls::call_with_header` runs a call on the block's
   header where a source sent its canonical bytes, so the call may read the
   base fee, fee recipient, gas limit, `prevrandao` and blob base fee.
@@ -438,6 +449,10 @@ record, and documented RPC contracts.
 
 ### Fixed
 
+- The workspace keeps the Wasm interpreter in one codegen unit even
+  when the rest of the node uses several. On Apple Silicon, splitting
+  the interpreter with `lto = "off"` could abort the node while loading
+  or running a processor.
 - Recreating a deleted backfill subscription starts a fresh history stream.
   An old cursor could otherwise identify a different event when the same
   idempotency key was reused. Existing streams keep their IDs. Rust callers
@@ -542,6 +557,8 @@ record, and documented RPC contracts.
   dispatched on its own could replace a published image. A tag that holds
   another image now stops it before the first push, and a retry keeps the
   tags that already hold the release's images.
+- A Wasm processor's scan that returns more bytes than its memory limit
+  fails instead of being copied for the guest.
 - A JSON-RPC source refuses a block whose transaction `from` differs from the
   sender its signature recovers to, instead of passing the endpoint's sender
   on as checked. A pre-Byzantium receipt from a JSON-RPC source reports no

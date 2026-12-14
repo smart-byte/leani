@@ -496,6 +496,350 @@ async fn reduce_host_calls_check_writes_scans_changes_and_fuel() {
     );
 }
 
+#[tokio::test]
+async fn a_scan_fails_past_the_guest_memory_in_bytes() {
+    // Two 2 MiB values make a 4 MiB scan result, one more than the 4 MiB of
+    // guest memory it would have to fit in.
+    const MIB2: u32 = 2 << 20;
+    let limits = WasmLimits {
+        memory_bytes: 4 << 20,
+        value_bytes: 4 << 20,
+        ..WasmLimits::default()
+    };
+    let scan_after_writes = |rows: u32| {
+        let writes: Vec<String> = (1..=rows)
+            .map(|key_len| {
+                format!(
+                    "(drop (call $write (i32.const 2) (i32.const 0) (i32.const 1)
+                       (i32.const 0) (i32.const {key_len}) (i32.const 0) (i32.const {MIB2})))"
+                )
+            })
+            .collect();
+        let writes = writes.concat();
+        host_processor(
+            ORDERED,
+            OUTPUT_NOTHING,
+            &format!(
+                "{writes}
+                 (drop (call $scan (i32.const 1) (i32.const 0) (i32.const 1)
+                   (i32.const 0) (i32.const 0) (i32.const 10)))
+                 (i32.const 0)"
+            ),
+            limits,
+        )
+    };
+    let block = frame(1, BlockHash::ZERO, Vec::new());
+    let under = tempfile::tempdir().expect("directory");
+    apply(&open_store(&under).await, &scan_after_writes(1), &block)
+        .await
+        .expect("a scan under the limit succeeds");
+    let over = tempfile::tempdir().expect("directory");
+    let failure = apply(&open_store(&over).await, &scan_after_writes(2), &block)
+        .await
+        .expect_err("a scan over the limit fails");
+    assert!(
+        failure.contains("a scan returns 4194307 bytes, more than the 4194304-byte limit"),
+        "{failure}"
+    );
+}
+
+/// Chain state whose reads are of `MemoryChainState` up to block 9, and
+/// fail past it as an archive's do past its last block.
+#[derive(Debug, Default)]
+struct Chain(leani_testkit::MemoryChainState);
+
+const CHAIN_HEAD: u64 = 9;
+
+impl Chain {
+    fn held(block: BlockNumber) -> Result<(), ProcessorError> {
+        if block.0 > CHAIN_HEAD {
+            return Err(ProcessorError::Input(format!(
+                "block {} is past the archive's last block",
+                block.0
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl leani_processor_api::ChainState for Chain {
+    async fn account(
+        &self,
+        address: Address,
+        block: BlockNumber,
+    ) -> Result<leani_processor_api::ChainAccount, ProcessorError> {
+        Self::held(block)?;
+        let mut account = self.0.account(address, block).await?;
+        account.balance = word(1_000);
+        account.nonce = 7;
+        Ok(account)
+    }
+
+    async fn storage(
+        &self,
+        address: Address,
+        slot: [u8; 32],
+        block: BlockNumber,
+    ) -> Result<[u8; 32], ProcessorError> {
+        Self::held(block)?;
+        self.0.storage(address, slot, block).await
+    }
+
+    async fn code(&self, address: Address, block: BlockNumber) -> Result<Vec<u8>, ProcessorError> {
+        Self::held(block)?;
+        self.0.code(address, block).await
+    }
+
+    async fn block_hash(&self, number: BlockNumber) -> Result<Option<BlockHash>, ProcessorError> {
+        if number.0 > CHAIN_HEAD {
+            return Ok(None);
+        }
+        self.0.block_hash(number).await
+    }
+}
+
+/// A store whose reducers read `Chain`, in which `TOKEN` has code and a
+/// value in slot 3.
+async fn chain_store(directory: &tempfile::TempDir) -> SqliteStore {
+    let mut chain = Chain::default();
+    chain.0.code.insert(Address::new(TOKEN), vec![0x60, 0x2a]);
+    chain
+        .0
+        .storage
+        .insert((Address::new(TOKEN), word(3)), word(42));
+    SqliteStore::open(
+        StoreConfig::new(directory.path().join("wasm.sqlite"))
+            .with_chain_state(std::sync::Arc::new(chain)),
+    )
+    .await
+    .expect("store")
+}
+
+/// A hand-written block-local module whose `reduce` runs the given
+/// instructions with the chain state import: as [`host_module`], with
+/// `TOKEN`'s address at 200,000, the slot 3 at 200,100 and the change kinds
+/// `a`, `s`, `c`, `h` and `n` from 400,000 on. `$read` asks for `kind` after
+/// `block`, copies the answer to 300,000 and publishes it as the key of a
+/// change of the kind at `name`, or publishes kind `n` when there is none.
+fn chain_module(reduce: &str) -> Vec<u8> {
+    let bytes = |bytes: &[u8]| {
+        bytes.iter().fold(String::new(), |mut escaped, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(escaped, "\\{byte:02x}");
+            escaped
+        })
+    };
+    wat::parse_str(format!(
+        r#"(module
+  (import "leani" "output" (func $output (param i32 i32)))
+  (import "leani" "take_value" (func $take_value (param i32)))
+  (import "leani" "emit" (func $emit (param i32 i32 i32 i32 i32 i32 i32)))
+  (import "leani" "chain" (func $chain (param i32 i64 i32 i32) (result i32)))
+  (memory (export "memory") 32)
+  (data (i32.const 0) "{manifest}")
+  (data (i32.const 131072) "0")
+  (data (i32.const 200000) "{address}")
+  (data (i32.const 200100) "{slot}")
+  (data (i32.const 400000) "aschn")
+  (func $read (param $kind i32) (param $block i64) (param $name i32) (local $len i32)
+    (local.set $len
+      (call $chain (local.get $kind) (local.get $block) (i32.const 200000) (i32.const 200100)))
+    (if (i32.lt_s (local.get $len) (i32.const 0))
+      (then (call $emit (i32.const 400004) (i32.const 1) (i32.const 400004) (i32.const 1)
+        (i32.const 0) (i32.const 131072) (i32.const 1)))
+      (else
+        (call $take_value (i32.const 300000))
+        (call $emit (local.get $name) (i32.const 1) (i32.const 300000) (local.get $len)
+          (i32.const 0) (i32.const 131072) (i32.const 1)))))
+  (func (export "leani_alloc") (param i32) (result i32) (i32.const 1048576))
+  (func (export "leani_describe") (param i32 i32) (result i32)
+    (call $output (i32.const 0) (i32.const {length})) (i32.const 0))
+  (func (export "leani_map") (param i32 i32) (result i32) {map})
+  (func (export "leani_reduce") (param i32 i32) (result i32) (local $i i32) {reduce}))"#,
+        manifest = BLOCK_LOCAL.replace('"', "\\\""),
+        length = BLOCK_LOCAL.len(),
+        address = bytes(&TOKEN),
+        slot = bytes(&word(3)),
+        map = OUTPUT_NOTHING,
+    ))
+    .expect("wat")
+}
+
+fn chain_processor(reduce: &str, limits: WasmLimits) -> WasmProcessor {
+    WasmProcessor::new(
+        WasmModule::new(&chain_module(reduce), &limits).expect("module"),
+        &json!({}),
+        contract(),
+        limits,
+    )
+    .expect("processor")
+}
+
+/// A module that imports the chain state call reads what a native reducer
+/// reads through its transaction: an account, a slot, code and a block hash
+/// after a block, and no hash for a block the state does not hold.
+#[tokio::test]
+async fn a_module_reads_chain_state_in_reduce() {
+    let reads = chain_processor(
+        "(call $read (i32.const 0) (i64.const 5) (i32.const 400000))
+         (call $read (i32.const 1) (i64.const 5) (i32.const 400001))
+         (call $read (i32.const 2) (i64.const 5) (i32.const 400002))
+         (call $read (i32.const 3) (i64.const 5) (i32.const 400003))
+         (call $read (i32.const 3) (i64.const 10) (i32.const 400003))
+         (i32.const 0)",
+        WasmLimits::default(),
+    );
+    assert!(reads.reads_chain_state());
+    for template in crate::TEMPLATES {
+        let limits = WasmLimits::default();
+        assert!(
+            !WasmModule::new(template.module, &limits)
+                .expect("module")
+                .reads_chain_state(),
+            "{}",
+            template.name
+        );
+    }
+    let directory = tempfile::tempdir().expect("directory");
+    let store = chain_store(&directory).await;
+    // A finalized block's changes need no entity writes to undo them by.
+    let mut block = frame(10, BlockHash::ZERO, Vec::new());
+    block.finality = Finality::Finalized;
+    apply(&store, &reads, &block).await.expect("apply");
+    let read: Vec<(String, Vec<u8>)> = store
+        .changes(reads.descriptor(), ChainId(1), 0, 1_000)
+        .await
+        .expect("changes")
+        .into_iter()
+        .map(|record| (record.change.kind, record.change.key))
+        .collect();
+    let account = [
+        word(1_000).as_slice(),
+        7_u64.to_be_bytes().as_slice(),
+        alloy_primitives::keccak256([0x60, 0x2a]).as_slice(),
+    ]
+    .concat();
+    assert_eq!(
+        read,
+        [
+            ("a".to_owned(), account),
+            ("s".to_owned(), word(42).to_vec()),
+            ("c".to_owned(), vec![0x60, 0x2a]),
+            ("h".to_owned(), vec![5; 32]),
+            ("n".to_owned(), b"n".to_vec()),
+        ]
+    );
+}
+
+/// A module's reads of chain state at its block and below succeed, and a read
+/// above it fails the reduce, as a native reducer's do.
+#[tokio::test]
+async fn chain_state_reads_through_the_import_stop_at_the_reduced_block() {
+    let mut block = frame(1, BlockHash::ZERO, Vec::new());
+    // A finalized block's changes need no entity writes to undo them by.
+    block.finality = Finality::Finalized;
+    let read =
+        |number: u64| format!("(call $read (i32.const 1) (i64.const {number}) (i32.const 400001))");
+    let directory = tempfile::tempdir().expect("directory");
+    let below = chain_processor(
+        &format!("{} {} (i32.const 0)", read(0), read(1)),
+        WasmLimits::default(),
+    );
+    apply(&chain_store(&directory).await, &below, &block)
+        .await
+        .expect("reads at or below the reduced block");
+    let above = chain_processor(
+        &format!("{} {} (i32.const 0)", read(1), read(2)),
+        WasmLimits::default(),
+    );
+    let directory = tempfile::tempdir().expect("directory");
+    let error = message(apply(&chain_store(&directory).await, &above, &block).await);
+    assert!(
+        error.contains("chain state at block 2 is above the block being reduced, 1"),
+        "{error}"
+    );
+}
+
+/// A chain state read fails its block's reduce where a native reducer's
+/// fails, with the state's own error, and the host bounds what a module may
+/// ask of it.
+#[tokio::test]
+async fn chain_state_reads_fail_as_a_native_reducers_and_are_bounded() {
+    let block = frame(10, BlockHash::ZERO, Vec::new());
+    let defaults = WasmLimits::default();
+    let once = |reduce: &str, limits: WasmLimits| {
+        let processor = chain_processor(reduce, limits);
+        let block = block.clone();
+        async move {
+            let directory = tempfile::tempdir().expect("directory");
+            let store = chain_store(&directory).await;
+            message(apply(&store, &processor, &block).await)
+        }
+    };
+    let storage = "(call $read (i32.const 1) (i64.const 5) (i32.const 400001))";
+    let past = once(
+        "(call $read (i32.const 1) (i64.const 10) (i32.const 400001)) (i32.const 0)",
+        defaults,
+    )
+    .await;
+    assert!(
+        past.contains("block 10 is past the archive's last block"),
+        "{past}"
+    );
+    let above = once(
+        "(call $read (i32.const 1) (i64.const 11) (i32.const 400001)) (i32.const 0)",
+        defaults,
+    )
+    .await;
+    assert!(
+        above.contains("chain state at block 11 is above the block being reduced, 10"),
+        "{above}"
+    );
+    let unknown = once(
+        "(call $read (i32.const 4) (i64.const 5) (i32.const 400000)) (i32.const 0)",
+        defaults,
+    )
+    .await;
+    assert!(unknown.contains("unknown chain state read 4"), "{unknown}");
+    let outside = once(
+        "(drop (call $chain (i32.const 0) (i64.const 5) (i32.const 2097140) (i32.const 0)))
+         (i32.const 0)",
+        defaults,
+    )
+    .await;
+    assert!(
+        outside.contains("an address lies outside the module's memory"),
+        "{outside}"
+    );
+    let many = once(
+        &format!("{storage} {storage} {storage} (i32.const 0)"),
+        WasmLimits {
+            chain_reads: 2,
+            ..defaults
+        },
+    )
+    .await;
+    assert!(
+        many.contains("a block may make at most 2 chain state reads"),
+        "{many}"
+    );
+    // A node without an archive gives its reducers no chain state.
+    let directory = tempfile::tempdir().expect("directory");
+    let without = message(
+        apply(
+            &open_store(&directory).await,
+            &chain_processor(&format!("{storage} (i32.const 0)"), defaults),
+            &block,
+        )
+        .await,
+    );
+    assert!(
+        without.contains("the node has no chain state: it reads none without an [archive]"),
+        "{without}"
+    );
+}
+
 #[test]
 fn a_table_past_its_limit_fails_to_instantiate() {
     let limits = WasmLimits::default();
@@ -1205,6 +1549,97 @@ fn build_typescript(entry: &std::path::Path, sdk: &std::path::Path) -> Vec<u8> {
         .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)));
     assert_eq!(report["built"], true, "{}: {report:#}", entry.display());
     std::fs::read(out.path()).expect("module")
+}
+
+/// Build the Rust example `name`, one that ships no prebuilt module, with
+/// cargo.
+fn rust_example(name: &str) -> Vec<u8> {
+    let target = tempfile::tempdir().expect("target");
+    let output = std::process::Command::new("cargo")
+        .args([
+            "build",
+            "--locked",
+            "--release",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--package",
+            name,
+        ])
+        .current_dir(repository().join("examples/wasm-processors"))
+        .env("CARGO_TARGET_DIR", target.path())
+        .output()
+        .expect("cargo runs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::read(
+        target
+            .path()
+            .join("wasm32-unknown-unknown/release")
+            .join(format!("{}.wasm", name.replace('-', "_"))),
+    )
+    .expect("module")
+}
+
+/// The chain state example publishes, in Rust and in TypeScript, what a
+/// native reducer reads of the same state: an account, its code, slots it
+/// holds and lacks, and whether the state holds the block's parent.
+#[tokio::test]
+#[ignore = "builds with cargo, the wasm32-unknown-unknown target, Node.js and the compiler the SDK pins"]
+async fn the_chain_reads_example_reads_chain_state_in_both_languages() {
+    let hex = |bytes: &[u8]| format!("0x{}", alloy_primitives::hex::encode(bytes));
+    let params = json!({ "account": hex(&TOKEN), "slots": [hex(&word(3)), hex(&word(4))] });
+    let first = frame(1, BlockHash::ZERO, Vec::new());
+    let conflict = frame(5, BlockHash::new([0xee; 32]), Vec::new());
+    // A zero parent leaves the hash unspecified. The state holds [4; 32].
+    let second = frame(5, BlockHash::ZERO, Vec::new());
+    let third = frame(6, second.block.hash, Vec::new());
+    let snapshot = |block: &BlockFrame, parent_held: bool| {
+        json!({
+            "number": block.block.number.0,
+            "timestamp": block.block.timestamp,
+            "balance": "1000",
+            "nonce": 7,
+            "codeHash": hex(alloy_primitives::keccak256([0x60, 0x2a]).as_slice()),
+            "codeBytes": 2,
+            "slots": [
+                { "slot": hex(&word(3)), "value": hex(&word(42)) },
+                { "slot": hex(&word(4)), "value": hex(&word(0)) },
+            ],
+            "parentHeld": parent_held,
+        })
+    };
+    let expected = vec![
+        (1, "account.snapshot".to_owned(), snapshot(&first, true)),
+        (5, "account.snapshot".to_owned(), snapshot(&second, false)),
+        (6, "account.snapshot".to_owned(), snapshot(&third, true)),
+    ];
+    for module in [
+        rust_example("chain-reads"),
+        typescript_example("chain-reads"),
+    ] {
+        let processor = processor_with(&module, &params, WasmLimits::default()).expect("processor");
+        assert!(processor.reads_chain_state());
+        let directory = tempfile::tempdir().expect("directory");
+        let store = chain_store(&directory).await;
+        apply(&store, &processor, &first).await.expect("apply");
+        let delta = processor.map(&conflict).await.expect("map");
+        let error = store
+            .apply(&processor, cursor(&processor, &conflict), &delta, &[])
+            .await
+            .expect_err("a conflicting parent must pause the live lane");
+        assert!(matches!(
+            error,
+            leani_store_sqlite::StoreError::Processor(ProcessorError::Unavailable(_))
+        ));
+        assert_eq!(changes(&store, &processor).await, expected[..1]);
+        for block in [&second, &third] {
+            apply(&store, &processor, block).await.expect("apply");
+        }
+        assert_eq!(changes(&store, &processor).await, expected);
+    }
 }
 
 fn typescript_example(name: &str) -> Vec<u8> {

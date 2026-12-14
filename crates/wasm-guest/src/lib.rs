@@ -45,9 +45,9 @@ use serde::{Serialize, de::DeserializeOwned};
 
 pub use crate::{
     abi::{
-        ABI_VERSION, Address, Block, BlockRef, Capability, Entries, Filter, Hash, Header, Log,
-        Manifest, MapInput, Receipt, ReduceInput, Reduction, Requirements, TopicFilter,
-        Transaction, Withdrawal, Word, WriteOperation, hex, parse_hex,
+        ABI_VERSION, Address, Block, BlockRef, Capability, ChainRead, Entries, Filter, Hash,
+        Header, Log, Manifest, MapInput, Receipt, ReduceInput, Reduction, Requirements,
+        TopicFilter, Transaction, Withdrawal, Word, WriteOperation, hex, parse_hex,
     },
     u256::U256,
 };
@@ -135,6 +135,15 @@ impl From<postcard::Error> for Error {
     fn from(error: postcard::Error) -> Self {
         Self(error.to_string())
     }
+}
+
+/// An account's balance, nonce and code hash after a block: an account the
+/// chain does not hold has no balance, nonce 0 and the empty code's hash.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ChainAccount {
+    pub balance: U256,
+    pub nonce: u64,
+    pub code_hash: Hash,
 }
 
 /// The node's state for this processor during `reduce`.
@@ -281,6 +290,47 @@ impl Store {
         self.delete(collection, key);
         self.emit_delete(kind, key);
     }
+
+    /// `address`'s balance, nonce and code hash after block `block`, from
+    /// the chain's state on a node with an archive. A module that calls a
+    /// chain state method declares it by importing the call: a node without
+    /// an archive refuses to load it. A read the node cannot answer, such
+    /// as of a block past its archive's last, fails the block; a
+    /// block-local processor may read chain state, which a block alone
+    /// decides.
+    pub fn chain_account(&mut self, address: &Address, block: u64) -> ChainAccount {
+        let account = host::chain(ChainRead::Account, block, address, &[0; 32]).unwrap_or_default();
+        ChainAccount {
+            balance: U256(array(&account[..32])),
+            nonce: u64::from_be_bytes(array(&account[32..40])),
+            code_hash: array(&account[40..]),
+        }
+    }
+
+    /// `address`'s storage `slot` after block `block`, as
+    /// [`Self::chain_account`] reads an account.
+    pub fn chain_storage(&mut self, address: &Address, slot: &Word, block: u64) -> Word {
+        array(&host::chain(ChainRead::Storage, block, address, slot).unwrap_or_default())
+    }
+
+    /// `address`'s code after block `block`, empty without code, as
+    /// [`Self::chain_account`] reads an account.
+    pub fn chain_code(&mut self, address: &Address, block: u64) -> Vec<u8> {
+        host::chain(ChainRead::Code, block, address, &[0; 32]).unwrap_or_default()
+    }
+
+    /// The hash of block `number`: `None` for a block the chain's state
+    /// does not hold.
+    pub fn chain_block_hash(&mut self, number: u64) -> Option<Hash> {
+        host::chain(ChainRead::BlockHash, number, &[0; 20], &[0; 32]).map(|hash| array(&hash))
+    }
+}
+
+/// `bytes` as the `N` the host answered with.
+fn array<const N: usize>(bytes: &[u8]) -> [u8; N] {
+    let mut array = [0; N];
+    array.copy_from_slice(bytes);
+    array
 }
 
 /// Keccak-256, computed natively by the host.
@@ -339,12 +389,12 @@ pub mod __private {
 
 /// Host access: real imports inside the Wasm host, a clear panic natively.
 mod host {
-    use crate::{Entries, Error};
     #[cfg(not(target_arch = "wasm32"))]
-    use crate::{Hash, WriteOperation};
+    use crate::{Address, ChainRead, Hash, Word, WriteOperation};
+    use crate::{Entries, Error};
 
     #[cfg(target_arch = "wasm32")]
-    pub(crate) use crate::ffi::{emit, keccak256, log, read, write};
+    pub(crate) use crate::ffi::{chain, emit, keccak256, log, read, write};
 
     pub(crate) fn scan(
         state: bool,
@@ -375,6 +425,11 @@ mod host {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn emit(_: &str, _: &[u8], _: bool, _: &[u8]) {
+        outside_host()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn chain(_: ChainRead, _: u64, _: &Address, _: &Word) -> Option<Vec<u8>> {
         outside_host()
     }
 

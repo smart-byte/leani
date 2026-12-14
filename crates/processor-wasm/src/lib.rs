@@ -13,6 +13,8 @@
 //! - the guest sees only the material and fields its manifest requires,
 //!   reduced to its filter, so every source maps a block alike;
 //! - the guest never sees finality, so a block's delta never depends on it;
+//! - chain state, which a module that imports the call reads in `reduce`,
+//!   is the state after a block the module names, the same on every run;
 //! - floats follow the Wasm deterministic profile.
 
 mod frame;
@@ -105,7 +107,8 @@ pub const TEMPLATES: [Template; 4] = [
 pub struct WasmLimits {
     /// Largest accepted module, in bytes.
     pub module_bytes: u64,
-    /// Linear memory one instance may grow to, in bytes.
+    /// Linear memory one instance may grow to, in bytes. Also the most bytes
+    /// one scan may return, since a larger result could not be copied in.
     pub memory_bytes: u64,
     /// Fuel for one describe, map, or reduce call: about one unit per
     /// executed Wasm instruction, and one per byte the host copies between
@@ -118,6 +121,9 @@ pub struct WasmLimits {
     pub changes: u64,
     /// Most state reads, writes, and change emits one block's reduce may make.
     pub host_calls: u64,
+    /// Most reads of chain state one block's reduce may make: over a remote
+    /// archive each waits on the network.
+    pub chain_reads: u64,
 }
 
 impl Default for WasmLimits {
@@ -129,6 +135,7 @@ impl Default for WasmLimits {
             value_bytes: 8 << 20,
             changes: 100_000,
             host_calls: 1_000_000,
+            chain_reads: 4_096,
         }
     }
 }
@@ -140,6 +147,7 @@ impl Default for WasmLimits {
 pub struct WasmModule {
     module: wasmi::Module,
     hash: BlockHash,
+    chain_state: bool,
 }
 
 impl fmt::Debug for WasmModule {
@@ -170,9 +178,17 @@ impl WasmModule {
             .map_err(|error| module_error(format!("invalid Wasm module: {error}")))?;
         host::check_interface(&module).map_err(module_error)?;
         Ok(Self {
+            chain_state: host::reads_chain_state(&module),
             module,
             hash: BlockHash::new(*blake3::hash(bytes).as_bytes()),
         })
+    }
+
+    /// Whether the module imports the chain state call, and so declares
+    /// that its `reduce` reads the chain's state.
+    #[must_use]
+    pub const fn reads_chain_state(&self) -> bool {
+        self.chain_state
     }
 
     /// The BLAKE3 hash of the module bytes.
@@ -310,6 +326,10 @@ impl Processor for WasmProcessor {
 
     fn descriptor(&self) -> &ProcessorDescriptor {
         &self.inner.descriptor
+    }
+
+    fn reads_chain_state(&self) -> bool {
+        self.inner.module.reads_chain_state()
     }
 
     async fn map(&self, block: &BlockFrame) -> Result<EncodedDelta, ProcessorError> {
