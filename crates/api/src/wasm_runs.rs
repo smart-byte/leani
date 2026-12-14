@@ -396,7 +396,7 @@ async fn compile(bytes: Vec<u8>, params: Value) -> Result<WasmProcessor, ApiErro
         .map_err(|error| ApiError::internal(&error.to_string()))?;
     // Validation and `leani_describe` run guest code: keep them off the
     // async workers, as `map` is.
-    tokio::task::spawn_blocking(move || {
+    let processor = tokio::task::spawn_blocking(move || {
         WasmProcessor::new(
             WasmModule::new(&bytes, &limits)?,
             &params,
@@ -412,7 +412,15 @@ async fn compile(bytes: Vec<u8>, params: Value) -> Result<WasmProcessor, ApiErro
     })
     .await
     .map_err(|error| ApiError::internal(&error.to_string()))?
-    .map_err(|error| ApiError::invalid(&error.to_string()))
+    .map_err(|error| ApiError::invalid(&error.to_string()))?;
+    // A run reduces into a throwaway store, which holds no chain state.
+    if processor.reads_chain_state() {
+        return Err(ApiError::invalid(
+            "the module reads chain state, which a run has none of: configure it as a processor \
+             on a node with an [archive]",
+        ));
+    }
+    Ok(processor)
 }
 
 #[derive(Clone, Copy, Debug)]

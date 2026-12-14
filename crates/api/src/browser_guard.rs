@@ -192,8 +192,9 @@ fn is_ip_address(host: &str) -> bool {
 }
 
 /// Whether every `Origin` header is a loopback origin on any port or one of
-/// `allowed`. A request without one is not a cross-origin browser request.
-/// Mirrors the JSON-RPC listeners' policy.
+/// `allowed`, where `<scheme>://*` names every extension of a browser: an
+/// extension's id differs by installation in some. A request without one is
+/// not a cross-origin browser request. Mirrors the JSON-RPC listeners' policy.
 fn origin_allowed(headers: &HeaderMap, allowed: &BTreeSet<String>) -> bool {
     headers.get_all(header::ORIGIN).iter().all(|origin| {
         origin.to_str().is_ok_and(|origin| {
@@ -203,6 +204,9 @@ fn origin_allowed(headers: &HeaderMap, allowed: &BTreeSet<String>) -> bool {
                 .or_else(|| origin.strip_prefix("https://"))
                 .is_some_and(|authority| is_loopback_host(authority_host(authority)))
                 || allowed.contains(&origin)
+                || origin.split_once("://").is_some_and(|(scheme, _)| {
+                    scheme.ends_with("-extension") && allowed.contains(&format!("{scheme}://*"))
+                })
         })
     })
 }

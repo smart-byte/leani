@@ -21,10 +21,12 @@ leani-primitives = { path = "../primitives" }
 leani-processor-api = { path = "../processor-api" }
 leani-processor-block-summary = { path = "../processor-block-summary" }
 leani-processor-blobs = { path = "../processor-blobs" }
+leani-processor-account-state = { path = "../processor-account-state" }
 leani-processor-erc20 = { path = "../processor-erc20" }
 leani-processor-uniswap = { path = "../processor-uniswap" }
 leani-processor-wasm = { path = "../processor-wasm" }
 leani-source-api = { path = "../source-api" }
+leani-retro-bal = { path = "../retro-bal" }
 leani-store-history = { path = "../store-history" }
 leani-store-sqlite = { path = "../store-sqlite" }
 postcard.workspace = true
@@ -41,6 +43,7 @@ tracing.workspace = true
 leani-testkit = { path = "../testkit" }
 tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
+wat.workspace = true
 
 [lints]
 workspace = true

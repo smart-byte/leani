@@ -52,6 +52,12 @@ record, and documented RPC contracts.
   an era against the headers alone, each rebuilt list against the hash its
   header commits to, so no peer needs to keep the lists. A reads file adds
   about 16 % to a Sepolia era.
+- A node with no processors follows the chain for JSON-RPC alone: its live
+  lane keeps whole blocks, with transactions, receipts and withdrawals, so
+  `eth_getBlockByNumber` and `eth_getTransactionReceipt` answer at the head.
+  When it proves state from peers it keeps each block's access list as
+  well, so balances, nonces, code and storage answer at the newest block,
+  before consensus attests it. `leani archive serve` runs no processor.
 - An eraE mirror may store an era file as pieces, `<file>.0000` on, which
   its catalog lists with their SHA-256 in place of the file, so a CDN that
   caches files only up to a size caches recent eras too.
@@ -183,6 +189,13 @@ record, and documented RPC contracts.
   the archive instead of from that block's header. A sampling interval that
   would make one frame hold more block hashes than the frame budget fails with
   a budget error.
+- `api.allowed_origins` and `rpc.allowed_origins` take browser extension
+  origins, such as `chrome-extension://<id>`, which extension wallets call
+  from, and `<scheme>://*`, such as `moz-extension://*`, for every extension
+  of a browser. JSON-RPC grants an origin that may call its CORS preflight and names
+  it on every response, so a page of that origin reads the answers without a
+  proxy in between. `leani archive serve` takes such origins as
+  `--allow-origin`.
 - Experimental: from Amsterdam, P2P sources supply `StateDiffs`: each block's EIP-7928
   block access list, fetched over eth/71 and accepted only when it hashes to
   the verified header's `block_access_list_hash`, one diff per account
@@ -498,6 +511,8 @@ record, and documented RPC contracts.
   and clear the deferred record for each block hash they apply.
 - The archive record cache rotates before a decoded unit would exceed
   its share of the configured byte budget.
+- Inspecting a completed subscription gives its worker time to save the
+  report when a consumer acknowledges the final batch immediately.
 - Parallel history mapping can finish when the mapped-byte budget only
   fits one delta and a later block finishes mapping first.
 - A job flushing a batch or waiting for mapped bytes releases its map

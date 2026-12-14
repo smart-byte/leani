@@ -4537,12 +4537,14 @@ dependencies = [
  "futures",
  "hex",
  "leani-primitives",
+ "leani-processor-account-state",
  "leani-processor-api",
  "leani-processor-blobs",
  "leani-processor-block-summary",
  "leani-processor-erc20",
  "leani-processor-uniswap",
  "leani-processor-wasm",
+ "leani-retro-bal",
  "leani-source-api",
  "leani-store-history",
  "leani-store-sqlite",
@@ -4557,6 +4559,7 @@ dependencies = [
  "tokio-util",
  "tower",
  "tracing",
+ "wat",
 ]
 
 [[package]]
