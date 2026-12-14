@@ -56,20 +56,37 @@ pub(super) async fn run(
         ArchiveCommand::Serve(serve) => {
             // Refused, or the data directory held, before the release is read
             // and the checkpoint is kept in it.
-            let config = archive_node_config(&serve, None)?;
+            let config = archive_node_config(&serve, None)?.validate()?;
             let remote = config
+                .get()
                 .archive
                 .as_ref()
-                .and_then(|archive| archive.remote.as_ref());
-            let archive = remote.map_or_else(String::new, |remote| remote.url.to_string());
-            config.validate()?;
+                .and_then(|archive| archive.remote.as_ref())
+                .context("archive serve requires a remote archive")?;
             info!(
-                %archive,
+                archive = %remote.url,
                 signers = %serve_signers(&serve).join(", "),
                 threshold = serve.threshold,
                 "trusting the archive's releases these addresses signed"
             );
             let held = crate::local_state::lock_runtime_directory(&serve.data_dir)?;
+            if let Some(file) = serve.release_checkpoint.clone() {
+                let trust = super::trust_of(remote)?;
+                let expected = super::expected_chain(config.get());
+                let base = remote.url.clone();
+                let path = releases_path(&serve.data_dir);
+                tokio::task::spawn_blocking(move || -> Result<()> {
+                    leani_archive::Releases::open(&path)?.record_checkpoint(
+                        &base,
+                        &trust,
+                        expected,
+                        &tokio::runtime::Handle::current(),
+                        sign::signed_file(&file)?,
+                    )?;
+                    Ok(())
+                })
+                .await??;
+            }
             let checkpoint = if serve.no_live {
                 None
             } else {

@@ -3064,6 +3064,16 @@
                 "possibleValues": []
               },
               {
+                "id": "release_checkpoint",
+                "long": "release-checkpoint",
+                "short": null,
+                "help": "A locally approved release.json with a matching release.json.sig. Verify and record it before serving requests, refusing rollback against any signer set used for this chain in this data directory. Use this when rotating signers",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
                 "id": "network",
                 "long": "network",
                 "short": null,

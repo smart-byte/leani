@@ -894,8 +894,16 @@ the exact bytes of one release. Plan a rotation before the next era closes.
 3. Distribute the replacement address over an independently authenticated
    channel. On each reader set `--signer` or `archive.remote.signers` to the
    replacement address alone, set the corresponding threshold and restart.
-   The rollback record is scoped to the signer set and threshold. Verify
-   the release against the recorded checkpoint before changing that set.
+   By default each signer set and threshold has a separate rollback record.
+   For `archive serve`, start the replacement reader with
+   `--release-checkpoint ./release.json` and the approved signature file
+   beside it. Leani verifies the signatures, network and manifests and
+   checks the release against every prior signer set for that chain in this
+   data directory. It records the checkpoint before serving requests.
+   On subsequent starts omit the file or supply an updated one. An older
+   checkpoint will fail once the node has advanced. Use separate data
+   directories for unrelated archives. For a configured node verify the
+   release against the recorded checkpoint before changing its signers.
 4. Pause the writer again. In an empty directory sign a byte-for-byte copy
    of the same release with the replacement key alone. Install the resulting
    `release.json.sig` beside the original, then resume with the replacement

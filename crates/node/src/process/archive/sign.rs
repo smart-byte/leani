@@ -115,6 +115,14 @@ fn signature_path(file: &Path) -> PathBuf {
     path
 }
 
+/// Read both halves of a signed file within the remote reader's limits.
+pub(super) fn signed_file(file: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
+    Ok((
+        read_pointer(file, leani_archive::RELEASE_LIMIT)?,
+        read_pointer(&signature_path(file), leani_archive::SIGNATURE_LIMIT)?,
+    ))
+}
+
 /// Check a local signed file without opening the corpus. A named network
 /// additionally requires a release bound to that network's genesis.
 pub(super) fn verify_signatures(
@@ -122,8 +130,7 @@ pub(super) fn verify_signatures(
     trust: &leani_archive::Trust,
     network: Option<&str>,
 ) -> Result<Exit> {
-    let bytes = read_pointer(file, leani_archive::RELEASE_LIMIT)?;
-    let signatures = read_pointer(&signature_path(file), leani_archive::SIGNATURE_LIMIT)?;
+    let (bytes, signatures) = signed_file(file)?;
     trust
         .verify_signatures(&bytes, &signatures)
         .map_err(anyhow::Error::msg)?;
