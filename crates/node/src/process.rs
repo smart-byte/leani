@@ -3124,6 +3124,7 @@ mod raw_history_control_tests {
             allow_filtered: true,
             filter,
             minimum_finality: leani_primitives::Finality::Attested,
+            sparse: false,
         };
         let mut descriptor = leani_testkit::BlockLocalCounter::named("raw-profile")
             .descriptor()
@@ -5420,6 +5421,7 @@ async fn probe_aws(
         filters,
         minimum_finality: leani_primitives::Finality::Finalized,
         verification_policy: leani_source_api::VerificationPolicy::TrustedDataset,
+        sparse: false,
     };
     let started = std::time::Instant::now();
     let plan = source.plan(&request).await?;
@@ -6163,6 +6165,7 @@ fn live_feed(
         Box::pin(async move {
             let mut request = leani_runtime::compile_live_request(
                 &[processor],
+                leani_primitives::capability::CapabilitySet::NONE,
                 source.descriptor().chain_id,
                 &start,
             )
@@ -10974,6 +10977,7 @@ mod tests {
                 filters: leani_source_api::FilterSet::default(),
                 minimum_finality: leani_primitives::Finality::Finalized,
                 verification_policy: leani_source_api::VerificationPolicy::TrustedDataset,
+                sparse: false,
             })
             .await
             .expect("plan");
@@ -16027,6 +16031,7 @@ markets = ["ETH/USDT"]
             filters: leani_source_api::FilterSet::default(),
             minimum_finality: Finality::Finalized,
             verification_policy: cli_policy,
+            sparse: false,
         };
         assert_eq!(cli_sources[0].descriptor(), api_sources[0].descriptor());
         assert_eq!(

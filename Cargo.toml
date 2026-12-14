@@ -52,11 +52,13 @@ homepage = "https://leani.dev"
 # each source crate independently.
 alloy-consensus = { version = "2.3.0", features = ["k256", "secp256k1"] }
 alloy-dyn-abi = { version = "1.7.3", default-features = false, features = ["std"] }
+alloy-eip7928 = { version = "0.4.10", default-features = false, features = ["std", "rlp", "serde"] }
 alloy-eips = "2.3.0"
 alloy-json-abi = { version = "1.7.3", default-features = false, features = ["std"] }
 alloy-primitives = { version = "1.6.1", default-features = false, features = ["std", "serde"] }
 alloy-rlp = "0.3.16"
 alloy-rpc-types-eth = "2.3.0"
+alloy-trie = "0.9.8"
 op-alloy-rpc-types-engine = { version = "2.0.0", default-features = false, features = ["std"] }
 op-alloy-consensus = { version = "2.0.0", default-features = false, features = ["std", "k256", "serde", "reth-core"] }
 anyhow = "1.0"
@@ -80,7 +82,6 @@ hex = "0.4"
 hickory-resolver = "0.26.1"
 http = "1.3"
 humantime = "2.4"
-indexmap = { version = "2.12", features = ["serde"] }
 libp2p = { version = "0.57.1", default-features = false, features = [
   "gossipsub",
   "identify",
@@ -106,18 +107,19 @@ parquet = { version = "60.2.0", default-features = false, features = [
   "zstd",
 ] }
 postcard = { version = "1.1", features = ["alloc"] }
-reth-chainspec = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0" }
-reth-consensus = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0" }
-reth-ethereum-consensus = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0" }
-reth-primitives-traits = { version = "0.8.2", default-features = false }
-reth-discv5 = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0" }
-reth-dns-discovery = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0" }
-reth-era = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0" }
-reth-ethereum-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0" }
-reth-network = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0" }
-reth-network-p2p = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0" }
-reth-network-peers = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0" }
-reth-tasks = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0" }
+reqwest = { version = "0.12", default-features = false, features = ["http2", "rustls-tls"] }
+reth-chainspec = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-consensus = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-ethereum-consensus = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-primitives-traits = { version = "0.9.0", default-features = false }
+reth-discv5 = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-dns-discovery = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-era = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-ethereum-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-network = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-network-p2p = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-network-peers = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-tasks = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 semver = { version = "1.0", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -171,23 +173,12 @@ must_use_candidate = "allow"
 # without equality implementations.
 assert_is_empty = "allow"
 
-# Reth 2.11.0 still reaches proc-macro-error2 through its rustdoc-only
+# Reth 2.12.1 still reaches proc-macro-error2 through its rustdoc-only
 # aquamarine macros. The crate was archived before its Rust 2024
 # future-compatibility fix could merge, so pin the one-line upstream PR until
 # Reth removes or replaces aquamarine.
 [patch.crates-io]
 proc-macro-error2 = { git = "https://github.com/fgardt/proc-macro-error-2", rev = "53ff94b61c678593158db1a3d50269c6f0de0db7" }
-# Reth builds against these reth-core crates from git, not their crates.io
-# releases: the same revision keeps their types the ones Reth's crates use.
-reth-codecs = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
-reth-codecs-derive = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
-reth-primitives-traits = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
-reth-zstd-compressors = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
-
-# Reth pins evm2 through its pre-transfer repository, which redirects to
-# alloy-rs/evm2; Cargo rejects a patch from the same source.
-[patch."https://github.com/alloy-rs/evm2"]
-evm2 = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
 
 [profile.dev]
 debug = "line-tables-only"
@@ -199,3 +190,8 @@ debug = false
 codegen-units = 1
 lto = "thin"
 strip = "symbols"
+
+# Wasmi's optimized dispatch relies on tail calls. Splitting it across
+# codegen units without LTO can overflow the host stack on Apple Silicon.
+[profile.release.package.wasmi]
+codegen-units = 1

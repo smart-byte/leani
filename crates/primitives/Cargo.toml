@@ -15,7 +15,9 @@ categories = ["cryptography::cryptocurrencies"]
 include = ["src/**/*.rs", "tests/**/*.rs", "tests/fixtures/*.hex", "README.md", "LICENSE"]
 
 [dependencies]
+alloy-eip7928.workspace = true
 alloy-primitives.workspace = true
+alloy-rlp.workspace = true
 blake3.workspace = true
 hex.workspace = true
 postcard.workspace = true

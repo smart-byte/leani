@@ -182,6 +182,7 @@ mod tests {
             filters: FilterSet::default(),
             minimum_finality: Finality::Finalized,
             verification_policy: VerificationPolicy::TrustedDataset,
+            sparse: false,
         }
     }
 

@@ -551,6 +551,7 @@ impl HistoricalRpc {
             filters,
             minimum_finality: Finality::Finalized,
             verification_policy: self.config.verification_policy,
+            sparse: false,
         };
         let mut candidates = self.sources.iter().cloned().collect::<Vec<_>>();
         let mut last_error = None;

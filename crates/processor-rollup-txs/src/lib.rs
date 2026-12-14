@@ -289,6 +289,7 @@ impl RollupTxsProcessor {
                     ..FilterScope::default()
                 },
                 minimum_finality: Finality::Unattested,
+                sparse: false,
             }],
             mode: ReductionMode::BlockLocal,
             delivery_ordering: DeliveryOrdering::BlockVersionedIdempotent,
@@ -796,6 +797,7 @@ mod tests {
             state_diffs: Material::Missing(MissingReason::NotRequested),
             provenance: Vec::new(),
             verification: VerificationReport::default(),
+            skipped: Vec::new(),
         }
     }
 

@@ -649,6 +649,12 @@ pub struct DataRequirement {
     pub allow_filtered: bool,
     pub filter: FilterScope,
     pub minimum_finality: Finality,
+    /// Whether mapping and reducing a block that carries none of this
+    /// requirement's material changes nothing, so history may leave such
+    /// blocks out ([`leani_primitives::BlockFrame::skipped`]). Defaulted for
+    /// descriptors stored before this field existed.
+    #[serde(default)]
+    pub sparse: bool,
 }
 
 impl DataRequirement {
@@ -932,6 +938,7 @@ mod tests {
             state_diffs: Material::Missing(MissingReason::Unsupported),
             provenance: Vec::new(),
             verification: VerificationReport::default(),
+            skipped: Vec::new(),
         };
         let requirement = DataRequirement {
             capabilities: CapabilitySet::of(Capability::Logs),
@@ -939,6 +946,7 @@ mod tests {
             allow_filtered: false,
             filter: FilterScope::default(),
             minimum_finality: Finality::Attested,
+            sparse: false,
         };
         assert_eq!(
             requirement.validate_frame(&frame),
@@ -985,6 +993,7 @@ mod tests {
             state_diffs: Material::Missing(MissingReason::NotRequested),
             provenance: Vec::new(),
             verification: VerificationReport::default(),
+            skipped: Vec::new(),
         };
         let requirement = DataRequirement {
             capabilities: CapabilitySet::of(Capability::Receipts),
@@ -992,6 +1001,7 @@ mod tests {
             allow_filtered: false,
             filter: FilterScope::default(),
             minimum_finality: Finality::Finalized,
+            sparse: false,
         };
 
         assert_eq!(
@@ -1026,6 +1036,7 @@ mod tests {
             allow_filtered: false,
             filter: FilterScope::default(),
             minimum_finality: Finality::Attested,
+            sparse: false,
         };
         let body = CapabilitySet::of(Capability::Body).with(Capability::Calldata);
         assert_eq!(requirement(body).validate_frame(&frame), Ok(()));
@@ -1062,6 +1073,7 @@ mod tests {
             state_diffs: Material::Missing(MissingReason::NotRequested),
             provenance: Vec::new(),
             verification: VerificationReport::default(),
+            skipped: Vec::new(),
         }
     }
 
@@ -1090,6 +1102,7 @@ mod tests {
             allow_filtered: true,
             filter: address_scope(addresses),
             minimum_finality: Finality::Attested,
+            sparse: false,
         }
     }
 
@@ -1098,7 +1111,7 @@ mod tests {
         let requirement = filtered_log_requirement(&[0xaa]);
         let mut frame = empty_frame();
 
-        // Audit probe: another consumer's partial projection was accepted.
+        // Another consumer's partial projection was accepted.
         frame.logs = filtered(Vec::new(), address_scope(&[0xbb]), Completeness::Partial);
         assert!(requirement.validate_frame(&frame).is_err());
 
@@ -1228,7 +1241,7 @@ mod tests {
 
     #[test]
     fn invalid_ranges_ids_and_capability_bits_do_not_deserialize() {
-        // Audit probe: both decoded without validation.
+        // Both decoded without validation.
         assert!(serde_json::from_str::<BlockRange>(r#"{"start":9,"end":1}"#).is_err());
         assert!(serde_json::from_str::<ProcessorId>(r#""../bad""#).is_err());
         assert!(serde_json::from_str::<CapabilitySet>("65536").is_err());
@@ -1279,7 +1292,7 @@ mod tests {
             })
         };
 
-        // Audit probe: semver build metadata panicked while deriving the
+        // Semver build metadata panicked while deriving the
         // legacy instance.
         let error =
             serde_json::from_value::<ProcessorDescriptor>(descriptor("fixture", "1.0.0+build"))
@@ -1353,7 +1366,7 @@ mod tests {
 
     #[test]
     fn state_modes_without_distinct_persistence_are_rejected() {
-        // Audit probe (Processor-6): `ephemeral` validated whenever
+        // `ephemeral` validated whenever
         // publication was not included, although the store always persists
         // processor state, and `checkpointed` state validated without
         // checkpoints.

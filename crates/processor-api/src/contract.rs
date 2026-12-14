@@ -1,9 +1,14 @@
 //! Deterministic map/reduce and state mutation boundaries.
 
-use std::any::Any;
+use std::{
+    any::Any,
+    sync::{Arc, OnceLock},
+};
 
 use async_trait::async_trait;
-use leani_primitives::{BlockFrame, BlockHash, BlockRef, ChainId, ProcessorCursor};
+use leani_primitives::{
+    Address, BlockFrame, BlockHash, BlockNumber, BlockRef, ChainId, ProcessorCursor,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -139,9 +144,319 @@ pub struct DomainChanges {
     pub changes: Vec<DomainChange>,
 }
 
+/// An account's balance, nonce and code hash after a block; by default an
+/// absent account.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ChainAccount {
+    /// Big-endian wei.
+    pub balance: [u8; 32],
+    pub nonce: u64,
+    /// The empty code's hash for an account without code.
+    pub code_hash: [u8; 32],
+}
+
+/// The hash of empty code, `keccak256("")`.
+const EMPTY_CODE_HASH: [u8; 32] = [
+    0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c, 0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03, 0xc0,
+    0xe5, 0x00, 0xb6, 0x53, 0xca, 0x82, 0x27, 0x3b, 0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70,
+];
+
+impl Default for ChainAccount {
+    fn default() -> Self {
+        Self {
+            balance: [0; 32],
+            nonce: 0,
+            code_hash: EMPTY_CODE_HASH,
+        }
+    }
+}
+
+/// Ethereum state after any block a node's archive holds, and on a node
+/// that follows its chain after the blocks it retains past the archive, for
+/// reducers that read accounts their blocks' material does not carry. The
+/// same block always reads the same values, so a re-index computes the same
+/// results; a block whose state the node cannot read fails the read. A read
+/// the node may answer later, as of a proof nobody gave yet, fails with
+/// [`ProcessorError::Unavailable`]: a reducer hands it on, and the block is
+/// tried again.
+///
+/// A reduce of block `N` reads through a [`ReducedBlockChainState`] bound to
+/// `N`: a read that names a block above `N` fails with
+/// [`ProcessorError::Input`], since that block may not exist yet, may not be
+/// final, or may be reorganized away. A number at or below `N` names the
+/// canonical ancestor of `N` at that height, `N` itself included.
+#[async_trait]
+pub trait ChainState: std::fmt::Debug + Send + Sync {
+    /// Called once when binding the state for a reduction. A provider whose
+    /// archive can be replaced returns a view of its current release for all
+    /// reads, including the final block hash check. `None` uses this provider
+    /// directly, as for a fixed archive.
+    fn pin_release(&self) -> Option<Arc<dyn ChainState>> {
+        None
+    }
+
+    /// Whether a historical mapper may warm state at `block` before the
+    /// reducer needs it. The default keeps all reads on demand.
+    fn wants_preload(&self, _block: BlockNumber) -> bool {
+        false
+    }
+
+    /// Estimate the total reads needed to warm a wide batch in this frame.
+    /// This hint starts no reads and guarantees no capacity. A preloader
+    /// can raise its allowance up to its frame and group limits. Repeating
+    /// the same estimate does not add more capacity. Other views ignore it.
+    fn hint_preload_reads(&self, _reads: usize) {}
+
+    /// `address`'s balance, nonce and code hash after block `block`.
+    async fn account(
+        &self,
+        address: Address,
+        block: BlockNumber,
+    ) -> Result<ChainAccount, ProcessorError>;
+
+    /// `address`'s storage `slot` after block `block`, big-endian.
+    async fn storage(
+        &self,
+        address: Address,
+        slot: [u8; 32],
+        block: BlockNumber,
+    ) -> Result<[u8; 32], ProcessorError>;
+
+    /// `address`'s code after block `block`, empty without code.
+    async fn code(&self, address: Address, block: BlockNumber) -> Result<Vec<u8>, ProcessorError>;
+
+    /// The hash of block `number`, `None` for a block the node does not
+    /// hold.
+    async fn block_hash(&self, number: BlockNumber) -> Result<Option<BlockHash>, ProcessorError>;
+}
+
+/// One provider request that reported missing input during a reduction.
+/// The scheduler can repeat just this read without invoking user code.
+#[derive(Clone, Copy, Debug)]
+pub struct UnavailableChainRead(Read);
+
+#[derive(Clone, Copy, Debug)]
+enum Read {
+    Account(Address, BlockNumber),
+    Storage(Address, [u8; 32], BlockNumber),
+    Code(Address, BlockNumber),
+    Hash(BlockNumber),
+}
+
+impl UnavailableChainRead {
+    /// Check the same key and height on the current provider outside the
+    /// writer. Only another temporary failure returns `true`. Otherwise
+    /// the real reduction must decide the outcome on its own pinned view.
+    pub async fn still_unavailable(&self, chain: &dyn ChainState) -> bool {
+        let result = match self.0 {
+            Read::Account(address, block) => chain.account(address, block).await.map(drop),
+            Read::Storage(address, slot, block) => {
+                chain.storage(address, slot, block).await.map(drop)
+            }
+            Read::Code(address, block) => chain.code(address, block).await.map(drop),
+            Read::Hash(block) => chain.block_hash(block).await.map(drop),
+        };
+        matches!(result, Err(ProcessorError::Unavailable(_)))
+    }
+}
+
+/// A [`ChainState`] as the reduce of one block reads it: every read, native
+/// or through the Wasm `leani.chain` import, fails above that block. Stores
+/// hand reducers only this wrapper, so the bound holds for every processor.
+#[derive(Debug)]
+pub struct ReducedBlockChainState {
+    chain: Arc<dyn ChainState>,
+    block: BlockNumber,
+    live: Option<LiveFork>,
+    unavailable: OnceLock<Box<(ProcessorError, Read)>>,
+}
+
+#[derive(Debug)]
+struct LiveFork {
+    hash: BlockHash,
+    parent: BlockHash,
+    checked: OnceLock<()>,
+}
+
+impl ReducedBlockChainState {
+    /// Binds `chain` to the reads of the reduce of `block`.
+    #[must_use]
+    pub fn new(chain: Arc<dyn ChainState>, block: BlockNumber) -> Self {
+        let chain = chain.pin_release().unwrap_or(chain);
+        Self {
+            chain,
+            block,
+            live: None,
+            unavailable: OnceLock::new(),
+        }
+    }
+
+    /// Bind an unfinalized reduction to its mapped block. Before the first
+    /// state read and on each lookup of the block hash, a known conflicting
+    /// fork returns [`ProcessorError::Unavailable`]. If the provider lacks
+    /// the block, compare its parent when both sides know that hash.
+    #[must_use]
+    pub fn with_live_hash(mut self, hash: BlockHash, parent: BlockHash) -> Self {
+        self.live = Some(LiveFork {
+            hash,
+            parent,
+            checked: OnceLock::new(),
+        });
+        self
+    }
+
+    /// Identify a temporary failure propagated by the reducer. Returns
+    /// `None` if no read failed or the reducer reported a different error.
+    /// Only the first missing input is retained for a given reduction.
+    #[must_use]
+    pub fn unavailable_read(&self, error: &ProcessorError) -> Option<UnavailableChainRead> {
+        let (failure, read) = self.unavailable.get()?.as_ref();
+        (failure == error).then_some(UnavailableChainRead(*read))
+    }
+
+    fn record(&self, error: &ProcessorError, read: Read) {
+        if matches!(error, ProcessorError::Unavailable(_)) {
+            self.unavailable
+                .get_or_init(|| Box::new((error.clone(), read)));
+        }
+    }
+
+    async fn check_read(&self, number: BlockNumber) -> Result<(), ProcessorError> {
+        self.held_below(number)?;
+        if self
+            .live
+            .as_ref()
+            .is_some_and(|live| live.checked.get().is_none())
+        {
+            self.block_hash(self.block).await?;
+        }
+        Ok(())
+    }
+
+    async fn provider_hash(
+        &self,
+        number: BlockNumber,
+    ) -> Result<Option<BlockHash>, ProcessorError> {
+        let hash = self
+            .chain
+            .block_hash(number)
+            .await
+            .inspect_err(|error| self.record(error, Read::Hash(number)))?;
+        if let Some(live) = &self.live
+            && let Some(held) = hash
+        {
+            let wrong_tip = number == self.block && held != live.hash;
+            let wrong_parent = self.block.0.checked_sub(1) == Some(number.0)
+                && live.parent != BlockHash::ZERO
+                && held != live.parent;
+            if wrong_tip || wrong_parent {
+                return Err(ProcessorError::Unavailable(format!(
+                    "chain state holds another fork at unfinalized block {}",
+                    self.block
+                )));
+            }
+        }
+        Ok(hash)
+    }
+
+    /// Check the provider's block identity before committing a reduction.
+    /// If this height is absent, try its parent when the mapped parent
+    /// hash is nonzero. The returned height identifies which hash to
+    /// compare. `None` means the provider lacks the requested hash.
+    ///
+    /// # Errors
+    ///
+    /// Propagates read errors and returns [`ProcessorError::Unavailable`]
+    /// for a known conflict with an unfinalized block.
+    pub async fn block_hash_or_parent(
+        &self,
+        parent: BlockHash,
+    ) -> Result<(BlockNumber, Option<BlockHash>), ProcessorError> {
+        let hash = self.provider_hash(self.block).await?;
+        if hash.is_none() && self.block.0 > 0 && parent != BlockHash::ZERO {
+            let number = BlockNumber(self.block.0 - 1);
+            return Ok((number, self.provider_hash(number).await?));
+        }
+        Ok((self.block, hash))
+    }
+
+    fn held_below(&self, number: BlockNumber) -> Result<(), ProcessorError> {
+        if number.0 > self.block.0 {
+            return Err(ProcessorError::Input(format!(
+                "chain state at block {} is above the block being reduced, {}",
+                number.0, self.block.0
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ChainState for ReducedBlockChainState {
+    fn hint_preload_reads(&self, reads: usize) {
+        self.chain.hint_preload_reads(reads);
+    }
+
+    async fn account(
+        &self,
+        address: Address,
+        block: BlockNumber,
+    ) -> Result<ChainAccount, ProcessorError> {
+        self.check_read(block).await?;
+        self.chain
+            .account(address, block)
+            .await
+            .inspect_err(|error| self.record(error, Read::Account(address, block)))
+    }
+
+    async fn storage(
+        &self,
+        address: Address,
+        slot: [u8; 32],
+        block: BlockNumber,
+    ) -> Result<[u8; 32], ProcessorError> {
+        self.check_read(block).await?;
+        self.chain
+            .storage(address, slot, block)
+            .await
+            .inspect_err(|error| self.record(error, Read::Storage(address, slot, block)))
+    }
+
+    async fn code(&self, address: Address, block: BlockNumber) -> Result<Vec<u8>, ProcessorError> {
+        self.check_read(block).await?;
+        self.chain
+            .code(address, block)
+            .await
+            .inspect_err(|error| self.record(error, Read::Code(address, block)))
+    }
+
+    async fn block_hash(&self, number: BlockNumber) -> Result<Option<BlockHash>, ProcessorError> {
+        self.held_below(number)?;
+        if let Some(live) = &self.live
+            && (number == self.block || live.checked.get().is_none())
+        {
+            let (checked, hash) = self.block_hash_or_parent(live.parent).await?;
+            let _ = live.checked.set(());
+            if number == checked {
+                return Ok(hash);
+            }
+            if number == self.block {
+                return Ok(None);
+            }
+        }
+        self.provider_hash(number).await
+    }
+}
+
 /// Only mutation surface available to a processor reducer.
 #[async_trait]
 pub trait ReducerTransaction: Send {
+    /// Ethereum state as [`ChainState`] reads it; `None` on a node without
+    /// an archive.
+    fn chain_state(&self) -> Option<Arc<dyn ChainState>> {
+        None
+    }
+
     /// Read processor-private working state.
     ///
     /// Working state is durable for ordered reducers but is never exposed as a
@@ -239,6 +554,23 @@ pub trait Processor: Send + Sync {
 
     fn descriptor(&self) -> &ProcessorDescriptor;
 
+    /// Whether `reduce` reads [`ReducerTransaction::chain_state`]: a node
+    /// that has none refuses such a processor when it loads it, before a
+    /// block fails on the read.
+    fn reads_chain_state(&self) -> bool {
+        false
+    }
+
+    /// Optionally warm the archive from a mapped historical frame before
+    /// reduction. The runtime can skip, cancel, repeat or run these calls
+    /// concurrently and out of order. Only processors declaring
+    /// [`Self::reads_chain_state`] are eligible.
+    ///
+    /// The view is bounded by the frame's height and a small read budget.
+    /// Treat every read as a hint. Never publish output or depend on a
+    /// result here. `reduce` must perform its usual reads and validation.
+    async fn preload_chain_state(&self, _frame: &BlockFrame, _state: &dyn ChainState) {}
+
     async fn map(&self, block: &BlockFrame) -> Result<EncodedDelta, ProcessorError>;
 
     /// Return checksums that differ from this durable delta only by processor-
@@ -329,6 +661,12 @@ pub enum ProcessorError {
     State(String),
     #[error("processor invariant failed: {0}")]
     Invariant(String),
+    /// What the processor reads is not there now and may be later, as chain
+    /// state the node cannot prove yet or an archive read that failed on the
+    /// network: the runtime tries the block again instead of failing its
+    /// lane or job at once.
+    #[error("processor input is not available now: {0}")]
+    Unavailable(String),
 }
 
 #[cfg(test)]
@@ -360,6 +698,7 @@ mod tests {
                 allow_filtered: false,
                 filter: FilterScope::default(),
                 minimum_finality: Finality::Unattested,
+                sparse: false,
             }],
             mode: ReductionMode::BlockLocal,
             delivery_ordering: DeliveryOrdering::BlockVersionedIdempotent,

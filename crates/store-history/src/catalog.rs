@@ -26,9 +26,9 @@ use crate::segment::{
     SegmentWriter, VerificationClass,
 };
 
-/// Schema 6 keeps frames of block frame schema 2, which adds each header's fee
-/// recipient.
-const CATALOG_SCHEMA_VERSION: i64 = 6;
+/// Schema 7 keeps frames of block frame schema 3, whose filter scopes carry
+/// slots and sampling.
+const CATALOG_SCHEMA_VERSION: i64 = 7;
 /// Catalog bytes reserved for a segment's own rows and owners.
 const CATALOG_RESERVATION_OVERHEAD_BYTES: u64 = 64 * 1024;
 /// Catalog bytes reserved per locator row: its table and index entries, page
@@ -57,7 +57,7 @@ CREATE TABLE IF NOT EXISTS catalog_meta (
     value INTEGER NOT NULL
 ) WITHOUT ROWID, STRICT;
 
-INSERT OR IGNORE INTO catalog_meta(key, value) VALUES ('schema_version', 6);
+INSERT OR IGNORE INTO catalog_meta(key, value) VALUES ('schema_version', 7);
 
 CREATE TABLE IF NOT EXISTS raw_segment_reservations (
     segment_id TEXT PRIMARY KEY,
@@ -80,7 +80,7 @@ CREATE TABLE IF NOT EXISTS raw_segments (
     verification_class INTEGER NOT NULL CHECK(verification_class BETWEEN 0 AND 2),
     trust_model INTEGER NOT NULL CHECK(trust_model BETWEEN 0 AND 3),
     format_version INTEGER NOT NULL CHECK(format_version = 1),
-    frame_encoding_version INTEGER NOT NULL CHECK(frame_encoding_version = 2),
+    frame_encoding_version INTEGER NOT NULL CHECK(frame_encoding_version = 3),
     compression INTEGER NOT NULL CHECK(compression BETWEEN 0 AND 2),
     history_profile INTEGER NOT NULL CHECK(history_profile IN (0, 1)),
     merge_block INTEGER CHECK(merge_block IS NULL OR merge_block >= 0),
@@ -3586,7 +3586,7 @@ mod tests {
                     .expect("read block");
             }
         }
-        // Audit H17: every lookup hashed the whole segment again.
+        // Every lookup hashed the whole segment again.
         assert_eq!(reopened.segment_validations(), 1);
     }
 
@@ -3641,7 +3641,7 @@ mod tests {
             async move { store.read_block(&id, BlockNumber(121)).await }
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
-        // Audit H17: the read held the runtime thread until its file became
+        // The read held the runtime thread until its file became
         // readable.
         let blocked = released.load(Ordering::SeqCst);
         let _ = read.await;
@@ -3798,7 +3798,7 @@ mod tests {
     async fn catalog_paths_are_opened_literally() {
         let directory = tempdir().expect("temporary directory");
         let root = directory.path().join("history%41");
-        // Audit Store-2: the catalog URL percent-decoded its path.
+        // The catalog URL percent-decoded its path.
         let store = HistoryStore::open(test_config(&root))
             .await
             .expect("open a percent-named store");

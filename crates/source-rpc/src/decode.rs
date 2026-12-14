@@ -695,6 +695,7 @@ pub fn frame(
             dataset_checksum: VerificationCheck::NOT_CHECKED,
             consensus_anchor: None,
         },
+        skipped: Vec::new(),
     })
 }
 

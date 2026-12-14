@@ -1,7 +1,10 @@
 //! Bounded historical scheduling, deterministic mapping, durable reduction,
 //! retry, cancellation, and restart.
 
+mod admission;
 mod historical_material;
+mod preload;
+mod sampled;
 
 use historical_material::intersect_ranges;
 pub use historical_material::{
@@ -52,11 +55,31 @@ const SETTLE_INTERVAL: Duration = Duration::from_secs(2);
 /// Longest wait between retries for a processor whose finality keeps failing.
 const FINALITY_PROCESSOR_RETRY_MAX: Duration = Duration::from_secs(300);
 const RECENT_STORAGE_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+/// The first wait before a live block is tried again whose reducer's input
+/// was unavailable.
+const UNAVAILABLE_INPUT_RETRY: Duration = Duration::from_secs(2);
+/// How many times the first wait the waits between such tries grow to.
+const UNAVAILABLE_INPUT_RETRY_GROWTH: u32 = 30;
+/// How many blocks a live lane that skips sets aside at most, about three
+/// hours of Mainnet: a lane whose input stays away that long waits.
+const MAXIMUM_DEFERRED_BLOCKS: u64 = 1_024;
+// Several logs may share a slow key, with many empty frames between
+// them. Keep more frames queued than there are outstanding archive reads.
+const PRELOAD_FRAMES: usize = 8;
+const PRELOAD_LOOKAHEAD: usize = 8;
+const PRELOAD_READS: usize = 32;
+const PRELOAD_WAIT: Duration = Duration::from_secs(5);
+/// How long a backfill tries a batch again whose reducers' input stays
+/// unavailable before the job fails.
+const UNAVAILABLE_INPUT_BACKFILL_WAIT: Duration = Duration::from_mins(2);
 const FINALITY_RECONNECT_BASE: Duration = Duration::from_secs(1);
 const FINALITY_RECONNECT_MAX: Duration = Duration::from_secs(30);
 
-/// Default maximum blocks in one historical commit.
-pub const HISTORICAL_COMMIT_MAX_BLOCKS: usize = 128;
+/// Default maximum blocks in one historical commit: as many as a job may hold
+/// uncommitted by default
+/// ([`HistoricalMaterialCoordinatorConfig::maximum_buffered_frames_per_acquisition`]),
+/// since a larger batch can only fill when its flush delay runs out.
+pub const HISTORICAL_COMMIT_MAX_BLOCKS: usize = 1_024;
 /// Default flush delay for a partially filled historical commit.
 pub const HISTORICAL_COMMIT_MAX_DELAY_MS: u64 = 50;
 /// Default maximum domain changes in one historical commit.
@@ -91,6 +114,10 @@ pub struct HistoricalRuntimeConfig {
     pub max_attempts: u32,
     pub retry_base: Duration,
     pub retry_max: Duration,
+    /// How long a batch is tried again whose reducers' input is not
+    /// available now, waiting as between source attempts, before the job
+    /// fails with the reason.
+    pub unavailable_input_wait: Duration,
 }
 
 impl Default for HistoricalRuntimeConfig {
@@ -109,6 +136,7 @@ impl Default for HistoricalRuntimeConfig {
             max_attempts: 5,
             retry_base: Duration::from_secs(1),
             retry_max: Duration::from_secs(30),
+            unavailable_input_wait: UNAVAILABLE_INPUT_BACKFILL_WAIT,
         }
     }
 }
@@ -158,6 +186,8 @@ impl HistoricalRuntimeConfig {
 pub struct HistoricalPipelineBudget {
     pub(crate) active_chunks: Arc<Semaphore>,
     map_tasks: Arc<Semaphore>,
+    unadmitted: Arc<Semaphore>,
+    preloads: Arc<preload::Budget>,
     mapped_bytes: Arc<Semaphore>,
     maximum_active_chunks: usize,
     maximum_map_tasks: usize,
@@ -423,6 +453,9 @@ impl HistoricalPipelineBudget {
         Ok(Self {
             active_chunks: Arc::new(Semaphore::new(maximum_active_chunks)),
             map_tasks: Arc::new(Semaphore::new(maximum_map_tasks)),
+            // One full mapper window must leave a slot for another job.
+            unadmitted: Arc::new(Semaphore::new(maximum_map_tasks.saturating_add(1))),
+            preloads: Arc::new(preload::Budget::new(maximum_map_tasks.min(PRELOAD_FRAMES))),
             mapped_bytes: Arc::new(Semaphore::new(
                 usize::try_from(maximum_mapped_bytes).map_err(|_| {
                     RuntimeError::InvalidConfig(
@@ -449,11 +482,7 @@ impl HistoricalPipelineBudget {
         }
     }
 
-    async fn reserve_mapped(
-        &self,
-        bytes: u64,
-        cancellation: &CancellationToken,
-    ) -> Result<OwnedSemaphorePermit, RuntimeError> {
+    fn mapped_charge(&self, bytes: u64) -> Result<u32, RuntimeError> {
         let charged = bytes.max(1);
         if charged > self.maximum_mapped_bytes {
             return Err(RuntimeError::MappedDeltaBudget {
@@ -461,16 +490,10 @@ impl HistoricalPipelineBudget {
                 observed: charged,
             });
         }
-        let charged = u32::try_from(charged).map_err(|_| RuntimeError::MappedDeltaBudget {
+        u32::try_from(charged).map_err(|_| RuntimeError::MappedDeltaBudget {
             limit: self.maximum_mapped_bytes,
             observed: charged,
-        })?;
-        tokio::select! {
-            () = cancellation.cancelled() => Err(RuntimeError::Cancelled),
-            permit = self.mapped_bytes.clone().acquire_many_owned(charged) => permit.map_err(|_| {
-                RuntimeError::InvalidConfig("historical mapped-byte budget closed".to_owned())
-            }),
-        }
+        })
     }
 
     async fn acquire_map_task(
@@ -512,6 +535,11 @@ impl std::fmt::Debug for HistoricalPipelineBudget {
             )
             .field("maximum_map_tasks", &self.maximum_map_tasks)
             .field("available_map_tasks", &self.map_tasks.available_permits())
+            .field(
+                "available_unadmitted_slots",
+                &self.unadmitted.available_permits(),
+            )
+            .field("available_preloads", &self.preloads.available_permits())
             .field("maximum_mapped_bytes", &self.maximum_mapped_bytes)
             .field(
                 "available_mapped_bytes",
@@ -563,6 +591,15 @@ pub enum BackfillMode {
     #[default]
     FillMissing,
     Recompute,
+}
+
+impl BackfillMode {
+    fn batch_mode(self) -> HistoricalBatchMode {
+        match self {
+            Self::Recompute => HistoricalBatchMode::RepublishVerifiedCompact,
+            Self::FillMissing => HistoricalBatchMode::Apply,
+        }
+    }
 }
 
 impl BackfillJob {
@@ -660,6 +697,7 @@ impl BackfillJob {
                 filters,
                 minimum_finality,
                 verification_policy,
+                sparse: false,
             },
             sink_ids: Vec::new(),
         })
@@ -941,7 +979,7 @@ pub async fn reconcile_archive_deltas(
                 )
                 .await);
             }
-            // Compaction keeps segment-end hashes only, and no checksums.
+            // Compact coverage keeps each block's hash, but no checksum.
             let stored_hash = store
                 .coverage_hash(processor.descriptor(), frame.block.number)
                 .await?
@@ -1078,6 +1116,8 @@ struct MappedFrame {
     equivalent_checksums: Vec<BlockHash>,
     finality: Finality,
     estimated_bytes: u64,
+    /// The frame's skipped hashes, which outlive the material a pause drops.
+    skipped: Vec<BlockHash>,
     material: Option<HistoricalMaterialFrame>,
     _mapped_byte_permit: Option<OwnedSemaphorePermit>,
 }
@@ -1097,16 +1137,19 @@ enum ChunkOutcome {
 /// frame whose commit it retries: the streams and chunk slots `release`
 /// drops, the rest of its split microbatch with those frames' mapped-byte
 /// permits, and the source frame, with its material memory, behind the
-/// frame it keeps. The job maps the rest again when it replans.
-fn release_while_paused(
+/// frame it keeps. The job maps the rest again when it replans. A kept
+/// frame first records its other finalities' checksums, which the retry can
+/// no longer map without its source frame.
+async fn release_while_paused(
+    processor: &dyn Processor,
     release: &mut (dyn FnMut() + Send),
     refused: &mut [MappedFrame],
-    pending: &mut VecDeque<(Vec<MappedFrame>, bool)>,
+    pending: &mut VecDeque<(std::vec::IntoIter<MappedFrame>, bool)>,
 ) {
     release();
     pending.clear();
     for mapped in refused {
-        mapped.material = None;
+        mapped.release_material(processor).await;
     }
 }
 
@@ -1121,17 +1164,26 @@ fn mapped_delta_bytes(delta: &EncodedDelta, equivalent_checksums: &[BlockHash]) 
     )
 }
 
+/// [`map_historical`], with the checksums of `frame` mapped at each other
+/// finality.
 async fn map_with_finality_variants(
     processor: &dyn Processor,
     frame: &leani_primitives::BlockFrame,
 ) -> Result<(EncodedDelta, Vec<BlockHash>), ProcessorError> {
-    let delta = processor.map(frame).await?;
-    let mut equivalent_checksums = processor.finality_variant_checksums(&delta)?;
-    if !equivalent_checksums.contains(&delta.checksum) {
-        return Err(ProcessorError::Invariant(
-            "finality variants must include the exact delta checksum".to_owned(),
-        ));
-    }
+    let (delta, mut equivalent_checksums) = map_historical(processor, frame).await?;
+    equivalent_checksums.extend(other_finality_checksums(processor, frame).await);
+    equivalent_checksums.sort_unstable();
+    equivalent_checksums.dedup();
+    Ok((delta, equivalent_checksums))
+}
+
+/// The checksums of `frame` mapped at each finality but its own. A finality
+/// the processor refuses to map adds none.
+async fn other_finality_checksums(
+    processor: &dyn Processor,
+    frame: &leani_primitives::BlockFrame,
+) -> Vec<BlockHash> {
+    let mut checksums = Vec::new();
     for finality in Finality::BLOCK_LEVELS {
         if finality == frame.finality {
             continue;
@@ -1139,12 +1191,71 @@ async fn map_with_finality_variants(
         let mut variant = frame.clone();
         variant.finality = finality;
         if let Ok(variant) = processor.map(&variant).await {
-            equivalent_checksums.push(variant.checksum);
+            checksums.push(variant.checksum);
         }
     }
-    equivalent_checksums.sort_unstable();
-    equivalent_checksums.dedup();
+    checksums
+}
+
+// A flush stops polling the stream. Queued mappers and shared reads
+// must still make progress or they can hold up every other job.
+async fn during_flush<T: Send + 'static>(
+    work: impl Future<Output = Result<T, RuntimeError>> + Send + 'static,
+) -> Result<T, RuntimeError> {
+    let mut work = Box::pin(work);
+    if let std::task::Poll::Ready(result) = futures::poll!(&mut work) {
+        return result;
+    }
+    let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(work));
+    match task.await {
+        Ok(result) => result,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(_) => Err(RuntimeError::Cancelled),
+    }
+}
+
+/// `frame`'s delta, with the checksums the processor declares equivalent.
+/// History maps a frame once: its other finalities are mapped only when a
+/// stored delta differs ([`MappedFrame::is_finality_variant`]).
+async fn map_historical(
+    processor: &dyn Processor,
+    frame: &leani_primitives::BlockFrame,
+) -> Result<(EncodedDelta, Vec<BlockHash>), ProcessorError> {
+    let delta = processor.map(frame).await?;
+    let equivalent_checksums = processor.finality_variant_checksums(&delta)?;
+    if !equivalent_checksums.contains(&delta.checksum) {
+        return Err(ProcessorError::Invariant(
+            "finality variants must include the exact delta checksum".to_owned(),
+        ));
+    }
     Ok((delta, equivalent_checksums))
+}
+
+impl MappedFrame {
+    async fn release_material(&mut self, processor: &dyn Processor) {
+        if let Some(material) = self.material.take() {
+            self.equivalent_checksums
+                .extend(other_finality_checksums(processor, material.frame()).await);
+        }
+    }
+
+    /// Whether `checksum` is this frame's delta at some finality, mapping
+    /// the frame's other finalities when it is none of the checksums known.
+    async fn is_finality_variant(
+        &self,
+        processor: &dyn Processor,
+        checksum: &BlockHash,
+    ) -> Result<bool, ProcessorError> {
+        if self.equivalent_checksums.contains(checksum) {
+            return Ok(true);
+        }
+        let Some(material) = &self.material else {
+            return Ok(false);
+        };
+        Ok(other_finality_checksums(processor, material.frame())
+            .await
+            .contains(checksum))
+    }
 }
 
 async fn accept_existing_delta_variant(
@@ -1162,7 +1273,10 @@ async fn accept_existing_delta_variant(
     else {
         return Ok(false);
     };
-    if !mapped.equivalent_checksums.contains(&stored_checksum) {
+    if !mapped
+        .is_finality_variant(processor, &stored_checksum)
+        .await?
+    {
         return Err(StoreError::ConflictingApply {
             block: mapped.delta.block.number,
         }
@@ -1197,18 +1311,23 @@ async fn pending_finality_variant(
     processor: &dyn Processor,
     mapped: &MappedFrame,
 ) -> Result<bool, RuntimeError> {
-    Ok(store
+    for pending in store
         .pending_deltas(
             processor.descriptor(),
             mapped.delta.block.number,
             PENDING_ROWS_AT_ONE_HEIGHT,
         )
         .await?
-        .iter()
-        .any(|pending| {
-            pending.block == mapped.delta.block
-                && mapped.equivalent_checksums.contains(&pending.checksum)
-        }))
+    {
+        if pending.block == mapped.delta.block
+            && mapped
+                .is_finality_variant(processor, &pending.checksum)
+                .await?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Test-only crash points between the separately committed steps of a live
@@ -1374,17 +1493,33 @@ pub struct HistoricalRuntime {
 }
 
 const ADAPTIVE_COMMIT_SAMPLE_WINDOW: usize = 20;
+// Before the first measurement a stateful reducer can make a cold
+// archive request on every block while holding the writer.
+const INITIAL_STATE_BLOCKS: usize = 64;
+// A dense run can fill the writer before its block limit has time to adapt.
+// Charge what the mapper kept so selective filters can still batch many blocks.
+const STATE_BATCH_PAYLOAD_TARGET: usize = 256 << 10;
 
 #[derive(Debug)]
 struct AdaptiveCommitState {
     maximum_blocks: usize,
+    output_limit: usize,
+    remaining_work_blocks: Option<u64>,
+    reads_state: bool,
     writer_hold_micros: VecDeque<u64>,
 }
 
 impl AdaptiveCommitState {
-    fn new(maximum_blocks: usize) -> Self {
+    fn new(maximum_blocks: usize, reads_state: bool) -> Self {
         Self {
-            maximum_blocks,
+            output_limit: usize::MAX,
+            remaining_work_blocks: None,
+            maximum_blocks: if reads_state {
+                maximum_blocks.min(INITIAL_STATE_BLOCKS)
+            } else {
+                maximum_blocks
+            },
+            reads_state,
             writer_hold_micros: VecDeque::with_capacity(ADAPTIVE_COMMIT_SAMPLE_WINDOW),
         }
     }
@@ -1393,12 +1528,37 @@ impl AdaptiveCommitState {
         self.maximum_blocks.max(1)
     }
 
-    fn observe(&mut self, hold_micros: u64, configured_maximum: usize, target: Duration) {
+    fn next_batch_blocks(&self) -> usize {
+        let limit = self.maximum_blocks().min(self.output_limit);
+        // A full window may since have been acknowledged. Only one frame
+        // can stay mapped through a pause if the consumer is still behind.
+        self.remaining_work_blocks
+            .and_then(|blocks| usize::try_from(blocks).ok())
+            .map_or(limit, |room| room.clamp(1, limit))
+    }
+
+    fn observe(
+        &mut self,
+        hold_micros: u64,
+        blocks: u64,
+        configured_maximum: usize,
+        target: Duration,
+    ) {
         if self.writer_hold_micros.len() == ADAPTIVE_COMMIT_SAMPLE_WINDOW {
             self.writer_hold_micros.pop_front();
         }
         self.writer_hold_micros.push_back(hold_micros);
         let target_micros = u64::try_from(target.as_micros()).unwrap_or(u64::MAX);
+        // A job can move from sparse reads to many cold keys in one batch.
+        // A full sample window would hide the first such hold at p95.
+        if self.reads_state && hold_micros > target_micros.saturating_mul(2) {
+            let fit = u128::from(blocks) * u128::from(target_micros) / u128::from(hold_micros);
+            self.maximum_blocks = usize::try_from(fit)
+                .unwrap_or(usize::MAX)
+                .clamp(1, self.maximum_blocks());
+            self.writer_hold_micros.clear();
+            return;
+        }
         let mut samples = self.writer_hold_micros.iter().copied().collect::<Vec<_>>();
         samples.sort_unstable();
         let p95_index = samples
@@ -1410,7 +1570,8 @@ impl AdaptiveCommitState {
         if p95 > target_micros && self.maximum_blocks > 1 {
             self.maximum_blocks = (self.maximum_blocks / 2).max(1);
             self.writer_hold_micros.clear();
-        } else if samples.len() == ADAPTIVE_COMMIT_SAMPLE_WINDOW
+        } else if (samples.len() == ADAPTIVE_COMMIT_SAMPLE_WINDOW
+            || (self.reads_state && blocks >= self.maximum_blocks as u64))
             && p95 < target_micros / 2
             && self.maximum_blocks < configured_maximum
         {
@@ -1540,6 +1701,7 @@ impl HistoricalRuntime {
         )?;
         let adaptive_commit = Arc::new(StdMutex::new(AdaptiveCommitState::new(
             config.commit_maximum_blocks,
+            processor.reads_chain_state(),
         )));
         Ok(Self {
             store,
@@ -1618,8 +1780,17 @@ impl HistoricalRuntime {
     /// Returns an error for cancellation, invalid plans/frames, permanent
     /// source failures, processor/store failures, or exhausted transient
     /// retries.
-    #[allow(clippy::too_many_lines)]
     pub async fn run(
+        &self,
+        job: BackfillJob,
+        budget: SourceBudget,
+        cancellation: CancellationToken,
+    ) -> Result<BackfillReport, RuntimeError> {
+        Box::pin(self.run_inner(job, budget, cancellation)).await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn run_inner(
         &self,
         job: BackfillJob,
         budget: SourceBudget,
@@ -1701,6 +1872,7 @@ impl HistoricalRuntime {
         let mut used_sources = BTreeSet::new();
         let mut source_reports = BTreeMap::<String, BackfillSourceReport>::new();
         let startup_permit = self.material_startup_permit.clone();
+        let (execution, preexisting) = self.execution_for_job(&job, &requested_ranges).await?;
 
         loop {
             if cancellation.is_cancelled() {
@@ -1713,7 +1885,7 @@ impl HistoricalRuntime {
                 .await?;
             let remaining_ranges = match job.mode {
                 BackfillMode::FillMissing if job.owner == HistoricalJobOwner::Subscription => {
-                    self.subscription_fill_missing_ranges(&job, &requested_ranges)
+                    self.subscription_fill_missing_ranges(&job, &requested_ranges, &preexisting)
                         .await?
                 }
                 BackfillMode::FillMissing => requested_ranges
@@ -1807,13 +1979,15 @@ impl HistoricalRuntime {
 
             let mut request = job.request.clone();
             request.range = gap;
+            request.sparse = self.allows_sparse_history(&job)
+                && self.store.accepts_sparse_history(descriptor, gap).await?;
             let recent_started = Instant::now();
             let mapped_before = frames_mapped;
             let committed_before = checkpoint.frames_committed;
             let duplicates_before = duplicate_frames;
             let bytes_before = source_bytes;
             let reused_bytes_before = reused_source_bytes;
-            if self
+            if execution
                 .try_run_recent_gap(
                     &job,
                     &job_payload,
@@ -1936,7 +2110,7 @@ impl HistoricalRuntime {
             let reused_bytes_before = reused_source_bytes;
             let coalesced_before = coalesced_frames;
             let mut failed_chunk = None;
-            let attempt = self
+            let attempt = execution
                 .run_gap(
                     source.clone(),
                     &job,
@@ -2151,11 +2325,15 @@ impl HistoricalRuntime {
         Ok(coverage)
     }
 
-    async fn subscription_fill_missing_ranges(
+    async fn execution_for_job(
         &self,
         job: &BackfillJob,
         requested_ranges: &[BlockRange],
-    ) -> Result<Vec<BlockRange>, RuntimeError> {
+    ) -> Result<(Self, Vec<BlockRange>), RuntimeError> {
+        let mut execution = self.clone();
+        if job.owner != HistoricalJobOwner::Subscription {
+            return Ok((execution, Vec::new()));
+        }
         let subscription = self
             .store
             .backfill_subscription_for_job(&job.id)
@@ -2166,6 +2344,39 @@ impl HistoricalRuntime {
                     job.id
                 ))
             })?;
+        if subscription.ranges != requested_ranges
+            || job.delivery_stream_id.as_deref() != Some(subscription.history_stream_id.as_str())
+        {
+            return Err(StoreError::Invariant(format!(
+                "subscription job {:?} durable ranges or stream differ from its immutable payload",
+                job.id
+            ))
+            .into());
+        }
+        // The entire transaction counts against the consumer's window,
+        // even when it contains several acknowledgeable boundaries.
+        let limit = usize::try_from(subscription.effective_block_limit).unwrap_or(usize::MAX);
+        if limit == 0 {
+            return Err(StoreError::Invariant(
+                "a subscription has no work-ahead capacity".to_owned(),
+            )
+            .into());
+        }
+        let maximum = limit.min(self.config.commit_maximum_blocks);
+        execution.config.commit_maximum_blocks = maximum;
+        execution.adaptive_commit = Arc::new(StdMutex::new(AdaptiveCommitState::new(
+            maximum,
+            self.processor.reads_chain_state(),
+        )));
+        Ok((execution, subscription.preexisting_coverage))
+    }
+
+    async fn subscription_fill_missing_ranges(
+        &self,
+        job: &BackfillJob,
+        requested_ranges: &[BlockRange],
+        preexisting: &[BlockRange],
+    ) -> Result<Vec<BlockRange>, RuntimeError> {
         let progress = self
             .store
             .backfill_subscription_range_progress(&job.id)
@@ -2176,7 +2387,7 @@ impl HistoricalRuntime {
                     job.id
                 ))
             })?;
-        if subscription.ranges != requested_ranges || progress.len() != requested_ranges.len() {
+        if progress.len() != requested_ranges.len() {
             return Err(StoreError::Invariant(format!(
                 "subscription job {:?} durable ranges differ from its immutable payload",
                 job.id
@@ -2193,7 +2404,7 @@ impl HistoricalRuntime {
                 ))
                 .into());
             }
-            let work = coverage_gaps(*requested, &subscription.preexisting_coverage);
+            let work = coverage_gaps(*requested, preexisting);
             let work_blocks = work.iter().try_fold(0_u64, |total, range| {
                 total
                     .checked_add(range.len())
@@ -2477,6 +2688,7 @@ impl HistoricalRuntime {
                 .run_material_chunk(
                     HistoricalMaterialCoordinator::retained(frames),
                     range,
+                    request.sparse,
                     parent,
                     job,
                     job_payload,
@@ -2538,7 +2750,19 @@ impl HistoricalRuntime {
     ) -> Result<(), RuntimeError> {
         let mut startup_registration = HistoricalMaterialStartupRegistration::new(startup_permit);
         let source_policy = HistoricalSourcePolicy::from_sources(self.sources.as_slice());
-        let physical_request = match (&self.material_coordinator, startup_permit) {
+        let source = match sampled::SampledHeaders::over(&source, self.store.chain_state(), request)
+            .await?
+        {
+            Some(sampled) => Arc::new(sampled) as Arc<dyn HistorySource>,
+            None => source,
+        };
+        // A sparse request's frames stand for blocks the source left out,
+        // which the coordinator's per-block sequences cannot share.
+        let coordinator = self
+            .material_coordinator
+            .as_ref()
+            .filter(|_| !request.sparse);
+        let physical_request = match (coordinator, startup_permit) {
             (Some(coordinator), Some(startup_permit)) => {
                 coordinator
                     .physical_request_after_startup_registration(
@@ -2577,7 +2801,7 @@ impl HistoricalRuntime {
                     .map(|logical_range| (chunk, logical_range))
             })
             .collect::<VecDeque<_>>();
-        if let Some(coordinator) = &self.material_coordinator {
+        if let Some(coordinator) = coordinator {
             let acquisition_window =
                 coordinator.acquisition_window(budget.max_in_flight_requests, 0);
             let chunk_blocks = planned
@@ -2640,6 +2864,7 @@ impl HistoricalRuntime {
                     .run_material_chunk(
                         stream,
                         logical_range,
+                        request.sparse,
                         chunk
                             .expected_parent
                             .filter(|_| chunk.range.start() == logical_range.start())
@@ -2714,6 +2939,7 @@ impl HistoricalRuntime {
                 .run_material_chunk(
                     stream,
                     logical_range,
+                    request.sparse,
                     chunk
                         .expected_parent
                         .filter(|_| chunk.range.start() == logical_range.start())
@@ -2754,10 +2980,113 @@ impl HistoricalRuntime {
         Ok(())
     }
 
+    fn map_material(
+        &self,
+        stream: historical_material::HistoricalMaterialStream,
+        cancellation: CancellationToken,
+    ) -> admission::MappedStream {
+        let processor = self.processor.clone();
+        let pipeline_budget = self.pipeline_budget.clone();
+        let width = self
+            .config
+            .mapper_concurrency
+            .min(pipeline_budget.maximum_map_tasks);
+        let admission = Arc::new(admission::Admission::default());
+        let map_admission = admission.clone();
+        let map_cancel = cancellation.clone();
+        let ordered = admission.clone().ordered(
+            stream,
+            pipeline_budget.unadmitted.clone(),
+            cancellation.clone(),
+        );
+        let mapped = ordered.map(move |item| {
+            let processor = processor.clone();
+            let pipeline_budget = pipeline_budget.clone();
+            let map_cancellation = map_cancel.clone();
+            let admission = map_admission.clone();
+            during_flush(async move {
+                let (material, slot) = item?;
+                let frame = material.frame();
+                frame
+                    .validate_shape()
+                    .map_err(|error| SourceError::CorruptFrame(error.to_owned()))?;
+                for requirement in &processor.descriptor().requirements {
+                    requirement
+                        .validate_frame(frame)
+                        .map_err(|error| ProcessorError::Input(error.to_owned()))?;
+                }
+                let task = pipeline_budget.acquire_map_task(&map_cancellation).await?;
+                let (delta, equivalent_checksums) =
+                    map_historical(processor.as_ref(), frame).await?;
+                let charge = pipeline_budget
+                    .mapped_charge(mapped_delta_bytes(&delta, &equivalent_checksums))?;
+                drop(task);
+                // Reserve bytes in delivery order. A later delta holding them
+                // behind a slow earlier map could otherwise block both forever.
+                Ok::<_, RuntimeError>(async move {
+                    let permit = admission
+                        .reserve(&pipeline_budget.mapped_bytes, charge, &map_cancellation)
+                        .await?;
+                    drop(slot);
+                    let frame = material.frame();
+                    Ok::<_, RuntimeError>(MappedFrame {
+                        delta,
+                        equivalent_checksums,
+                        finality: frame.finality,
+                        estimated_bytes: frame.estimated_heap_bytes(),
+                        skipped: frame.skipped.clone(),
+                        material: Some(material),
+                        _mapped_byte_permit: Some(permit),
+                    })
+                })
+            })
+        });
+        // The ordered buffer bounds unadmitted deltas per job. It is
+        // never polled while the first delta is waiting for its bytes.
+        let mapped = mapped
+            .buffered(width)
+            .then(|admit| async move { admit?.await });
+        let Some(chain) = self
+            .processor
+            .reads_chain_state()
+            .then(|| self.store.chain_state())
+            .flatten()
+        else {
+            return admission::MappedStream {
+                items: mapped.boxed(),
+                admission,
+            };
+        };
+        let processor = self.processor.clone();
+        let shared = self.pipeline_budget.preloads.clone();
+        let parallel = width.min(PRELOAD_FRAMES);
+        let warm_admission = admission.clone();
+        let items = mapped
+            .ready_chunks((parallel * PRELOAD_LOOKAHEAD).min(self.config.commit_maximum_blocks))
+            .then(move |batch| {
+                warm_admission.pause();
+                let chain = chain.clone();
+                let processor = processor.clone();
+                let shared = shared.clone();
+                let cancel = cancellation.clone();
+                during_flush(async move {
+                    let warm = shared.warm(processor.as_ref(), &chain, &batch, parallel);
+                    tokio::select! {
+                        () = cancel.cancelled() => return Err(RuntimeError::Cancelled),
+                        _ = tokio::time::timeout(PRELOAD_WAIT, warm) => {}
+                    }
+                    Ok(batch)
+                })
+            })
+            .flat_map(|batch| futures::stream::iter(batch.unwrap_or_else(|error| vec![Err(error)])))
+            .boxed();
+        admission::MappedStream { items, admission }
+    }
+
     /// Map and commit one chunk's frames in block order.
     ///
-    /// A job that pauses for delivery or artifact backpressure keeps only the
-    /// one mapped frame whose commit was refused. Before it waits, it drops
+    /// Once a pause outlasts a brief input retry, a job keeps the refused
+    /// frame or indivisible external artifact batch. It drops
     /// the rest of a split microbatch with its mapped-byte permits, this
     /// chunk's stream, buffered source frames, and shared acquisitions it
     /// reads, and calls `release` so the caller drops the streams and chunk
@@ -2770,6 +3099,7 @@ impl HistoricalRuntime {
         &self,
         stream: historical_material::HistoricalMaterialStream,
         range: BlockRange,
+        sparse: bool,
         mut expected_parent: Option<BlockHash>,
         job: &BackfillJob,
         job_payload: &[u8],
@@ -2789,7 +3119,7 @@ impl HistoricalRuntime {
     ) -> Result<ChunkOutcome, RuntimeError> {
         let descriptor = self.processor.descriptor();
         let subscription_microbatch = job.delivery_stream_id.is_some()
-            && matches!(descriptor.lifecycle.output.mode, OutputPolicyMode::None);
+            && job.mode.batch_mode().supports_subscription(descriptor);
         let materialization_microbatch =
             job.delivery_stream_id.is_none() && job.mode == BackfillMode::FillMissing;
         if subscription_microbatch || materialization_microbatch {
@@ -2797,6 +3127,7 @@ impl HistoricalRuntime {
                 .run_material_chunk_microbatched(
                     stream,
                     range,
+                    sparse,
                     expected_parent,
                     job,
                     job_payload,
@@ -2817,50 +3148,7 @@ impl HistoricalRuntime {
                 .await;
         }
         let mut next_number = range.start().0;
-        let processor = self.processor.clone();
-        let pipeline_budget = self.pipeline_budget.clone();
-        let map_cancellation = cancellation.clone();
-        let mapped = stream.map(move |item| {
-            let validation = item.and_then(|material| {
-                material
-                    .frame()
-                    .validate_shape()
-                    .map_err(|error| SourceError::CorruptFrame(error.to_owned()))?;
-                Ok(material)
-            });
-            let processor = processor.clone();
-            let pipeline_budget = pipeline_budget.clone();
-            let map_cancellation = map_cancellation.clone();
-            async move {
-                let material = validation?;
-                let frame = material.frame();
-                for requirement in &processor.descriptor().requirements {
-                    requirement
-                        .validate_frame(frame)
-                        .map_err(|error| ProcessorError::Input(error.to_owned()))?;
-                }
-                let estimated_bytes = frame.estimated_heap_bytes();
-                let finality = frame.finality;
-                let _map_task = pipeline_budget.acquire_map_task(&map_cancellation).await?;
-                let (delta, equivalent_checksums) =
-                    map_with_finality_variants(processor.as_ref(), frame).await?;
-                let mapped_byte_permit = pipeline_budget
-                    .reserve_mapped(
-                        mapped_delta_bytes(&delta, &equivalent_checksums),
-                        &map_cancellation,
-                    )
-                    .await?;
-                Ok::<_, RuntimeError>(MappedFrame {
-                    delta,
-                    equivalent_checksums,
-                    finality,
-                    estimated_bytes,
-                    material: Some(material),
-                    _mapped_byte_permit: Some(mapped_byte_permit),
-                })
-            }
-        });
-        let mut mapped_frames = mapped.buffered(self.config.mapper_concurrency).boxed();
+        let mut mapped_frames = self.map_material(stream, cancellation.clone());
         let mut released = false;
         while let Some(result) = mapped_frames.next().await {
             if cancellation.is_cancelled() {
@@ -2907,11 +3195,13 @@ impl HistoricalRuntime {
                 PublicationPolicy::JobResult
             ) || mapped.delta.block.number == job.request.range.end();
             let mut backpressured = false;
+            let mut input_wait = InputWait::default();
             let outcome = loop {
                 let fair_turn = self
                     .pipeline_budget
                     .acquire_commit_turn(&job.id, &cancellation)
                     .await?;
+                let room = self.store.wait_for_delivery_room();
                 let commit = self
                     .commit_mapped_frame(
                         &mapped,
@@ -2922,6 +3212,24 @@ impl HistoricalRuntime {
                     )
                     .await;
                 match commit {
+                    Err(error) if input_unavailable(&error) => {
+                        drop(fair_turn);
+                        input_wait
+                            .retry(
+                                self,
+                                &cancellation,
+                                &job.id,
+                                mapped.delta.block.number,
+                                error,
+                                async {
+                                    release();
+                                    mapped_frames.clear();
+                                    mapped.release_material(self.processor.as_ref()).await;
+                                    released = true;
+                                },
+                            )
+                            .await?;
+                    }
                     // A subscription waits for its consumer. A materialization
                     // job shares the processor's live stream and waits for
                     // pruning to resume the processor.
@@ -2944,14 +3252,14 @@ impl HistoricalRuntime {
                             backpressured = true;
                         }
                         release();
-                        mapped_frames = futures::stream::empty().boxed();
-                        mapped.material = None;
+                        mapped_frames.clear();
+                        mapped.release_material(self.processor.as_ref()).await;
                         released = true;
                         tokio::select! {
                             () = cancellation.cancelled() => {
                                 return Err(RuntimeError::Cancelled);
                             }
-                            () = self.store.wait_for_delivery_capacity_change() => {}
+                            () = room => {}
                             () = tokio::time::sleep(Duration::from_millis(250)) => {}
                         }
                     }
@@ -3001,11 +3309,29 @@ impl HistoricalRuntime {
         Ok(ChunkOutcome::Committed(expected_parent))
     }
 
+    /// Whether `job` may let its sources leave out blocks without the
+    /// processor's material: a materialization job, whose finalized batches
+    /// commit as compact intervals, for a processor whose every requirement
+    /// declares such blocks change nothing and whose output keeps no window,
+    /// which prunes after every block.
+    fn allows_sparse_history(&self, job: &BackfillJob) -> bool {
+        let descriptor = self.processor.descriptor();
+        job.owner == HistoricalJobOwner::Materialization
+            && job.delivery_stream_id.is_none()
+            && job.mode == BackfillMode::FillMissing
+            && descriptor.lifecycle.output.mode != OutputPolicyMode::Window
+            && descriptor
+                .requirements
+                .iter()
+                .all(|requirement| requirement.sparse)
+    }
+
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn run_material_chunk_microbatched(
         &self,
         stream: historical_material::HistoricalMaterialStream,
         range: BlockRange,
+        sparse: bool,
         mut expected_parent: Option<BlockHash>,
         job: &BackfillJob,
         job_payload: &[u8],
@@ -3024,50 +3350,8 @@ impl HistoricalRuntime {
         release: &mut (dyn FnMut() + Send),
     ) -> Result<ChunkOutcome, RuntimeError> {
         let mut next_number = range.start().0;
-        let processor = self.processor.clone();
-        let pipeline_budget = self.pipeline_budget.clone();
-        let map_cancellation = cancellation.clone();
-        let mapped = stream.map(move |item| {
-            let validation = item.and_then(|material| {
-                material
-                    .frame()
-                    .validate_shape()
-                    .map_err(|error| SourceError::CorruptFrame(error.to_owned()))?;
-                Ok(material)
-            });
-            let processor = processor.clone();
-            let pipeline_budget = pipeline_budget.clone();
-            let map_cancellation = map_cancellation.clone();
-            async move {
-                let material = validation?;
-                let frame = material.frame();
-                for requirement in &processor.descriptor().requirements {
-                    requirement
-                        .validate_frame(frame)
-                        .map_err(|error| ProcessorError::Input(error.to_owned()))?;
-                }
-                let estimated_bytes = frame.estimated_heap_bytes();
-                let finality = frame.finality;
-                let _map_task = pipeline_budget.acquire_map_task(&map_cancellation).await?;
-                let (delta, equivalent_checksums) =
-                    map_with_finality_variants(processor.as_ref(), frame).await?;
-                let mapped_byte_permit = pipeline_budget
-                    .reserve_mapped(
-                        mapped_delta_bytes(&delta, &equivalent_checksums),
-                        &map_cancellation,
-                    )
-                    .await?;
-                Ok::<_, RuntimeError>(MappedFrame {
-                    delta,
-                    equivalent_checksums,
-                    finality,
-                    estimated_bytes,
-                    material: Some(material),
-                    _mapped_byte_permit: Some(mapped_byte_permit),
-                })
-            }
-        });
-        let mut mapped = mapped.buffered(self.config.mapper_concurrency).boxed();
+        let mut mapped = self.map_material(stream, cancellation.clone());
+        let reads_state = self.processor.reads_chain_state();
         let mut stream_complete = false;
         let mut released = false;
         while !stream_complete {
@@ -3084,8 +3368,15 @@ impl HistoricalRuntime {
                 .adaptive_commit
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .maximum_blocks();
+                .next_batch_blocks();
+            let mut remaining_bytes = STATE_BATCH_PAYLOAD_TARGET;
             while results.len() < adaptive_maximum_blocks {
+                if reads_state && let Some(Ok(frame)) = results.last() {
+                    remaining_bytes = remaining_bytes.saturating_sub(frame.delta.payload.len());
+                    if remaining_bytes == 0 {
+                        break;
+                    }
+                }
                 tokio::select! {
                     () = cancellation.cancelled() => {
                         return Err(RuntimeError::Cancelled);
@@ -3107,13 +3398,24 @@ impl HistoricalRuntime {
             let mut failure = None;
             for result in results {
                 let mapped = match result.and_then(|mapped| {
-                    if mapped.delta.block.number.0 != next_number {
+                    let skipped = mapped.skipped.as_slice();
+                    if !skipped.is_empty() && !sparse {
+                        return Err(RuntimeError::Source(SourceError::CorruptFrame(format!(
+                            "block {} skips blocks, but the request asked for every block",
+                            mapped.delta.block.number.0
+                        ))));
+                    }
+                    let skipped_blocks = u64::try_from(skipped.len()).unwrap_or(u64::MAX);
+                    if Some(mapped.delta.block.number.0) != next_number.checked_add(skipped_blocks)
+                    {
                         return Err(RuntimeError::Source(SourceError::CorruptFrame(format!(
                             "chunk expected block {next_number}, received {}",
                             mapped.delta.block.number.0
                         ))));
                     }
-                    if let Some(parent) = expected_parent
+                    // A skipped block's own parent is not listed, so only the
+                    // frame's link to the last of them is checked.
+                    if let Some(parent) = skipped.last().copied().or(expected_parent)
                         && mapped.delta.block.parent_hash != parent
                     {
                         return Err(RuntimeError::Source(SourceError::CorruptFrame(format!(
@@ -3136,7 +3438,7 @@ impl HistoricalRuntime {
                         break;
                     }
                 };
-                next_number = next_number.saturating_add(1);
+                next_number = mapped.delta.block.number.0.saturating_add(1);
                 expected_parent = Some(mapped.delta.block.hash);
                 *frames_mapped = frames_mapped.saturating_add(1);
                 *source_bytes = source_bytes.saturating_add(mapped.estimated_bytes);
@@ -3175,7 +3477,7 @@ impl HistoricalRuntime {
                     cancellation.clone(),
                     completes_subscription,
                     &mut || {
-                        mapped = futures::stream::empty().boxed();
+                        mapped.clear();
                         released = true;
                         release();
                     },
@@ -3212,9 +3514,41 @@ impl HistoricalRuntime {
         release: &mut (dyn FnMut() + Send),
     ) -> Result<(), RuntimeError> {
         let stream_id = job.delivery_stream_id.as_deref();
-        let mut pending = VecDeque::from([(mapped, completes_subscription)]);
+        let mut pending = VecDeque::from([(mapped.into_iter(), completes_subscription)]);
+        let mut limit = usize::MAX;
         let mut backpressured = false;
-        while let Some((mut batch, completes_subscription)) = pending.pop_front() {
+        let mut input_wait = InputWait::default();
+        let mut delayed = None;
+        while let Some((mut frames, mut completes_subscription)) = pending.pop_front() {
+            // Pull a prefix from the front without moving a large suffix
+            // again on every small commit.
+            let mut batch: Vec<_> = if frames.len() > limit {
+                let batch = frames.by_ref().take(limit).collect();
+                pending.push_front((frames, completes_subscription));
+                completes_subscription = false;
+                batch
+            } else {
+                frames.collect()
+            };
+            if let Some((_, missing, error)) =
+                delayed.take_if(|(block, _, _)| *block == batch[0].delta.block.number)
+            {
+                input_wait
+                    .retry(
+                        self,
+                        &cancellation,
+                        &job.id,
+                        missing,
+                        error,
+                        release_while_paused(
+                            self.processor.as_ref(),
+                            release,
+                            &mut batch,
+                            &mut pending,
+                        ),
+                    )
+                    .await?;
+            }
             let batch_blocks = u64::try_from(batch.len())
                 .map_err(|_| RuntimeError::InvalidConfig("microbatch is too large".to_owned()))?;
             let final_mapped = batch
@@ -3236,13 +3570,9 @@ impl HistoricalRuntime {
                         self.processor.descriptor().publication,
                         PublicationPolicy::JobResult
                     ) || mapped.delta.block.number == job.request.range.end(),
+                    skipped: mapped.skipped.clone(),
                 })
                 .collect::<Vec<_>>();
-            let mode = if job.mode == BackfillMode::Recompute {
-                HistoricalBatchMode::RepublishVerifiedCompact
-            } else {
-                HistoricalBatchMode::Apply
-            };
             let limits = HistoricalCommitLimits {
                 maximum_changes: self.config.commit_maximum_changes,
                 maximum_encoded_bytes: self.config.commit_maximum_encoded_bytes,
@@ -3272,11 +3602,12 @@ impl HistoricalRuntime {
             } else {
                 None
             };
+            let room = self.store.wait_for_delivery_room();
             let commit = if let Some(stream_id) = stream_id {
                 self.store
                     .commit_historical_microbatch(
                         self.processor.as_ref(),
-                        mode,
+                        job.mode.batch_mode(),
                         &items,
                         &job.sink_ids,
                         stream_id,
@@ -3318,14 +3649,21 @@ impl HistoricalRuntime {
                                     .map_or(0, |receipt| receipt.logical_bytes),
                             ),
                     );
-                    self.adaptive_commit
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .observe(
+                    {
+                        let mut sizing = self
+                            .adaptive_commit
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        sizing.output_limit = outcome.suggested_blocks;
+                        sizing.remaining_work_blocks = outcome.remaining_work_blocks;
+                        sizing.observe(
                             outcome.writer_hold_micros,
+                            outcome.processed_blocks,
                             self.config.commit_maximum_blocks,
                             self.config.commit_target_writer_hold,
                         );
+                        limit = sizing.next_batch_blocks();
+                    }
                     if backpressured && !completes_subscription {
                         self.store
                             .set_backfill_subscription_state(
@@ -3342,6 +3680,7 @@ impl HistoricalRuntime {
                         }
                     }
                     *checkpoint = proposed_checkpoint;
+                    input_wait = InputWait::default();
                 }
                 Err(StoreError::HistoricalBatchRequiresFallback)
                     if external_artifacts.is_some() =>
@@ -3365,6 +3704,7 @@ impl HistoricalRuntime {
                                 .pipeline_budget
                                 .acquire_commit_turn(&job.id, &cancellation)
                                 .await?;
+                            let room = self.store.wait_for_delivery_room();
                             match self
                                 .commit_mapped_frame(
                                     &mapped,
@@ -3397,20 +3737,45 @@ impl HistoricalRuntime {
                                     // maps the rest again when it replans.
                                     frames.clear();
                                     release_while_paused(
+                                        self.processor.as_ref(),
                                         release,
                                         std::slice::from_mut(&mut mapped),
                                         &mut pending,
-                                    );
+                                    )
+                                    .await;
                                     tokio::select! {
                                         () = cancellation.cancelled() => {
                                             return Err(RuntimeError::Cancelled);
                                         }
-                                        () = self.store.wait_for_delivery_capacity_change() => {}
+                                        () = room => {}
                                         () = tokio::time::sleep(Duration::from_millis(250)) => {}
                                     }
                                 }
+                                Err(error) if input_unavailable(&error) => {
+                                    drop(fair_turn);
+                                    input_wait
+                                        .retry(
+                                            self,
+                                            &cancellation,
+                                            &job.id,
+                                            mapped.delta.block.number,
+                                            error,
+                                            async {
+                                                frames.clear();
+                                                release_while_paused(
+                                                    self.processor.as_ref(),
+                                                    release,
+                                                    std::slice::from_mut(&mut mapped),
+                                                    &mut pending,
+                                                )
+                                                .await;
+                                            },
+                                        )
+                                        .await?;
+                                }
                                 result => {
                                     let outcome = result?;
+                                    input_wait = InputWait::default();
                                     fair_turn.complete(mapped.estimated_bytes.saturating_add(
                                         mapped_delta_bytes(
                                             &mapped.delta,
@@ -3458,7 +3823,23 @@ impl HistoricalRuntime {
                     }
                 }
                 Err(
-                    StoreError::HistoricalBatchLimit { .. }
+                    StoreError::HistoricalBatchLimit {
+                        fitting_blocks: blocks,
+                        ..
+                    }
+                    | StoreError::HistoricalWorkLimit {
+                        fitting_blocks: blocks,
+                    },
+                ) if batch.len() > 1 => {
+                    drop(fair_turn);
+                    limit = blocks.max(1);
+                    pending.push_front((batch.into_iter(), completes_subscription));
+                }
+                Err(
+                    StoreError::DeliveryItemTooLarge {
+                        maximum_work_blocks: Some(_),
+                        ..
+                    }
                     | StoreError::ArtifactStorageLimit { .. }
                     | StoreError::DeliveryLimit {
                         action: DeliveryLimitAction::Pause,
@@ -3467,8 +3848,8 @@ impl HistoricalRuntime {
                 ) if batch.len() > 1 => {
                     drop(fair_turn);
                     let second_half = batch.split_off(batch.len() / 2);
-                    pending.push_front((second_half, completes_subscription));
-                    pending.push_front((batch, false));
+                    pending.push_front((second_half.into_iter(), completes_subscription));
+                    pending.push_front((batch.into_iter(), false));
                 }
                 // A subscription waits for its consumer. A materialization
                 // job shares the processor's live stream and waits for
@@ -3495,15 +3876,21 @@ impl HistoricalRuntime {
                     // when it replans.
                     let completes_subscription = completes_subscription && batch.len() == 1;
                     batch.truncate(1);
-                    release_while_paused(release, &mut batch, &mut pending);
+                    release_while_paused(
+                        self.processor.as_ref(),
+                        release,
+                        &mut batch,
+                        &mut pending,
+                    )
+                    .await;
                     tokio::select! {
                         () = cancellation.cancelled() => {
                             return Err(RuntimeError::Cancelled);
                         }
-                        () = self.store.wait_for_delivery_capacity_change() => {}
+                        () = room => {}
                         () = tokio::time::sleep(Duration::from_millis(250)) => {}
                     }
-                    pending.push_front((batch, completes_subscription));
+                    pending.push_front((batch.into_iter(), completes_subscription));
                 }
                 // A materialization job returns the limit, so its run records
                 // the backpressure and frees the job's slot.
@@ -3519,14 +3906,52 @@ impl HistoricalRuntime {
                             .await?;
                         backpressured = true;
                     }
-                    release_while_paused(release, &mut batch, &mut pending);
+                    release_while_paused(
+                        self.processor.as_ref(),
+                        release,
+                        &mut batch,
+                        &mut pending,
+                    )
+                    .await;
                     tokio::select! {
                         () = cancellation.cancelled() => {
                             return Err(RuntimeError::Cancelled);
                         }
                         () = tokio::time::sleep(Duration::from_millis(250)) => {}
                     }
-                    pending.push_front((batch, completes_subscription));
+                    pending.push_front((batch.into_iter(), completes_subscription));
+                }
+                Err(
+                    error @ (StoreError::ReductionInputUnavailable { .. }
+                    | StoreError::Processor(ProcessorError::Unavailable(_))),
+                ) => {
+                    drop(fair_turn);
+                    let ready_blocks = match &error {
+                        StoreError::ReductionInputUnavailable { ready_blocks, .. } => *ready_blocks,
+                        _ => 0,
+                    };
+                    // A durable external artifact already names this exact batch.
+                    // Otherwise commit the ready prefix and retry just the miss.
+                    let prefix = if external_artifacts.is_some() {
+                        0
+                    } else {
+                        if batch.len() > ready_blocks + 1 {
+                            let suffix = batch.split_off(ready_blocks + 1);
+                            pending.push_front((suffix.into_iter(), completes_subscription));
+                            completes_subscription = false;
+                        }
+                        ready_blocks
+                    };
+                    delayed = Some((
+                        batch[prefix].delta.block.number,
+                        batch[ready_blocks].delta.block.number,
+                        error.into(),
+                    ));
+                    pending
+                        .push_front((batch.split_off(prefix).into_iter(), completes_subscription));
+                    if prefix > 0 {
+                        pending.push_front((batch.into_iter(), false));
+                    }
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -3569,7 +3994,9 @@ impl HistoricalRuntime {
                         mapped.delta.block.hash,
                     )
                     .await?
-                && !mapped.equivalent_checksums.contains(&applied)
+                && !mapped
+                    .is_finality_variant(self.processor.as_ref(), &applied)
+                    .await?
             {
                 return Err(StoreError::ConflictingApply {
                     block: mapped.delta.block.number,
@@ -3756,6 +4183,18 @@ pub struct SharedLiveRuntimeConfig {
     pub live_gap_fill: BTreeMap<String, u64>,
     /// Longest one fill runs before it announces the rest. Every lane waits.
     pub live_gap_fill_time_limit: Duration,
+    /// How long a lane whose reducer's input was unavailable waits before
+    /// its block is tried again: this long after the first try, twice as
+    /// long after each one that follows, at most thirty times as long.
+    pub unavailable_input_retry: Duration,
+    /// Block-local instances that set a block aside whose reducer's input is
+    /// unavailable and go on with the blocks after it, where any other lane
+    /// waits at the block. Their changes must be safe to deliver out of
+    /// block order.
+    pub skip_unavailable_input: BTreeSet<String>,
+    /// How many blocks such a lane sets aside at most: with that many
+    /// waiting, it waits at the next block whose input is unavailable.
+    pub maximum_deferred_blocks: u64,
     /// The `[confirmation]` endpoints' votes. The lane promotes blocks to
     /// confirmed through the newest block enough of them confirm, once it
     /// holds those blocks canonical and attested.
@@ -3765,6 +4204,11 @@ pub struct SharedLiveRuntimeConfig {
     /// What the live source's material must prove, `CompleteCryptographic`
     /// unless the operator trusts the source's dataset.
     pub verification_policy: VerificationPolicy,
+    /// Material the node keeps of every block it follows for itself,
+    /// whatever its processors need, such as what JSON-RPC answers blocks
+    /// and receipts from. A runtime keeping some follows the chain without
+    /// processors.
+    pub retain: CapabilitySet,
 }
 
 impl Default for SharedLiveRuntimeConfig {
@@ -3779,9 +4223,13 @@ impl Default for SharedLiveRuntimeConfig {
             live_gap_notices: BTreeSet::new(),
             live_gap_fill: BTreeMap::new(),
             live_gap_fill_time_limit: Duration::from_mins(5),
+            unavailable_input_retry: UNAVAILABLE_INPUT_RETRY,
+            skip_unavailable_input: BTreeSet::new(),
+            maximum_deferred_blocks: MAXIMUM_DEFERRED_BLOCKS,
             confirmation_votes: None,
             network_telemetry: NetworkTelemetry::default(),
             verification_policy: VerificationPolicy::CompleteCryptographic,
+            retain: CapabilitySet::NONE,
         }
     }
 }
@@ -3892,6 +4340,9 @@ pub struct SharedLiveRuntime {
     /// bytes it needs. The lane fetches that block from history again only
     /// once the store would take them.
     refused_fills: Arc<StdMutex<HashMap<String, (BlockNumber, u64)>>>,
+    /// By instance, the lanes paused because their reducer's input was
+    /// unavailable.
+    input_retries: Arc<StdMutex<HashMap<String, InputRetry>>>,
     /// Serializes processor-lane work across clones: a live commit, a gap
     /// drain, or parking a lane. A reconcile on one clone therefore never
     /// races another clone's live loop over the same gap marker.
@@ -3934,6 +4385,13 @@ impl std::fmt::Debug for SharedLiveRuntime {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
             )
+            .field(
+                "input_retries",
+                &self
+                    .input_retries
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
             .field("lane_busy", &self.lane_lock.try_lock().is_err())
             .field("recent_storage_full", &*self.recent_storage_full.borrow())
             .finish()
@@ -3953,9 +4411,9 @@ impl SharedLiveRuntime {
         processors: Vec<Arc<dyn Processor>>,
         config: SharedLiveRuntimeConfig,
     ) -> Result<Self, RuntimeError> {
-        if processors.is_empty() {
+        if processors.is_empty() && config.retain == CapabilitySet::NONE {
             return Err(RuntimeError::InvalidConfig(
-                "shared live runtime requires at least one processor".to_owned(),
+                "shared live runtime requires a processor or retained material".to_owned(),
             ));
         }
         if config.max_reorg_depth == 0
@@ -3996,6 +4454,13 @@ impl SharedLiveRuntime {
                     descriptor.id
                 )));
             }
+            if config
+                .skip_unavailable_input
+                .contains(descriptor.instance.as_str())
+                && let Some(refusal) = unavailable_input_skip_refusal(descriptor)
+            {
+                return Err(RuntimeError::InvalidConfig(refusal));
+            }
         }
         Ok(Self {
             store,
@@ -4005,6 +4470,7 @@ impl SharedLiveRuntime {
             finalized_gap_recovery: None,
             unavailable_processors: Arc::new(StdMutex::new(HashSet::new())),
             refused_fills: Arc::new(StdMutex::new(HashMap::new())),
+            input_retries: Arc::new(StdMutex::new(HashMap::new())),
             lane_lock: Arc::new(tokio::sync::Mutex::new(())),
             recent_storage_full: Arc::new(tokio::sync::watch::channel(false).0),
         })
@@ -4515,8 +4981,12 @@ impl SharedLiveRuntime {
         // Request every configured lane's material, including lanes that are
         // parked now: they resume by replaying the frames retained meanwhile,
         // so those frames must carry their material too.
-        let mut request =
-            compile_live_request(&self.processors, self.source.descriptor().chain_id, &start)?;
+        let mut request = compile_live_request(
+            &self.processors,
+            self.config.retain,
+            self.source.descriptor().chain_id,
+            &start,
+        )?;
         request.verification_policy = self.config.verification_policy;
         // The execution P2P source follows the chain by header, so keeping
         // headers costs nothing: ad-hoc runs of header-only processors can
@@ -4560,6 +5030,13 @@ impl SharedLiveRuntime {
                         Box::pin(self.drain_pending(&mut report)).await?;
                         continue;
                     }
+                    // A lane that waits for its reducer's input tries its
+                    // block again without a block arriving.
+                    () = self.input_retry() => {
+                        let _lane = self.lane_lock.lock().await;
+                        Box::pin(self.drain_pending(&mut report)).await?;
+                        continue;
+                    }
                     () = confirmation_changed(&mut confirmation) => {
                         let _lane = self.lane_lock.lock().await;
                         self.apply_confirmed(confirmation.as_ref(), &mut confirmed, &mut report)
@@ -4597,6 +5074,8 @@ impl SharedLiveRuntime {
                         signal_readiness(readiness.as_ref(), true);
                         let _lane = self.lane_lock.lock().await;
                         let committed_applied = applied.clone();
+                        // The block a lane waits for may be gone.
+                        self.retry_inputs_now();
                         Box::pin(self.apply_reorg(&reverted, applied, &mut report)).await?;
                         self.publish_committed(ChainEvent::Reorg {
                             reverted,
@@ -4610,6 +5089,11 @@ impl SharedLiveRuntime {
                     ChainEvent::Attested { through } => {
                         let _lane = self.lane_lock.lock().await;
                         self.apply_attested(through, &mut report).await?;
+                        // State a lane waits for may be provable once its
+                        // block is attested.
+                        if self.retry_inputs_attested(through.number) {
+                            Box::pin(self.drain_pending(&mut report)).await?;
+                        }
                         self.publish_committed(ChainEvent::Attested { through });
                         self.apply_confirmed(confirmation.as_ref(), &mut confirmed, &mut report)
                             .await?;
@@ -4785,6 +5269,94 @@ impl SharedLiveRuntime {
         }
     }
 
+    /// Note that `descriptor`'s lane waits for its reducer's input: its
+    /// block is tried again after a wait that grows with each try.
+    fn await_input(&self, descriptor: &ProcessorDescriptor, block: BlockNumber) {
+        let mut retries = self
+            .input_retries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let retry = retries.entry(descriptor.instance.to_string()).or_default();
+        retry.tries = retry.tries.saturating_add(1);
+        retry.waiting = Some(retry.waiting.map_or(block, |lowest| lowest.min(block)));
+        let first = self.config.unavailable_input_retry;
+        let most = first.saturating_mul(UNAVAILABLE_INPUT_RETRY_GROWTH);
+        retry.at = Some(tokio::time::Instant::now() + retry_delay(first, most, retry.tries));
+    }
+
+    /// Whether a drain may try `descriptor`'s lane: not while it waits for
+    /// its reducer's input and its time has not come.
+    fn input_retry_due(&self, descriptor: &ProcessorDescriptor) -> bool {
+        let mut retries = self
+            .input_retries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(retry) = retries.get_mut(descriptor.instance.as_str()) else {
+            return true;
+        };
+        if retry.at.is_some_and(|at| at > tokio::time::Instant::now()) {
+            return false;
+        }
+        retry.at = None;
+        true
+    }
+
+    /// `descriptor`'s lane applied a block: it waits for no input.
+    fn input_arrived(&self, descriptor: &ProcessorDescriptor) {
+        self.input_retries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(descriptor.instance.as_str());
+    }
+
+    /// Have the next drain try every lane that waits for input, as after a
+    /// reorg, which may have removed the block it waits for; whether one
+    /// waits.
+    fn retry_inputs_now(&self) -> bool {
+        let mut retries = self
+            .input_retries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for retry in retries.values_mut() {
+            retry.at = None;
+        }
+        !retries.is_empty()
+    }
+
+    /// Have the next drain try the lanes that wait at or below `through`, as
+    /// after an attestation, which may bring their input; whether one does.
+    /// A lane that waits above it keeps its wait.
+    fn retry_inputs_attested(&self, through: BlockNumber) -> bool {
+        let mut retries = self
+            .input_retries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut woken = false;
+        for retry in retries.values_mut() {
+            if retry.waiting.is_some_and(|waiting| waiting <= through) {
+                retry.at = None;
+                woken = true;
+            }
+        }
+        woken
+    }
+
+    /// Returns when the first lane that waits for input is tried again;
+    /// never while none waits.
+    async fn input_retry(&self) {
+        let next = self
+            .input_retries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter_map(|retry| retry.at)
+            .min();
+        match next {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    }
+
     async fn processor_live_lane_unavailable(
         &self,
         processor: &dyn Processor,
@@ -4885,6 +5457,7 @@ impl SharedLiveRuntime {
                     equivalent_checksums,
                     finality: frame.finality,
                     estimated_bytes: 0,
+                    skipped: Vec::new(),
                     material: None,
                     _mapped_byte_permit: None,
                 })),
@@ -4995,8 +5568,13 @@ impl SharedLiveRuntime {
             let outcome = match committed {
                 Ok(outcome) => outcome,
                 Err(error) if live_lane_isolatable_error(&error) => {
-                    self.park_live_lane(processor.as_ref(), mapped, &error)
-                        .await?;
+                    if !self
+                        .defer_block(processor.as_ref(), &mapped.delta, &error)
+                        .await?
+                    {
+                        self.park_live_lane(processor.as_ref(), mapped, &error)
+                            .await?;
+                    }
                     None
                 }
                 Err(error) => return Err(error),
@@ -5052,6 +5630,15 @@ impl SharedLiveRuntime {
         ) else {
             return Ok(GapClosure::Apply);
         };
+        // Blocks the lane set aside itself are not skipped: it fills them.
+        if self
+            .store
+            .deferred_live_blocks_in(descriptor, skipped)
+            .await?
+            == skipped.len()
+        {
+            return Ok(GapClosure::Apply);
+        }
         let unfilled = match max_blocks {
             None => skipped.start(),
             // All or nothing: blocks filled at the top of the range would not
@@ -5466,6 +6053,143 @@ impl SharedLiveRuntime {
         Ok(())
     }
 
+    /// Set `delta`'s block aside for a lane that skips when what its
+    /// reducer reads is not available, so the blocks after it apply; whether
+    /// it did. A lane that does not skip, another error, or a lane that set
+    /// as many blocks aside as it may leaves the block to be parked.
+    async fn defer_block(
+        &self,
+        processor: &dyn Processor,
+        delta: &EncodedDelta,
+        error: &RuntimeError,
+    ) -> Result<bool, RuntimeError> {
+        let descriptor = processor.descriptor();
+        let Some(what) = unavailable_input(error) else {
+            return Ok(false);
+        };
+        if !self
+            .config
+            .skip_unavailable_input
+            .contains(descriptor.instance.as_str())
+            || !self
+                .store
+                .defer_live_block(descriptor, delta, what, self.config.maximum_deferred_blocks)
+                .await?
+        {
+            return Ok(false);
+        }
+        self.await_input(descriptor, delta.block.number);
+        warn!(
+            processor_instance = %descriptor.instance,
+            block = delta.block.number.0,
+            %error,
+            "set one block aside whose reducer's input is not available; the lane goes on and fills it later"
+        );
+        Ok(true)
+    }
+
+    /// Apply the blocks a lane that skips set aside whose input is there
+    /// now, and forget those a reorg replaced. An archive release brings the
+    /// lowest of them and peers prove the newest, so both ends are tried,
+    /// each up to its first block that still waits: a try may wait seconds
+    /// for a proof while the store's writer waits with it.
+    async fn fill_deferred_blocks(
+        &self,
+        processor: &dyn Processor,
+        report: &mut SharedLiveReport,
+    ) -> Result<(), RuntimeError> {
+        let descriptor = processor.descriptor();
+        let mut waits = None;
+        let mut lowest_wait: Option<BlockNumber> = None;
+        let mut saw_deferred = false;
+        for newest_first in [false, true] {
+            loop {
+                let Some(deferred) = self
+                    .store
+                    .deferred_live_blocks(descriptor, newest_first, 1)
+                    .await?
+                    .pop()
+                else {
+                    // A lane that set nothing aside may still wait for its
+                    // live block, which keeps its retry time.
+                    if saw_deferred {
+                        self.input_arrived(descriptor);
+                    }
+                    return Ok(());
+                };
+                saw_deferred = true;
+                let block = deferred.delta.block;
+                if waits == Some(block) {
+                    break;
+                }
+                if !self.gap_marker_is_canonical(block).await? {
+                    self.store
+                        .drop_deferred_live_block(descriptor, block)
+                        .await?;
+                    continue;
+                }
+                let finality = self.canonical_finality(block).await?;
+                match self.apply_delta(processor, &deferred.delta, finality).await {
+                    Ok(outcome) => {
+                        info!(
+                            processor_instance = %descriptor.instance,
+                            block = block.number.0,
+                            "applied a block the lane had set aside"
+                        );
+                        record_apply(
+                            report
+                                .processors
+                                .entry(descriptor.id.to_string())
+                                .or_default(),
+                            &outcome,
+                        );
+                    }
+                    Err(error) if input_unavailable(&error) => {
+                        // What it waits for may have changed, as from a
+                        // peer's proof to an archive release.
+                        if let Some(what) = unavailable_input(&error) {
+                            self.store
+                                .defer_live_block(descriptor, &deferred.delta, what, u64::MAX)
+                                .await?;
+                        }
+                        waits = Some(block);
+                        lowest_wait = Some(
+                            lowest_wait.map_or(block.number, |lowest| lowest.min(block.number)),
+                        );
+                        break;
+                    }
+                    Err(error) if live_lane_isolatable_error(&error) => {
+                        let (reason, _, failed) = live_lane_park_reason(&error)?;
+                        if failed
+                            && !matches!(error, RuntimeError::Store(StoreError::ProcessorFailed(_)))
+                        {
+                            warn!(
+                                processor_instance = %descriptor.instance,
+                                block = block.number.0,
+                                reason,
+                                %error,
+                                "a block the lane had set aside failed; isolating the processor lane while shared ingestion continues"
+                            );
+                            self.store
+                                .park_processor_live_lane_at(descriptor, block, reason, true)
+                                .await?;
+                            self.unavailable_processors
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .insert(descriptor.instance.to_string());
+                        }
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        if let Some(lowest) = lowest_wait {
+            self.await_input(descriptor, lowest);
+        }
+        Ok(())
+    }
+
     async fn park_live_lane(
         &self,
         processor: &dyn Processor,
@@ -5496,6 +6220,9 @@ impl SharedLiveRuntime {
         } else {
             ("live_gap_marker_exceeds_pending_delta_budget", true)
         };
+        if !failed && input_unavailable(error) {
+            self.await_input(processor.descriptor(), mapped.delta.block.number);
+        }
         // The store decides atomically: a lane failed meanwhile, such as by
         // finality, keeps its first failure unchanged.
         let recorded = self
@@ -5513,6 +6240,11 @@ impl SharedLiveRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(processor.descriptor().instance.to_string());
+        if let Some(what) = unavailable_input(error).filter(|_| recorded && !failed) {
+            self.store
+                .set_live_lane_gap_detail(processor.descriptor(), what)
+                .await?;
+        }
         if recorded {
             warn!(
                 processor_instance = %processor.descriptor().instance,
@@ -5771,6 +6503,7 @@ impl SharedLiveRuntime {
             }
             Err(error) => return Err(error),
         };
+        self.input_arrived(processor.descriptor());
         record_apply(
             report
                 .processors
@@ -5805,7 +6538,9 @@ impl SharedLiveRuntime {
     /// Stop one lane after a processor-local failure while it replays.
     ///
     /// Capacity and backpressure errors leave the lane paused at its gap, and
-    /// a later drain retries it. Any other failure fails the lane at `block`
+    /// a later drain retries it. A reducer whose input is not available now
+    /// pauses the lane at `block`, which a drain tries again after a wait
+    /// that grows with each try. Any other failure fails the lane at `block`
     /// with the reason a live commit records, until an operator resets it.
     async fn isolate_replay_failure(
         &self,
@@ -5814,6 +6549,30 @@ impl SharedLiveRuntime {
         error: &RuntimeError,
     ) -> Result<(), RuntimeError> {
         let (reason, _, failed) = live_lane_park_reason(error)?;
+        if input_unavailable(error) {
+            self.await_input(processor.descriptor(), block.number);
+            debug!(
+                processor_instance = %processor.descriptor().instance,
+                block = block.number.0,
+                %error,
+                "what the reducer reads is still not available; its lane tries the block again"
+            );
+            // The store resumed the lane for this try: it is paused again,
+            // at a marker when it had none, and says what it waits for.
+            self.store
+                .park_processor_live_lane_at(processor.descriptor(), block, reason, false)
+                .await?;
+            if let Some(what) = unavailable_input(error) {
+                self.store
+                    .set_live_lane_gap_detail(processor.descriptor(), what)
+                    .await?;
+            }
+            self.unavailable_processors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(processor.descriptor().instance.to_string());
+            return Ok(());
+        }
         if !failed || matches!(error, RuntimeError::Store(StoreError::ProcessorFailed(_))) {
             return Ok(());
         }
@@ -5909,9 +6668,9 @@ impl SharedLiveRuntime {
     ) -> Result<bool, RuntimeError> {
         Ok(self
             .store
-            .coverage_block_by_hash(processor.descriptor(), block.hash)
+            .coverage_hash(processor.descriptor(), block.number)
             .await?
-            == Some(block.number)
+            == Some(block.hash)
             || block.number < processor_start(processor)?)
     }
 
@@ -6262,6 +7021,19 @@ impl SharedLiveRuntime {
     #[allow(clippy::too_many_lines)]
     async fn drain_pending(&self, report: &mut SharedLiveReport) -> Result<(), RuntimeError> {
         for processor in &self.processors {
+            if !self.input_retry_due(processor.descriptor()) {
+                continue;
+            }
+            if self
+                .store
+                .processor_runtime_state(processor.descriptor())
+                .await?
+                .state
+                != ProcessorRunState::Failed
+            {
+                self.fill_deferred_blocks(processor.as_ref(), report)
+                    .await?;
+            }
             if processor.descriptor().mode == ReductionMode::BlockLocal {
                 loop {
                     let state = self
@@ -6453,6 +7225,7 @@ impl SharedLiveRuntime {
                         }
                         Err(error) => return Err(error),
                     };
+                    self.input_arrived(processor.descriptor());
                     record_apply(
                         report
                             .processors
@@ -6697,12 +7470,7 @@ impl SharedLiveRuntime {
         number: BlockNumber,
         hash: BlockHash,
     ) -> Result<Option<(BlockNumber, BlockHash)>, RuntimeError> {
-        if self
-            .store
-            .coverage_block_by_hash(descriptor, hash)
-            .await?
-            .is_some()
-        {
+        if self.store.coverage_hash(descriptor, number).await? == Some(hash) {
             return Ok(Some((number, hash)));
         }
         if let Some(cursor) = self.store.processor_cursor(descriptor).await?
@@ -6886,11 +7654,14 @@ impl SharedLiveRuntime {
                 self.store
                     .delete_pending_delta(processor.descriptor(), *block)
                     .await?;
+                self.store
+                    .drop_deferred_live_block(processor.descriptor(), *block)
+                    .await?;
                 if self
                     .store
-                    .coverage_block_by_hash(processor.descriptor(), block.hash)
+                    .coverage_hash(processor.descriptor(), block.number)
                     .await?
-                    .is_some()
+                    == Some(block.hash)
                 {
                     self.store
                         .undo(
@@ -6986,7 +7757,7 @@ impl SharedLiveRuntime {
 
 /// Whether a live-lane commit error belongs to one processor lane, so the lane
 /// is parked while shared ingestion continues. The store runs a processor's
-/// reducer, so its failures arrive as `StoreError::Processor`, and the
+/// reducer, so its failures arrive as processor or input errors, and the
 /// store's per-apply invariants as `StoreError::Invariant`. A delta that
 /// conflicts with the one already applied for its block is `ConflictingApply`.
 fn live_lane_isolatable_error(error: &RuntimeError) -> bool {
@@ -6995,6 +7766,7 @@ fn live_lane_isolatable_error(error: &RuntimeError) -> bool {
         RuntimeError::Processor(_)
             | RuntimeError::Store(
                 StoreError::Processor(_)
+                    | StoreError::ReductionInputUnavailable { .. }
                     | StoreError::Invariant(_)
                     | StoreError::ConflictingApply { .. }
                     | StoreError::DeliveryLimit { .. }
@@ -7008,13 +7780,16 @@ fn live_lane_isolatable_error(error: &RuntimeError) -> bool {
 }
 
 /// Whether a fill's apply error is about the lane rather than the filled
-/// block: the lane cannot take blocks now, so the block that follows the
-/// skipped range waits and the error stands for its own commit failure.
+/// block: the lane cannot take blocks now, or what its reducer reads is not
+/// there yet, so the block that follows the skipped range waits and the
+/// error stands for its own commit failure.
 fn fill_holds_the_lane(error: &RuntimeError) -> bool {
     matches!(
         error,
         RuntimeError::Store(
-            StoreError::DeliveryLimit { .. }
+            StoreError::Processor(ProcessorError::Unavailable(_))
+                | StoreError::ReductionInputUnavailable { .. }
+                | StoreError::DeliveryLimit { .. }
                 | StoreError::ProcessorPaused { .. }
                 | StoreError::ProcessorFailed(_)
                 | StoreError::DeliveryItemTooLarge { .. }
@@ -7038,6 +7813,129 @@ fn fill_gives_up(error: &RuntimeError) -> bool {
                     | StoreError::CanonicalConflict { .. }
             )
     )
+}
+
+/// Whether an apply failed because what its reducer reads is not available
+/// now and may be later, so the block is tried again.
+fn input_unavailable(error: &RuntimeError) -> bool {
+    unavailable_input(error).is_some()
+}
+
+/// What an apply's reducer could not read, in the words its error gives.
+fn unavailable_input(error: &RuntimeError) -> Option<&str> {
+    match error {
+        RuntimeError::Store(
+            StoreError::Processor(ProcessorError::Unavailable(what))
+            | StoreError::ReductionInputUnavailable {
+                source: ProcessorError::Unavailable(what),
+                ..
+            },
+        ) => Some(what),
+        _ => None,
+    }
+}
+
+/// A live lane that waits for its reducer's input.
+#[derive(Debug, Default)]
+struct InputRetry {
+    /// How often its block was tried.
+    tries: u32,
+    /// When the block is tried again: `None` once a drain took that time.
+    at: Option<tokio::time::Instant>,
+    /// The lowest block the lane waits at: an attestation through it may
+    /// bring the input it waits for.
+    waiting: Option<BlockNumber>,
+}
+
+/// The tries of a backfill batch whose reducers' input was unavailable.
+#[derive(Default)]
+struct InputWait {
+    since: Option<tokio::time::Instant>,
+    tries: u32,
+}
+
+impl InputWait {
+    async fn retry(
+        &mut self,
+        runtime: &HistoricalRuntime,
+        cancellation: &CancellationToken,
+        job_id: &str,
+        block: BlockNumber,
+        error: RuntimeError,
+        release: impl Future<Output = ()> + Send,
+    ) -> Result<(), RuntimeError> {
+        // Keep already mapped work through one short miss. A stalled probe
+        // must give up its source slots even if it never finishes.
+        let config = &runtime.config;
+        let hold = config
+            .commit_maximum_delay
+            .min(Duration::from_millis(HISTORICAL_COMMIT_MAX_DELAY_MS));
+        let brief = self.tries == 0 && retry_delay(config.retry_base, config.retry_max, 1) <= hold;
+        let wait = self.wait(runtime, cancellation, job_id, block, error);
+        tokio::pin!(wait);
+        if brief && let Ok(result) = tokio::time::timeout(hold, &mut wait).await {
+            return result;
+        }
+        release.await;
+        wait.await
+    }
+
+    async fn wait(
+        &mut self,
+        runtime: &HistoricalRuntime,
+        cancellation: &CancellationToken,
+        job_id: &str,
+        block: BlockNumber,
+        error: RuntimeError,
+    ) -> Result<(), RuntimeError> {
+        let (error, read) = match error {
+            RuntimeError::Store(StoreError::ReductionInputUnavailable { source, read, .. }) => {
+                (RuntimeError::Store(StoreError::Processor(source)), read)
+            }
+            error => (error, None),
+        };
+        let config = &runtime.config;
+        let since = *self.since.get_or_insert_with(tokio::time::Instant::now);
+        if since.elapsed() >= config.unavailable_input_wait {
+            return Err(error);
+        }
+        let remaining = || {
+            config
+                .unavailable_input_wait
+                .saturating_sub(since.elapsed())
+        };
+        loop {
+            self.tries = self.tries.saturating_add(1);
+            let delay = retry_delay(config.retry_base, config.retry_max, self.tries);
+            let wait = delay.min(remaining());
+            warn!(
+                job_id, block = block.0, %error,
+                wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                "a reducer's input is not available now; trying again"
+            );
+            tokio::select! {
+                () = cancellation.cancelled() => return Err(RuntimeError::Cancelled),
+                () = tokio::time::sleep(wait) => {}
+            }
+            if remaining().is_zero() {
+                return Ok(());
+            }
+            let Some((read, chain)) = read.as_ref().zip(runtime.store.chain_state()) else {
+                return Ok(());
+            };
+            // An ordered reducer can depend on an uncommitted prefix.
+            // Probe just its missing key and revalidate on the real commit.
+            let probe = read.still_unavailable(chain.as_ref());
+            tokio::select! {
+                () = cancellation.cancelled() => return Err(RuntimeError::Cancelled),
+                result = tokio::time::timeout(remaining(), probe) => {
+                    if !matches!(result, Ok(true)) || remaining().is_zero() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The durable reason, the delivery bytes the lane needs, and whether the lane
@@ -7065,6 +7963,11 @@ fn live_lane_park_reason(error: &RuntimeError) -> Result<(&'static str, u64, boo
         RuntimeError::Store(StoreError::ProcessorPaused { .. }) => {
             ("delivery_spool_hard_limit", 0, false)
         }
+        // What the reducer reads may be there later: the lane tries again.
+        RuntimeError::Store(
+            StoreError::Processor(ProcessorError::Unavailable(_))
+            | StoreError::ReductionInputUnavailable { .. },
+        ) => ("processor_input_unavailable", 0, false),
         RuntimeError::Store(StoreError::Processor(_) | StoreError::Invariant(_)) => {
             ("processor_live_reduce_failed", 0, true)
         }
@@ -7126,15 +8029,18 @@ fn record_apply(report: &mut SharedProcessorLiveReport, outcome: &ApplyOutcome) 
     }
 }
 
-/// The live request that covers every one of `processors`' requirements,
-/// for a subscription starting at `start`.
+/// The live request that covers every one of `processors`' requirements
+/// and the material `retain` names, whole, for a subscription starting at
+/// `start`.
 ///
 /// # Errors
 ///
-/// Returns [`RuntimeError::InvalidConfig`] when no processor declares a
-/// requirement or `start` names no valid range.
+/// Returns [`RuntimeError::InvalidConfig`] when neither a processor's
+/// requirement nor `retain` asks for material, or `start` names no valid
+/// range.
 pub fn compile_live_request(
     processors: &[Arc<dyn Processor>],
+    retain: CapabilitySet,
     chain_id: leani_primitives::ChainId,
     start: &LiveStart,
 ) -> Result<DataRequest, RuntimeError> {
@@ -7169,14 +8075,14 @@ pub fn compile_live_request(
         .iter()
         .flat_map(|processor| &processor.descriptor().requirements)
         .collect::<Vec<_>>();
-    requirements.first().copied().ok_or_else(|| {
-        RuntimeError::InvalidConfig("live processors require at least one data requirement".into())
-    })?;
-    let required = requirements
-        .iter()
-        .fold(CapabilitySet::NONE, |all, requirement| {
-            all.union(requirement.capabilities)
-        });
+    if requirements.is_empty() && retain == CapabilitySet::NONE {
+        return Err(RuntimeError::InvalidConfig(
+            "live following requires a processor's data requirement or retained material".into(),
+        ));
+    }
+    let required = requirements.iter().fold(retain, |all, requirement| {
+        all.union(requirement.capabilities)
+    });
     let log_fields = requirements
         .iter()
         .fold(LogFieldSet::NONE, |all, requirement| {
@@ -7187,12 +8093,16 @@ pub fn compile_live_request(
         .fold(Finality::Unattested, |all, requirement| {
             all.max(requirement.minimum_finality)
         });
-    let allow_filtered = requirements
-        .iter()
-        .all(|requirement| requirement.allow_filtered);
+    // What the node keeps for itself is whole.
+    let allow_filtered = retain == CapabilitySet::NONE
+        && requirements
+            .iter()
+            .all(|requirement| requirement.allow_filtered);
     let filters = if allow_filtered {
-        let scope =
+        let mut scope =
             covering_filter_scope(requirements.iter().map(|requirement| &requirement.filter));
+        // Live blocks are each block's own material.
+        scope.sampling = None;
         leani_source_api::FilterSet {
             senders: scope.senders.clone(),
             recipients: scope.recipients.clone(),
@@ -7211,6 +8121,7 @@ pub fn compile_live_request(
         filters,
         minimum_finality,
         verification_policy: VerificationPolicy::CompleteCryptographic,
+        sparse: false,
     })
 }
 
@@ -7278,6 +8189,11 @@ fn union_filter_scope(
     union_values(&mut retained.transaction_types, &incoming.transaction_types);
     union_values(&mut retained.senders, &incoming.senders);
     union_values(&mut retained.recipients, &incoming.recipients);
+    union_values(&mut retained.slots, &incoming.slots);
+    // Every block's own material covers any sampling.
+    if retained.sampling != incoming.sampling {
+        retained.sampling = None;
+    }
     retained.topics.retain(|topic| {
         incoming
             .topics
@@ -7367,6 +8283,7 @@ impl LiveRuntime {
             .subscribe(
                 compile_live_request(
                     std::slice::from_ref(&self.processor),
+                    CapabilitySet::NONE,
                     self.source.descriptor().chain_id,
                     &start,
                 )?,
@@ -7407,9 +8324,9 @@ impl LiveRuntime {
                         .await?;
                     if self
                         .store
-                        .coverage_block_by_hash(self.processor.descriptor(), through.hash)
+                        .coverage_hash(self.processor.descriptor(), through.number)
                         .await?
-                        .is_some()
+                        == Some(through.hash)
                     {
                         self.store
                             .mark_attested(
@@ -7629,28 +8546,33 @@ impl FinalityRuntime {
                     block_hash,
                     ..
                 } => {
-                    let through = self
+                    let descriptor = self.processor.descriptor();
+                    if let Some(elsewhere) = self
                         .store
-                        .coverage_block_by_hash(self.processor.descriptor(), block_hash)
+                        .unfinalized_coverage_by_hash(descriptor, block_hash)
                         .await?
-                        .ok_or(RuntimeError::UnknownFinalizedAnchor(block_hash))?;
-                    if through != block_number {
+                        .filter(|covered| *covered != block_number)
+                    {
                         return Err(RuntimeError::FinalityContradiction {
                             block: block_number,
                             detail: format!(
                                 "the processor covers the finalized hash at block {}",
-                                through.0
+                                elsewhere.0
                             ),
                         });
                     }
+                    if self.store.coverage_hash(descriptor, block_number).await? != Some(block_hash)
+                    {
+                        return Err(RuntimeError::UnknownFinalizedAnchor(block_hash));
+                    }
                     self.store
-                        .mark_finalized(self.processor.descriptor(), through, block_hash)
+                        .mark_finalized(descriptor, block_number, block_hash)
                         .await?;
                     report.finalized_events = report.finalized_events.saturating_add(1);
                     report.finalized_through = Some(
                         report
                             .finalized_through
-                            .map_or(through, |old| old.max(through)),
+                            .map_or(block_number, |old| old.max(block_number)),
                     );
                 }
                 // Settlement needs the chain's canonical blocks, which only
@@ -7806,22 +8728,18 @@ impl std::fmt::Debug for SharedFinalityRuntime {
 }
 
 impl SharedFinalityRuntime {
-    /// Construct a shared finality coordinator.
+    /// Construct a shared finality coordinator. Without processors it
+    /// finalizes and prunes the followed chain alone.
     ///
     /// # Errors
     ///
-    /// Rejects empty processors and invalid retention limits.
+    /// Rejects invalid retention limits.
     pub fn new(
         store: SqliteStore,
         source: Arc<dyn FinalitySource>,
         processors: Vec<Arc<dyn Processor>>,
         config: SharedFinalityRuntimeConfig,
     ) -> Result<Self, RuntimeError> {
-        if processors.is_empty() {
-            return Err(RuntimeError::InvalidConfig(
-                "shared finality runtime requires at least one processor".to_owned(),
-            ));
-        }
         if config.minimum_recent_blocks == 0
             || config.recent_soft_bytes == 0
             || config.recent_hard_bytes < config.recent_soft_bytes
@@ -8484,9 +9402,10 @@ impl SharedFinalityRuntime {
     /// Advance one processor's finality to the canonical anchor block.
     ///
     /// Coverage that holds the anchor hash at another height contradicts the
-    /// canonical chain. That is not transient, so it is checked first, even
-    /// for a lane that is already failed for another reason: the lane fails
-    /// with `processor_finality_conflict`, which overrides that earlier reason
+    /// canonical chain. That is not transient, so it is checked first, among
+    /// the coverage finality has not reached, even for a lane that is already
+    /// failed for another reason: the lane fails with
+    /// `processor_finality_conflict`, which overrides that earlier reason
     /// and which the store refuses to reset (`live_lane_requires_rebuild`), so
     /// no later anchor finalizes it through the contradicted height. So is
     /// coverage of another block at the anchor's height, which a block-local
@@ -8500,31 +9419,12 @@ impl SharedFinalityRuntime {
         block_hash: BlockHash,
         canonical: BlockNumber,
     ) -> Result<ProcessorFinality, RuntimeError> {
-        let Some(through) = self
+        if let Some(through) = self
             .store
-            .coverage_block_by_hash(processor.descriptor(), block_hash)
+            .unfinalized_coverage_by_hash(processor.descriptor(), block_hash)
             .await?
-        else {
-            // A live commit of the anchor itself can land between these two
-            // reads; the next retry finalizes it.
-            if let Some(covered) = self
-                .store
-                .coverage_hash(processor.descriptor(), canonical)
-                .await?
-                .filter(|covered| *covered != block_hash)
-            {
-                self.store
-                    .fail_processor_live_lane(processor.descriptor(), "processor_finality_conflict")
-                    .await?;
-                return Err(RuntimeError::InvalidReorg(format!(
-                    "processor {} covers block {} as {covered}, not the finalized {block_hash}",
-                    processor.descriptor().id,
-                    canonical.0
-                )));
-            }
-            return Ok(ProcessorFinality::Deferred);
-        };
-        if through != canonical {
+            .filter(|through| *through != canonical)
+        {
             self.store
                 .fail_processor_live_lane(processor.descriptor(), "processor_finality_conflict")
                 .await?;
@@ -8535,6 +9435,24 @@ impl SharedFinalityRuntime {
                 canonical.0
             )));
         }
+        match self
+            .store
+            .coverage_hash(processor.descriptor(), canonical)
+            .await?
+        {
+            None => return Ok(ProcessorFinality::Deferred),
+            Some(covered) if covered != block_hash => {
+                self.store
+                    .fail_processor_live_lane(processor.descriptor(), "processor_finality_conflict")
+                    .await?;
+                return Err(RuntimeError::InvalidReorg(format!(
+                    "processor {} covers block {} as {covered}, not the finalized {block_hash}",
+                    processor.descriptor().id,
+                    canonical.0
+                )));
+            }
+            Some(_) => {}
+        }
         if self
             .store
             .processor_runtime_state(processor.descriptor())
@@ -8544,10 +9462,20 @@ impl SharedFinalityRuntime {
         {
             return Ok(ProcessorFinality::LaneFailed);
         }
+        // A block the lane set aside is not applied yet, so finality stays
+        // below it until `fill_deferred_blocks` applies it.
+        if self
+            .store
+            .deferred_live_block_stats(processor.descriptor())
+            .await?
+            .is_some_and(|deferred| deferred.oldest_block <= canonical)
+        {
+            return Ok(ProcessorFinality::Deferred);
+        }
         self.store
-            .mark_finalized(processor.descriptor(), through, block_hash)
+            .mark_finalized(processor.descriptor(), canonical, block_hash)
             .await?;
-        Ok(ProcessorFinality::Finalized(through))
+        Ok(ProcessorFinality::Finalized(canonical))
     }
 }
 
@@ -8580,7 +9508,8 @@ fn finality_contradiction(
 enum ProcessorFinality {
     /// Finalized through the anchor block.
     Finalized(BlockNumber),
-    /// Its coverage has not reached the anchor block yet.
+    /// Its coverage has not reached the anchor block yet, or it set a block
+    /// at or below the anchor aside that is not applied yet.
     Deferred,
     /// Its lane is failed, so finality waits for an operator reset.
     LaneFailed,
@@ -8682,6 +9611,29 @@ fn verify_range_end_hash(
         ))));
     }
     Ok(())
+}
+
+/// Why `descriptor`'s lane cannot skip a block whose input is unavailable,
+/// or `None` when it can. A lane that skips sets the block aside and applies
+/// the blocks after it, which only a block-local processor with
+/// block-versioned delivery allows. Configuration validation and the live
+/// runtime both refuse a skipping lane with this message.
+#[must_use]
+pub fn unavailable_input_skip_refusal(descriptor: &ProcessorDescriptor) -> Option<String> {
+    let needs_order = if descriptor.mode == ReductionMode::OrderedState {
+        "it is ordered, so each block needs the one before it applied"
+    } else if descriptor.delivery_ordering
+        != leani_processor_api::DeliveryOrdering::BlockVersionedIdempotent
+    {
+        "its changes are delivered in canonical block order, which a block applied later would break"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "processor instance {} cannot skip a block whose input is unavailable: {needs_order}; \
+         only a block-local processor with block-versioned delivery can",
+        descriptor.instance
+    ))
 }
 
 fn retry_delay(base: Duration, maximum: Duration, attempt: u32) -> Duration {
@@ -8816,23 +9768,59 @@ mod tests {
 
     #[test]
     fn adaptive_history_commits_shrink_immediately_above_writer_target() {
-        let mut state = AdaptiveCommitState::new(128);
-        state.observe(20_001, 128, Duration::from_millis(20));
+        let mut state = AdaptiveCommitState::new(128, false);
+        state.observe(20_001, 128, 128, Duration::from_millis(20));
         assert_eq!(state.maximum_blocks(), 64);
-        state.observe(20_001, 128, Duration::from_millis(20));
+        state.observe(20_001, 64, 128, Duration::from_millis(20));
         assert_eq!(state.maximum_blocks(), 32);
     }
 
     #[test]
     fn adaptive_history_commits_grow_only_after_a_stable_low_latency_window() {
-        let mut state = AdaptiveCommitState::new(128);
+        let mut state = AdaptiveCommitState::new(128, false);
         state.maximum_blocks = 8;
         for _ in 0..ADAPTIVE_COMMIT_SAMPLE_WINDOW - 1 {
-            state.observe(1_000, 128, Duration::from_millis(20));
+            state.observe(1_000, 8, 128, Duration::from_millis(20));
         }
         assert_eq!(state.maximum_blocks(), 8);
-        state.observe(1_000, 128, Duration::from_millis(20));
+        state.observe(1_000, 8, 128, Duration::from_millis(20));
         assert_eq!(state.maximum_blocks(), 16);
+    }
+
+    #[test]
+    fn stateful_batches_adapt_to_changing_cost_without_sizing_for_the_job() {
+        const LIMIT: usize = 1_024;
+        let target = Duration::from_millis(250);
+        let mut state = AdaptiveCommitState::new(LIMIT, true);
+        assert_eq!(AdaptiveCommitState::new(7, true).maximum_blocks(), 7);
+        assert_eq!(state.maximum_blocks(), INITIAL_STATE_BLOCKS);
+        state.observe(1_000, 2, LIMIT, target);
+        assert_eq!(
+            state.maximum_blocks(),
+            INITIAL_STATE_BLOCKS,
+            "partial batch"
+        );
+
+        // Simulate cheap log stretches interrupted by dense remote reads.
+        // No chain data or per-height state is allocated.
+        for (mut remaining, micros_per_block, settled) in [
+            (1_000_000_u64, 80, 1_024),
+            (10_000, 12_000, 20),
+            (1_000_000, 80, 1_024),
+        ] {
+            while remaining != 0 {
+                let blocks = remaining.min(state.maximum_blocks() as u64);
+                state.observe(1_000 + blocks * micros_per_block, blocks, LIMIT, target);
+                assert!(state.writer_hold_micros.len() <= ADAPTIVE_COMMIT_SAMPLE_WINDOW);
+                assert!((1..=LIMIT).contains(&state.maximum_blocks()));
+                remaining -= blocks;
+            }
+            assert_eq!(state.maximum_blocks(), settled);
+        }
+        state.observe(10_000_000, 2, LIMIT, target);
+        assert_eq!(state.maximum_blocks(), 1);
+        state.observe(2_000, 1, LIMIT, target);
+        assert_eq!(state.maximum_blocks(), 2);
     }
 
     #[derive(Clone, Debug)]
@@ -9135,6 +10123,13 @@ mod tests {
         descriptor: ProcessorDescriptor,
         block: BlockNumber,
         failures_remaining: AtomicUsize,
+        error: ProcessorError,
+        /// Whether the blocks after `block` are rejected too.
+        onward: bool,
+        /// How often the reducer ran for the block.
+        tries: AtomicUsize,
+        /// The blocks the reducer applied, in the order it did.
+        applied: StdMutex<Vec<u64>>,
     }
 
     impl<P: Processor> FailingReduce<P> {
@@ -9145,7 +10140,25 @@ mod tests {
                 descriptor,
                 block,
                 failures_remaining: AtomicUsize::new(usize::MAX),
+                error: ProcessorError::Invariant("injected reducer failure".to_owned()),
+                onward: false,
+                tries: AtomicUsize::new(0),
+                applied: StdMutex::new(Vec::new()),
             }
+        }
+
+        /// Reject every block from the one named on.
+        fn onward(mut self) -> Self {
+            self.onward = true;
+            self
+        }
+
+        /// Reject the block as one whose input is not available now, the
+        /// first `times` times.
+        fn unavailable(mut self, times: usize) -> Self {
+            self.failures_remaining.store(times, Ordering::SeqCst);
+            self.error = ProcessorError::Unavailable("injected missing input".to_owned());
+            self
         }
 
         fn with_delivery_ordering(
@@ -9191,7 +10204,11 @@ mod tests {
             cursor: &ProcessorCursor,
             delta: &EncodedDelta,
         ) -> Result<leani_processor_api::DomainChanges, ProcessorError> {
-            if delta.block.number == self.block
+            if delta.block.number == self.block {
+                self.tries.fetch_add(1, Ordering::SeqCst);
+            }
+            if (delta.block.number == self.block
+                || (self.onward && delta.block.number > self.block))
                 && self
                     .failures_remaining
                     .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
@@ -9199,11 +10216,14 @@ mod tests {
                     })
                     .is_ok()
             {
-                return Err(ProcessorError::Invariant(
-                    "injected reducer failure".to_owned(),
-                ));
+                return Err(self.error.clone());
             }
-            self.inner.reduce(transaction, cursor, delta).await
+            let changes = self.inner.reduce(transaction, cursor, delta).await?;
+            self.applied
+                .lock()
+                .expect("applied")
+                .push(delta.block.number.0);
+            Ok(changes)
         }
     }
 
@@ -9213,6 +10233,13 @@ mod tests {
         inner: BlockLocalCounter,
         fail_at: Option<BlockNumber>,
         mapped: StdMutex<Vec<BlockNumber>>,
+        reads_state: bool,
+        preload_gate: Option<Notify>,
+        read_account: bool,
+        account_reductions: tokio::sync::Mutex<usize>,
+        check_hash: bool,
+        wide_preload: Option<usize>,
+        payload_bytes: Option<usize>,
     }
 
     impl MapProbe {
@@ -9221,6 +10248,13 @@ mod tests {
                 inner: BlockLocalCounter::named(id),
                 fail_at,
                 mapped: StdMutex::new(Vec::new()),
+                reads_state: false,
+                preload_gate: None,
+                read_account: false,
+                account_reductions: tokio::sync::Mutex::new(0),
+                check_hash: false,
+                wide_preload: None,
+                payload_bytes: None,
             }
         }
 
@@ -9242,6 +10276,51 @@ mod tests {
             self.inner.descriptor()
         }
 
+        fn reads_chain_state(&self) -> bool {
+            self.reads_state || self.read_account
+        }
+
+        async fn preload_chain_state(
+            &self,
+            frame: &leani_primitives::BlockFrame,
+            state: &dyn leani_processor_api::ChainState,
+        ) {
+            let block = frame.block.number;
+            assert!(self.mapped(block));
+            if let Some(gate) = &self.preload_gate {
+                match block.0 {
+                    1 => gate.notified().await,
+                    3 => gate.notify_one(),
+                    _ => return,
+                }
+            }
+            assert!(matches!(
+                state.block_hash(BlockNumber(block.0 + 1)).await,
+                Err(ProcessorError::Input(_))
+            ));
+            if let Some(estimate) = self.wide_preload {
+                state.hint_preload_reads(estimate);
+                for _ in 0..=1024 {
+                    match state.account(leani_primitives::Address::ZERO, block).await {
+                        Ok(_) => {}
+                        Err(ProcessorError::Unavailable(_)) => return,
+                        Err(error) => panic!("unexpected preload failure: {error}"),
+                    }
+                }
+                panic!("one frame exceeded the preload ceiling");
+            }
+            for _ in 0..PRELOAD_READS {
+                state
+                    .account(leani_primitives::Address::ZERO, block)
+                    .await
+                    .expect("in budget");
+            }
+            assert!(matches!(
+                state.code(leani_primitives::Address::ZERO, block).await,
+                Err(ProcessorError::Unavailable(_))
+            ));
+        }
+
         async fn map(
             &self,
             block: &leani_primitives::BlockFrame,
@@ -9253,6 +10332,14 @@ mod tests {
             if self.fail_at == Some(block.block.number) {
                 return Err(ProcessorError::Input("injected mapping failure".to_owned()));
             }
+            if let Some(size) = self.payload_bytes {
+                return Ok(EncodedDelta::new(
+                    self.descriptor(),
+                    block.chain_id,
+                    block.block,
+                    vec![0; size],
+                ));
+            }
             self.inner.map(block).await
         }
 
@@ -9262,6 +10349,22 @@ mod tests {
             cursor: &ProcessorCursor,
             delta: &EncodedDelta,
         ) -> Result<leani_processor_api::DomainChanges, ProcessorError> {
+            if self.payload_bytes.is_some() {
+                return Ok(leani_processor_api::DomainChanges::default());
+            }
+            if self.read_account {
+                let mut reductions = self.account_reductions.lock().await;
+                *reductions += 1;
+                let state = transaction.chain_state().expect("chain state");
+                if self.check_hash
+                    && state.block_hash(cursor.block_number).await? != Some(cursor.block_hash)
+                {
+                    return Err(ProcessorError::Input("unexpected call block".to_owned()));
+                }
+                state
+                    .account(leani_primitives::Address::ZERO, cursor.block_number)
+                    .await?;
+            }
             self.inner.reduce(transaction, cursor, delta).await
         }
     }
@@ -9482,7 +10585,8 @@ mod tests {
 
     /// `FinalitySensitiveCounter` without its finality-variant hook, so only
     /// its block's retained frame shows two of its deltas to be finality
-    /// variants.
+    /// variants. It reduces as its [`BlockLocalCounter`] does, so its changes
+    /// fill a delivery stream.
     #[derive(Debug, Default)]
     struct HooklessFinalityCounter {
         inner: FinalitySensitiveCounter,
@@ -9511,7 +10615,14 @@ mod tests {
             cursor: &ProcessorCursor,
             delta: &EncodedDelta,
         ) -> Result<leani_processor_api::DomainChanges, ProcessorError> {
-            self.inner.reduce(transaction, cursor, delta).await
+            delta.validate(self.descriptor())?;
+            let mut payload = delta.payload.clone();
+            payload
+                .pop()
+                .ok_or_else(|| ProcessorError::DeltaPayload("missing finality".to_owned()))?;
+            let counted =
+                EncodedDelta::new(self.descriptor(), delta.chain_id, delta.block, payload);
+            self.inner.inner.reduce(transaction, cursor, &counted).await
         }
     }
 
@@ -9910,6 +11021,7 @@ mod tests {
             filters: leani_source_api::FilterSet::default(),
             minimum_finality: Finality::Attested,
             verification_policy: VerificationPolicy::CompleteCryptographic,
+            sparse: false,
         };
         let body = CapabilitySet::of(Capability::Body);
         plan_or_refuse(&source, &request(body))
@@ -10057,6 +11169,8 @@ mod tests {
             transaction_types: vec![3],
             senders: vec![leani_primitives::Address::new([0x55; 20])],
             recipients: vec![leani_primitives::Address::new([0x66; 20])],
+            slots: vec![(leani_primitives::Address::new([0x11; 20]), [0x77; 32])],
+            sampling: Some(leani_primitives::Sampling::Daily),
         }
     }
 
@@ -10120,6 +11234,8 @@ mod tests {
             transaction_types: vec![2],
             senders: vec![leani_primitives::Address::new([0x56; 20])],
             recipients: vec![leani_primitives::Address::new([0x67; 20])],
+            slots: vec![(leani_primitives::Address::new([0x12; 20]), [0x78; 32])],
+            sampling: Some(leani_primitives::Sampling::Weekly),
         };
         let pairs = [
             (narrow_filter_scope(), other.clone()),
@@ -10138,6 +11254,33 @@ mod tests {
         }
     }
 
+    /// Live blocks are each block's own material: the frames a node keeps
+    /// serve every processor, sampled or not.
+    #[test]
+    fn a_live_request_takes_no_sampling() {
+        let sampled = FilteredCounter::new(vec![leani_processor_api::DataRequirement {
+            capabilities: CapabilitySet::of(Capability::Transactions),
+            log_fields: LogFieldSet::NONE,
+            allow_filtered: true,
+            filter: leani_primitives::FilterScope {
+                senders: vec![leani_primitives::Address::new([0x55; 20])],
+                sampling: Some(leani_primitives::Sampling::Daily),
+                ..leani_primitives::FilterScope::default()
+            },
+            minimum_finality: Finality::Attested,
+            sparse: true,
+        }]);
+        let live = compile_live_request(
+            &[Arc::new(sampled) as Arc<dyn Processor>],
+            CapabilitySet::NONE,
+            ChainId(1),
+            &LiveStart::Head,
+        )
+        .expect("live request");
+        assert_eq!(live.filters.scope.senders.len(), 1);
+        assert_eq!(live.filters.scope.sampling, None);
+    }
+
     #[test]
     fn processor_requests_push_down_a_filter_that_covers_every_requirement() {
         let sender = leani_primitives::Address::new([0x55; 20]);
@@ -10147,6 +11290,7 @@ mod tests {
             allow_filtered: true,
             filter,
             minimum_finality: Finality::Attested,
+            sparse: false,
         };
         let sender_scope = leani_primitives::FilterScope {
             senders: vec![sender],
@@ -10182,6 +11326,7 @@ mod tests {
         assert_eq!(job.request.filters, FilterSet::default());
         let live = compile_live_request(
             &[Arc::new(mixed) as Arc<dyn Processor>],
+            CapabilitySet::NONE,
             ChainId(1),
             &LiveStart::Head,
         )
@@ -10228,6 +11373,7 @@ mod tests {
                 ..leani_primitives::FilterScope::default()
             },
             minimum_finality: Finality::Attested,
+            sparse: false,
         }
     }
 
@@ -10284,6 +11430,565 @@ mod tests {
         assert_eq!(report.source_id, "filtered-history");
         assert_eq!(report.frames_committed, range.len());
         assert_eq!(report.final_coverage, vec![range]);
+    }
+
+    /// A backfill over blocks 1 to 3 whose reducer's input is unavailable
+    /// at block 2 the first `times` tries, waiting a millisecond between
+    /// tries and `limit` in all: its result and how often block 2 was tried.
+    async fn backfill_with_unavailable_input(
+        times: usize,
+        limit: Duration,
+        mode: BackfillMode,
+    ) -> (Result<BackfillReport, RuntimeError>, usize) {
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(3)).expect("range");
+        let source = Arc::new(ScriptedHistorySource::from_frames(
+            fixture_source_descriptor("input-wait-history", range),
+            frames(range),
+        ));
+        let processor = Arc::new(
+            FailingReduce::new(BlockLocalCounter::default(), BlockNumber(2)).unavailable(times),
+        );
+        let (_directory, store) = store().await;
+        let runtime = HistoricalRuntime::new(
+            store,
+            source,
+            processor.clone(),
+            HistoricalRuntimeConfig {
+                mapper_concurrency: 2,
+                retry_base: Duration::from_millis(1),
+                retry_max: Duration::from_millis(1),
+                unavailable_input_wait: limit,
+                ..HistoricalRuntimeConfig::default()
+            },
+        )
+        .expect("runtime");
+        let mut job = BackfillJob::for_processor(
+            "input-wait",
+            processor.as_ref(),
+            ChainId(1),
+            range,
+            VerificationPolicy::CompleteCryptographic,
+        )
+        .expect("job");
+        job.mode = mode;
+        let result = runtime
+            .run(job, default_source_budget(), CancellationToken::new())
+            .await;
+        (result, processor.tries.load(Ordering::SeqCst))
+    }
+
+    #[derive(Debug, Default)]
+    struct RetryingAccount {
+        reads: AtomicUsize,
+        waiting: Notify,
+        resume: Notify,
+    }
+
+    #[async_trait]
+    impl leani_processor_api::ChainState for RetryingAccount {
+        async fn account(
+            &self,
+            _: leani_primitives::Address,
+            block: BlockNumber,
+        ) -> Result<leani_processor_api::ChainAccount, ProcessorError> {
+            if block != BlockNumber(1) {
+                return Ok(leani_processor_api::ChainAccount::default());
+            }
+            let attempt = self.reads.fetch_add(1, Ordering::SeqCst);
+            if attempt == 1 {
+                self.waiting.notify_one();
+                self.resume.notified().await;
+            }
+            if attempt < 2 {
+                return Err(ProcessorError::Unavailable("archive busy".to_owned()));
+            }
+            Ok(leani_processor_api::ChainAccount::default())
+        }
+
+        async fn storage(
+            &self,
+            _: leani_primitives::Address,
+            _: [u8; 32],
+            _: BlockNumber,
+        ) -> Result<[u8; 32], ProcessorError> {
+            unreachable!()
+        }
+
+        async fn code(
+            &self,
+            _: leani_primitives::Address,
+            _: BlockNumber,
+        ) -> Result<Vec<u8>, ProcessorError> {
+            unreachable!()
+        }
+
+        async fn block_hash(&self, _: BlockNumber) -> Result<Option<BlockHash>, ProcessorError> {
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stalled_archive_retry_leaves_the_writer_free_for_live_apply() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let archive = Arc::new(RetryingAccount::default());
+        let store = SqliteStore::open(
+            leani_store_sqlite::StoreConfig::new(directory.path().join("store.sqlite"))
+                .with_chain_state(archive.clone()),
+        )
+        .await
+        .expect("store");
+        let live = BlockLocalCounter::named("unrelated-live");
+        store
+            .register_processor(live.descriptor())
+            .await
+            .expect("live");
+        let mut processor = MapProbe::new("recovering", None);
+        processor.read_account = true;
+        processor.inner = processor.inner.with_split_delivery().with_output_none();
+        let processor = Arc::new(processor);
+        let range = BlockRange::single(BlockNumber(1));
+        let job = externalized_subscription_job(
+            &store,
+            processor.as_ref(),
+            "stalled-archive",
+            range,
+            BackfillMode::FillMissing,
+            0,
+        )
+        .await;
+        let stream = job.delivery_stream_id.clone().expect("stream");
+        let id = job.id.clone();
+        let runtime = HistoricalRuntime::new(
+            store.clone(),
+            Arc::new(ScriptedHistorySource::from_frames(
+                fixture_source_descriptor("history", range),
+                frames(range),
+            )),
+            processor.clone(),
+            HistoricalRuntimeConfig {
+                mapper_concurrency: 1,
+                retry_base: Duration::from_millis(1),
+                retry_max: Duration::from_millis(1),
+                ..HistoricalRuntimeConfig::default()
+            },
+        )
+        .expect("runtime");
+        let shared = runtime.pipeline_budget.clone();
+        let run = tokio::spawn(async move {
+            runtime
+                .run(job, default_source_budget(), CancellationToken::new())
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), archive.waiting.notified())
+            .await
+            .expect("retry started");
+        let mut frame = fixture_frame(1, BlockHash::ZERO);
+        frame.finality = Finality::Attested;
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            apply_live_frame(&store, &live, &frame, 1),
+        )
+        .await
+        .expect("live apply while the archive is still waiting");
+        run_unrelated_history(&store, range, shared).await;
+        let mut next = fixture_frame(2, frame.block.hash);
+        next.finality = Finality::Attested;
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            apply_live_frame(&store, processor.as_ref(), &next, 1),
+        )
+        .await
+        .expect("the same processor can reduce live input while probing");
+        archive.resume.notify_one();
+        let report = run.await.expect("joined").expect("recovered");
+        assert_eq!(report.frames_committed, 1);
+        assert_eq!(
+            *processor.account_reductions.lock().await,
+            3,
+            "only live, the failed commit and the successful retry reduce"
+        );
+        assert_eq!(
+            archive.reads.load(Ordering::SeqCst),
+            4,
+            "commit checks after a successful probe"
+        );
+        let changes = store
+            .changes_in_stream(processor.descriptor(), &stream, ChainId(1), 0, 100)
+            .await
+            .expect("changes");
+        let end = changes.last().expect("last").cursor.sequence;
+        assert_subscription_delivered_once(&store, processor.as_ref(), &id, &stream, range, end)
+            .await;
+    }
+
+    async fn run_unrelated_history(
+        store: &SqliteStore,
+        range: BlockRange,
+        shared: HistoricalPipelineBudget,
+    ) {
+        let other = Arc::new(BlockLocalCounter::named("other-history"));
+        let other_job = BackfillJob::for_processor(
+            "other-history",
+            other.as_ref(),
+            ChainId(1),
+            range,
+            VerificationPolicy::CompleteCryptographic,
+        )
+        .expect("job");
+        let sibling = HistoricalRuntime::new(
+            store.clone(),
+            Arc::new(ScriptedHistorySource::from_frames(
+                fixture_source_descriptor("other-source", range),
+                frames(range),
+            )),
+            other,
+            HistoricalRuntimeConfig {
+                mapper_concurrency: 1,
+                ..HistoricalRuntimeConfig::default()
+            },
+        )
+        .expect("runtime")
+        .with_pipeline_budget(shared);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            sibling.run(other_job, default_source_budget(), CancellationToken::new()),
+        )
+        .await
+        .expect("unrelated history commit")
+        .expect("sibling");
+    }
+
+    #[derive(Debug)]
+    struct DependentLedger(OrderedLedgerProcessor);
+
+    #[async_trait]
+    impl Processor for DependentLedger {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn descriptor(&self) -> &ProcessorDescriptor {
+            self.0.descriptor()
+        }
+
+        fn reads_chain_state(&self) -> bool {
+            true
+        }
+
+        async fn map(
+            &self,
+            frame: &leani_primitives::BlockFrame,
+        ) -> Result<EncodedDelta, ProcessorError> {
+            self.0.map(frame).await
+        }
+
+        async fn reduce(
+            &self,
+            transaction: &mut dyn leani_processor_api::ReducerTransaction,
+            cursor: &ProcessorCursor,
+            delta: &EncodedDelta,
+        ) -> Result<leani_processor_api::DomainChanges, ProcessorError> {
+            if cursor.block_number == BlockNumber(2) {
+                assert_eq!(cursor.sequence, 2, "reduce must see the ordered prefix");
+                let previous = transaction
+                    .state_get("ledger", b"last-block")
+                    .await?
+                    .expect("block one's working state");
+                let block = u64::from_be_bytes(previous.try_into().expect("block number"));
+                transaction
+                    .chain_state()
+                    .expect("chain state")
+                    .account(leani_primitives::Address::ZERO, BlockNumber(block))
+                    .await?;
+            }
+            self.0.reduce(transaction, cursor, delta).await
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ordered_archive_retry_preserves_the_external_batch_and_its_working_state() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let archive = Arc::new(RetryingAccount::default());
+        let store = SqliteStore::open(
+            leani_store_sqlite::StoreConfig::new(directory.path().join("store.sqlite"))
+                .with_chain_state(archive.clone()),
+        )
+        .await
+        .expect("store");
+        let base = OrderedLedgerProcessor::default().with_delivery_none();
+        let mut lifecycle = base.descriptor().lifecycle.clone();
+        lifecycle.artifacts.mode = leani_processor_api::ArtifactPolicyMode::Full;
+        let processor = Arc::new(DependentLedger(base.with_lifecycle(lifecycle)));
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(2)).expect("range");
+        let mut corpus = frames(range);
+        for frame in &mut corpus {
+            frame.header = Material::Complete(complete_header(None));
+        }
+        let mut source = fixture_source_descriptor("ledger", range);
+        source.capabilities = source.capabilities.with(Capability::Header);
+        source.complete_capabilities = source.complete_capabilities.with(Capability::Header);
+        let sink = test_artifact_sink(&directory);
+        let runtime = HistoricalRuntime::new(
+            store.clone(),
+            Arc::new(ScriptedHistorySource::from_frames(source, corpus)),
+            processor.clone(),
+            HistoricalRuntimeConfig {
+                mapper_concurrency: 2,
+                commit_maximum_blocks: 2,
+                commit_maximum_delay: Duration::from_mins(1),
+                retry_base: Duration::from_millis(1),
+                retry_max: Duration::from_millis(1),
+                ..HistoricalRuntimeConfig::default()
+            },
+        )
+        .expect("runtime")
+        .with_artifact_sink(sink.clone())
+        .expect("external artifacts");
+        let job = BackfillJob::for_processor(
+            "ordered-retry",
+            processor.as_ref(),
+            ChainId(1),
+            range,
+            VerificationPolicy::CompleteCryptographic,
+        )
+        .expect("job");
+        archive.resume.notify_one();
+        let result = runtime
+            .run(job, default_source_budget(), CancellationToken::new())
+            .await
+            .expect("recovered batch");
+        assert_eq!(result.frames_committed, 2);
+        assert_eq!(archive.reads.load(Ordering::SeqCst), 4);
+        assert_eq!(sink.stats().await.segments, 1);
+    }
+
+    #[tokio::test]
+    async fn a_brief_input_miss_keeps_the_open_chunk_and_mapped_suffix() {
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(4)).expect("range");
+        for block in [1, 2] {
+            let processor = Arc::new(
+                FailingReduce::new(
+                    BlockLocalCounter::default()
+                        .with_split_delivery()
+                        .with_output_none(),
+                    BlockNumber(block),
+                )
+                .unavailable(1),
+            );
+            let (_directory, store) = store().await;
+            let job = externalized_subscription_job(
+                &store,
+                processor.as_ref(),
+                "brief-miss",
+                range,
+                BackfillMode::FillMissing,
+                0,
+            )
+            .await;
+            let source = Arc::new(ScriptedHistorySource::from_frames(
+                fixture_source_descriptor("retry-history", range),
+                frames(range),
+            ));
+            let report = HistoricalRuntime::new(
+                store,
+                source.clone(),
+                processor.clone(),
+                HistoricalRuntimeConfig {
+                    mapper_concurrency: 2,
+                    retry_base: Duration::from_millis(1),
+                    retry_max: Duration::from_millis(1),
+                    commit_maximum_delay: Duration::from_mins(1),
+                    ..HistoricalRuntimeConfig::default()
+                },
+            )
+            .expect("runtime")
+            .run(job, default_source_budget(), CancellationToken::new())
+            .await
+            .expect("recovered");
+            assert_eq!(report.frames_committed, range.len());
+            assert_eq!(processor.tries.load(Ordering::SeqCst), 2);
+            assert_eq!(source.open_calls(), 1);
+            assert_eq!(report.frames_mapped, range.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_subscription_retries_only_the_missing_input_and_completes_once() {
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(4)).expect("range");
+        for block in [1, 2, 4] {
+            let processor = Arc::new(
+                FailingReduce::new(
+                    BlockLocalCounter::default()
+                        .with_split_delivery()
+                        .with_output_none(),
+                    BlockNumber(block),
+                )
+                .unavailable(3),
+            );
+            let (_directory, store) = store().await;
+            let job = externalized_subscription_job(
+                &store,
+                processor.as_ref(),
+                "retry-input",
+                range,
+                BackfillMode::FillMissing,
+                0,
+            )
+            .await;
+            let id = job.id.clone();
+            let stream = job.delivery_stream_id.clone().expect("stream");
+            let report = HistoricalRuntime::new(
+                store.clone(),
+                Arc::new(ScriptedHistorySource::from_frames(
+                    fixture_source_descriptor("retry-history", range),
+                    frames(range),
+                )),
+                processor.clone(),
+                HistoricalRuntimeConfig {
+                    mapper_concurrency: 2,
+                    retry_base: Duration::from_millis(1),
+                    retry_max: Duration::from_millis(1),
+                    commit_maximum_delay: Duration::from_mins(1),
+                    ..HistoricalRuntimeConfig::default()
+                },
+            )
+            .expect("runtime")
+            .run(job, default_source_budget(), CancellationToken::new())
+            .await
+            .expect("recovered");
+            assert_eq!(report.frames_committed, range.len());
+            assert_eq!(processor.tries.load(Ordering::SeqCst), 4);
+            let applied = processor.applied.lock().expect("reductions").clone();
+            for before in 1..block {
+                assert!(
+                    applied.iter().filter(|&&b| b == before).count() <= 2,
+                    "{applied:?}"
+                );
+            }
+            let changes = store
+                .changes_in_stream(processor.descriptor(), &stream, ChainId(1), 0, 100)
+                .await
+                .expect("changes");
+            let end = changes.last().expect("last").cursor.sequence;
+            assert_subscription_delivered_once(
+                &store,
+                processor.as_ref(),
+                &id,
+                &stream,
+                range,
+                end,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batched_job_releases_the_source_and_commits_the_prefix_on_missing_input() {
+        check_unavailable_release(BackfillMode::FillMissing).await;
+    }
+
+    #[tokio::test]
+    async fn a_block_at_a_time_job_releases_the_source_on_missing_input() {
+        check_unavailable_release(BackfillMode::Recompute).await;
+    }
+
+    async fn check_unavailable_release(mode: BackfillMode) {
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(4)).expect("range");
+        let budget = HistoricalPipelineBudget::new(1, 2, 1 << 20).expect("budget");
+        let processor = Arc::new(
+            FailingReduce::new(BlockLocalCounter::default(), BlockNumber(2))
+                .unavailable(usize::MAX),
+        );
+        let (_directory, store) = store().await;
+        let runtime = HistoricalRuntime::new(
+            store.clone(),
+            Arc::new(ScriptedHistorySource::from_frames(
+                fixture_source_descriptor("delayed-history", range),
+                frames(range),
+            )),
+            processor.clone(),
+            HistoricalRuntimeConfig {
+                mapper_concurrency: 2,
+                retry_base: Duration::from_mins(1),
+                retry_max: Duration::from_mins(1),
+                commit_maximum_delay: Duration::from_mins(1),
+                ..HistoricalRuntimeConfig::default()
+            },
+        )
+        .expect("runtime")
+        .with_pipeline_budget(budget.clone());
+        let mut job = BackfillJob::for_processor(
+            "delayed-input",
+            processor.as_ref(),
+            ChainId(1),
+            range,
+            VerificationPolicy::CompleteCryptographic,
+        )
+        .expect("job");
+        job.mode = mode;
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let mut run =
+            tokio::spawn(async move { runtime.run(job, default_source_budget(), token).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while processor.tries.load(Ordering::SeqCst) == 0 {
+                assert!(
+                    !run.is_finished(),
+                    "job finished before reduction: {:?}",
+                    (&mut run).await
+                );
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("unavailable block reached");
+        let slot =
+            tokio::time::timeout(Duration::from_secs(2), budget.acquire_active_chunk(&cancel))
+                .await
+                .expect("a second job can read during the retry wait")
+                .expect("slot");
+        assert_eq!(
+            store
+                .coverage(processor.descriptor(), range)
+                .await
+                .expect("coverage"),
+            vec![BlockRange::single(BlockNumber(1))]
+        );
+        assert_eq!(processor.tries.load(Ordering::SeqCst), 1);
+        cancel.cancel();
+        assert!(matches!(
+            run.await.expect("joined"),
+            Err(RuntimeError::Cancelled)
+        ));
+        drop(slot);
+        assert_eq!(budget.mapped_bytes.available_permits(), 1 << 20);
+    }
+
+    /// A backfill tries a batch again whose reducer's input was not
+    /// available, as an archive read that failed on the network, and goes
+    /// on once it is: a job that commits batches, and one that commits
+    /// block by block.
+    #[tokio::test]
+    async fn a_backfill_tries_a_batch_again_whose_input_was_unavailable() {
+        for mode in [BackfillMode::FillMissing, BackfillMode::Recompute] {
+            let (result, tries) =
+                backfill_with_unavailable_input(2, Duration::from_mins(1), mode).await;
+            assert_eq!(result.expect("backfill").frames_committed, 3, "{mode:?}");
+            assert_eq!(tries, 3, "{mode:?}");
+        }
+    }
+
+    /// A backfill whose reducer's input stays unavailable fails with that
+    /// reason once it waited its limit, after more than one try.
+    #[tokio::test]
+    async fn a_backfill_fails_once_its_input_stays_unavailable() {
+        for mode in [BackfillMode::FillMissing, BackfillMode::Recompute] {
+            let (result, tries) =
+                backfill_with_unavailable_input(usize::MAX, Duration::from_millis(50), mode).await;
+            let error = result.expect_err("the job fails");
+            assert!(input_unavailable(&error), "{mode:?}: {error}");
+            assert!(tries > 1, "{mode:?}: {tries} tries");
+        }
     }
 
     #[tokio::test]
@@ -10606,18 +12311,24 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
     async fn externalized_history_splits_commits_at_the_exact_change_limit() {
+        subscription_split_at_change_limit(BlockLocalCounter::default().with_output_none(), 0)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn retained_history_combines_progress_without_losing_queryable_rows() {
+        subscription_split_at_change_limit(BlockLocalCounter::default(), 10).await;
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn subscription_split_at_change_limit(processor: BlockLocalCounter, entities: u64) {
         let range = BlockRange::new(BlockNumber(1), BlockNumber(10)).expect("range");
         let source = Arc::new(ScriptedHistorySource::from_frames(
             fixture_source_descriptor("microbatch-history", range),
             frames(range),
         ));
-        let processor = Arc::new(
-            BlockLocalCounter::default()
-                .with_split_delivery()
-                .with_output_none(),
-        );
+        let processor = Arc::new(processor.with_split_delivery());
         let (_directory, store) = store().await;
         store
             .register_processor(processor.descriptor())
@@ -10767,14 +12478,12 @@ mod tests {
                 .state,
             leani_store_sqlite::JobState::Completed
         );
-        assert_eq!(
-            store
-                .processor_stats(processor.descriptor())
-                .await
-                .expect("processor stats")
-                .undo_records,
-            0
-        );
+        let stats = store
+            .processor_stats(processor.descriptor())
+            .await
+            .expect("processor stats");
+        assert_eq!(stats.undo_records, 0);
+        assert_eq!(stats.entities, entities);
     }
 
     #[tokio::test]
@@ -11104,6 +12813,7 @@ mod tests {
             filters: FilterSet::default(),
             minimum_finality: Finality::Attested,
             verification_policy: VerificationPolicy::CompleteCryptographic,
+            sparse: false,
         }
     }
 
@@ -11311,9 +13021,9 @@ mod tests {
 
     #[tokio::test]
     async fn archive_reconciliation_of_compacted_coverage_lacks_evidence() {
-        // Report 2026-10-13 §2: compaction keeps only segment-end hashes and
-        // no delta checksums. Auditing that coverage persisted a failed
-        // reconciliation, which ended the network lanes.
+        // Compaction keeps no delta checksums.
+        // Auditing that coverage persisted a failed reconciliation, which
+        // ended the network lanes.
         let range = BlockRange::new(BlockNumber(1), BlockNumber(4)).expect("range");
         let processor = Arc::new(
             BlockLocalCounter::default()
@@ -11759,6 +13469,620 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stateful_batches_follow_the_size_after_mapping() {
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(5)).expect("range");
+        let half = STATE_BATCH_PAYLOAD_TARGET / 2;
+        for (reads_state, bytes, commits) in [
+            (false, half, 1),
+            (true, 256, 1),
+            (true, half, 3),
+            (true, STATE_BATCH_PAYLOAD_TARGET + 1, 5),
+        ] {
+            let (_directory, store) = store().await;
+            let mut probe = MapProbe::new("mapped-size", None);
+            probe.reads_state = reads_state;
+            probe.payload_bytes = Some(bytes);
+            let job = BackfillJob::for_processor(
+                "mapped-size",
+                &probe,
+                ChainId(1),
+                range,
+                VerificationPolicy::CompleteCryptographic,
+            )
+            .expect("job");
+            let runtime = HistoricalRuntime::new(
+                store,
+                Arc::new(ScriptedHistorySource::from_frames(
+                    fixture_source_descriptor("mapped-size", range),
+                    frames(range),
+                )),
+                Arc::new(probe),
+                HistoricalRuntimeConfig {
+                    mapper_concurrency: 2,
+                    commit_maximum_delay: Duration::from_mins(1),
+                    commit_target_writer_hold: Duration::from_mins(1),
+                    ..HistoricalRuntimeConfig::default()
+                },
+            )
+            .expect("runtime");
+            let report = runtime
+                .run(job, default_source_budget(), CancellationToken::new())
+                .await
+                .expect("run");
+            assert_eq!(report.frames_committed, 5);
+            let sizing = runtime.adaptive_commit.lock().expect("sizing");
+            assert_eq!(
+                sizing.writer_hold_micros.len(),
+                commits,
+                "{reads_state} {bytes}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dense_history_does_not_repeat_the_same_reductions_at_each_split() {
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(48)).expect("range");
+        for (block, expected) in [(1, 2), (25, 1)] {
+            let processor = Arc::new(RetryCounter {
+                inner: BlockLocalCounter::named("dense"),
+                block: BlockNumber(block),
+                reductions: AtomicUsize::new(0),
+            });
+            let (_directory, store) = store().await;
+            let runtime = HistoricalRuntime::new(
+                store,
+                Arc::new(ScriptedHistorySource::from_frames(
+                    fixture_source_descriptor("dense-history", range),
+                    frames(range),
+                )),
+                processor.clone(),
+                HistoricalRuntimeConfig {
+                    mapper_concurrency: 2,
+                    commit_maximum_blocks: 24,
+                    commit_maximum_changes: 3,
+                    commit_maximum_delay: Duration::from_mins(1),
+                    commit_target_writer_hold: Duration::from_mins(1),
+                    ..HistoricalRuntimeConfig::default()
+                },
+            )
+            .expect("runtime");
+            let job = BackfillJob::for_processor(
+                "dense-job",
+                processor.as_ref(),
+                ChainId(1),
+                range,
+                VerificationPolicy::CompleteCryptographic,
+            )
+            .expect("job");
+            let report = runtime
+                .run(job, default_source_budget(), CancellationToken::new())
+                .await
+                .expect("run");
+            assert_eq!(report.frames_committed, 48);
+            assert_eq!(
+                processor.reductions.load(Ordering::SeqCst),
+                expected,
+                "block {block}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_waiting_for_delta_space_returns_the_map_slot() {
+        map_while_another_job_flushes(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_job_queued_for_a_map_slot_cannot_pin_it_during_a_flush() {
+        map_while_another_job_flushes(true).await;
+    }
+
+    async fn map_while_another_job_flushes(queued: bool) {
+        let range = BlockRange::single(BlockNumber(1));
+        let budget = HistoricalPipelineBudget::new(2, 1, 8192).expect("budget");
+        let (_directory, store) = store().await;
+        let mapper = |name| {
+            HistoricalRuntime::new(
+                store.clone(),
+                Arc::new(ScriptedHistorySource::from_frames(
+                    fixture_source_descriptor("history", range),
+                    frames(range),
+                )),
+                Arc::new(BlockLocalCounter::named(name)),
+                HistoricalRuntimeConfig::default(),
+            )
+            .expect("runtime")
+            .with_pipeline_budget(budget.clone())
+            .map_material(
+                HistoricalMaterialCoordinator::retained(frames(range)),
+                CancellationToken::new(),
+            )
+        };
+        let cancel = CancellationToken::new();
+        let held = if queued {
+            budget
+                .acquire_map_task(&cancel)
+                .await
+                .expect("occupy mapper")
+        } else {
+            budget
+                .mapped_bytes
+                .clone()
+                .try_acquire_many_owned(8192)
+                .expect("occupy capacity")
+        };
+        let mut flushing = mapper("flushing");
+        assert!(futures::poll!(flushing.next()).is_pending());
+        drop(held);
+
+        let mut other = mapper("other");
+        tokio::time::timeout(Duration::from_secs(2), other.next())
+            .await
+            .expect("second job maps while the first stream is not polled")
+            .expect("second frame")
+            .expect("mapped");
+        flushing.next().await.expect("first frame").expect("mapped");
+        assert_eq!(budget.map_tasks.available_permits(), 1);
+        assert_eq!(budget.mapped_bytes.available_permits(), 8192);
+    }
+
+    fn sized_mapper(
+        store: &SqliteStore,
+        budget: &HistoricalPipelineBudget,
+        payload: usize,
+        range: BlockRange,
+    ) -> (HistoricalRuntime, Arc<MapProbe>) {
+        let mut processor = MapProbe::new("admission-budget", None);
+        processor.payload_bytes = Some(payload);
+        let processor = Arc::new(processor);
+        let runtime = HistoricalRuntime::new(
+            store.clone(),
+            Arc::new(ScriptedHistorySource::from_frames(
+                fixture_source_descriptor("history", range),
+                frames(range),
+            )),
+            processor.clone(),
+            HistoricalRuntimeConfig {
+                mapper_concurrency: 2,
+                ..HistoricalRuntimeConfig::default()
+            },
+        )
+        .expect("runtime")
+        .with_pipeline_budget(budget.clone());
+        (runtime, processor)
+    }
+
+    #[tokio::test]
+    async fn unadmitted_deltas_are_bounded_across_historical_jobs() {
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(3)).expect("range");
+        let budget = HistoricalPipelineBudget::new(8, 2, 4096).expect("budget");
+        let (_directory, store) = store().await;
+        let (runtime, probe) = sized_mapper(&store, &budget, 3072, range);
+        let held = budget
+            .mapped_bytes
+            .clone()
+            .try_acquire_many_owned(4096)
+            .expect("block admission");
+        let mut jobs: Vec<_> = (0..8)
+            .map(|_| {
+                runtime.map_material(
+                    HistoricalMaterialCoordinator::retained(frames(range)),
+                    CancellationToken::new(),
+                )
+            })
+            .collect();
+        for job in &mut jobs {
+            assert!(futures::poll!(job.next()).is_pending());
+        }
+        let uncharged = probe.mapped.lock().expect("maps").len();
+        assert!(
+            uncharged <= 3,
+            "mapped {uncharged} deltas outside the byte budget"
+        );
+        assert_eq!(budget.map_tasks.available_permits(), 2);
+        drop(held);
+        let drain = futures::future::join_all(jobs.into_iter().map(|mut job| async move {
+            for number in 1..=3 {
+                let frame = job.next().await.expect("frame").expect("mapped");
+                assert_eq!(frame.delta.block.number, BlockNumber(number));
+            }
+            assert!(job.next().await.is_none());
+        }));
+        tokio::time::timeout(Duration::from_secs(3), drain)
+            .await
+            .expect("jobs drain in order");
+        assert_eq!(probe.mapped.lock().expect("maps").len(), 24);
+        assert_eq!(budget.mapped_bytes.available_permits(), 4096);
+    }
+
+    #[tokio::test]
+    async fn a_flush_releases_an_unfinished_byte_reservation() {
+        let range = BlockRange::single(BlockNumber(1));
+        let budget = HistoricalPipelineBudget::new(2, 1, 4096).expect("budget");
+        let (_directory, store) = store().await;
+        let mapper = |size| {
+            let (runtime, _) = sized_mapper(&store, &budget, size, range);
+            runtime.map_material(
+                HistoricalMaterialCoordinator::retained(frames(range)),
+                CancellationToken::new(),
+            )
+        };
+        let held = budget
+            .mapped_bytes
+            .clone()
+            .try_acquire_many_owned(2048)
+            .expect("partial space");
+        let mut flushing = mapper(3072);
+        // The timer wins the select, leaving the stream alive during commit.
+        assert!(futures::poll!(flushing.next()).is_pending());
+        let mut small = mapper(256);
+        tokio::time::timeout(Duration::from_secs(2), small.next())
+            .await
+            .expect("a small map uses the remaining bytes during the flush")
+            .expect("small frame")
+            .expect("mapped");
+        drop(held);
+        flushing.next().await.expect("large frame").expect("mapped");
+        assert_eq!(budget.mapped_bytes.available_permits(), 4096);
+    }
+
+    #[tokio::test]
+    async fn a_later_mapper_cannot_take_the_only_space_for_the_first_delta() {
+        let range = BlockRange::new(BlockNumber(0), BlockNumber(1)).expect("range");
+        let processor = Arc::new(RendezvousCounter {
+            inner: BlockLocalCounter::named("ordered-budget"),
+            rendezvous: tokio::sync::Barrier::new(2),
+        });
+        let input = frames(range);
+        let mut maximum = 0;
+        for frame in &input {
+            let (delta, checksums) = map_historical(&processor.inner, frame).await.expect("map");
+            maximum = maximum.max(mapped_delta_bytes(&delta, &checksums));
+        }
+        let (_directory, store) = store().await;
+        let runtime = HistoricalRuntime::new(
+            store,
+            Arc::new(ScriptedHistorySource::from_frames(
+                fixture_source_descriptor("history", range),
+                input.clone(),
+            )),
+            processor.clone(),
+            HistoricalRuntimeConfig {
+                mapper_concurrency: 2,
+                maximum_mapped_bytes: maximum,
+                ..HistoricalRuntimeConfig::default()
+            },
+        )
+        .expect("runtime");
+        let mut mapped = runtime.map_material(
+            HistoricalMaterialCoordinator::retained(input),
+            CancellationToken::new(),
+        );
+        assert!(futures::poll!(mapped.next()).is_pending());
+        tokio::time::timeout(Duration::from_secs(2), processor.rendezvous.wait())
+            .await
+            .expect("first map started");
+        let first = tokio::time::timeout(Duration::from_secs(2), mapped.next())
+            .await
+            .expect("later map does not block the earlier one")
+            .expect("first")
+            .expect("mapped");
+        assert_eq!(first.delta.block.number, BlockNumber(0));
+        assert!(futures::poll!(mapped.next()).is_pending());
+        drop(first);
+        let second = tokio::time::timeout(Duration::from_secs(2), mapped.next())
+            .await
+            .expect("space released")
+            .expect("second")
+            .expect("mapped");
+        assert_eq!(second.delta.block.number, BlockNumber(1));
+    }
+
+    async fn gated_preloads(
+        directory: &tempfile::TempDir,
+        range: BlockRange,
+    ) -> (
+        HistoricalRuntime,
+        Arc<MapProbe>,
+        Arc<leani_testkit::MemoryChainState>,
+    ) {
+        let mut state = leani_testkit::MemoryChainState::default();
+        state.preload = true;
+        let state = Arc::new(state);
+        let store = SqliteStore::open(
+            leani_store_sqlite::StoreConfig::new(directory.path().join("node.sqlite"))
+                .with_chain_state(state.clone()),
+        )
+        .await
+        .expect("store");
+        let mut probe = MapProbe::new("preload-gate", None);
+        probe.reads_state = true;
+        probe.preload_gate = Some(Notify::new());
+        let probe = Arc::new(probe);
+        let runtime = HistoricalRuntime::new(
+            store,
+            Arc::new(ScriptedHistorySource::from_frames(
+                fixture_source_descriptor("history", range),
+                frames(range),
+            )),
+            probe.clone(),
+            HistoricalRuntimeConfig {
+                mapper_concurrency: 2,
+                ..HistoricalRuntimeConfig::default()
+            },
+        )
+        .expect("runtime");
+        (runtime, probe, state)
+    }
+
+    #[tokio::test]
+    async fn a_preload_can_finish_while_the_writer_flushes_an_earlier_batch() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(1)).expect("range");
+        let (runtime, probe, state) = gated_preloads(&directory, range).await;
+        let budget = &runtime.pipeline_budget.preloads;
+        let permits = budget.available_permits();
+        let mut mapped = runtime.map_material(
+            HistoricalMaterialCoordinator::retained(frames(range)),
+            CancellationToken::new(),
+        );
+        assert!(futures::poll!(mapped.next()).is_pending());
+        assert_eq!(budget.available_permits(), permits - 1);
+        probe.preload_gate.as_ref().expect("gate").notify_one();
+        // The flush deadline won the select. The writer may now need
+        // the same read before it can poll the mapped stream again.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while budget.available_permits() != permits {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("shared read completed during the flush");
+        assert_eq!(state.blocks_read(), vec![BlockNumber(1); PRELOAD_READS]);
+        let frame = mapped.next().await.expect("item").expect("mapped");
+        assert_eq!(frame.delta.block.number, BlockNumber(1));
+        assert!(mapped.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_jobs_both_warm_their_frames_with_one_shared_slot() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(3)).expect("range");
+        let (runtime, probe, state) = gated_preloads(&directory, range).await;
+        let runtime = runtime
+            .with_pipeline_budget(HistoricalPipelineBudget::new(2, 1, 8192).expect("budget"));
+        let job = |block| {
+            runtime.map_material(
+                HistoricalMaterialCoordinator::retained(vec![fixture_frame(
+                    block,
+                    BlockHash::ZERO,
+                )]),
+                CancellationToken::new(),
+            )
+        };
+        let mut first = job(1);
+        let mut next = job(3);
+        assert!(futures::poll!(first.next()).is_pending());
+        assert!(futures::poll!(next.next()).is_pending());
+        probe.preload_gate.as_ref().expect("gate").notify_one();
+        next.next().await.expect("second frame").expect("mapped");
+        first.next().await.expect("first frame").expect("mapped");
+        assert_eq!(
+            state.blocks_read(),
+            [
+                vec![BlockNumber(1); PRELOAD_READS],
+                vec![BlockNumber(3); PRELOAD_READS]
+            ]
+            .concat()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_ready_hint_can_pass_an_empty_frame_without_reordering_the_commit() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(3)).expect("range");
+        let (runtime, _probe, state) = gated_preloads(&directory, range).await;
+        let budget = &runtime.pipeline_budget;
+        let permits = budget.preloads.available_permits();
+        let cancel = CancellationToken::new();
+        let mut waiting = runtime.map_material(
+            HistoricalMaterialCoordinator::retained(vec![fixture_frame(1, BlockHash::ZERO)]),
+            cancel.clone(),
+        );
+        assert!(futures::poll!(waiting.next()).is_pending());
+        assert_eq!(
+            budget.map_tasks.available_permits(),
+            budget.maximum_map_tasks
+        );
+        assert_eq!(budget.preloads.available_permits(), permits - 1);
+        cancel.cancel();
+        assert!(matches!(
+            waiting.next().await,
+            Some(Err(RuntimeError::Cancelled))
+        ));
+        assert_eq!(budget.preloads.available_permits(), permits);
+
+        let mut mapped = runtime.map_material(
+            HistoricalMaterialCoordinator::retained(frames(range)),
+            CancellationToken::new(),
+        );
+        for expected in range.iter() {
+            let frame = mapped.next().await.expect("item").expect("mapped");
+            assert_eq!(frame.delta.block.number, expected);
+        }
+        assert!(mapped.next().await.is_none());
+        let reads = state.blocks_read();
+        assert!(
+            reads.contains(&BlockNumber(1)),
+            "third hint freed the first"
+        );
+        assert!(!reads.contains(&BlockNumber(2)));
+        assert!(reads.contains(&BlockNumber(3)));
+        assert_eq!(budget.preloads.available_permits(), permits);
+    }
+
+    async fn wide_preload_reads(
+        input: Vec<leani_primitives::BlockFrame>,
+        estimate: usize,
+    ) -> Vec<BlockNumber> {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let last = input.last().expect("at least one frame").block.number;
+        let range = BlockRange::new(BlockNumber(1), last).expect("range");
+        let mut state = leani_testkit::MemoryChainState::default();
+        state.preload = true;
+        let state = Arc::new(state);
+        let store = SqliteStore::open(
+            leani_store_sqlite::StoreConfig::new(directory.path().join("node.sqlite"))
+                .with_chain_state(state.clone()),
+        )
+        .await
+        .expect("store");
+        let mut probe = MapProbe::new("wide-preload", None);
+        probe.reads_state = true;
+        probe.wide_preload = Some(estimate);
+        let runtime = HistoricalRuntime::new(
+            store,
+            Arc::new(ScriptedHistorySource::from_frames(
+                fixture_source_descriptor("history", range),
+                frames(range),
+            )),
+            Arc::new(probe),
+            HistoricalRuntimeConfig {
+                mapper_concurrency: PRELOAD_FRAMES,
+                ..HistoricalRuntimeConfig::default()
+            },
+        )
+        .expect("runtime");
+        let mut mapped = runtime.map_material(
+            HistoricalMaterialCoordinator::retained(input),
+            CancellationToken::new(),
+        );
+        for expected in range.iter() {
+            let frame = mapped.next().await.expect("item").expect("mapped");
+            assert_eq!(frame.delta.block.number, expected);
+        }
+        assert!(mapped.next().await.is_none());
+        state.blocks_read()
+    }
+
+    #[tokio::test]
+    async fn a_wide_read_can_borrow_from_ready_frames_without_enlarging_the_group_budget() {
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(16)).expect("range");
+        let reads = wide_preload_reads(frames(range), 0).await;
+        assert_eq!(reads.len(), 16 * PRELOAD_READS);
+        let mut counts = BTreeMap::new();
+        for read in reads {
+            *counts.entry(read).or_insert(0) += 1;
+        }
+        assert_eq!(
+            counts.into_values().max(),
+            Some(PRELOAD_FRAMES * PRELOAD_READS)
+        );
+    }
+
+    #[tokio::test]
+    async fn each_wide_frame_can_contribute_reads_even_when_it_can_borrow() {
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(8)).expect("range");
+        let reads = wide_preload_reads(frames(range), 160).await;
+        assert_eq!(reads.len(), 8 * 160);
+    }
+
+    #[tokio::test]
+    async fn dense_frames_get_more_reads_up_to_the_frame_and_group_limits() {
+        use leani_primitives::{Address, Completeness, FilterScope, Log, MissingReason};
+        let logs = |count| {
+            (0..count)
+                .map(|log_index| Log {
+                    address: Address::ZERO,
+                    topics: Vec::new(),
+                    data: Vec::new(),
+                    transaction_hash: None,
+                    transaction_index: 0,
+                    log_index,
+                })
+                .collect::<Vec<_>>()
+        };
+        let filtered = Material::Filtered {
+            value: logs(60),
+            scope: FilterScope::default(),
+            completeness: Completeness::VerifiedPredicate,
+        };
+        for (material, expected) in [
+            (Material::Missing(MissingReason::NotRequested), 32),
+            (Material::Complete(logs(1)), 32),
+            (filtered, 240),
+            (Material::Complete(logs(800)), 1024),
+        ] {
+            let mut frame = fixture_frame(1, BlockHash::ZERO);
+            frame.logs = material;
+            assert_eq!(wide_preload_reads(vec![frame], 0).await.len(), expected);
+        }
+        let mut group = frames(BlockRange::new(BlockNumber(1), BlockNumber(8)).expect("range"));
+        for frame in &mut group {
+            frame.logs = Material::Complete(logs(300));
+        }
+        assert_eq!(wide_preload_reads(group, 0).await.len(), 4096);
+    }
+
+    #[tokio::test]
+    async fn historical_preload_is_opt_in_height_and_read_bounded() {
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(3)).expect("range");
+        for (reads_state, preload) in [(false, true), (true, false), (true, true)] {
+            let directory = tempfile::tempdir().expect("tempdir");
+            let mut state = leani_testkit::MemoryChainState::default();
+            state.preload = preload;
+            let state = Arc::new(state);
+            let store = SqliteStore::open(
+                leani_store_sqlite::StoreConfig::new(directory.path().join("node.sqlite"))
+                    .with_chain_state(state.clone()),
+            )
+            .await
+            .expect("store");
+            let source = Arc::new(ScriptedHistorySource::from_frames(
+                fixture_source_descriptor("history", range),
+                frames(range),
+            ));
+            let mut probe = MapProbe::new("preload-probe", None);
+            probe.reads_state = reads_state;
+            let job = BackfillJob {
+                id: "preload".to_owned(),
+                owner: HistoricalJobOwner::Materialization,
+                processor_instance: probe.descriptor().instance.to_string(),
+                mode: BackfillMode::FillMissing,
+                delivery_stream_id: None,
+                ranges: vec![range],
+                request: request(range),
+                sink_ids: vec!["test".to_owned()],
+            };
+            let runtime = HistoricalRuntime::new(
+                store,
+                source,
+                Arc::new(probe),
+                HistoricalRuntimeConfig {
+                    mapper_concurrency: 2,
+                    ..HistoricalRuntimeConfig::default()
+                },
+            )
+            .expect("runtime");
+            let report = runtime
+                .run(job, default_source_budget(), CancellationToken::new())
+                .await
+                .expect("budget exhaustion cannot fail reduction");
+            assert_eq!(report.frames_committed, 3);
+            let mut reads = state.blocks_read();
+            reads.sort_unstable();
+            let expected = if reads_state && preload {
+                (1..=3)
+                    .flat_map(|n| [BlockNumber(n); PRELOAD_READS])
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            assert_eq!(reads, expected);
+        }
+    }
+
+    #[tokio::test]
     async fn historical_run_commits_coverage_and_resumes_idempotently() {
         let range = BlockRange::new(BlockNumber(1), BlockNumber(3)).expect("range");
         let source = Arc::new(ScriptedHistorySource::from_frames(
@@ -11952,7 +14276,13 @@ mod tests {
             .processor_stats(processor.descriptor())
             .await
             .expect("processor statistics");
-        assert_eq!(statistics.applied_blocks, range.len());
+        assert_eq!(
+            store
+                .coverage(processor.descriptor(), range)
+                .await
+                .expect("coverage"),
+            vec![range]
+        );
         assert_eq!(statistics.changes, 0);
         assert_eq!(statistics.outbox_records, 0);
     }
@@ -13818,6 +16148,24 @@ mod tests {
         );
     }
 
+    fn test_artifact_sink(directory: &tempfile::TempDir) -> Arc<ArtifactSegmentSink> {
+        Arc::new(
+            ArtifactSegmentSink::open(
+                directory.path().join("artifacts"),
+                ArtifactSegmentSinkConfig {
+                    compression: ArtifactCompression::Snappy,
+                    limits: ArtifactSegmentLimits {
+                        maximum_artifact_logical_bytes: 1024 * 1024,
+                        maximum_segment_logical_bytes: 16 * 1024 * 1024,
+                        maximum_segment_physical_bytes: 16 * 1024 * 1024,
+                    },
+                    maximum_retained_physical_bytes: 32 * 1024 * 1024,
+                },
+            )
+            .expect("artifact sink"),
+        )
+    }
+
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn historical_materialization_commits_external_segments_before_coverage() {
@@ -13836,21 +16184,7 @@ mod tests {
         let processor = Arc::new(base.with_lifecycle(lifecycle));
         let (_directory, store) = store().await;
         let artifact_directory = tempfile::tempdir().expect("artifact tempdir");
-        let artifact_sink = Arc::new(
-            ArtifactSegmentSink::open(
-                artifact_directory.path(),
-                ArtifactSegmentSinkConfig {
-                    compression: ArtifactCompression::Snappy,
-                    limits: ArtifactSegmentLimits {
-                        maximum_artifact_logical_bytes: 1024 * 1024,
-                        maximum_segment_logical_bytes: 16 * 1024 * 1024,
-                        maximum_segment_physical_bytes: 16 * 1024 * 1024,
-                    },
-                    maximum_retained_physical_bytes: 32 * 1024 * 1024,
-                },
-            )
-            .expect("artifact sink"),
-        );
+        let artifact_sink = test_artifact_sink(&artifact_directory);
         let expected =
             futures::future::try_join_all(source_frames.iter().map(|frame| processor.map(frame)))
                 .await
@@ -13929,7 +16263,8 @@ mod tests {
             .expect("SQLite stats");
         assert_eq!(sqlite.processor_artifacts, 0);
         assert_eq!(sqlite.entities, 0);
-        assert_eq!(sqlite.applied_blocks, range.len());
+        // Finalized history commits as compact intervals: no per-block rows.
+        assert_eq!(sqlite.applied_blocks, 0);
         assert_eq!(
             store
                 .coverage(processor.descriptor(), range)
@@ -14167,15 +16502,83 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
     async fn backpressured_subscription_reopens_and_resumes_after_acknowledgement() {
-        let range = BlockRange::new(BlockNumber(1), BlockNumber(6)).expect("range");
-        let descriptor = fixture_source_descriptor("backpressured-history", range);
+        resume_backpressured_subscription(1).await;
+    }
+
+    #[tokio::test]
+    async fn history_can_commit_with_less_work_ahead_than_a_batch() {
+        resume_backpressured_subscription(8).await;
+    }
+
+    #[tokio::test]
+    async fn history_splits_before_a_batch_exceeds_the_whole_consumer_byte_budget() {
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(16)).expect("range");
         let processor = Arc::new(
             BlockLocalCounter::default()
                 .with_split_delivery()
                 .with_output_none(),
         );
+        let (_directory, store) = store().await;
+        // Four 48-byte keys, their eight-byte counters and one progress marker.
+        let job = externalized_subscription_job_with_limits(
+            &store,
+            processor.as_ref(),
+            "byte-budget",
+            range,
+            BackfillMode::FillMissing,
+            0,
+            128,
+            256,
+        )
+        .await;
+        let runtime = HistoricalRuntime::new(
+            store.clone(),
+            Arc::new(ScriptedHistorySource::from_frames(
+                fixture_source_descriptor("history", range),
+                frames(range),
+            )),
+            processor,
+            HistoricalRuntimeConfig {
+                mapper_concurrency: 1,
+                commit_maximum_delay: Duration::from_mins(1),
+                ..HistoricalRuntimeConfig::default()
+            },
+        )
+        .expect("runtime");
+        let cancel = CancellationToken::new();
+        let id = job.id.clone();
+        let run = runtime.run(job, default_source_budget(), cancel.clone());
+        tokio::pin!(run);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    result = &mut run => panic!("job ended before the consumer caught up: {result:?}"),
+                    status = store.backfill_subscription_for_job(&id) => {
+                        let subscription = status.expect("status").expect("subscription");
+                        if subscription.state == leani_store_sqlite::BackfillSubscriptionState::Backpressured {
+                            assert_eq!(subscription.processed_work_blocks, 4);
+                            break;
+                        }
+                    }
+                }
+            }
+        }).await.expect("a deliverable prefix commits");
+        cancel.cancel();
+        assert!(matches!(run.await, Err(RuntimeError::Cancelled)));
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn resume_backpressured_subscription(commit_maximum_blocks: usize) {
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(6)).expect("range");
+        let descriptor = fixture_source_descriptor("backpressured-history", range);
+        let processor = Arc::new(RetryCounter {
+            inner: BlockLocalCounter::default()
+                .with_split_delivery()
+                .with_output_none(),
+            block: BlockNumber(3),
+            reductions: AtomicUsize::new(0),
+        });
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("node.sqlite");
         let store = SqliteStore::open(leani_store_sqlite::StoreConfig::new(&path))
@@ -14206,7 +16609,7 @@ mod tests {
             processor.clone(),
             HistoricalRuntimeConfig {
                 mapper_concurrency: 1,
-                commit_maximum_blocks: 1,
+                commit_maximum_blocks,
                 commit_maximum_delay: Duration::from_mins(1),
                 ..HistoricalRuntimeConfig::default()
             },
@@ -14233,6 +16636,10 @@ mod tests {
                     assert_eq!(subscription.processed_work_blocks, 2);
                     break;
                 }
+                assert!(
+                    !task.is_finished(),
+                    "job stopped before reaching the work-ahead limit"
+                );
                 tokio::task::yield_now().await;
             }
         })
@@ -14243,6 +16650,11 @@ mod tests {
             task.await.expect("runtime task"),
             Err(RuntimeError::Cancelled)
         ));
+        assert_eq!(
+            processor.reductions.load(Ordering::SeqCst),
+            0,
+            "a known block limit must stop the next reduction"
+        );
         assert_eq!(
             store
                 .job(&job.id)
@@ -14299,7 +16711,7 @@ mod tests {
             processor.clone(),
             HistoricalRuntimeConfig {
                 mapper_concurrency: 1,
-                commit_maximum_blocks: 1,
+                commit_maximum_blocks,
                 commit_maximum_delay: Duration::from_mins(1),
                 ..HistoricalRuntimeConfig::default()
             },
@@ -14372,6 +16784,7 @@ mod tests {
         );
         assert_eq!(resumed.frames_mapped, 4);
         assert_eq!(resumed.frames_committed, range.len());
+        assert_eq!(processor.reductions.load(Ordering::SeqCst), 1);
         // Each pause at the work-ahead limit releases the source stream, and
         // the job reopens the rest of the range once it can commit again.
         assert!(resumed_source.open_calls() >= 1);
@@ -14543,7 +16956,10 @@ mod tests {
     /// must free every slot, another job must get one, and the subscription
     /// must resume and finish once its consumer acknowledges.
     #[allow(clippy::too_many_lines)]
-    async fn backpressured_job_releases_the_chunk_slot(coordinated: bool, microbatched: bool) {
+    async fn backpressured_job_releases_the_chunk_slot(
+        coordinated: bool,
+        output: OutputPolicyMode,
+    ) {
         let paused_range = BlockRange::new(BlockNumber(1), BlockNumber(6)).expect("paused range");
         let other_range = BlockRange::new(BlockNumber(1), BlockNumber(3)).expect("other range");
         let slots = if coordinated { 2 } else { 1 };
@@ -14575,13 +16991,10 @@ mod tests {
         };
         let (_directory, store) = store().await;
 
-        // Retained output makes a subscription commit block by block.
         let paused_processor = BlockLocalCounter::named("paused-subscriber").with_split_delivery();
-        let paused_processor = Arc::new(if microbatched {
-            paused_processor.with_output_none()
-        } else {
-            paused_processor
-        });
+        let mut lifecycle = paused_processor.descriptor().lifecycle.clone();
+        lifecycle.output.mode = output;
+        let paused_processor = Arc::new(paused_processor.with_lifecycle(lifecycle));
         let paused_job = externalized_subscription_job_with_limits(
             &store,
             paused_processor.as_ref(),
@@ -14710,27 +17123,40 @@ mod tests {
 
     #[tokio::test]
     async fn a_backpressured_job_releases_its_coordinated_chunk_slots() {
-        backpressured_job_releases_the_chunk_slot(true, true).await;
+        backpressured_job_releases_the_chunk_slot(true, OutputPolicyMode::None).await;
     }
 
     #[tokio::test]
     async fn a_backpressured_job_releases_its_direct_chunk_slot() {
-        backpressured_job_releases_the_chunk_slot(false, true).await;
+        backpressured_job_releases_the_chunk_slot(false, OutputPolicyMode::None).await;
+    }
+
+    #[tokio::test]
+    async fn a_backpressured_retained_job_releases_its_chunk_slots() {
+        backpressured_job_releases_the_chunk_slot(true, OutputPolicyMode::Full).await;
     }
 
     #[tokio::test]
     async fn a_backpressured_block_by_block_job_releases_its_chunk_slots() {
-        backpressured_job_releases_the_chunk_slot(true, false).await;
+        backpressured_job_releases_the_chunk_slot(true, OutputPolicyMode::Latest).await;
     }
 
-    /// A subscription that commits eight blocks at once pauses at its
-    /// eight-block work-ahead limit with the rest of a split microbatch still
-    /// mapped. While it waits it must hold at most the one mapped frame it
-    /// retries, so another job can map, and it must still deliver every
-    /// block once.
+    /// While a subscription waits it must keep at most its one retry frame
+    /// so another job can map, and it must still deliver every block once.
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
     async fn a_backpressured_microbatch_keeps_one_mapped_frame_while_paused() {
+        paused_batch_releases_mapped_frames(8, 64 * 1024 * 1024).await;
+    }
+
+    #[tokio::test]
+    async fn a_split_batch_releases_its_remaining_frames_at_the_byte_limit() {
+        // One eight-block batch fits. The next can only discover the
+        // shortage after reduction, with all eight frames mapped.
+        paused_batch_releases_mapped_frames(32, 8 * 56 + 32).await;
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn paused_batch_releases_mapped_frames(blocks: u64, bytes: u64) {
         let paused_range = BlockRange::new(BlockNumber(1), BlockNumber(16)).expect("paused range");
         let other_range = BlockRange::new(BlockNumber(1), BlockNumber(3)).expect("other range");
         let paused_processor = Arc::new(
@@ -14774,8 +17200,8 @@ mod tests {
             paused_range,
             BackfillMode::FillMissing,
             0,
-            8,
-            64 * 1024 * 1024,
+            blocks,
+            bytes,
         )
         .await;
         let stream_id = paused_job
@@ -14802,8 +17228,7 @@ mod tests {
                 )
                 .await
         });
-        // Blocks 1-8 commit. Blocks 9-16 are refused and split down to
-        // block 9, with blocks 10-16 still mapped behind it.
+        // Blocks 1-8 commit. Block 9 must wait for the consumer.
         wait_for_subscription_state(
             &store,
             "paused-batcher",
@@ -16486,7 +18911,7 @@ mod tests {
         );
         let both: Vec<Arc<dyn Processor>> = vec![Arc::new(head), Arc::new(strict)];
         assert_eq!(
-            compile_live_request(&both, ChainId(1), &LiveStart::Head)
+            compile_live_request(&both, CapabilitySet::NONE, ChainId(1), &LiveStart::Head)
                 .expect("request")
                 .minimum_finality,
             Finality::Attested,
@@ -16495,11 +18920,113 @@ mod tests {
         let built_ins: Vec<Arc<dyn Processor>> =
             vec![Arc::new(BlockLocalCounter::named("gate-only-head"))];
         assert_eq!(
-            compile_live_request(&built_ins, ChainId(1), &LiveStart::Head)
-                .expect("request")
-                .minimum_finality,
+            compile_live_request(
+                &built_ins,
+                CapabilitySet::NONE,
+                ChainId(1),
+                &LiveStart::Head
+            )
+            .expect("request")
+            .minimum_finality,
             Finality::Unattested
         );
+    }
+
+    /// A node that keeps the blocks it follows for itself, such as one that
+    /// only answers JSON-RPC, follows and finalizes the chain with no
+    /// processor: it asks its source for the material it keeps, unfiltered,
+    /// and keeps it.
+    #[tokio::test]
+    async fn the_chain_is_followed_and_finalized_without_processors() {
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(2)).expect("range");
+        let first = included_frame(1, BlockHash::ZERO);
+        let second = included_frame(2, first.block.hash);
+        let source = Arc::new(FilteringLiveSource::new(
+            e2e_descriptor("follower", range),
+            vec![
+                ChainEvent::Block(Box::new(first.clone())),
+                ChainEvent::Block(Box::new(second)),
+                ChainEvent::Attested {
+                    through: first.block,
+                },
+            ],
+        ));
+        let keep = CapabilitySet::of(Capability::Header).with(Capability::Receipts);
+        let (_directory, store) = store().await;
+        assert!(
+            SharedLiveRuntime::new(
+                store.clone(),
+                source.clone(),
+                Vec::new(),
+                SharedLiveRuntimeConfig::default()
+            )
+            .is_err(),
+            "nothing to follow the chain for"
+        );
+        let runtime = SharedLiveRuntime::new(
+            store.clone(),
+            source.clone(),
+            Vec::new(),
+            SharedLiveRuntimeConfig {
+                retain: keep,
+                ..SharedLiveRuntimeConfig::default()
+            },
+        )
+        .expect("runtime");
+        let report = runtime
+            .run(
+                LiveStart::Head,
+                default_source_budget(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("run");
+        assert_eq!(report.chain_blocks, 2);
+        let requests = source.requests();
+        assert!(requests[0].required.contains_all(keep));
+        assert!(!requests[0].allow_filtered, "kept blocks are whole");
+        assert!(
+            store
+                .recent_frame(ChainId(1), BlockNumber(2))
+                .await
+                .expect("frame")
+                .is_some()
+        );
+        let level = || async {
+            store
+                .canonical_block(ChainId(1), BlockNumber(1))
+                .await
+                .expect("row")
+                .map(|(_, finality)| finality)
+        };
+        assert_eq!(level().await, Some(Finality::Attested));
+        let checkpoint = ConsensusCheckpoint {
+            beacon_slot: 1,
+            beacon_block_root: [1; 32],
+            execution_block_hash: BlockHash::ZERO,
+            obtained_at_unix_seconds: 1,
+            source: "fixture".to_owned(),
+        };
+        SharedFinalityRuntime::new(
+            store.clone(),
+            Arc::new(ScriptedFinalitySource::new(
+                fixture_source_descriptor("follower-finality", BlockRange::single(BlockNumber(1))),
+                checkpoint.clone(),
+                vec![FinalityStep::Event(FinalityEvent::Finalized {
+                    block_number: first.block.number,
+                    block_hash: first.block.hash,
+                    beacon_slot: 2,
+                    beacon_block_root: [2; 32],
+                })],
+            )),
+            Vec::new(),
+            SharedFinalityRuntimeConfig::default(),
+        )
+        .expect("finality runtime")
+        .run(checkpoint, CancellationToken::new())
+        .await
+        .expect("finality run");
+        assert_eq!(level().await, Some(Finality::Finalized));
     }
 
     #[tokio::test]
@@ -17065,6 +19592,86 @@ mod tests {
         let report = report.expect("materialization backfill");
         assert_eq!(report.duplicate_frames, 1);
         assert_eq!(report.frames_committed, range.len() - 1);
+    }
+
+    /// A frame refused for backpressure drops its material while it waits.
+    /// The block's delta that a live lane persists meanwhile, mapped with
+    /// another finality, must still pass as a finality variant on the retry.
+    #[tokio::test]
+    async fn a_paused_frame_still_recognizes_its_finality_variants() {
+        let range = BlockRange::new(BlockNumber(0), BlockNumber(11)).expect("range");
+        let history = frames(range);
+        let counter = BlockLocalCounter::named("paused-variants").with_delivery_max_bytes(200);
+        let mut lifecycle = counter.descriptor().lifecycle.clone();
+        lifecycle.delivery.pruning.retain_finalized_blocks = 0;
+        let processor = Arc::new(HooklessFinalityCounter {
+            inner: FinalitySensitiveCounter {
+                inner: counter.with_lifecycle(lifecycle),
+            },
+        });
+        let (_directory, store) = store().await;
+        store
+            .register_processor(processor.descriptor())
+            .await
+            .expect("register");
+        let runtime = HistoricalRuntime::new(
+            store.clone(),
+            Arc::new(ScriptedHistorySource::from_frames(
+                fixture_source_descriptor("paused-variants-history", range),
+                history.clone(),
+            )),
+            processor.clone(),
+            HistoricalRuntimeConfig {
+                mapper_concurrency: 1,
+                ..HistoricalRuntimeConfig::default()
+            },
+        )
+        .expect("runtime");
+        let job = BackfillJob::for_processor(
+            "paused-variants",
+            processor.as_ref(),
+            ChainId(1),
+            range,
+            VerificationPolicy::CompleteCryptographic,
+        )
+        .expect("job");
+        let run = tokio::spawn(async move {
+            runtime
+                .run(job, default_source_budget(), CancellationToken::new())
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while store
+                .processor_runtime_state(processor.descriptor())
+                .await
+                .expect("state")
+                .state
+                != ProcessorRunState::Paused
+            {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the job fills its stream");
+        let refused = store
+            .processor_cursor(processor.descriptor())
+            .await
+            .expect("cursor")
+            .map_or(0, |cursor| cursor.block_number.0 + 1);
+        let mut live = history[usize::try_from(refused).expect("index")].clone();
+        live.finality = Finality::Attested;
+        let live = processor.map(&live).await.expect("map live");
+        store
+            .persist_delta(processor.descriptor(), &live)
+            .await
+            .expect("persist live delta");
+
+        let (report, _) =
+            prune_paused_streams_until_done(&store, processor.descriptor(), run).await;
+        assert_eq!(
+            report.expect("materialization backfill").frames_committed,
+            range.len()
+        );
     }
 
     #[tokio::test]
@@ -18103,6 +20710,485 @@ mod tests {
         }
     }
 
+    /// Lanes over `steps` that try a block again 20 ms after its reducer's
+    /// input was unavailable, then after twice as long each time.
+    fn input_wait_live(
+        store: &SqliteStore,
+        processors: &[Arc<dyn Processor>],
+        steps: Vec<LiveStep>,
+    ) -> SharedLiveRuntime {
+        input_skip_live(store, processors, steps, &[], 0)
+    }
+
+    /// [`input_wait_live`] whose lanes `skipping` set a block aside when its
+    /// reducer's input is unavailable, `most` blocks at most.
+    fn input_skip_live(
+        store: &SqliteStore,
+        processors: &[Arc<dyn Processor>],
+        steps: Vec<LiveStep>,
+        skipping: &[&dyn Processor],
+        most: u64,
+    ) -> SharedLiveRuntime {
+        let range = BlockRange::new(BlockNumber(0), BlockNumber(9)).expect("range");
+        SharedLiveRuntime::new(
+            store.clone(),
+            Arc::new(ScriptedLiveSource::new(
+                e2e_descriptor("input-wait-live", range),
+                steps,
+            )),
+            processors.to_vec(),
+            SharedLiveRuntimeConfig {
+                unavailable_input_retry: Duration::from_millis(20),
+                skip_unavailable_input: skipping
+                    .iter()
+                    .map(|lane| lane.descriptor().instance.to_string())
+                    .collect(),
+                maximum_deferred_blocks: most,
+                ..SharedLiveRuntimeConfig::default()
+            },
+        )
+        .expect("runtime")
+    }
+
+    /// A block-local lane with block-versioned delivery whose reducer's
+    /// input is unavailable at `block`, the first `times` tries.
+    fn skipping_lane(id: &str, block: u64, times: usize) -> Arc<FailingReduce<BlockLocalCounter>> {
+        Arc::new(
+            FailingReduce::new(
+                BlockLocalCounter::named(id).with_split_delivery(),
+                BlockNumber(block),
+            )
+            .with_delivery_ordering(leani_processor_api::DeliveryOrdering::BlockVersionedIdempotent)
+            .unavailable(times),
+        )
+    }
+
+    /// The blocks of `chain` a lane covers, by number.
+    async fn covered(
+        store: &SqliteStore,
+        lane: &dyn Processor,
+        chain: &[leani_primitives::BlockFrame],
+    ) -> Vec<u64> {
+        let mut covered = Vec::new();
+        for frame in chain {
+            if store
+                .coverage_hash(lane.descriptor(), frame.block.number)
+                .await
+                .expect("coverage")
+                == Some(frame.block.hash)
+            {
+                covered.push(frame.block.number.0);
+            }
+        }
+        covered
+    }
+
+    /// A lane that skips sets a block aside whose reducer's input is not
+    /// available and applies the blocks after it: it is neither paused nor
+    /// failed, and says which block waits and for what.
+    #[tokio::test]
+    async fn a_skipping_lane_sets_a_block_aside_and_goes_on() {
+        let chain = live_blocks(3);
+        let lane = skipping_lane("input-skip-aside", 1, usize::MAX);
+        let mut steps = block_events(&chain);
+        steps.push(LiveStep::Delay(Duration::from_millis(300)));
+        let (_directory, store) = store().await;
+        let lanes: Vec<Arc<dyn Processor>> = vec![lane.clone()];
+
+        run_live(&input_skip_live(&store, &lanes, steps, &[lane.as_ref()], 8))
+            .await
+            .expect("live run");
+
+        assert_gap_recovered(&store, lane.as_ref()).await;
+        assert_eq!(covered(&store, lane.as_ref(), &chain).await, [0, 2, 3]);
+        let deferred = store
+            .deferred_live_block_stats(lane.descriptor())
+            .await
+            .expect("stats")
+            .expect("a block set aside");
+        assert_eq!(
+            (deferred.blocks, deferred.oldest_block),
+            (1, BlockNumber(1))
+        );
+        assert!(
+            deferred.oldest_reason.contains("injected missing input"),
+            "{}",
+            deferred.oldest_reason
+        );
+        assert!(lane.tries.load(Ordering::SeqCst) > 2, "it is tried again");
+    }
+
+    /// A block a lane set aside applies by itself once its input is there.
+    #[tokio::test]
+    async fn a_skipping_lane_fills_a_block_it_set_aside() {
+        let chain = live_blocks(3);
+        let lane = skipping_lane("input-skip-fill", 1, 3);
+        let mut steps = block_events(&chain);
+        steps.push(LiveStep::Delay(Duration::from_secs(1)));
+        let (_directory, store) = store().await;
+        let lanes: Vec<Arc<dyn Processor>> = vec![lane.clone()];
+
+        run_live(&input_skip_live(&store, &lanes, steps, &[lane.as_ref()], 8))
+            .await
+            .expect("live run");
+
+        assert_eq!(covered(&store, lane.as_ref(), &chain).await, [0, 1, 2, 3]);
+        assert_eq!(
+            store
+                .deferred_live_block_stats(lane.descriptor())
+                .await
+                .expect("stats"),
+            None
+        );
+        assert_eq!(lane.tries.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            *lane.applied.lock().expect("applied"),
+            [0, 2, 3, 1],
+            "the blocks after it did not wait"
+        );
+    }
+
+    /// Blocks a lane set aside under the skip policy are applied once the
+    /// policy is `wait`: the policy changing does not strand them.
+    #[tokio::test]
+    async fn blocks_set_aside_under_skip_are_applied_after_the_policy_is_wait() {
+        let chain = live_blocks(3);
+        let skipped = skipping_lane("input-skip-policy", 1, usize::MAX);
+        let (_directory, store) = store().await;
+        let lanes: Vec<Arc<dyn Processor>> = vec![skipped.clone()];
+        let mut steps = block_events(&chain);
+        steps.push(LiveStep::Delay(Duration::from_millis(300)));
+        run_live(&input_skip_live(
+            &store,
+            &lanes,
+            steps,
+            &[skipped.as_ref()],
+            8,
+        ))
+        .await
+        .expect("live run");
+        assert_eq!(covered(&store, skipped.as_ref(), &chain).await, [0, 2, 3]);
+
+        let waiting = skipping_lane("input-skip-policy", 1, 0);
+        let waiting_lanes: Vec<Arc<dyn Processor>> = vec![waiting.clone()];
+        let runtime = input_wait_live(&store, &waiting_lanes, Vec::new());
+        runtime
+            .fill_deferred_blocks(waiting.as_ref(), &mut SharedLiveReport::default())
+            .await
+            .expect("fill");
+
+        assert_eq!(
+            covered(&store, waiting.as_ref(), &chain).await,
+            [0, 1, 2, 3]
+        );
+        assert_eq!(
+            store
+                .deferred_live_block_stats(waiting.descriptor())
+                .await
+                .expect("stats"),
+            None
+        );
+    }
+
+    /// An attestation wakes the lanes that wait at or below it and leaves the
+    /// others' retry times alone.
+    #[tokio::test]
+    async fn an_attestation_wakes_only_the_lanes_waiting_at_or_below_it() {
+        let lane = skipping_lane("input-attest-wake", 1, usize::MAX);
+        let (_directory, store) = store().await;
+        let range = BlockRange::new(BlockNumber(0), BlockNumber(9)).expect("range");
+        let runtime = SharedLiveRuntime::new(
+            store.clone(),
+            Arc::new(ScriptedLiveSource::new(
+                e2e_descriptor("input-attest-wake", range),
+                Vec::new(),
+            )),
+            vec![lane.clone() as Arc<dyn Processor>],
+            SharedLiveRuntimeConfig {
+                unavailable_input_retry: Duration::from_secs(3600),
+                ..SharedLiveRuntimeConfig::default()
+            },
+        )
+        .expect("runtime");
+        let descriptor = lane.descriptor();
+        runtime.await_input(descriptor, BlockNumber(5));
+
+        assert!(!runtime.retry_inputs_attested(BlockNumber(4)));
+        assert!(
+            !runtime.input_retry_due(descriptor),
+            "woken above its block"
+        );
+        assert!(runtime.retry_inputs_attested(BlockNumber(5)));
+        assert!(runtime.input_retry_due(descriptor));
+    }
+
+    /// A reorg takes the blocks it replaced off a lane's list: the block
+    /// that took their place is set aside on its own account.
+    #[tokio::test]
+    async fn a_reorg_drops_the_blocks_a_lane_set_aside_on_the_old_branch() {
+        let chain = live_blocks(4);
+        let replacement = replacement_branch(&chain, 3, 2);
+        let lane = skipping_lane("input-skip-reorg", 3, usize::MAX);
+        let mut steps = block_events(&chain);
+        steps.push(LiveStep::Event(ChainEvent::Reorg {
+            reverted: vec![chain[4].block, chain[3].block],
+            applied: replacement.clone(),
+        }));
+        let (_directory, store) = store().await;
+        let lanes: Vec<Arc<dyn Processor>> = vec![lane.clone()];
+
+        run_live(&input_skip_live(&store, &lanes, steps, &[lane.as_ref()], 8))
+            .await
+            .expect("live run");
+
+        let deferred: Vec<_> = store
+            .deferred_live_blocks(lane.descriptor(), false, 8)
+            .await
+            .expect("deferred")
+            .into_iter()
+            .map(|deferred| deferred.delta.block)
+            .collect();
+        assert_eq!(deferred, [replacement[0].block]);
+        assert_eq!(
+            covered(&store, lane.as_ref(), &replacement).await,
+            [4],
+            "the block after it on the new branch applied"
+        );
+    }
+
+    /// A lane that set as many blocks aside as it may waits at the next one
+    /// whose input is unavailable, as a lane that does not skip.
+    #[tokio::test]
+    async fn a_skipping_lane_waits_once_it_set_enough_blocks_aside() {
+        let chain = live_blocks(3);
+        let lane = Arc::new(
+            FailingReduce::new(
+                BlockLocalCounter::named("input-skip-limit").with_split_delivery(),
+                BlockNumber(1),
+            )
+            .with_delivery_ordering(leani_processor_api::DeliveryOrdering::BlockVersionedIdempotent)
+            .unavailable(usize::MAX)
+            .onward(),
+        );
+        let (_directory, store) = store().await;
+        let lanes: Vec<Arc<dyn Processor>> = vec![lane.clone()];
+
+        run_live(&input_skip_live(
+            &store,
+            &lanes,
+            block_events(&chain),
+            &[lane.as_ref()],
+            1,
+        ))
+        .await
+        .expect("live run");
+
+        assert_parked_at(
+            &store,
+            lane.as_ref(),
+            chain[2].block,
+            ProcessorRunState::Paused,
+            "processor_input_unavailable",
+        )
+        .await;
+        assert_eq!(
+            store
+                .deferred_live_block_stats(lane.descriptor())
+                .await
+                .expect("stats")
+                .map(|deferred| (deferred.blocks, deferred.oldest_block)),
+            Some((1, BlockNumber(1)))
+        );
+    }
+
+    /// Only a block-local lane whose changes are safe to deliver out of
+    /// block order may skip: an ordered one needs each block before the
+    /// next, and canonical delivery promises block order.
+    #[tokio::test]
+    async fn skipping_is_refused_for_a_lane_that_needs_block_order() {
+        let (_directory, store) = store().await;
+        let refused = |lane: Arc<dyn Processor>| {
+            let range = BlockRange::new(BlockNumber(0), BlockNumber(9)).expect("range");
+            let instance = lane.descriptor().instance.to_string();
+            SharedLiveRuntime::new(
+                store.clone(),
+                Arc::new(ScriptedLiveSource::new(
+                    e2e_descriptor("input-skip-refused", range),
+                    Vec::new(),
+                )),
+                vec![lane],
+                SharedLiveRuntimeConfig {
+                    skip_unavailable_input: BTreeSet::from([instance]),
+                    ..SharedLiveRuntimeConfig::default()
+                },
+            )
+            .expect_err("refused")
+            .to_string()
+        };
+        let ordered = refused(Arc::new(OrderedLedgerProcessor::named(
+            "input-skip-ordered",
+        )));
+        assert!(ordered.contains("ordered"), "{ordered}");
+        let canonical = refused(Arc::new(
+            FailingReduce::new(
+                BlockLocalCounter::named("input-skip-canonical"),
+                BlockNumber(1),
+            )
+            .with_delivery_ordering(leani_processor_api::DeliveryOrdering::Canonical),
+        ));
+        assert!(canonical.contains("canonical"), "{canonical}");
+    }
+
+    /// A reducer whose input is not available now pauses its lane instead of
+    /// failing it: the other lanes go on, and the lane tries the block again
+    /// by itself, with no block arriving, until it applies and the blocks
+    /// behind it follow in order.
+    #[tokio::test]
+    async fn a_lane_tries_a_block_again_whose_input_was_unavailable() {
+        let chain = live_blocks(3);
+        let block_local = Arc::new(
+            FailingReduce::new(
+                BlockLocalCounter::named("input-wait-counter"),
+                BlockNumber(1),
+            )
+            .unavailable(3),
+        );
+        let ordered = Arc::new(
+            FailingReduce::new(
+                OrderedLedgerProcessor::named("input-wait-ledger"),
+                BlockNumber(1),
+            )
+            .unavailable(3),
+        );
+        let healthy = Arc::new(BlockLocalCounter::named("input-wait-healthy"));
+        let mut steps = block_events(&chain);
+        steps.push(LiveStep::Delay(Duration::from_secs(2)));
+        let (_directory, store) = store().await;
+        let lanes: Vec<Arc<dyn Processor>> =
+            vec![block_local.clone(), ordered.clone(), healthy.clone()];
+
+        let report = run_live(&input_wait_live(&store, &lanes, steps))
+            .await
+            .expect("live run");
+
+        assert_eq!(report.processors["input-wait-healthy"].applied, 4);
+        for lane in [block_local.as_ref() as &dyn Processor, ordered.as_ref()] {
+            assert_gap_recovered(&store, lane).await;
+            assert_eq!(
+                store_cursor(&store, lane).await,
+                Some(BlockNumber(3)),
+                "{}",
+                lane.descriptor().id
+            );
+            for frame in &chain {
+                assert_eq!(
+                    store
+                        .coverage_hash(lane.descriptor(), frame.block.number)
+                        .await
+                        .expect("coverage"),
+                    Some(frame.block.hash),
+                    "{} block {}",
+                    lane.descriptor().id,
+                    frame.block.number.0
+                );
+            }
+        }
+        assert_eq!(block_local.tries.load(Ordering::SeqCst), 4);
+    }
+
+    /// A reorg that replaces the block a lane waits for moves the lane onto
+    /// the replacement, as for any paused lane: it tries that block, and
+    /// applies the branch once its input is there.
+    #[tokio::test]
+    async fn a_lane_that_waits_for_input_follows_a_reorg() {
+        let chain = live_blocks(4);
+        let replacement = replacement_branch(&chain, 3, 2);
+        let waiting = Arc::new(
+            FailingReduce::new(
+                BlockLocalCounter::named("input-reorg-counter"),
+                BlockNumber(3),
+            )
+            .unavailable(2),
+        );
+        let mut steps = block_events(&chain);
+        steps.push(LiveStep::Event(ChainEvent::Reorg {
+            reverted: vec![chain[4].block, chain[3].block],
+            applied: replacement.clone(),
+        }));
+        steps.push(LiveStep::Event(ChainEvent::Attested {
+            through: replacement[1].block,
+        }));
+        let (_directory, store) = store().await;
+        let lanes: Vec<Arc<dyn Processor>> = vec![waiting.clone()];
+
+        let mut runtime = input_wait_live(&store, &lanes, steps);
+        // The reorg and attestation must wake the two retries themselves.
+        runtime.config.unavailable_input_retry = Duration::from_secs(3600);
+        let report = run_live(&runtime).await.expect("live run");
+        assert_eq!(report.reorgs, 1);
+        assert_eq!(report.attestations, 1);
+
+        assert_gap_recovered(&store, waiting.as_ref()).await;
+        for frame in &replacement {
+            assert_eq!(
+                store
+                    .coverage_hash(waiting.descriptor(), frame.block.number)
+                    .await
+                    .expect("coverage"),
+                Some(frame.block.hash),
+                "block {}",
+                frame.block.number.0
+            );
+        }
+        assert_eq!(waiting.tries.load(Ordering::SeqCst), 3);
+    }
+
+    /// While its input stays unavailable a lane is paused, not failed, at
+    /// the block it waits for, and says why; it tries the block again after
+    /// longer and longer waits, not with every block or drain.
+    #[tokio::test]
+    async fn a_lane_waits_paused_while_its_input_is_unavailable() {
+        let chain = live_blocks(3);
+        let waiting = Arc::new(
+            FailingReduce::new(
+                BlockLocalCounter::named("input-paused-counter"),
+                BlockNumber(1),
+            )
+            .unavailable(usize::MAX),
+        );
+        let healthy = Arc::new(BlockLocalCounter::named("input-paused-healthy"));
+        let mut steps = block_events(&chain);
+        steps.push(LiveStep::Delay(Duration::from_secs(2)));
+        let (_directory, store) = store().await;
+        let lanes: Vec<Arc<dyn Processor>> = vec![waiting.clone(), healthy.clone()];
+
+        let report = run_live(&input_wait_live(&store, &lanes, steps))
+            .await
+            .expect("live run");
+
+        assert_eq!(report.processors["input-paused-healthy"].applied, 4);
+        assert_parked_at(
+            &store,
+            waiting.as_ref(),
+            chain[1].block,
+            ProcessorRunState::Paused,
+            "processor_input_unavailable",
+        )
+        .await;
+        let waits_for = store
+            .live_lane_gap(waiting.descriptor())
+            .await
+            .expect("gap")
+            .and_then(|gap| gap.detail)
+            .expect("what the lane waits for");
+        assert!(waits_for.contains("injected missing input"), "{waits_for}");
+        // After 20, 40, 80, 160 and 320 ms, then every 600 ms, and once
+        // more as the run ends: two seconds of drains alone would be
+        // hundreds.
+        let tries = waiting.tries.load(Ordering::SeqCst);
+        assert!((5..=12).contains(&tries), "{tries} tries in two seconds");
+    }
+
     #[tokio::test]
     async fn a_canonical_block_local_reducer_failure_parks_only_its_lane() {
         let chain = live_blocks(2);
@@ -18149,6 +21235,46 @@ mod tests {
             "processor_live_reduce_failed",
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn a_live_state_fork_pauses_only_the_reducer_that_read_it() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let archive = Arc::new(leani_testkit::MemoryChainState::default());
+        let store = SqliteStore::open(
+            leani_store_sqlite::StoreConfig::new(directory.path().join("store.sqlite"))
+                .with_chain_state(archive),
+        )
+        .await
+        .expect("store");
+        let mut chain = live_blocks(2);
+        chain[1].block.hash = BlockHash::new([0xab; 32]);
+        chain[2].block.parent_hash = chain[1].block.hash;
+        let mut reader = MapProbe::new("live-state-reader", None);
+        reader.read_account = true;
+        let reader = Arc::new(reader);
+        let mut caller = MapProbe::new("live-call-reader", None);
+        caller.read_account = true;
+        caller.check_hash = true;
+        let caller = Arc::new(caller);
+        let healthy = Arc::new(BlockLocalCounter::named("live-log-reader"));
+        let lanes: Vec<Arc<dyn Processor>> = vec![caller.clone(), reader.clone(), healthy];
+        let report = run_live(&input_wait_live(&store, &lanes, block_events(&chain)))
+            .await
+            .expect("an archive on another fork must not halt the live chain");
+        assert_eq!(report.chain_blocks, 3);
+        assert_eq!(report.processors["live-log-reader"].applied, 3);
+        for lane in [reader, caller] {
+            assert_eq!(report.processors[lane.descriptor().id.as_str()].applied, 1);
+            assert_parked_at(
+                &store,
+                lane.as_ref(),
+                chain[1].block,
+                ProcessorRunState::Paused,
+                "processor_input_unavailable",
+            )
+            .await;
+        }
     }
 
     #[tokio::test]
@@ -18368,36 +21494,23 @@ mod tests {
         ));
         let healthy = Arc::new(BlockLocalCounter::named("externally-failed-healthy"));
         let (_directory, store) = store().await;
-        let mut steps = block_events(&chain[..=4]);
-        steps.push(LiveStep::Delay(Duration::from_secs(1)));
-        steps.extend(block_events(&chain[5..]));
+        let gate = Arc::new(tokio::sync::Notify::new());
         let runtime = SharedLiveRuntime::new(
             store.clone(),
-            Arc::new(ScriptedLiveSource::new(
-                fixture_source_descriptor("externally-failed-live", range),
-                steps,
-            )),
+            Arc::new(GatedLiveSource {
+                descriptor: fixture_source_descriptor("externally-failed-live", range),
+                before: chain[..=4].to_vec(),
+                after: chain[5..].to_vec(),
+                gate: gate.clone(),
+            }),
             vec![mapped.clone(), failing.clone(), healthy.clone()],
             SharedLiveRuntimeConfig::default(),
         )
         .expect("runtime");
-        let live = tokio::spawn(async move {
-            runtime
-                .run(
-                    LiveStart::Head,
-                    default_source_budget(),
-                    CancellationToken::new(),
-                )
-                .await
-        });
+        let live = tokio::spawn(async move { run_live(&runtime).await });
         tokio::time::timeout(Duration::from_secs(10), async {
-            while store
-                .processor_cursor(healthy.descriptor())
-                .await
-                .expect("cursor")
-                .is_none_or(|cursor| cursor.block_number != BlockNumber(4))
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            while store_cursor(&store, healthy.as_ref()).await != Some(BlockNumber(4)) {
+                tokio::task::yield_now().await;
             }
         })
         .await
@@ -18410,6 +21523,7 @@ mod tests {
                 .await
                 .expect("fail lane");
         }
+        gate.notify_one();
         live.await.expect("live task").expect("live run");
 
         for processor in [mapped.as_ref(), failing.as_ref()] {
@@ -18576,10 +21690,10 @@ mod tests {
         assert_gap_recovered(&store, block_local.as_ref()).await;
         assert_eq!(
             store
-                .coverage_block_by_hash(block_local.descriptor(), replacement[0].block.hash)
+                .coverage_hash(block_local.descriptor(), BlockNumber(4))
                 .await
                 .expect("coverage"),
-            Some(BlockNumber(4)),
+            Some(replacement[0].block.hash),
             "the replacement block below the gap is applied"
         );
     }
@@ -18655,20 +21769,20 @@ mod tests {
         .await;
         let described = rewind_probe_describe(&store, lane.as_ref()).await;
         let lane_covers = store
-            .coverage_block_by_hash(lane.descriptor(), replacement[0].block.hash)
+            .coverage_hash(lane.descriptor(), BlockNumber(3))
             .await
             .expect("coverage");
         let healthy_covers = store
-            .coverage_block_by_hash(healthy.descriptor(), replacement[0].block.hash)
+            .coverage_hash(healthy.descriptor(), BlockNumber(3))
             .await
             .expect("coverage");
         println!(
             "PROBE-A block-local gap above lowest reverted: {described}; lane covers 3': {lane_covers:?}; healthy covers 3': {healthy_covers:?}"
         );
-        assert_eq!(healthy_covers, Some(BlockNumber(3)));
+        assert_eq!(healthy_covers, Some(replacement[0].block.hash));
         assert_eq!(
             lane_covers,
-            Some(BlockNumber(3)),
+            Some(replacement[0].block.hash),
             "PROBE-A lane skipped 3': {described}"
         );
     }
@@ -18732,7 +21846,7 @@ mod tests {
         .await;
         let described = rewind_probe_describe(&store, lane.as_ref()).await;
         let lane_covers = store
-            .coverage_block_by_hash(lane.descriptor(), replacement[0].block.hash)
+            .coverage_hash(lane.descriptor(), BlockNumber(4))
             .await
             .expect("coverage");
         println!(
@@ -18740,7 +21854,7 @@ mod tests {
         );
         assert_eq!(
             lane_covers,
-            Some(BlockNumber(4)),
+            Some(replacement[0].block.hash),
             "PROBE-C lane did not apply 4': {described}"
         );
     }
@@ -18808,10 +21922,10 @@ mod tests {
         .await;
         assert_eq!(
             store
-                .coverage_block_by_hash(paused.descriptor(), replacement[0].block.hash)
+                .coverage_hash(paused.descriptor(), BlockNumber(3))
                 .await
                 .expect("coverage"),
-            Some(BlockNumber(3))
+            Some(replacement[0].block.hash)
         );
         assert_parked_at(
             &store,
@@ -18832,10 +21946,10 @@ mod tests {
         assert_gap_recovered(&store, lane.as_ref()).await;
         assert_eq!(
             store
-                .coverage_block_by_hash(lane.descriptor(), replacement[0].block.hash)
+                .coverage_hash(lane.descriptor(), BlockNumber(3))
                 .await
                 .expect("coverage"),
-            Some(BlockNumber(3))
+            Some(replacement[0].block.hash)
         );
     }
 
@@ -18940,10 +22054,10 @@ mod tests {
         for frame in &replacement {
             assert_eq!(
                 store
-                    .coverage_block_by_hash(lane.descriptor(), frame.block.hash)
+                    .coverage_hash(lane.descriptor(), frame.block.number)
                     .await
                     .expect("coverage"),
-                Some(frame.block.number),
+                Some(frame.block.hash),
                 "{described}"
             );
         }
@@ -19017,10 +22131,10 @@ mod tests {
             assert_gap_recovered(&store, lane).await;
             assert_eq!(
                 store
-                    .coverage_block_by_hash(lane.descriptor(), chain[3].block.hash)
+                    .coverage_hash(lane.descriptor(), BlockNumber(3))
                     .await
                     .expect("coverage"),
-                Some(BlockNumber(3)),
+                Some(chain[3].block.hash),
                 "{} replays the canonical block it had not applied",
                 lane.descriptor().id
             );
@@ -21640,6 +24754,7 @@ mod tests {
                         equivalent_checksums,
                         finality: Finality::Attested,
                         estimated_bytes: 0,
+                        skipped: Vec::new(),
                         material: None,
                         _mapped_byte_permit: None,
                     },
@@ -21668,6 +24783,7 @@ mod tests {
                         equivalent_checksums,
                         finality: Finality::Finalized,
                         estimated_bytes: 0,
+                        skipped: Vec::new(),
                         material: None,
                         _mapped_byte_permit: None,
                     },
@@ -21829,9 +24945,8 @@ mod tests {
             },
         )
         .expect("historical runtime");
-        let result = runtime
-            .run(job, default_source_budget(), CancellationToken::new())
-            .await;
+        let result =
+            Box::pin(runtime.run(job, default_source_budget(), CancellationToken::new())).await;
         LiveOverlapRun {
             _directory: directory,
             store,
@@ -21949,6 +25064,7 @@ mod tests {
                     equivalent_checksums,
                     finality: Finality::Finalized,
                     estimated_bytes: 0,
+                    skipped: Vec::new(),
                     material: None,
                     _mapped_byte_permit: None,
                 },
@@ -22035,7 +25151,7 @@ mod tests {
             EventDefinition, EventOutput, EvmEventsConfig, EvmEventsProcessor,
         };
 
-        // Audit probe (M-P3): evm-events embeds finality in its delta, so a
+        // Evm-events embeds finality in its delta, so a
         // stale included pending delta of a block applied as finalized was
         // a conflict once the block's frame had left the recent store.
         let processor = Arc::new(
@@ -22131,7 +25247,7 @@ mod tests {
         );
     }
 
-    /// One step of a keyed `evm-events` interleaving (audit finding F1).
+    /// One step of a keyed `evm-events` interleaving.
     #[derive(Clone, Copy, Debug)]
     enum Keyed {
         /// The live source delivers canonical blocks `.0..=.1` as included.
@@ -22167,7 +25283,7 @@ mod tests {
             (2, false) => &[(0xaa, 2), (0xbb, 2)],
             (3, false) => &[(0xbb, 3)],
             (4, false) => &[(0xaa, 4)],
-            // One key twice in a block (audit finding H21).
+            // One key twice in a block.
             _ => &[(0xbb, 5), (0xaa, 6), (0xaa, 7)],
         };
         let word = |byte: u8| {
@@ -22634,8 +25750,7 @@ mod tests {
 
     #[tokio::test]
     async fn keyed_evm_events_keep_late_history_across_a_live_undo() {
-        // Audit probe (F1, `audit_probe_late_history_disappears_after_live_undo`),
-        // inverted and driven through the lanes: live block 4 moved key 0xaa
+        // Driven through the lanes: live block 4 moved key 0xaa
         // before history delivered block 2's older 0xaa event. The block-local
         // reducer skipped that event but covered block 2, so undoing block 4
         // restored the key's value from before block 2: none. It must hold
@@ -23222,7 +26337,7 @@ mod tests {
 
     #[test]
     fn readiness_wakes_its_watchers_only_when_it_changes() {
-        // Report 2026-10-13 §9: `execution live readiness changed` was logged, ready
+        // `execution live readiness changed` was logged, ready
         // and unchanged, on every block.
         let (sender, mut receiver) = tokio::sync::watch::channel(false);
         signal_readiness(Some(&sender), true);
@@ -23239,7 +26354,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_processor_deferred_at_an_anchor_finalizes_when_its_coverage_arrives() {
-        // Report 2026-10-13 §3: a live commit landed after its anchor was
+        // A live commit landed after its anchor was
         // accepted and stayed included until another anchor arrived.
         let chain = live_blocks(1);
         let anchor = &chain[1];
@@ -23305,9 +26420,87 @@ mod tests {
         );
     }
 
+    /// A lane that set a block aside does not finalize through it: a finality
+    /// advance above the block waits until the block is applied.
+    #[tokio::test]
+    async fn a_lane_does_not_finalize_past_a_block_it_set_aside() {
+        let chain = live_blocks(3);
+        let skipped = skipping_lane("input-skip-finality", 1, usize::MAX);
+        let (_directory, store) = store().await;
+        let lanes: Vec<Arc<dyn Processor>> = vec![skipped.clone()];
+        let mut steps = block_events(&chain);
+        steps.push(LiveStep::Delay(Duration::from_millis(300)));
+        run_live(&input_skip_live(
+            &store,
+            &lanes,
+            steps,
+            &[skipped.as_ref()],
+            8,
+        ))
+        .await
+        .expect("live run");
+        assert_eq!(covered(&store, skipped.as_ref(), &chain).await, [0, 2, 3]);
+
+        let finality = SharedFinalityRuntime::new(
+            store.clone(),
+            Arc::new(ScriptedFinalitySource::new(
+                fixture_source_descriptor(
+                    "skipped-block-finality",
+                    BlockRange::single(chain[3].block.number),
+                ),
+                ConsensusCheckpoint {
+                    beacon_slot: 1,
+                    beacon_block_root: [1; 32],
+                    execution_block_hash: BlockHash::ZERO,
+                    obtained_at_unix_seconds: 1,
+                    source: "fixture".to_owned(),
+                },
+                Vec::new(),
+            )),
+            Vec::new(),
+            SharedFinalityRuntimeConfig::default(),
+        )
+        .expect("shared finality runtime");
+        let anchor = chain[3].block;
+        let outcome = finality
+            .finalize_processor(skipped.as_ref(), anchor.hash, anchor.number)
+            .await
+            .expect("finality");
+        assert!(matches!(outcome, ProcessorFinality::Deferred));
+        assert_eq!(
+            store
+                .finalized_through(skipped.descriptor())
+                .await
+                .expect("finalized"),
+            None
+        );
+
+        let applied = skipping_lane("input-skip-finality", 1, 0);
+        let applied_lanes: Vec<Arc<dyn Processor>> = vec![applied.clone()];
+        input_wait_live(&store, &applied_lanes, Vec::new())
+            .fill_deferred_blocks(applied.as_ref(), &mut SharedLiveReport::default())
+            .await
+            .expect("fill");
+        let outcome = finality
+            .finalize_processor(applied.as_ref(), anchor.hash, anchor.number)
+            .await
+            .expect("finality");
+        assert!(matches!(
+            outcome,
+            ProcessorFinality::Finalized(BlockNumber(3))
+        ));
+        assert_eq!(
+            store
+                .finalized_through(skipped.descriptor())
+                .await
+                .expect("finalized"),
+            Some(BlockNumber(3))
+        );
+    }
+
     #[tokio::test]
     async fn a_block_committed_below_finalized_coverage_is_finalized() {
-        // Report 2026-10-13 §3: an older block committed after finality passed
+        // An older block committed after finality passed
         // its height stayed an included island until another anchor arrived.
         let chain = live_blocks(2);
         let (older, anchor) = (&chain[1], &chain[2]);
@@ -24148,12 +27341,12 @@ mod tests {
             .await
             .expect("finality after the restart");
         assert_eq!(report.finalized_through, Some(BlockNumber(2)));
-        assert_eq!(
+        assert_ne!(
             store
-                .coverage_block_by_hash(counter.descriptor(), chain[2].block.hash)
+                .coverage_hash(counter.descriptor(), chain[2].block.number)
                 .await
                 .expect("coverage lookup"),
-            None,
+            Some(chain[2].block.hash),
             "the contradicted block kept its coverage"
         );
     }
@@ -24884,12 +28077,12 @@ mod tests {
             announced(&store, counter.as_ref()).await,
             [(BlockNumber(4), BlockNumber(4))]
         );
-        assert_eq!(
+        assert_ne!(
             store
-                .coverage_block_by_hash(counter.descriptor(), forged.block.hash)
+                .coverage_hash(counter.descriptor(), forged.block.number)
                 .await
                 .expect("coverage lookup"),
-            None
+            Some(forged.block.hash)
         );
     }
 
@@ -25921,12 +29114,12 @@ mod tests {
                 lane.descriptor().id
             );
             for frame in &branch_a {
-                assert_eq!(
+                assert_ne!(
                     store
-                        .coverage_block_by_hash(lane.descriptor(), frame.block.hash)
+                        .coverage_hash(lane.descriptor(), frame.block.number)
                         .await
                         .expect("coverage lookup"),
-                    None,
+                    Some(frame.block.hash),
                     "{} still covers block {}",
                     lane.descriptor().id,
                     frame.block.number.0
@@ -25995,10 +29188,10 @@ mod tests {
         for frame in &chain {
             assert_eq!(
                 store
-                    .coverage_block_by_hash(counter.descriptor(), frame.block.hash)
+                    .coverage_hash(counter.descriptor(), frame.block.number)
                     .await
                     .expect("coverage lookup"),
-                Some(frame.block.number),
+                Some(frame.block.hash),
                 "block {} lost its output",
                 frame.block.number.0
             );
@@ -26067,10 +29260,10 @@ mod tests {
             for frame in &chain[..=5] {
                 assert_eq!(
                     store
-                        .coverage_block_by_hash(lane.descriptor(), frame.block.hash)
+                        .coverage_hash(lane.descriptor(), frame.block.number)
                         .await
                         .expect("coverage lookup"),
-                    Some(frame.block.number),
+                    Some(frame.block.hash),
                     "{id}"
                 );
             }
@@ -26351,10 +29544,11 @@ mod tests {
                 let number = frame.block.number;
                 assert_eq!(
                     store
-                        .coverage_block_by_hash(lane.descriptor(), frame.block.hash)
+                        .coverage_hash(lane.descriptor(), number)
                         .await
-                        .expect("coverage lookup"),
-                    (number.0 <= 2).then_some(number),
+                        .expect("coverage lookup")
+                        == Some(frame.block.hash),
+                    number.0 <= 2,
                     "{id} block {}",
                     number.0
                 );

@@ -23,6 +23,7 @@ fn descriptor() -> ProcessorDescriptor {
             allow_filtered: false,
             filter: FilterScope::default(),
             minimum_finality: Finality::Attested,
+            sparse: false,
         }],
         mode: ReductionMode::BlockLocal,
         delivery_ordering: DeliveryOrdering::BlockVersionedIdempotent,

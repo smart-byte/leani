@@ -3,10 +3,12 @@
 
 use leani_primitives::{
     Address, BlobSidecar, BlockFrame, BlockHash, BlockRef, ChainId, Finality, HeaderEnvelope, Log,
-    Material, Provenance, Quantity, ReceiptEnvelope, StateDiff, Trace, TransactionEnvelope,
+    Provenance, Quantity, ReceiptEnvelope, StateDiff, Trace, TransactionEnvelope,
     VerificationReport, Withdrawal,
 };
 use serde::Deserialize;
+
+use crate::frame_v2::MaterialV2;
 
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(serde::Serialize))]
@@ -14,14 +16,14 @@ pub(crate) struct BlockFrameV1 {
     chain_id: ChainId,
     block: BlockRef,
     finality: Finality,
-    header: Material<HeaderEnvelopeV1>,
-    transactions: Material<Vec<TransactionEnvelope>>,
-    receipts: Material<Vec<ReceiptEnvelope>>,
-    logs: Material<Vec<Log>>,
-    withdrawals: Material<Vec<Withdrawal>>,
-    blob_sidecars: Material<Vec<BlobSidecar>>,
-    traces: Material<Vec<Trace>>,
-    state_diffs: Material<Vec<StateDiff>>,
+    header: MaterialV2<HeaderEnvelopeV1>,
+    transactions: MaterialV2<Vec<TransactionEnvelope>>,
+    receipts: MaterialV2<Vec<ReceiptEnvelope>>,
+    logs: MaterialV2<Vec<Log>>,
+    withdrawals: MaterialV2<Vec<Withdrawal>>,
+    blob_sidecars: MaterialV2<Vec<BlobSidecar>>,
+    traces: MaterialV2<Vec<Trace>>,
+    state_diffs: MaterialV2<Vec<StateDiff>>,
     provenance: Vec<Provenance>,
     verification: VerificationReport,
 }
@@ -71,16 +73,17 @@ impl BlockFrameV1 {
             chain_id: self.chain_id,
             block: self.block,
             finality: self.finality,
-            header,
-            transactions: self.transactions,
-            receipts: self.receipts,
-            logs: self.logs,
-            withdrawals: self.withdrawals,
-            blob_sidecars: self.blob_sidecars,
-            traces: self.traces,
-            state_diffs: self.state_diffs,
+            header: header.upgrade(),
+            transactions: self.transactions.upgrade(),
+            receipts: self.receipts.upgrade(),
+            logs: self.logs.upgrade(),
+            withdrawals: self.withdrawals.upgrade(),
+            blob_sidecars: self.blob_sidecars.upgrade(),
+            traces: self.traces.upgrade(),
+            state_diffs: self.state_diffs.upgrade(),
             provenance: self.provenance,
             verification: self.verification,
+            skipped: Vec::new(),
         })
     }
 }

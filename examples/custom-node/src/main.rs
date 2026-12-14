@@ -86,6 +86,7 @@ impl BlockSummaryProcessor {
                     allow_filtered: false,
                     filter: FilterScope::default(),
                     minimum_finality: Finality::Unattested,
+                    sparse: false,
                 }],
                 mode: ReductionMode::BlockLocal,
                 delivery_ordering: DeliveryOrdering::BlockVersionedIdempotent,

@@ -5,8 +5,8 @@ mod contract;
 mod descriptor;
 
 pub use contract::{
-    ChangeOperation, DomainChange, DomainChanges, EncodedDelta, Processor, ProcessorError,
-    ReducerTransaction,
+    ChainAccount, ChainState, ChangeOperation, DomainChange, DomainChanges, EncodedDelta,
+    Processor, ProcessorError, ReducedBlockChainState, ReducerTransaction, UnavailableChainRead,
 };
 pub use descriptor::{
     ArtifactPolicy, ArtifactPolicyMode, ArtifactWindow, CheckpointPolicy, CheckpointPolicyMode,

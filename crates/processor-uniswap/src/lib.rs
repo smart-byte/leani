@@ -124,6 +124,7 @@ impl UniswapLatestProcessor {
                     ..FilterScope::default()
                 },
                 minimum_finality: Finality::Unattested,
+                sparse: false,
             }],
             mode: ReductionMode::OrderedState,
             delivery_ordering: DeliveryOrdering::Canonical,
@@ -439,6 +440,7 @@ fn uniswap_requirement(config: &UniswapConfig) -> DataRequirement {
             ..FilterScope::default()
         },
         minimum_finality: Finality::Unattested,
+        sparse: false,
     }
 }
 
@@ -839,7 +841,7 @@ mod tests {
 
     #[tokio::test]
     async fn ordered_latest_keeps_the_newest_observation_when_an_older_block_arrives() {
-        // Audit probe (Processor-8): the ordered latest reducer wrote without
+        // The ordered latest reducer wrote without
         // comparing positions, unlike the block-local observation reducer.
         let pool = Address::new([3; 20]);
         let processor = UniswapLatestProcessor::new(UniswapConfig {

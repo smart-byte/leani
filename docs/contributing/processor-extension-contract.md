@@ -26,6 +26,39 @@ The source planner, historical/live runtimes, SQLite reducer, undo journal,
 finality handling, generic API, and durable subscriptions operate on the
 `Processor` trait and do not branch on how a processor was constructed.
 
+## Migrate Rust integrations
+
+When moving from block frame schema 2 to schema 3, rebuild native callers
+with matching versions of the Leani crates. Follow the
+[store upgrade procedure](/docs/operations/runbook/#upgrade-from-block-frame-schema-2)
+before opening existing data.
+
+- Set `DataRequest.sparse` and `DataRequirement.sparse` to `false` for
+  dense history. Set `FilterScope.slots` to an empty vector and
+  `FilterScope.sampling` to `None` to retain the previous selection.
+  Supply an empty `skipped` vector on both `BlockFrame` and
+  `HistoricalBatchItem` for contiguous blocks. For sparse history carry
+  the omitted hashes through to the store in ascending block order.
+- Start with `StoreConfig::new(path)`. It defaults `chain_state` and
+  `history_event_size` to `None`. Use `with_chain_state` to supply a state
+  provider. For HTTP backfills set `history_event_size` to
+  `Some(leani_api::history_event_size)` so the store budgets encoded events.
+- Handle `HistoricalBatchOutcome.suggested_blocks` and
+  `remaining_work_blocks` when sizing the next batch. A missing work limit
+  means the stream has no subscription work cap. Use `..` in patterns
+  that need only part of the outcome. Set `LiveLaneGap.detail` to `None`
+  when the lane has no further explanation.
+- Handle `ProcessorError::Unavailable` separately from invalid input.
+  `StoreError::HistoricalBatchLimit` and `HistoricalWorkLimit` report
+  `fitting_blocks`. Retry only a nonempty prefix. On
+  `ReductionInputUnavailable` the batch has not committed. Retry the
+  ready prefix and check unavailable input outside the write transaction.
+- Use `unfinalized_coverage_by_hash` for blocks above finality and
+  `coverage_hash` by height for finalized coverage. The store no longer
+  exposes `coverage_block_by_hash`. Take `stream_id` from the result of
+  `create_backfill_delivery_stream` instead of deriving it with
+  `backfill_delivery_stream_id`. Keep each cursor with its stream ID.
+
 ## Current extension contract
 
 An external binary supplies a `ProcessorRegistry`:

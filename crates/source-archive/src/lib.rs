@@ -697,6 +697,7 @@ mod tests {
             ),
             provenance: Vec::new(),
             verification: leani_primitives::VerificationReport::default(),
+            skipped: Vec::new(),
         }
     }
 
@@ -757,6 +758,7 @@ mod tests {
                 filters: FilterSet::default(),
                 minimum_finality: Finality::Finalized,
                 verification_policy: VerificationPolicy::CompleteCryptographic,
+                sparse: false,
             })
             .await
             .expect("plan");
@@ -869,6 +871,7 @@ mod tests {
                 filters: FilterSet::default(),
                 minimum_finality,
                 verification_policy: VerificationPolicy::TrustedDataset,
+                sparse: false,
             })
             .await?;
         let mut frames = Vec::new();
@@ -932,6 +935,7 @@ mod tests {
                 filters: FilterSet::default(),
                 minimum_finality: Finality::Finalized,
                 verification_policy: VerificationPolicy::TrustedDataset,
+                sparse: false,
             })
             .await
             .expect("plans from the manifest's bundles");
@@ -956,7 +960,7 @@ mod tests {
     #[tokio::test]
     async fn frames_must_carry_the_manifest_chain_and_finality() {
         let range = BlockRange::new(BlockNumber(1), BlockNumber(2)).expect("range");
-        // Audit History-5: each frame's own chain and finality were trusted.
+        // Each frame's own chain and finality were trusted.
         let (first, mut foreign) = blocks_one_and_two();
         foreign.chain_id = ChainId(5);
         let directory = tempfile::tempdir().expect("tempdir");
@@ -1040,7 +1044,7 @@ mod tests {
         )
         .await
         .expect("frames");
-        // Audit History-5: the object's own verification claims were
+        // The object's own verification claims were
         // passed through.
         let checks = &frames[1].verification;
         for (name, check) in [
@@ -1093,7 +1097,7 @@ mod tests {
             .await
             .expect("a regular object");
 
-        // Audit History-5: the object path followed a symbolic link out of
+        // The object path followed a symbolic link out of
         // the archive directory.
         fs::remove_file(directory.path().join("frames.jsonl")).expect("remove object");
         std::os::unix::fs::symlink(
@@ -1255,6 +1259,7 @@ mod tests {
                 filters: FilterSet::default(),
                 minimum_finality: Finality::Finalized,
                 verification_policy: VerificationPolicy::TrustedDataset,
+                sparse: false,
             })
             .await
             .expect("plan");
@@ -1331,6 +1336,7 @@ mod tests {
                 filters: FilterSet::default(),
                 minimum_finality: Finality::Finalized,
                 verification_policy: VerificationPolicy::TrustedDataset,
+                sparse: false,
             })
             .await
             .expect("plan");

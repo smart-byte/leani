@@ -1,5 +1,6 @@
 //! Normalized, field-oriented block material.
 
+use alloy_primitives::B256;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -107,6 +108,68 @@ pub struct HeaderEnvelope {
     pub consensus_size_bytes: Option<u64>,
 }
 
+impl HeaderEnvelope {
+    /// The state root of `block`'s header, read from the canonical RLP once
+    /// it hashes to the block's hash and names its parent, number and
+    /// timestamp: `None` without RLP or for RLP of another header.
+    #[must_use]
+    pub fn state_root(&self, block: &BlockRef) -> Option<BlockHash> {
+        Some(BlockHash::new(
+            (*self.fields(block)?.get(3)?).try_into().ok()?,
+        ))
+    }
+
+    /// The access list hash `block`'s header commits to (EIP-7928), read as
+    /// [`Self::state_root`] reads the state root: `Some(None)` for a header
+    /// from before Amsterdam, which commits to none.
+    #[must_use]
+    pub fn block_access_list_hash(&self, block: &BlockRef) -> Option<Option<B256>> {
+        // After the requests hash (EIP-7685), field 20.
+        const FIELD: usize = 21;
+        let fields = self.fields(block)?;
+        match fields.get(FIELD) {
+            None => Some(None),
+            Some(hash) => Some(Some(B256::from(<[u8; 32]>::try_from(*hash).ok()?))),
+        }
+    }
+
+    /// Each field of `block`'s header, a string's bytes in the header's
+    /// order, once its canonical RLP hashes to the block's hash and names
+    /// its parent, number and timestamp.
+    fn fields(&self, block: &BlockRef) -> Option<Vec<&[u8]>> {
+        let encoded = self.rlp.as_deref()?;
+        if alloy_primitives::keccak256(encoded).0 != *block.hash.as_array() {
+            return None;
+        }
+        let mut input = encoded;
+        let list = alloy_rlp::Header::decode(&mut input).ok()?;
+        if !list.list || list.payload_length != input.len() {
+            return None;
+        }
+        let mut fields = Vec::new();
+        while !input.is_empty() {
+            let header = alloy_rlp::Header::decode(&mut input).ok()?;
+            if header.list {
+                return None;
+            }
+            let (value, rest) = input.split_at_checked(header.payload_length)?;
+            input = rest;
+            fields.push(value);
+        }
+        let integer = |bytes: &[u8]| -> Option<u64> {
+            (bytes.len() <= 8).then(|| {
+                bytes
+                    .iter()
+                    .fold(0, |value, byte| (value << 8) | u64::from(*byte))
+            })
+        };
+        (*fields.first()? == block.parent_hash.as_array()
+            && integer(fields.get(8)?)? == block.number.0
+            && integer(fields.get(11)?)? == block.timestamp)
+            .then_some(fields)
+    }
+}
+
 /// Decoded transaction fields plus optional canonical EIP-2718 bytes.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TransactionEnvelope {
@@ -144,6 +207,24 @@ pub struct ReceiptEnvelope {
     pub logs: Vec<Log>,
 }
 
+impl ReceiptEnvelope {
+    /// Whether the receipt's canonical encoding holds the state root after
+    /// its transaction where a receipt since EIP-658 (Byzantium) holds a
+    /// status, so it has no `success` to give.
+    #[must_use]
+    pub fn holds_state_root(&self) -> bool {
+        let Some(mut encoded) = self.encoded.as_deref() else {
+            return false;
+        };
+        // A legacy receipt is the list [root or status, gas, bloom, logs]; a
+        // typed one came only after EIP-658.
+        self.transaction_type == 0
+            && alloy_rlp::Header::decode(&mut encoded).is_ok_and(|header| header.list)
+            && alloy_rlp::Header::decode(&mut encoded)
+                .is_ok_and(|first| !first.list && first.payload_length == 32)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Log {
     pub address: Address,
@@ -155,6 +236,17 @@ pub struct Log {
     pub transaction_hash: Option<TransactionHash>,
     pub transaction_index: u32,
     pub log_index: u32,
+}
+
+impl Log {
+    /// The heap bytes the log takes in a vector of logs: its place there,
+    /// its topics and its data.
+    #[must_use]
+    pub fn estimated_heap_bytes(&self) -> u64 {
+        vector_elements::<Self>(1)
+            .saturating_add(vector_elements::<[u8; 32]>(self.topics.len()))
+            .saturating_add(dynamic_bytes(self.data.len()))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -207,6 +299,14 @@ pub struct BlockFrame {
     pub state_diffs: Material<Vec<StateDiff>>,
     pub provenance: Vec<Provenance>,
     pub verification: VerificationReport,
+    /// The blocks right before this one that the source sent no frame for,
+    /// oldest first: their hashes, so coverage keeps every block's hash. The
+    /// first one's parent is the previous frame's block, and this block's
+    /// parent is the last one. Their material is empty within the frames'
+    /// scope, or folded into this frame when it is sampled. Defaulted for JSON
+    /// frames written before this field existed.
+    #[serde(default)]
+    pub skipped: Vec<BlockHash>,
 }
 
 impl BlockFrame {
@@ -335,7 +435,7 @@ impl BlockFrame {
             && let Some(receipts) = receipts
         {
             if receipts.iter().any(|receipt| {
-                receipt.success.is_none()
+                (receipt.success.is_none() && !receipt.holds_state_root())
                     || receipt.gas_used.is_none()
                     || receipt.effective_gas_price.is_none()
             }) {
@@ -476,6 +576,7 @@ impl BlockFrame {
             .saturating_add(sidecars)
             .saturating_add(traces)
             .saturating_add(state_diffs)
+            .saturating_add(vector_elements::<BlockHash>(self.skipped.len()))
     }
 }
 
@@ -489,11 +590,9 @@ fn vector_elements<T>(length: usize) -> u64 {
 }
 
 fn logs_heap_bytes(logs: &[Log]) -> u64 {
-    vector_elements::<Log>(logs.len()).saturating_add(logs.iter().fold(0_u64, |total, log| {
-        total
-            .saturating_add(vector_elements::<[u8; 32]>(log.topics.len()))
-            .saturating_add(dynamic_bytes(log.data.len()))
-    }))
+    logs.iter().fold(0_u64, |total, log| {
+        total.saturating_add(log.estimated_heap_bytes())
+    })
 }
 
 /// Whether `receipts` hold exactly one receipt per transaction, in order.
@@ -557,6 +656,7 @@ mod tests {
             state_diffs: Material::Missing(MissingReason::Unsupported),
             provenance: Vec::new(),
             verification: VerificationReport::default(),
+            skipped: Vec::new(),
         }
     }
 
@@ -584,6 +684,14 @@ mod tests {
             completeness: Completeness::VerifiedPredicate,
         };
         assert!(frame.estimated_heap_bytes() >= 128 + 64);
+    }
+
+    #[test]
+    fn heap_estimate_includes_skipped_hashes() {
+        let mut frame = frame();
+        let without = frame.estimated_heap_bytes();
+        frame.skipped = vec![BlockHash::ZERO; 1_000];
+        assert!(frame.estimated_heap_bytes() >= without + 32_000);
     }
 
     #[test]
@@ -652,6 +760,149 @@ mod tests {
             blob_gas_price: None,
             logs: Vec::new(),
         }
+    }
+
+    /// A header's state root is read from its RLP only for the block the RLP
+    /// hashes to and whose parent, number and timestamp it names.
+    #[test]
+    fn a_header_names_its_state_root_only_for_its_block() {
+        use alloy_rlp::Encodable as _;
+
+        let mut fields = Vec::new();
+        let bytes: [&[u8]; 7] = [
+            &[7; 32],
+            &[0x1d; 32],
+            &[0; 20],
+            &[0x5e; 32],
+            &[0; 32],
+            &[0; 32],
+            &[0; 256],
+        ];
+        for field in bytes {
+            field.encode(&mut fields);
+        }
+        for field in [0_u64, 5, 30_000_000, 21_000, 99] {
+            field.encode(&mut fields);
+        }
+        let rest: [&[u8]; 3] = [&[], &[0; 32], &[0; 8]];
+        for field in rest {
+            field.encode(&mut fields);
+        }
+        let mut rlp = Vec::new();
+        alloy_rlp::Header {
+            list: true,
+            payload_length: fields.len(),
+        }
+        .encode(&mut rlp);
+        rlp.extend(fields);
+        let block = BlockRef {
+            number: 5.into(),
+            hash: BlockHash::new(alloy_primitives::keccak256(&rlp).0),
+            parent_hash: BlockHash::new([7; 32]),
+            timestamp: 99,
+        };
+        let Material::Complete(mut envelope) = grouped_frame().header else {
+            unreachable!("grouped_frame() has a complete header")
+        };
+        envelope.rlp = Some(rlp);
+        assert_eq!(
+            envelope.state_root(&block),
+            Some(BlockHash::new([0x5e; 32]))
+        );
+        for other in [
+            BlockRef {
+                hash: BlockHash::ZERO,
+                ..block
+            },
+            BlockRef {
+                parent_hash: BlockHash::ZERO,
+                ..block
+            },
+            BlockRef {
+                number: 6.into(),
+                ..block
+            },
+            BlockRef {
+                timestamp: 98,
+                ..block
+            },
+        ] {
+            assert_eq!(envelope.state_root(&other), None, "{other:?}");
+        }
+        envelope.rlp = None;
+        assert_eq!(envelope.state_root(&block), None, "without its RLP");
+    }
+
+    /// A header names the access list hash it commits to (EIP-7928) only for
+    /// its block; one before Amsterdam commits to none.
+    #[test]
+    fn a_header_names_its_access_list_hash_only_for_its_block() {
+        use alloy_rlp::Encodable as _;
+
+        let header = |after_requests: &[&[u8]]| {
+            let mut fields = Vec::new();
+            let leading: [&[u8]; 7] = [
+                &[7; 32],
+                &[0x1d; 32],
+                &[0; 20],
+                &[0x5e; 32],
+                &[0; 32],
+                &[0; 32],
+                &[0; 256],
+            ];
+            for field in leading {
+                field.encode(&mut fields);
+            }
+            for field in [0_u64, 5, 30_000_000, 21_000, 99] {
+                field.encode(&mut fields);
+            }
+            // Extra data, mix hash, nonce, base fee, withdrawals root, blob
+            // gas used, excess blob gas, parent beacon root, requests hash.
+            let prague: [&[u8]; 9] = [
+                &[],
+                &[0; 32],
+                &[0; 8],
+                &[7],
+                &[0; 32],
+                &[],
+                &[],
+                &[0; 32],
+                &[0; 32],
+            ];
+            for field in prague.into_iter().chain(after_requests.iter().copied()) {
+                field.encode(&mut fields);
+            }
+            let mut rlp = Vec::new();
+            alloy_rlp::Header {
+                list: true,
+                payload_length: fields.len(),
+            }
+            .encode(&mut rlp);
+            rlp.extend(fields);
+            let block = BlockRef {
+                number: 5.into(),
+                hash: BlockHash::new(alloy_primitives::keccak256(&rlp).0),
+                parent_hash: BlockHash::new([7; 32]),
+                timestamp: 99,
+            };
+            let Material::Complete(mut envelope) = grouped_frame().header else {
+                unreachable!("grouped_frame() has a complete header")
+            };
+            envelope.rlp = Some(rlp);
+            (envelope, block)
+        };
+        let (amsterdam, block) = header(&[&[0xba; 32], &[0x30, 0x39]]);
+        assert_eq!(
+            amsterdam.block_access_list_hash(&block),
+            Some(Some(B256::repeat_byte(0xba)))
+        );
+        let other = BlockRef {
+            number: 6.into(),
+            ..block
+        };
+        assert_eq!(amsterdam.block_access_list_hash(&other), None);
+        let (prague, block) = header(&[]);
+        assert_eq!(prague.block_access_list_hash(&block), Some(None));
     }
 
     /// A frame filling every field group: one type-2 and one type-3 transaction.

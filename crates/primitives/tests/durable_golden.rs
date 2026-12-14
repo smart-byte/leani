@@ -2,9 +2,9 @@ use leani_primitives::{
     Address, BLOCK_FRAME_SCHEMA_VERSION, BlobSidecar, BlockFrame, BlockHash, BlockNumber,
     BlockRange, BlockRef, ChainId, ChangeCursor, CheckStatus, Completeness, ConsensusAnchor,
     FilterScope, Finality, HeaderEnvelope, Log, Material, MissingReason, ObjectIdentity,
-    ProcessorCursor, Provenance, Quantity, ReceiptEnvelope, SourceId, SourceKind, StateDiff,
-    TopicFilter, Trace, TransactionEnvelope, TransactionHash, TrustModel, VerificationCheck,
-    VerificationReport, Withdrawal,
+    ProcessorCursor, Provenance, Quantity, ReceiptEnvelope, Sampling, SourceId, SourceKind,
+    StateDiff, TopicFilter, Trace, TransactionEnvelope, TransactionHash, TrustModel,
+    VerificationCheck, VerificationReport, Withdrawal,
     durable::{DurableKind, decode, encode},
 };
 
@@ -57,11 +57,11 @@ fn processor_cursor_v1_encoding_is_stable() {
 }
 
 #[test]
-fn block_frame_v2_encoding_is_stable() {
+fn block_frame_v3_encoding_is_stable() {
     let frame = fixture_frame();
     let encoded = encode(DurableKind::BlockFrame, BLOCK_FRAME_SCHEMA_VERSION, &frame)
         .expect("encode fixture");
-    let expected = include_str!("fixtures/block_frame_v2.hex").trim();
+    let expected = include_str!("fixtures/block_frame_v3.hex").trim();
     assert_eq!(hex::encode(&encoded), expected);
     let decoded: BlockFrame = decode(
         DurableKind::BlockFrame,
@@ -73,7 +73,7 @@ fn block_frame_v2_encoding_is_stable() {
 }
 
 #[test]
-fn block_frame_missing_material_v2_encoding_is_stable() {
+fn block_frame_missing_material_v3_encoding_is_stable() {
     let mut frame = fixture_frame();
     frame.header = Material::Missing(MissingReason::NotRequested);
     frame.transactions = Material::Missing(MissingReason::Unsupported);
@@ -82,7 +82,7 @@ fn block_frame_missing_material_v2_encoding_is_stable() {
     frame.withdrawals = Material::Missing(MissingReason::Pruned);
     let encoded = encode(DurableKind::BlockFrame, BLOCK_FRAME_SCHEMA_VERSION, &frame)
         .expect("encode fixture");
-    let expected = include_str!("fixtures/block_frame_missing_v2.hex").trim();
+    let expected = include_str!("fixtures/block_frame_missing_v3.hex").trim();
     assert_eq!(hex::encode(&encoded), expected);
     let decoded: BlockFrame = decode(
         DurableKind::BlockFrame,
@@ -151,6 +151,7 @@ fn fixture_frame() -> BlockFrame {
         }]),
         provenance: vec![fixture_provenance()],
         verification: fixture_verification(),
+        skipped: vec![BlockHash::new([0x99; 32])],
     }
 }
 
@@ -166,6 +167,8 @@ fn fixture_scope() -> FilterScope {
         transaction_types: vec![2, 3],
         senders: vec![Address::new([0x66; 20])],
         recipients: vec![Address::new([0x77; 20])],
+        slots: vec![(Address::new([0x33; 20]), [0x88; 32])],
+        sampling: Some(Sampling::Blocks(100)),
     }
 }
 
