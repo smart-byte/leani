@@ -712,6 +712,11 @@ fn offline_signature_checks_bind_the_file_to_distinct_signers_and_the_network() 
     fs::write(&signature, format!("{first}\n{first}\n")).expect("duplicate");
     assert!(check(0, None).is_err());
     assert!(check(2, None).is_err());
+    let repeated = leani_archive::Trust {
+        signers: vec![a, a],
+        threshold: 2,
+    };
+    assert!(sign::verify_signatures(&file, &repeated, None).is_err());
     fs::write(&signature, format!("{first}\n{second}\n")).expect("both");
     assert!(check(2, Some("mainnet")).is_ok());
     assert!(check(2, Some("sepolia")).is_err());
@@ -721,6 +726,74 @@ fn offline_signature_checks_bind_the_file_to_distinct_signers_and_the_network() 
     fs::write(&signature, line).expect("control signature");
     assert!(check(1, None).is_ok());
     assert!(check(1, Some("mainnet")).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn publication_finishes_a_signed_switch_before_building_the_next_era() {
+    for switched in [false, true] {
+        let dir = tempfile::tempdir().expect("directory");
+        let (corpus, _) = signed_remote_fixture(dir.path());
+        let file = corpus.join(leani_archive::RELEASE);
+        let mut release =
+            leani_archive::Release::parse(&fs::read(&file).expect("release")).expect("parse");
+        let current = release.head;
+        release.head.block = leani_archive::BLOCKS_PER_ERA - 1;
+        let older = |sequence| {
+            let mut release = release.clone();
+            release.sequence = sequence;
+            let bytes = serde_json::to_vec(&release).expect("release");
+            let (_, sig) = leani_archive::sign_manifest(&bytes, &[0x42; 32]).expect("sign");
+            (bytes, sig)
+        };
+        let (previous, old_sig) = older(4);
+        let (pending, new_sig) = older(5);
+        let key = "leani-archive/v1/ethereum-sepolia/release.json";
+        let receipt = corpus.join(".uploaded-release.json");
+        let (endpoint, objects, puts) = super::upload::tests::bucket().await;
+        let publish = Publish {
+            bucket: super::upload::tests::sepolia(&endpoint),
+            key_file: dir.path().join("publisher.key"),
+            long_runs: Vec::new(),
+        };
+        fs::write(&file, &pending).expect("pending");
+        fs::write(&receipt, &previous).expect("receipt");
+        fs::write(corpus.join("release.json.sig"), format!("{new_sig}\n")).expect("signature");
+        objects.lock().expect("objects").extend([
+            (
+                key.to_owned(),
+                if switched {
+                    pending.clone()
+                } else {
+                    previous.clone()
+                },
+            ),
+            (
+                format!("{key}.sig"),
+                format!("{new_sig}\n{old_sig}\n").into_bytes(),
+            ),
+        ]);
+        assert!(matches!(
+            publish
+                .pass(&corpus, None)
+                .await
+                .expect("finish and advance"),
+            Exit::Success
+        ));
+        let latest = fs::read(&receipt).expect("last receipt");
+        assert_eq!(
+            leani_archive::Release::parse(&latest).expect("latest").head,
+            current
+        );
+        assert_eq!(objects.lock().expect("objects")[key], latest);
+        assert_eq!(
+            puts.lock()
+                .expect("puts")
+                .iter()
+                .filter(|name| **name == key)
+                .count(),
+            if switched { 1 } else { 2 }
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -668,10 +668,11 @@ each keeps the others' lines:
 leani archive sign --key-file ./cosigner.key /srv/pub/release.json
 ```
 
-A server takes the files in `--out` first, and keeps the files of the
-release before, so a node reading it finds them while the next one goes up;
-`release.json` and `release.json.sig` go up last, once enough signers have
-signed. Once they are up, `--against` compares every file the server sends
+Upload the files in `--out` first and keep everything named by the previous
+release. Once enough signers have signed, use `leani archive upload` to
+switch the signed head. A manual upload needs the same signature overlap
+and cache delays described below. Once the switch is complete, `--against`
+compares every file the server sends
 with the local copy, a file above its listing's piece size piece by piece,
 then reads the release and its head block as a node does, trusting the local
 release's signers:
@@ -822,25 +823,33 @@ bucket does not hold yet, and uploads nothing when one fails. It signs
 `release.json`, uploads missing eraE files when following, uploads the other
 files the bucket lacks and reconciles the release and its signatures. A
 missing signature or a change of keys takes effect on the next successful
-pass even between eras. Data files
-are named by their root or digest and stored with `Cache-Control: public,
-max-age=31536000, immutable`. `release.json`, its signature and the eraE
-catalog are stored with `Cache-Control: public, max-age=60`.
+pass even between eras. Data files carry their root or digest in the name
+and use `Cache-Control: public, max-age=31536000, immutable`. The two
+release objects and the eraE catalog use
+`Cache-Control: public, max-age=60, must-revalidate`.
 
 Use one writer per bucket prefix. The bucket must support strong ETags and
 conditional PUTs with `If-Match` and `If-None-Match`. These conditions protect
 individual objects. They cannot lock a whole publication across machines.
-When changing a signed head the writer temporarily includes signatures for
-both heads, replaces the release, then removes the previous signatures.
-The writer checks the published bytes at the origin before recording success.
-Caches can still return mismatched versions until both objects refresh.
+The first signature goes up before the first release. To change a signed
+head the writer publishes signatures for both heads, waits one minute for
+cached signatures to expire and then replaces the release. It waits another
+minute for copies of the previous release to expire before removing its
+signatures. The writer confirms the bytes at the origin before recording
+success. Configure caches to honor these lifetimes, including on errors.
+Longer cache overrides or requests spanning the switch can still give a
+reader incompatible versions.
 
 The writer refuses a malformed previous release, a chain or genesis change,
 a lower head, a different hash at the same height and different release
 bytes at the same or a lower sequence. An identical release is accepted.
 A follower also checks the origin against its last successful receipt in
-`.uploaded-release.json`. If the origin lost that release, stop and restore
-the bucket from a verified copy before resuming.
+`.uploaded-release.json`. It can finish its own pending switch on restart,
+even when the next era is ready. If the origin has advanced independently,
+a different switch is in progress or the receipt no longer matches either
+side of the switch, stop. Check the origin and the writer's directory
+against an independently recorded head. Restore missing files from a
+verified copy before resuming. Keep the receipt with the archive.
 
 An address or key index that a release replaces stays in the
 bucket through the next publish, so a node still on the previous release can

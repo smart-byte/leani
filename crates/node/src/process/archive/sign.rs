@@ -90,7 +90,7 @@ pub(super) fn publish(
         out = %out.display(),
         files = staged,
         release = %release.display(),
-        "laid out what the server stores: upload it, keeping the files of the release before, then the release and its signature once enough signers have signed it"
+        "use leani archive upload once enough signers have signed the release and keep the previous release's files"
     );
     Ok(Exit::Success)
 }
