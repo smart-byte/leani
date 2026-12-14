@@ -2,6 +2,10 @@
   "schemaVersion": 1,
   "processors": [
     {
+      "id": "account-state",
+      "description": "Exact balances, nonces, code and storage from verified block access lists (from Amsterdam)"
+    },
+    {
       "id": "blobs-money",
       "description": "Mainnet blob blocks, transactions, fees, burn, capacity, and fork-aware schedule"
     },

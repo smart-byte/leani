@@ -42,11 +42,14 @@ discv5_port = 0
 nat = "none"
 
 [finality]
-kind = "beacon_api"
+kind = "consensus_p2p"
 checkpoint = "0x0000000000000000000000000000000000000000000000000000000000000000"
 checkpoint_slot = 0
-# Managed untrusted Beacon API transport pool. Responses are verified locally
-# from the checkpoint above; these endpoints do not serve execution data.
+# Managed untrusted Beacon API transport pool: where consensus P2P takes the
+# checkpoint's bootstrap when no peer serves it, and what it follows while
+# peers fail; with kind = "beacon_api", the transports themselves. Responses
+# are verified locally from the checkpoint above; these endpoints do not
+# serve execution data.
 endpoints = [
   "https://ethereum-beacon-api.publicnode.com/",
   "https://lodestar-mainnet.chainsafe.io/",

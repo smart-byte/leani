@@ -13,7 +13,11 @@
       "required": ["config_version", "network"],
       "oneOf": [
         { "required": ["blocks"], "not": { "required": ["uniswap"] } },
-        { "required": ["uniswap"], "not": { "required": ["blocks"] } }
+        { "required": ["uniswap"], "not": { "required": ["blocks"] } },
+        {
+          "required": ["archive"],
+          "not": { "anyOf": [{ "required": ["blocks"] }, { "required": ["uniswap"] }] }
+        }
       ],
       "properties": {
         "config_version": { "const": 1 },
@@ -32,6 +36,7 @@
         "confirmation": { "$ref": "#/$defs/confirmation" },
         "blocks": { "$ref": "#/$defs/starterBlocks" },
         "uniswap": { "$ref": "#/$defs/starterUniswap" },
+        "archive": { "$ref": "#/$defs/archive" },
         "api": { "$ref": "#/$defs/starterApi" }
       }
     },
@@ -46,6 +51,17 @@
           "type": "array",
           "minItems": 1,
           "items": { "type": "string", "format": "uri" }
+        },
+        "kind": {
+          "description": "The finality source, when not consensus_p2p: beacon_api follows the endpoints alone.",
+          "enum": [
+            "beacon_api",
+            "consensus_p2p",
+            "json_rpc",
+            "op_gossip",
+            "sequencer_feed",
+            "disabled"
+          ]
         }
       }
     },
@@ -85,9 +101,12 @@
         "budgets",
         "sources",
         "finality",
-        "processors",
         "rpc",
         "api"
+      ],
+      "anyOf": [
+        { "required": ["archive"] },
+        { "required": ["processors"], "properties": { "processors": { "minItems": 1 } } }
       ],
       "properties": {
         "config_version": { "const": 1 },
@@ -106,11 +125,113 @@
         "l1_anchor": { "$ref": "#/$defs/l1Anchor" },
         "processors": {
           "type": "array",
-          "minItems": 1,
+          "description": "At least one, unless the node serves an archive.",
           "items": { "$ref": "#/$defs/processor" }
         },
         "rpc": { "$ref": "#/$defs/rpc" },
-        "api": { "$ref": "#/$defs/api" }
+        "api": { "$ref": "#/$defs/api" },
+        "archive": { "$ref": "#/$defs/archive" }
+      }
+    },
+    "archive": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Archive mode: JSON-RPC answers state reads, eth_call, eth_estimateGas, eth_createAccessList and traces at every block a retro-BAL corpus holds. Name a corpus, a remote corpus, or both; a node that serves an archive needs no processors.",
+      "properties": {
+        "corpus": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A directory leani archive generate corpus wrote its corpus to, keeping every account. With remote, a directory holding any of the remote corpus's files, which reads take from disk instead of the network."
+        },
+        "remote": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["url", "signers"],
+          "description": "An archive on a web server, read by byte range. Its release.json, which names the digests of its corpus, periods and logs manifests, must carry threshold trusted signatures; every record read is checked against those manifests.",
+          "properties": {
+            "url": {
+              "type": "string",
+              "format": "uri",
+              "description": "The archive directory's URL, ending in /: https, or http on a loopback host."
+            },
+            "signers": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "string", "pattern": "^0x[0-9a-fA-F]{40}$" },
+              "description": "Ethereum addresses whose EIP-191 signature of release.json (in release.json.sig) is trusted."
+            },
+            "threshold": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 1,
+              "description": "How many distinct signers must have signed a release, at most as many as signers names."
+            },
+            "index": {
+              "type": "boolean",
+              "default": true,
+              "description": "Whether the node keeps the index bundles the server lists in its data directory, downloading each release's once, so a cold read skips the round trips that open each file. A directory [archive] index names is read instead, and the node then fetches none."
+            }
+          }
+        },
+        "periods": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A directory of period files and bases that leani archive compacted from the corpus, listed in its periods.json; a read crosses a whole period with one lookup. With remote, a directory holding any of the files the release's periods list, which reads take from disk instead of the network."
+        },
+        "index": {
+          "type": "string",
+          "minLength": 1,
+          "description": "An index bundle leani archive generate index wrote for the remote corpus and periods: their files' footers, index tops and filter chunk hashes, which reads then take from memory. Only with remote."
+        },
+        "locator": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A directory of transaction and block hash locator buckets, which answer lookups by hash for the blocks they cover."
+        },
+        "logs": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A logs corpus leani archive generate logs wrote, which answers eth_getLogs for named contracts over the blocks it covers. With remote, a directory holding any of the files of the logs corpus the release names, which reads take from disk instead of the network."
+        },
+        "local": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["max_disk"],
+          "description": "What a node reading a remote archive keeps of it on disk, in archive/ in its data directory: what reads fetched stays there, least recently used first out past max_disk, each range checked against its file's root when read, as one from the network is. Without it, every read of a range the memory cache let go fetches it again.",
+          "properties": {
+            "max_disk": {
+              "$ref": "#/$defs/humanBytes",
+              "description": "Disk everything archive mode keeps may take, above zero."
+            },
+            "pin_window": {
+              "type": "string",
+              "enum": ["full", "3y", "2y", "1y", "90d", "30d", "latest"],
+              "default": "full",
+              "description": "Historical timeframe to pin for configured presets and contracts. Shorter windows still keep the newest yearly base snapshot at or before the window warm on disk."
+            },
+            "pin_logs": {
+              "type": "boolean",
+              "default": true,
+              "description": "Whether to pre-fetch historical and live event logs alongside contract state for pinned targets."
+            },
+            "pin_presets": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "description": "Built-in protocol presets (for example defi, uniswap-v3, aave-v3) to pre-fetch and keep protected from LRU eviction."
+            },
+            "pin_contracts": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^0x[0-9a-fA-F]{40}$"
+              },
+              "description": "Individual 20-byte 0x-prefixed Ethereum addresses to pre-fetch and keep protected from LRU eviction."
+            }
+          }
+        }
       }
     },
     "positiveInteger": { "type": "integer", "minimum": 1 },
@@ -281,7 +402,7 @@
       "properties": {
         "id": { "type": "string", "minLength": 1 },
         "kind": {
-          "enum": ["xatu", "era_e", "archive", "json_rpc", "aws_public"]
+          "enum": ["xatu", "era_e", "archive", "retro_bal", "json_rpc", "aws_public"]
         },
         "priority": {
           "type": "integer",
@@ -308,7 +429,7 @@
         },
         "manifest": {
           "type": "string",
-          "description": "Archive only: the archive manifest. A relative path is relative to the directory of this configuration file."
+          "description": "Archive and retro_bal only: the archive manifest, or a retro-BAL corpus's manifest.json. A relative path is relative to the directory of this configuration file."
         },
         "endpoint": {
           "type": "string",
@@ -714,6 +835,11 @@
         "undo": { "$ref": "#/$defs/undoPolicy" },
         "coverage": { "$ref": "#/$defs/processorCoverage" },
         "live_gap_fill": { "$ref": "#/$defs/processorLiveGapFill" },
+        "on_unavailable_input": {
+          "enum": ["wait", "skip"],
+          "default": "wait",
+          "description": "What the live lane does with a block whose reducer's input, such as chain state past the archive, is not available now. wait: the lane pauses at the block and tries it again, and the blocks after it apply in order once it does. skip: the lane sets the block aside, applies the blocks after it and fills the block by itself once its input is there; only for a block-local processor whose changes are delivered block-versioned, and the node refuses to start any other with it."
+        },
         "settings": {
           "type": "object",
           "description": "Strictly decoded by the selected processor factory",
@@ -766,6 +892,16 @@
           "default": false,
           "description": "Serve JSON-RPC, which has no authentication, on a non-loopback http_bind or ws_bind. Only behind a trusted network or authenticating proxy."
         },
+        "allowed_hosts": {
+          "type": "array",
+          "default": [],
+          "description": "Host names, besides localhost, that requests to the Etherscan-style API on the JSON-RPC listener may address. Any other Host name gets HTTP 421; IP addresses always pass.",
+          "items": {
+            "type": "string",
+            "pattern": "^[^:/?#@*\\s]+$|^\\[[0-9A-Fa-f:.]+\\]$",
+            "description": "A host name or IP address without a scheme or port; IPv6 in brackets"
+          }
+        },
         "allowed_origins": {
           "$ref": "#/$defs/allowedOrigins",
           "description": "Browser origins, besides loopback ones on any port, that may call JSON-RPC over HTTP or WebSocket. Any other Origin gets HTTP 403."
@@ -814,6 +950,32 @@
           "$ref": "#/$defs/humanBytes",
           "default": "16MiB",
           "description": "Most encoded bytes of subscription notifications one chain event may produce for one WebSocket connection, and that a connection may leave unread. A connection past the first is closed with 1008, past the second with 1013."
+        },
+        "proof_endpoints": {
+          "type": "array",
+          "items": {"type": "string", "format": "uri"},
+          "default": [],
+          "description": "JSON-RPC endpoints asked for eth_getProof and eth_getCode when a state method or eth_call needs a key the account-state index does not hold. Untrusted: every answer is checked against a verified block's state root."
+        },
+        "state_from_peers": {
+          "type": "boolean",
+          "description": "Ask execution P2P peers that serve snap/1 or snap/2 for the state of recent blocks first: the trie nodes on each key's path, and code by its hash. Proof endpoints are asked too only for a read no peer answers within half a second. Untrusted: every answer is checked against a verified block's state root. Peers learn the hashed addresses and slots asked about. Unset, a node with an [archive] asks them, for the blocks past its archive's last, and another node does not."
+        },
+        "transaction_relays": {
+          "type": "array",
+          "items": {"type": "string", "format": "uri"},
+          "default": [],
+          "description": "JSON-RPC endpoints eth_sendRawTransaction hands signed transactions to, in order, until one takes it. Each sees the transaction before any block includes it."
+        },
+        "otterscan": {
+          "type": "boolean",
+          "default": false,
+          "description": "Serve Otterscan / Erigon explorer JSON-RPC methods (ots_* and erigon_getHeaderByNumber). Disabled by default."
+        },
+        "account_api": {
+          "type": "boolean",
+          "default": false,
+          "description": "Mount the Etherscan-compatible account HTTP API (GET /api and GET /v2/api) on the JSON-RPC listener when an archive is configured. Disabled by default."
         }
       }
     },
@@ -822,8 +984,8 @@
       "default": [],
       "items": {
         "type": "string",
-        "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://[^/?#@]+/?$",
-        "description": "An http or https origin such as https://app.example, without a path; the scheme and host match in any case"
+        "pattern": "^([Hh][Tt][Tt][Pp][Ss]?|chrome-extension|moz-extension|safari-web-extension)://[^/?#@]+/?$",
+        "description": "An http or https origin such as https://app.example, a browser extension's such as chrome-extension://<id>, or every extension of a browser as moz-extension://*, without a path; the scheme and host match in any case"
       }
     },
     "api": {

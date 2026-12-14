@@ -1426,7 +1426,7 @@
           },
           {
             "name": "run",
-            "about": "Run a Wasm processor over finalized history and print its changes",
+            "about": "Run a Wasm or registered processor over finalized history and print its changes",
             "usage": "Usage: leani processor run [OPTIONS] --from-block <FROM_BLOCK> --to-block <TO_BLOCK> [MODULE|PROJECT]",
             "arguments": [
               {
@@ -1444,6 +1444,16 @@
                 "long": "template",
                 "short": null,
                 "help": "A bundled template instead of a module file; without parameters it runs with its example parameters",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "processor",
+                "long": "processor",
+                "short": null,
+                "help": "A registered processor instead of a module, such as `erc20-balances`; the parameters are its settings, as its `[[processors]]` entry would hold them",
                 "required": false,
                 "action": "Set",
                 "defaultValues": [],
@@ -1572,7 +1582,7 @@
               },
               {
                 "name": "run",
-                "about": "Run a Wasm processor over finalized history and print its changes",
+                "about": "Run a Wasm or registered processor over finalized history and print its changes",
                 "usage": "Usage: leani processor help run",
                 "arguments": [],
                 "subcommands": []
@@ -2778,6 +2788,3568 @@
                 "name": "help",
                 "about": "Print this message or the help of the given subcommand(s)",
                 "usage": "Usage: leani source help help",
+                "arguments": [],
+                "subcommands": []
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "name": "erae",
+        "about": "Write eraE archives of finalized history",
+        "usage": "Usage: leani erae [OPTIONS] <COMMAND>",
+        "arguments": [
+          {
+            "id": "config",
+            "long": "config",
+            "short": null,
+            "help": "Path to the versioned TOML configuration",
+            "required": false,
+            "action": "Set",
+            "defaultValues": [],
+            "possibleValues": []
+          },
+          {
+            "id": "log_format",
+            "long": "log-format",
+            "short": null,
+            "help": "Log rendering format",
+            "required": false,
+            "action": "Set",
+            "defaultValues": [
+              "pretty"
+            ],
+            "possibleValues": [
+              "pretty",
+              "json"
+            ]
+          },
+          {
+            "id": "log_filter",
+            "long": "log-filter",
+            "short": null,
+            "help": "Tracing filter, e.g. `info,leani=debug`",
+            "required": false,
+            "action": "Set",
+            "defaultValues": [],
+            "possibleValues": []
+          },
+          {
+            "id": "help",
+            "long": "help",
+            "short": "h",
+            "help": "Print help (see more with '--help')",
+            "required": false,
+            "action": "Help",
+            "defaultValues": [],
+            "possibleValues": []
+          },
+          {
+            "id": "version",
+            "long": "version",
+            "short": "V",
+            "help": "Print version",
+            "required": false,
+            "action": "Version",
+            "defaultValues": [],
+            "possibleValues": []
+          }
+        ],
+        "subcommands": [
+          {
+            "name": "export",
+            "about": "Write each complete, finalized post-merge era the folder's catalog lacks, from execution P2P, and add it to the catalog",
+            "usage": "Usage: leani erae export [OPTIONS] --out <OUT>",
+            "arguments": [
+              {
+                "id": "out",
+                "long": "out",
+                "short": null,
+                "help": "Archive folder for the era files and their `checksums_sha256.txt` catalog, created if missing",
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "to_era",
+                "long": "to-era",
+                "short": null,
+                "help": "Last era to write [default: the newest era whose last block is finalized]",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "config",
+                "long": "config",
+                "short": null,
+                "help": "Path to the versioned TOML configuration",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "log_format",
+                "long": "log-format",
+                "short": null,
+                "help": "Log rendering format",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "pretty"
+                ],
+                "possibleValues": [
+                  "pretty",
+                  "json"
+                ]
+              },
+              {
+                "id": "log_filter",
+                "long": "log-filter",
+                "short": null,
+                "help": "Tracing filter, e.g. `info,leani=debug`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "help",
+                "long": "help",
+                "short": "h",
+                "help": "Print help (see more with '--help')",
+                "required": false,
+                "action": "Help",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "version",
+                "long": "version",
+                "short": "V",
+                "help": "Print version",
+                "required": false,
+                "action": "Version",
+                "defaultValues": [],
+                "possibleValues": []
+              }
+            ],
+            "subcommands": []
+          },
+          {
+            "name": "help",
+            "about": "Print this message or the help of the given subcommand(s)",
+            "usage": "Usage: leani erae help [COMMAND]",
+            "arguments": [],
+            "subcommands": [
+              {
+                "name": "export",
+                "about": "Write each complete, finalized post-merge era the folder's catalog lacks, from execution P2P, and add it to the catalog",
+                "usage": "Usage: leani erae help export",
+                "arguments": [],
+                "subcommands": []
+              },
+              {
+                "name": "help",
+                "about": "Print this message or the help of the given subcommand(s)",
+                "usage": "Usage: leani erae help help",
+                "arguments": [],
+                "subcommands": []
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "name": "archive",
+        "about": "Experimental: serve a remote archive with one command; build what an archive node reads besides a corpus: period files, bases, hash locators and index bundles; and sign their manifests",
+        "usage": "Usage: leani archive [OPTIONS] <COMMAND>",
+        "arguments": [
+          {
+            "id": "config",
+            "long": "config",
+            "short": null,
+            "help": "Path to the versioned TOML configuration",
+            "required": false,
+            "action": "Set",
+            "defaultValues": [],
+            "possibleValues": []
+          },
+          {
+            "id": "log_format",
+            "long": "log-format",
+            "short": null,
+            "help": "Log rendering format",
+            "required": false,
+            "action": "Set",
+            "defaultValues": [
+              "pretty"
+            ],
+            "possibleValues": [
+              "pretty",
+              "json"
+            ]
+          },
+          {
+            "id": "log_filter",
+            "long": "log-filter",
+            "short": null,
+            "help": "Tracing filter, e.g. `info,leani=debug`",
+            "required": false,
+            "action": "Set",
+            "defaultValues": [],
+            "possibleValues": []
+          },
+          {
+            "id": "help",
+            "long": "help",
+            "short": "h",
+            "help": "Print help (see more with '--help')",
+            "required": false,
+            "action": "Help",
+            "defaultValues": [],
+            "possibleValues": []
+          },
+          {
+            "id": "version",
+            "long": "version",
+            "short": "V",
+            "help": "Print version",
+            "required": false,
+            "action": "Version",
+            "defaultValues": [],
+            "possibleValues": []
+          }
+        ],
+        "subcommands": [
+          {
+            "name": "serve",
+            "about": "Serve an archive a web server publishes, configured by these flags alone: any account, slot, code and call over JSON-RPC, at the archive's blocks, read over the network and cached on disk, and at the chain's newest, which the node follows",
+            "usage": "Usage: leani archive serve [OPTIONS]",
+            "arguments": [
+              {
+                "id": "remote",
+                "long": "remote",
+                "short": null,
+                "help": "The URL of the archive's directory, which holds its signed `release.json` [default: the chain's archive on `https://archive.leani.dev/v1/`, such as `https://archive.leani.dev/v1/ethereum-sepolia/`, for Mainnet and Sepolia]. Another archive, and any other chain's, needs the `--signer` of its releases",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "signers",
+                "long": "signer",
+                "short": null,
+                "help": "An address whose signature of the archive's releases this node trusts; repeat it for several [default: the publisher of `https://archive.leani.dev/v1/`]",
+                "required": false,
+                "action": "Append",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "threshold",
+                "long": "threshold",
+                "short": null,
+                "help": "How many distinct signers must have signed a release",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "1"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "network",
+                "long": "network",
+                "short": null,
+                "help": "Chain the archive holds and the node follows: a built-in chain entry or its alias, such as `sepolia`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "ethereum-mainnet"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "erae_endpoint",
+                "long": "erae-endpoint",
+                "short": null,
+                "help": "eraE mirror the archive's blocks come from first [default: the archive's `erae/` folder]; the chain's public mirror, then Xatu, serve the eras it lacks",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "data_dir",
+                "long": "data-dir",
+                "short": null,
+                "help": "Directory of the node's store, its cache of fetched ranges and the index bundle",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "./data"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "max_disk",
+                "long": "max-disk",
+                "short": null,
+                "help": "Disk everything archive mode keeps may take: what reads fetched from the archive and the blocks its history sources sent stay there, least recently used first out",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "20GiB"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "port",
+                "long": "port",
+                "short": null,
+                "help": "Port of JSON-RPC (and optional `--account-api`) on 127.0.0.1",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "8545"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "ws_port",
+                "long": "ws-port",
+                "short": null,
+                "help": "Port of the JSON-RPC websocket on 127.0.0.1",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "18546"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "api_port",
+                "long": "api-port",
+                "short": null,
+                "help": "Port of leani's own HTTP API on 127.0.0.1",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "18080"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "no_index",
+                "long": "no-index",
+                "short": null,
+                "help": "Do without the server's index bundle: nothing is downloaded, and a cold read fetches each file's index over the network instead",
+                "required": false,
+                "action": "SetTrue",
+                "defaultValues": [
+                  "false"
+                ],
+                "possibleValues": [
+                  "true",
+                  "false"
+                ]
+              },
+              {
+                "id": "no_live",
+                "long": "no-live",
+                "short": null,
+                "help": "Serve the archive alone, up to its last block: follow no chain, so no execution peer, light client or endpoint is asked anything",
+                "required": false,
+                "action": "SetTrue",
+                "defaultValues": [
+                  "false"
+                ],
+                "possibleValues": [
+                  "true",
+                  "false"
+                ]
+              },
+              {
+                "id": "proof_endpoints",
+                "long": "proof-endpoint",
+                "short": null,
+                "help": "An endpoint asked for `eth_getProof` at the blocks the node follows, for a read no execution peer answers within half a second; repeat it for several. None by default. An answer counts only when its proof leads to the block's verified state root, but an endpoint learns every address and slot it proves: name your own for private reads",
+                "required": false,
+                "action": "Append",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "relays",
+                "long": "relay",
+                "short": null,
+                "help": "An endpoint `eth_sendRawTransaction` hands signed transactions to, in order until one takes it; repeat it for several. None by default: the node then sends each transaction to its execution peers, on the public network, so name a private relay to keep one out of the public mempool",
+                "required": false,
+                "action": "Append",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "allowed_origins",
+                "long": "allow-origin",
+                "short": null,
+                "help": "A browser origin that may call JSON-RPC besides loopback ones, such as a site's `https://app.example` or an extension wallet's `chrome-extension://<id>`; `moz-extension://*` allows every extension of a browser. Repeat it for several",
+                "required": false,
+                "action": "Append",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "pin_presets",
+                "long": "pin-preset",
+                "short": null,
+                "help": "Pin a built-in protocol preset (e.g. `defi`, `tokens`, `uniswap-v2`, `uniswap-v3`, `uniswap-v4`, `aave-v3`, `aave-v4`, `lido`): pre-fetches the protocol's contracts and proxy implementations into the local disk cache and keeps them warm across archive releases. Repeat for several",
+                "required": false,
+                "action": "Append",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "pin_contracts",
+                "long": "pin-contract",
+                "short": null,
+                "help": "Pin a contract or user address: pre-fetch its archive state (plus proxy implementations for contracts, or owned token slots for user addresses) and logs into the local disk cache, protect its ranges from LRU eviction, and keep it warm as newer archive releases arrive. Repeat for several",
+                "required": false,
+                "action": "Append",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "pin_window",
+                "long": "pin-window",
+                "short": null,
+                "help": "Historical timeframe to pin (`full`, `3y`, `2y`, `1y`, `90d`, `30d`, or `latest`). Shorter windows still pin the newest base snapshot at or before the window so latest `eth_call`s stay local; older reads fall back to the remote archive on demand",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "full"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "no_pin_logs",
+                "long": "no-pin-logs",
+                "short": null,
+                "help": "Pin contract state only without pre-fetching historical/live logs for pinned targets (reduces local cache footprint; `eth_getLogs` still fetches on demand)",
+                "required": false,
+                "action": "SetTrue",
+                "defaultValues": [
+                  "false"
+                ],
+                "possibleValues": [
+                  "true",
+                  "false"
+                ]
+              },
+              {
+                "id": "otterscan",
+                "long": "otterscan",
+                "short": null,
+                "help": "Enable Otterscan / Erigon explorer JSON-RPC methods (`ots_*` and `erigon_getHeaderByNumber`). Disabled by default",
+                "required": false,
+                "action": "SetTrue",
+                "defaultValues": [
+                  "false"
+                ],
+                "possibleValues": [
+                  "true",
+                  "false"
+                ]
+              },
+              {
+                "id": "account_api",
+                "long": "account-api",
+                "short": null,
+                "help": "Enable the Etherscan-compatible account HTTP API (`GET /api` and `GET /v2/api`) on the JSON-RPC port. Disabled by default",
+                "required": false,
+                "action": "SetTrue",
+                "defaultValues": [
+                  "false"
+                ],
+                "possibleValues": [
+                  "true",
+                  "false"
+                ]
+              },
+              {
+                "id": "yes",
+                "long": "yes",
+                "short": null,
+                "help": "Accept a new checkpoint provider quorum without interactive confirmation",
+                "required": false,
+                "action": "SetTrue",
+                "defaultValues": [
+                  "false"
+                ],
+                "possibleValues": [
+                  "true",
+                  "false"
+                ]
+              },
+              {
+                "id": "config",
+                "long": "config",
+                "short": null,
+                "help": "Path to the versioned TOML configuration",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "log_format",
+                "long": "log-format",
+                "short": null,
+                "help": "Log rendering format",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "pretty"
+                ],
+                "possibleValues": [
+                  "pretty",
+                  "json"
+                ]
+              },
+              {
+                "id": "log_filter",
+                "long": "log-filter",
+                "short": null,
+                "help": "Tracing filter, e.g. `info,leani=debug`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "help",
+                "long": "help",
+                "short": "h",
+                "help": "Print help (see more with '--help')",
+                "required": false,
+                "action": "Help",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "version",
+                "long": "version",
+                "short": "V",
+                "help": "Print version",
+                "required": false,
+                "action": "Version",
+                "defaultValues": [],
+                "possibleValues": []
+              }
+            ],
+            "subcommands": []
+          },
+          {
+            "name": "generate",
+            "about": "Generate what an archive holds, a step at a time or all of it: its corpus re-executed from eraE, its periods and bases, its logs corpus, a hash locator, an address index and an index bundle. With no step named, every step runs in order, each going on from what an earlier run left",
+            "usage": "Usage: leani archive generate [OPTIONS] --dir <DIR> --state <STATE>\n       leani archive generate <COMMAND>",
+            "arguments": [
+              {
+                "id": "network",
+                "long": "network",
+                "short": null,
+                "help": "Chain the archive holds: a built-in chain entry or its alias, such as `sepolia`, for its execution rules, genesis, file names and public eraE mirror. With a step named, it follows the step",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "ethereum-mainnet"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "dir",
+                "long": "dir",
+                "short": null,
+                "help": "The archive's directory: its corpus, with its periods and bases in `periods/`, its logs corpus in `logs/` and its locator in `locator/`, as `leani archive publish` reads it",
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "state",
+                "long": "state",
+                "short": null,
+                "help": "Directory of the replay's flat state, created on first use",
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "to_block",
+                "long": "to-block",
+                "short": null,
+                "help": "Last block the corpus holds [default: the newest finalized block]",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "erae_endpoint",
+                "long": "erae-endpoint",
+                "short": null,
+                "help": "eraE mirror [default: the chain's public mirror]",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "yes",
+                "long": "yes",
+                "short": null,
+                "help": "Start without asking",
+                "required": false,
+                "action": "SetTrue",
+                "defaultValues": [
+                  "false"
+                ],
+                "possibleValues": [
+                  "true",
+                  "false"
+                ]
+              },
+              {
+                "id": "follow",
+                "long": "follow",
+                "short": null,
+                "help": "Keep the archive at the chain's newest finalized block: run every step again each `--every`, first writing the eraE files of the eras finalized since into the mirror `--erae-endpoint` names, a `file://` folder (`leani erae export`, with `--config`'s verified finality). A run that fails is tried again on the next",
+                "required": false,
+                "action": "SetTrue",
+                "defaultValues": [
+                  "false"
+                ],
+                "possibleValues": [
+                  "true",
+                  "false"
+                ]
+              },
+              {
+                "id": "every",
+                "long": "every",
+                "short": null,
+                "help": "How long `--follow` waits between runs",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "10m"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "publish_to",
+                "long": "publish-to",
+                "short": null,
+                "help": "After each run of every step, publish the archive to an S3-compatible bucket, such as Cloudflare R2, named by a path-style URL: the endpoint, then the bucket and the archive's prefix. The files the bucket lacks go up, with `--follow` the eraE files of the mirror's eras the bucket's `erae/` folder lacks and its catalog, then the signed release; the files of whole eras before the newest base that later runs do not read are then removed here, and stay listed. The access key comes from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "key_file",
+                "long": "key-file",
+                "short": null,
+                "help": "The file holding the key that signs each release `--publish-to` uploads, 32 bytes in hex readable by its owner alone",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "region",
+                "long": "region",
+                "short": null,
+                "help": "The region `--publish-to`'s requests are signed for; R2 takes `auto`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "auto"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "config",
+                "long": "config",
+                "short": null,
+                "help": "Path to the versioned TOML configuration",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "log_format",
+                "long": "log-format",
+                "short": null,
+                "help": "Log rendering format",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "pretty"
+                ],
+                "possibleValues": [
+                  "pretty",
+                  "json"
+                ]
+              },
+              {
+                "id": "log_filter",
+                "long": "log-filter",
+                "short": null,
+                "help": "Tracing filter, e.g. `info,leani=debug`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "help",
+                "long": "help",
+                "short": "h",
+                "help": "Print help (see more with '--help')",
+                "required": false,
+                "action": "Help",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "version",
+                "long": "version",
+                "short": "V",
+                "help": "Print version",
+                "required": false,
+                "action": "Version",
+                "defaultValues": [],
+                "possibleValues": []
+              }
+            ],
+            "subcommands": [
+              {
+                "name": "corpus",
+                "about": "Experimental: re-execute an Ethereum chain from genesis to regenerate each block's access list, writing the corpus: an era file per era, which the rest of an archive is compacted from and a `retro_bal` history source reads",
+                "usage": "Usage: leani archive generate corpus [OPTIONS] --state <STATE> --corpus <CORPUS>",
+                "arguments": [
+                  {
+                    "id": "state",
+                    "long": "state",
+                    "short": null,
+                    "help": "Directory of the flat state, created on first use",
+                    "required": true,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "corpus",
+                    "long": "corpus",
+                    "short": null,
+                    "help": "Directory of the corpus written",
+                    "required": true,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "base",
+                    "long": "base",
+                    "short": null,
+                    "help": "A base to start a new state from instead of genesis, listed in the `periods.json` next to it with a checked state root; the corpus then starts after it. It keeps every account, since `--owner` and `--contract` need the slots attributed since genesis",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "to_block",
+                    "long": "to-block",
+                    "short": null,
+                    "help": "Last block to execute, inclusive [default: the newest finalized block]",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "to_hash",
+                    "long": "to-hash",
+                    "short": null,
+                    "help": "The hash of `--to-block`, from a source other than the blocks, such as your own node: the replay refuses a block of that number with another hash, and anchors the corpus at it, a corpus an earlier run wrote to it too. Without `--to-block` the newest finalized block's verified hash anchors it; a corpus without an anchor is not published",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "owners",
+                    "long": "owner",
+                    "short": null,
+                    "help": "Keep only what concerns this account: every change of the account itself, its storage included, and every slot of other contracts that its keys attribute to it. Repeat for more; an account added later needs a corpus replayed from genesis again",
+                    "required": false,
+                    "action": "Append",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "contracts",
+                    "long": "contract",
+                    "short": null,
+                    "help": "Keep every change of this account, its storage included, as `--owner` does but without the slots its keys name in other contracts. Repeat for more; an account added later needs a corpus replayed from genesis again",
+                    "required": false,
+                    "action": "Append",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "erae_endpoint",
+                    "long": "erae-endpoint",
+                    "short": null,
+                    "help": "eraE mirror [default: the chain's public mirror]. Blocks after the last one it holds come over execution P2P, proven by the verified finality of the configuration (`--config`)",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "stats",
+                    "long": "stats",
+                    "short": null,
+                    "help": "Also write a CSV file with a line per executed block: what its whole access list held, reads included, and how many of its transactions write to shared keys",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "logs",
+                    "long": "logs",
+                    "short": null,
+                    "help": "Also write a logs corpus in this directory from each executed block's receipts, which its header's receipts root binds, as `leani archive generate logs` writes one from eraE; it goes on where the state does",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "threads",
+                    "long": "threads",
+                    "short": null,
+                    "help": "Threads that recover senders and execute transactions [default: the available cores]. Two in three execute: one each block in order, the others its transactions ahead of their turn, and a result is kept where the state its execution read still holds",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "repack",
+                    "long": "repack",
+                    "short": null,
+                    "help": "Merge the state's runs into one copy of each key at the end, which saves the space of overwritten values. It needs an eighth of the state's size as free space while it runs",
+                    "required": false,
+                    "action": "SetTrue",
+                    "defaultValues": [
+                      "false"
+                    ],
+                    "possibleValues": [
+                      "true",
+                      "false"
+                    ]
+                  },
+                  {
+                    "id": "network",
+                    "long": "network",
+                    "short": null,
+                    "help": "Chain the archive holds: a built-in chain entry or its alias, such as `sepolia`, for its execution rules, genesis, file names and public eraE mirror. With a step named, it follows the step",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [
+                      "ethereum-mainnet"
+                    ],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "config",
+                    "long": "config",
+                    "short": null,
+                    "help": "Path to the versioned TOML configuration",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "log_format",
+                    "long": "log-format",
+                    "short": null,
+                    "help": "Log rendering format",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [
+                      "pretty"
+                    ],
+                    "possibleValues": [
+                      "pretty",
+                      "json"
+                    ]
+                  },
+                  {
+                    "id": "log_filter",
+                    "long": "log-filter",
+                    "short": null,
+                    "help": "Tracing filter, e.g. `info,leani=debug`",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "help",
+                    "long": "help",
+                    "short": "h",
+                    "help": "Print help (see more with '--help')",
+                    "required": false,
+                    "action": "Help",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "version",
+                    "long": "version",
+                    "short": "V",
+                    "help": "Print version",
+                    "required": false,
+                    "action": "Version",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  }
+                ],
+                "subcommands": []
+              },
+              {
+                "name": "periods",
+                "about": "Compact each complete run of a corpus's era files into a period file, which a read crosses with one lookup instead of one per era, and list it in the directory's `periods.json`",
+                "usage": "Usage: leani archive generate periods [OPTIONS] --corpus <CORPUS> --out <OUT>",
+                "arguments": [
+                  {
+                    "id": "corpus",
+                    "long": "corpus",
+                    "short": null,
+                    "help": "The corpus directory `leani archive generate corpus` wrote",
+                    "required": true,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "out",
+                    "long": "out",
+                    "short": null,
+                    "help": "Directory of the period files and their `periods.json`, created if missing",
+                    "required": true,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "eras",
+                    "long": "eras",
+                    "short": null,
+                    "help": "Era files per period, counted from genesis",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [
+                      "32"
+                    ],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "from_era",
+                    "long": "from-era",
+                    "short": null,
+                    "help": "Leave out the periods that start before this era",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [
+                      "0"
+                    ],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "jobs",
+                    "long": "jobs",
+                    "short": null,
+                    "help": "Periods compacted at once; each holds its owner index in memory, a few gigabytes for recent history",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [
+                      "1"
+                    ],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "network",
+                    "long": "network",
+                    "short": null,
+                    "help": "Chain the archive holds: a built-in chain entry or its alias, such as `sepolia`, for its execution rules, genesis, file names and public eraE mirror. With a step named, it follows the step",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [
+                      "ethereum-mainnet"
+                    ],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "config",
+                    "long": "config",
+                    "short": null,
+                    "help": "Path to the versioned TOML configuration",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "log_format",
+                    "long": "log-format",
+                    "short": null,
+                    "help": "Log rendering format",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [
+                      "pretty"
+                    ],
+                    "possibleValues": [
+                      "pretty",
+                      "json"
+                    ]
+                  },
+                  {
+                    "id": "log_filter",
+                    "long": "log-filter",
+                    "short": null,
+                    "help": "Tracing filter, e.g. `info,leani=debug`",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "help",
+                    "long": "help",
+                    "short": "h",
+                    "help": "Print help (see more with '--help')",
+                    "required": false,
+                    "action": "Help",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "version",
+                    "long": "version",
+                    "short": "V",
+                    "help": "Print version",
+                    "required": false,
+                    "action": "Version",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  }
+                ],
+                "subcommands": []
+              },
+              {
+                "name": "base",
+                "about": "Compact a corpus from genesis through an era into a base: the state after the era's last block as one file, which a read takes as its starting point. It is listed in the directory's `periods.json`",
+                "usage": "Usage: leani archive generate base [OPTIONS] --corpus <CORPUS> --out <OUT>",
+                "arguments": [
+                  {
+                    "id": "corpus",
+                    "long": "corpus",
+                    "short": null,
+                    "help": "The corpus directory `leani archive generate corpus` wrote",
+                    "required": true,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "out",
+                    "long": "out",
+                    "short": null,
+                    "help": "Directory of the base and the `periods.json` that lists it, created if missing",
+                    "required": true,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "to_era",
+                    "long": "to-era",
+                    "short": null,
+                    "help": "The last era the base holds [default: the corpus's last complete era]",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "erae_endpoint",
+                    "long": "erae-endpoint",
+                    "short": null,
+                    "help": "eraE mirror the header of the base's last block is read from [default: the chain's public mirror]: the base carries it and the hashes of its last 256 blocks, so a replay can start from it",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "jobs",
+                    "long": "jobs",
+                    "short": null,
+                    "help": "Threads the eras are merged and the state root computed on [default: the machine's cores]",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "network",
+                    "long": "network",
+                    "short": null,
+                    "help": "Chain the archive holds: a built-in chain entry or its alias, such as `sepolia`, for its execution rules, genesis, file names and public eraE mirror. With a step named, it follows the step",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [
+                      "ethereum-mainnet"
+                    ],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "config",
+                    "long": "config",
+                    "short": null,
+                    "help": "Path to the versioned TOML configuration",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "log_format",
+                    "long": "log-format",
+                    "short": null,
+                    "help": "Log rendering format",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [
+                      "pretty"
+                    ],
+                    "possibleValues": [
+                      "pretty",
+                      "json"
+                    ]
+                  },
+                  {
+                    "id": "log_filter",
+                    "long": "log-filter",
+                    "short": null,
+                    "help": "Tracing filter, e.g. `info,leani=debug`",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "help",
+                    "long": "help",
+                    "short": "h",
+                    "help": "Print help (see more with '--help')",
+                    "required": false,
+                    "action": "Help",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "version",
+                    "long": "version",
+                    "short": "V",
+                    "help": "Print version",
+                    "required": false,
+                    "action": "Version",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  }
+                ],
+                "subcommands": []
+              },
+              {
+                "name": "addresses",
+                "about": "Index which eras hold each address, so an address's activity reads those eras instead of every era's address filter, and list the index in the directory's `periods.json`",
+                "usage": "Usage: leani archive generate addresses [OPTIONS] --corpus <CORPUS> --out <OUT>",
+                "arguments": [
+                  {
+                    "id": "corpus",
+                    "long": "corpus",
+                    "short": null,
+                    "help": "The corpus directory `leani archive generate corpus` wrote",
+                    "required": true,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "out",
+                    "long": "out",
+                    "short": null,
+                    "help": "Directory of the index and the `periods.json` that lists it, created if missing",
+                    "required": true,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "to_era",
+                    "long": "to-era",
+                    "short": null,
+                    "help": "The last era the index covers [default: the corpus's last complete era]",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "jobs",
+                    "long": "jobs",
+                    "short": null,
+                    "help": "Eras read at once",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [
+                      "1"
+                    ],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "network",
+                    "long": "network",
+                    "short": null,
+                    "help": "Chain the archive holds: a built-in chain entry or its alias, such as `sepolia`, for its execution rules, genesis, file names and public eraE mirror. With a step named, it follows the step",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [
+                      "ethereum-mainnet"
+                    ],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "config",
+                    "long": "config",
+                    "short": null,
+                    "help": "Path to the versioned TOML configuration",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "log_format",
+                    "long": "log-format",
+                    "short": null,
+                    "help": "Log rendering format",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [
+                      "pretty"
+                    ],
+                    "possibleValues": [
+                      "pretty",
+                      "json"
+                    ]
+                  },
+                  {
+                    "id": "log_filter",
+                    "long": "log-filter",
+                    "short": null,
+                    "help": "Tracing filter, e.g. `info,leani=debug`",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "help",
+                    "long": "help",
+                    "short": "h",
+                    "help": "Print help (see more with '--help')",
+                    "required": false,
+                    "action": "Help",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "version",
+                    "long": "version",
+                    "short": "V",
+                    "help": "Print version",
+                    "required": false,
+                    "action": "Version",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  }
+                ],
+                "subcommands": []
+              },
+              {
+                "name": "keys",
+                "about": "Index which eras change each key, by runs of eras, so a key's read inside a run opens those eras instead of asking every era's key filter, and list the indexes in the directory's `periods.json`",
+                "usage": "Usage: leani archive generate keys [OPTIONS] --corpus <CORPUS> --out <OUT>",
+                "arguments": [
+                  {
+                    "id": "corpus",
+                    "long": "corpus",
+                    "short": null,
+                    "help": "The corpus directory `leani archive generate corpus` wrote",
+                    "required": true,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "out",
+                    "long": "out",
+                    "short": null,
+                    "help": "Directory of the indexes and the `periods.json` that lists them, created if missing",
+                    "required": true,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "eras",
+                    "long": "eras",
+                    "short": null,
+                    "help": "Era files per index, counted from genesis",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [
+                      "32"
+                    ],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "from_era",
+                    "long": "from-era",
+                    "short": null,
+                    "help": "Leave out the indexes that start before this era",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [
+                      "0"
+                    ],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "jobs",
+                    "long": "jobs",
+                    "short": null,
+                    "help": "Eras read at once",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [
+                      "1"
+                    ],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "network",
+                    "long": "network",
+                    "short": null,
+                    "help": "Chain the archive holds: a built-in chain entry or its alias, such as `sepolia`, for its execution rules, genesis, file names and public eraE mirror. With a step named, it follows the step",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [
+                      "ethereum-mainnet"
+                    ],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "config",
+                    "long": "config",
+                    "short": null,
+                    "help": "Path to the versioned TOML configuration",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "log_format",
+                    "long": "log-format",
+                    "short": null,
+                    "help": "Log rendering format",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [
+                      "pretty"
+                    ],
+                    "possibleValues": [
+                      "pretty",
+                      "json"
+                    ]
+                  },
+                  {
+                    "id": "log_filter",
+                    "long": "log-filter",
+                    "short": null,
+                    "help": "Tracing filter, e.g. `info,leani=debug`",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "help",
+                    "long": "help",
+                    "short": "h",
+                    "help": "Print help (see more with '--help')",
+                    "required": false,
+                    "action": "Help",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "version",
+                    "long": "version",
+                    "short": "V",
+                    "help": "Print version",
+                    "required": false,
+                    "action": "Version",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  }
+                ],
+                "subcommands": []
+              },
+              {
+                "name": "locator",
+                "about": "Add the hashes of eraE blocks and their transactions to a locator, which finds them by hash",
+                "usage": "Usage: leani archive generate locator [OPTIONS] --out <OUT> --from-block <FROM_BLOCK> --to-block <TO_BLOCK>",
+                "arguments": [
+                  {
+                    "id": "out",
+                    "long": "out",
+                    "short": null,
+                    "help": "The locator directory, created if missing",
+                    "required": true,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "from_block",
+                    "long": "from-block",
+                    "short": null,
+                    "help": null,
+                    "required": true,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "to_block",
+                    "long": "to-block",
+                    "short": null,
+                    "help": null,
+                    "required": true,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "erae_endpoint",
+                    "long": "erae-endpoint",
+                    "short": null,
+                    "help": "eraE mirror [default: the chain's public mirror]",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "jobs",
+                    "long": "jobs",
+                    "short": null,
+                    "help": "Chunks of blocks read and hashed at once [default: the machine's cores]",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "network",
+                    "long": "network",
+                    "short": null,
+                    "help": "Chain the archive holds: a built-in chain entry or its alias, such as `sepolia`, for its execution rules, genesis, file names and public eraE mirror. With a step named, it follows the step",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [
+                      "ethereum-mainnet"
+                    ],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "config",
+                    "long": "config",
+                    "short": null,
+                    "help": "Path to the versioned TOML configuration",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "log_format",
+                    "long": "log-format",
+                    "short": null,
+                    "help": "Log rendering format",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [
+                      "pretty"
+                    ],
+                    "possibleValues": [
+                      "pretty",
+                      "json"
+                    ]
+                  },
+                  {
+                    "id": "log_filter",
+                    "long": "log-filter",
+                    "short": null,
+                    "help": "Tracing filter, e.g. `info,leani=debug`",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "help",
+                    "long": "help",
+                    "short": "h",
+                    "help": "Print help (see more with '--help')",
+                    "required": false,
+                    "action": "Help",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "version",
+                    "long": "version",
+                    "short": "V",
+                    "help": "Print version",
+                    "required": false,
+                    "action": "Version",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  }
+                ],
+                "subcommands": []
+              },
+              {
+                "name": "logs",
+                "about": "Write a logs corpus from eraE: per era, each contract's logs grouped by their first topic, so a node answers `eth_getLogs` for named contracts from a few reads per era instead of every block's receipts. It covers the blocks of a state corpus's files, each block's hash checked against the corpus's",
+                "usage": "Usage: leani archive generate logs [OPTIONS] --corpus <CORPUS> --out <OUT>",
+                "arguments": [
+                  {
+                    "id": "corpus",
+                    "long": "corpus",
+                    "short": null,
+                    "help": "The state corpus whose blocks the logs corpus covers",
+                    "required": true,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "out",
+                    "long": "out",
+                    "short": null,
+                    "help": "The logs corpus directory, created if missing",
+                    "required": true,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "from_era",
+                    "long": "from-era",
+                    "short": null,
+                    "help": "First era to write",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [
+                      "0"
+                    ],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "to_era",
+                    "long": "to-era",
+                    "short": null,
+                    "help": "Last era to write [default: the state corpus's last file]",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "erae_endpoint",
+                    "long": "erae-endpoint",
+                    "short": null,
+                    "help": "eraE mirror [default: the chain's public mirror]",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "jobs",
+                    "long": "jobs",
+                    "short": null,
+                    "help": "Eras written at once, each held in memory until its file is written [default: 4]",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "network",
+                    "long": "network",
+                    "short": null,
+                    "help": "Chain the archive holds: a built-in chain entry or its alias, such as `sepolia`, for its execution rules, genesis, file names and public eraE mirror. With a step named, it follows the step",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [
+                      "ethereum-mainnet"
+                    ],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "config",
+                    "long": "config",
+                    "short": null,
+                    "help": "Path to the versioned TOML configuration",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "log_format",
+                    "long": "log-format",
+                    "short": null,
+                    "help": "Log rendering format",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [
+                      "pretty"
+                    ],
+                    "possibleValues": [
+                      "pretty",
+                      "json"
+                    ]
+                  },
+                  {
+                    "id": "log_filter",
+                    "long": "log-filter",
+                    "short": null,
+                    "help": "Tracing filter, e.g. `info,leani=debug`",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "help",
+                    "long": "help",
+                    "short": "h",
+                    "help": "Print help (see more with '--help')",
+                    "required": false,
+                    "action": "Help",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "version",
+                    "long": "version",
+                    "short": "V",
+                    "help": "Print version",
+                    "required": false,
+                    "action": "Version",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  }
+                ],
+                "subcommands": []
+              },
+              {
+                "name": "index",
+                "about": "Write an index bundle of a corpus and its periods: each file's footer, index tops and filter chunk hashes, which a node reading the files over the network keeps instead of fetching them. It goes next to the corpus's manifest, named by its hash, and the manifest lists it",
+                "usage": "Usage: leani archive generate index [OPTIONS] --corpus <CORPUS>",
+                "arguments": [
+                  {
+                    "id": "corpus",
+                    "long": "corpus",
+                    "short": null,
+                    "help": "The corpus directory",
+                    "required": true,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "periods",
+                    "long": "periods",
+                    "short": null,
+                    "help": "A directory of periods and bases with its `periods.json`",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "network",
+                    "long": "network",
+                    "short": null,
+                    "help": "Chain the archive holds: a built-in chain entry or its alias, such as `sepolia`, for its execution rules, genesis, file names and public eraE mirror. With a step named, it follows the step",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [
+                      "ethereum-mainnet"
+                    ],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "config",
+                    "long": "config",
+                    "short": null,
+                    "help": "Path to the versioned TOML configuration",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "log_format",
+                    "long": "log-format",
+                    "short": null,
+                    "help": "Log rendering format",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [
+                      "pretty"
+                    ],
+                    "possibleValues": [
+                      "pretty",
+                      "json"
+                    ]
+                  },
+                  {
+                    "id": "log_filter",
+                    "long": "log-filter",
+                    "short": null,
+                    "help": "Tracing filter, e.g. `info,leani=debug`",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "help",
+                    "long": "help",
+                    "short": "h",
+                    "help": "Print help (see more with '--help')",
+                    "required": false,
+                    "action": "Help",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "version",
+                    "long": "version",
+                    "short": "V",
+                    "help": "Print version",
+                    "required": false,
+                    "action": "Version",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  }
+                ],
+                "subcommands": []
+              },
+              {
+                "name": "help",
+                "about": "Print this message or the help of the given subcommand(s)",
+                "usage": "Usage: leani archive generate help [COMMAND]",
+                "arguments": [],
+                "subcommands": [
+                  {
+                    "name": "corpus",
+                    "about": "Experimental: re-execute an Ethereum chain from genesis to regenerate each block's access list, writing the corpus: an era file per era, which the rest of an archive is compacted from and a `retro_bal` history source reads",
+                    "usage": "Usage: leani archive generate help corpus",
+                    "arguments": [],
+                    "subcommands": []
+                  },
+                  {
+                    "name": "periods",
+                    "about": "Compact each complete run of a corpus's era files into a period file, which a read crosses with one lookup instead of one per era, and list it in the directory's `periods.json`",
+                    "usage": "Usage: leani archive generate help periods",
+                    "arguments": [],
+                    "subcommands": []
+                  },
+                  {
+                    "name": "base",
+                    "about": "Compact a corpus from genesis through an era into a base: the state after the era's last block as one file, which a read takes as its starting point. It is listed in the directory's `periods.json`",
+                    "usage": "Usage: leani archive generate help base",
+                    "arguments": [],
+                    "subcommands": []
+                  },
+                  {
+                    "name": "addresses",
+                    "about": "Index which eras hold each address, so an address's activity reads those eras instead of every era's address filter, and list the index in the directory's `periods.json`",
+                    "usage": "Usage: leani archive generate help addresses",
+                    "arguments": [],
+                    "subcommands": []
+                  },
+                  {
+                    "name": "keys",
+                    "about": "Index which eras change each key, by runs of eras, so a key's read inside a run opens those eras instead of asking every era's key filter, and list the indexes in the directory's `periods.json`",
+                    "usage": "Usage: leani archive generate help keys",
+                    "arguments": [],
+                    "subcommands": []
+                  },
+                  {
+                    "name": "locator",
+                    "about": "Add the hashes of eraE blocks and their transactions to a locator, which finds them by hash",
+                    "usage": "Usage: leani archive generate help locator",
+                    "arguments": [],
+                    "subcommands": []
+                  },
+                  {
+                    "name": "logs",
+                    "about": "Write a logs corpus from eraE: per era, each contract's logs grouped by their first topic, so a node answers `eth_getLogs` for named contracts from a few reads per era instead of every block's receipts. It covers the blocks of a state corpus's files, each block's hash checked against the corpus's",
+                    "usage": "Usage: leani archive generate help logs",
+                    "arguments": [],
+                    "subcommands": []
+                  },
+                  {
+                    "name": "index",
+                    "about": "Write an index bundle of a corpus and its periods: each file's footer, index tops and filter chunk hashes, which a node reading the files over the network keeps instead of fetching them. It goes next to the corpus's manifest, named by its hash, and the manifest lists it",
+                    "usage": "Usage: leani archive generate help index",
+                    "arguments": [],
+                    "subcommands": []
+                  },
+                  {
+                    "name": "help",
+                    "about": "Print this message or the help of the given subcommand(s)",
+                    "usage": "Usage: leani archive generate help help",
+                    "arguments": [],
+                    "subcommands": []
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "name": "release",
+            "about": "Write the release of a corpus, its periods and its logs corpus: the one file a node reads a remote archive by, which names the corpus's last whole era, at or below its anchor, and the digest of each manifest, written next to it as a copy named by that digest. A server publishes the corpus at its root, the periods in `periods/` and the logs corpus in `logs/`; sign the release with `leani archive sign`",
+            "usage": "Usage: leani archive release [OPTIONS] --corpus <CORPUS>",
+            "arguments": [
+              {
+                "id": "corpus",
+                "long": "corpus",
+                "short": null,
+                "help": "The corpus directory, the archive's root",
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "periods",
+                "long": "periods",
+                "short": null,
+                "help": "The periods directory, published as `periods/`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "logs",
+                "long": "logs",
+                "short": null,
+                "help": "The logs corpus directory, published as `logs/`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "locator",
+                "long": "locator",
+                "short": null,
+                "help": "The locator of the corpus's transaction and block hashes, published as `locator/`, each bucket named by its digest",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "config",
+                "long": "config",
+                "short": null,
+                "help": "Path to the versioned TOML configuration",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "log_format",
+                "long": "log-format",
+                "short": null,
+                "help": "Log rendering format",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "pretty"
+                ],
+                "possibleValues": [
+                  "pretty",
+                  "json"
+                ]
+              },
+              {
+                "id": "log_filter",
+                "long": "log-filter",
+                "short": null,
+                "help": "Tracing filter, e.g. `info,leani=debug`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "help",
+                "long": "help",
+                "short": "h",
+                "help": "Print help (see more with '--help')",
+                "required": false,
+                "action": "Help",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "version",
+                "long": "version",
+                "short": "V",
+                "help": "Print version",
+                "required": false,
+                "action": "Version",
+                "defaultValues": [],
+                "possibleValues": []
+              }
+            ],
+            "subcommands": []
+          },
+          {
+            "name": "verify",
+            "about": "Check a corpus, its periods and its logs corpus before they are published: each file's size and root, every record against its hash, each file's content and changes roots recomputed from what it holds, its kind, chain and parent block, each index's routes to its units, each sidecar, period, base and address index rebuilt from the files it was derived from, and each block's access list rebuilt from an era and its reads file; then each period and base opens as a node opens it. Files must be whole, not cut into pieces",
+            "usage": "Usage: leani archive verify [OPTIONS] --corpus <CORPUS>",
+            "arguments": [
+              {
+                "id": "corpus",
+                "long": "corpus",
+                "short": null,
+                "help": "The corpus directory",
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "periods",
+                "long": "periods",
+                "short": null,
+                "help": "A directory of periods and bases with its `periods.json`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "logs",
+                "long": "logs",
+                "short": null,
+                "help": "A logs corpus directory",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "locator",
+                "long": "locator",
+                "short": null,
+                "help": "The locator the server publishes, compared with `--against`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "jobs",
+                "long": "jobs",
+                "short": null,
+                "help": "Files checked at once",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "4"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "against",
+                "long": "against",
+                "short": null,
+                "help": "The URL of a server that publishes the corpus, a directory ending in `/`: once the local files check, every file it serves is compared with the local copy, piece by piece, and its release is read as a node reads it, signed by the local copy's signers",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "config",
+                "long": "config",
+                "short": null,
+                "help": "Path to the versioned TOML configuration",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "log_format",
+                "long": "log-format",
+                "short": null,
+                "help": "Log rendering format",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "pretty"
+                ],
+                "possibleValues": [
+                  "pretty",
+                  "json"
+                ]
+              },
+              {
+                "id": "log_filter",
+                "long": "log-filter",
+                "short": null,
+                "help": "Tracing filter, e.g. `info,leani=debug`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "help",
+                "long": "help",
+                "short": "h",
+                "help": "Print help (see more with '--help')",
+                "required": false,
+                "action": "Help",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "version",
+                "long": "version",
+                "short": "V",
+                "help": "Print version",
+                "required": false,
+                "action": "Version",
+                "defaultValues": [],
+                "possibleValues": []
+              }
+            ],
+            "subcommands": []
+          },
+          {
+            "name": "check-lists",
+            "about": "Build an era of a corpus again from the block access lists execution peers send, each checked against its header's hash, and compare it with the corpus's era by changes root: the check that an era after the Amsterdam fork holds the changes the chain committed to. Peers keep lists about 63 days. An era with a reads file is checked against the headers alone instead: each block's list, rebuilt from the era file and its reads, against the hash its header commits to. It reads the chain, verified finality and execution P2P of `--config`, and needs a data directory no node uses",
+            "usage": "Usage: leani archive check-lists [OPTIONS] --corpus <CORPUS> --era <ERA>",
+            "arguments": [
+              {
+                "id": "corpus",
+                "long": "corpus",
+                "short": null,
+                "help": "The corpus directory",
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "era",
+                "long": "era",
+                "short": null,
+                "help": "The era to check, which the corpus holds whole",
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "config",
+                "long": "config",
+                "short": null,
+                "help": "Path to the versioned TOML configuration",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "log_format",
+                "long": "log-format",
+                "short": null,
+                "help": "Log rendering format",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "pretty"
+                ],
+                "possibleValues": [
+                  "pretty",
+                  "json"
+                ]
+              },
+              {
+                "id": "log_filter",
+                "long": "log-filter",
+                "short": null,
+                "help": "Tracing filter, e.g. `info,leani=debug`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "help",
+                "long": "help",
+                "short": "h",
+                "help": "Print help (see more with '--help')",
+                "required": false,
+                "action": "Help",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "version",
+                "long": "version",
+                "short": "V",
+                "help": "Print version",
+                "required": false,
+                "action": "Version",
+                "defaultValues": [],
+                "possibleValues": []
+              }
+            ],
+            "subcommands": []
+          },
+          {
+            "name": "build-lists",
+            "about": "Experimental: build the eras after one of a corpus from the block access lists execution peers send, each checked against its header's hash, without executing a block: the corpus after the Amsterdam fork as a node that follows the chain builds it. Each whole era is compared by changes root with the corpus's, where the corpus holds it. A run goes on from what `--out` holds. Peers keep lists about 63 days. It reads the chain, verified finality and execution P2P of `--config`, and needs a data directory no node uses",
+            "usage": "Usage: leani archive build-lists [OPTIONS] --corpus <CORPUS> --out <OUT> --from-era <FROM_ERA>",
+            "arguments": [
+              {
+                "id": "corpus",
+                "long": "corpus",
+                "short": null,
+                "help": "The corpus that holds the era before `--from-era`, which the build continues",
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "out",
+                "long": "out",
+                "short": null,
+                "help": "The directory of the corpus built from access lists",
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "from_era",
+                "long": "from-era",
+                "short": null,
+                "help": "The first era to build, all of whose blocks follow the fork",
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "to_era",
+                "long": "to-era",
+                "short": null,
+                "help": "The last era to build [default: the newest finalized whole era]",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "lists",
+                "long": "lists",
+                "short": null,
+                "help": "A directory that keeps each era's access lists as peers sent them: per block its number, hash, and the list's length and RLP",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "lists_from_block",
+                "long": "lists-from-block",
+                "short": null,
+                "help": "A block of the era before `--from-era` from which `--lists` keeps that era's lists too, such as the fork's first block",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "config",
+                "long": "config",
+                "short": null,
+                "help": "Path to the versioned TOML configuration",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "log_format",
+                "long": "log-format",
+                "short": null,
+                "help": "Log rendering format",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "pretty"
+                ],
+                "possibleValues": [
+                  "pretty",
+                  "json"
+                ]
+              },
+              {
+                "id": "log_filter",
+                "long": "log-filter",
+                "short": null,
+                "help": "Tracing filter, e.g. `info,leani=debug`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "help",
+                "long": "help",
+                "short": "h",
+                "help": "Print help (see more with '--help')",
+                "required": false,
+                "action": "Help",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "version",
+                "long": "version",
+                "short": "V",
+                "help": "Print version",
+                "required": false,
+                "action": "Version",
+                "defaultValues": [],
+                "possibleValues": []
+              }
+            ],
+            "subcommands": []
+          },
+          {
+            "name": "publish",
+            "about": "Publish an archive laid out as its server lays it out: the corpus at its root, its periods in `periods/` and its logs corpus in `logs/`. It verifies them as `verify` does, then writes their release as `release` does and signs it as `sign` does, and releases nothing when a file fails. Then it lays out in `--out` every file the release names but the release and its signature, a file above its listing's piece size as its pieces",
+            "usage": "Usage: leani archive publish [OPTIONS] --corpus <CORPUS> --key-file <KEY_FILE> --out <OUT>",
+            "arguments": [
+              {
+                "id": "corpus",
+                "long": "corpus",
+                "short": null,
+                "help": "The archive's root, its corpus directory",
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "periods",
+                "long": "periods",
+                "short": null,
+                "help": "The periods directory, published as `periods/`: the corpus's own `periods` unless named",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "logs",
+                "long": "logs",
+                "short": null,
+                "help": "The logs corpus directory, published as `logs/`: the corpus's own `logs` unless named",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "locator",
+                "long": "locator",
+                "short": null,
+                "help": "The locator of the corpus's transaction and block hashes, published as `locator/`: the corpus's own `locator` unless named",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "key_file",
+                "long": "key-file",
+                "short": null,
+                "help": "The file holding the publisher's secret key",
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "out",
+                "long": "out",
+                "short": null,
+                "help": "The directory to lay out the files to upload in, created if missing. On the corpus's file system, whole files are linked instead of copied",
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "jobs",
+                "long": "jobs",
+                "short": null,
+                "help": "Files checked at once",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "4"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "config",
+                "long": "config",
+                "short": null,
+                "help": "Path to the versioned TOML configuration",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "log_format",
+                "long": "log-format",
+                "short": null,
+                "help": "Log rendering format",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "pretty"
+                ],
+                "possibleValues": [
+                  "pretty",
+                  "json"
+                ]
+              },
+              {
+                "id": "log_filter",
+                "long": "log-filter",
+                "short": null,
+                "help": "Tracing filter, e.g. `info,leani=debug`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "help",
+                "long": "help",
+                "short": "h",
+                "help": "Print help (see more with '--help')",
+                "required": false,
+                "action": "Help",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "version",
+                "long": "version",
+                "short": "V",
+                "help": "Print version",
+                "required": false,
+                "action": "Version",
+                "defaultValues": [],
+                "possibleValues": []
+              }
+            ],
+            "subcommands": []
+          },
+          {
+            "name": "upload",
+            "about": "Upload what `leani archive publish` laid out in `--dir` to an S3-compatible bucket, such as Cloudflare R2, then the corpus's `release.json` and its signature last, so a node reads a release only once every file it names is there. A file the bucket holds at its size is kept: a published name holds the root or digest of its bytes. The access key comes from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`",
+            "usage": "Usage: leani archive upload [OPTIONS] --dir <DIR> --to <TO>",
+            "arguments": [
+              {
+                "id": "dir",
+                "long": "dir",
+                "short": null,
+                "help": "The directory `leani archive publish --out` laid out",
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "release",
+                "long": "release",
+                "short": null,
+                "help": "The corpus directory holding the signed `release.json`, uploaded last; without it, no release is written",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "to",
+                "long": "to",
+                "short": null,
+                "help": "The bucket and key prefix as a path-style S3 URL: the endpoint, such as an R2 account's, then the bucket and the prefix",
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "region",
+                "long": "region",
+                "short": null,
+                "help": "The region requests are signed for; R2 takes `auto`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "auto"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "jobs",
+                "long": "jobs",
+                "short": null,
+                "help": "Files uploaded at once",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "8"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "config",
+                "long": "config",
+                "short": null,
+                "help": "Path to the versioned TOML configuration",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "log_format",
+                "long": "log-format",
+                "short": null,
+                "help": "Log rendering format",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "pretty"
+                ],
+                "possibleValues": [
+                  "pretty",
+                  "json"
+                ]
+              },
+              {
+                "id": "log_filter",
+                "long": "log-filter",
+                "short": null,
+                "help": "Tracing filter, e.g. `info,leani=debug`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "help",
+                "long": "help",
+                "short": "h",
+                "help": "Print help (see more with '--help')",
+                "required": false,
+                "action": "Help",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "version",
+                "long": "version",
+                "short": "V",
+                "help": "Print version",
+                "required": false,
+                "action": "Version",
+                "defaultValues": [],
+                "possibleValues": []
+              }
+            ],
+            "subcommands": []
+          },
+          {
+            "name": "sign",
+            "about": "Sign files, such as the `release.json` `leani archive release` wrote, with an Ethereum key as EIP-191 messages; each signature goes next to its file as a line of `<file>.sig`, which keeps other signers' signatures of the same bytes",
+            "usage": "Usage: leani archive sign [OPTIONS] --key-file <KEY_FILE> <FILES>...",
+            "arguments": [
+              {
+                "id": "key_file",
+                "long": "key-file",
+                "short": null,
+                "help": "The file holding the secret key",
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "files",
+                "long": null,
+                "short": null,
+                "help": "The files to sign",
+                "required": true,
+                "action": "Append",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "config",
+                "long": "config",
+                "short": null,
+                "help": "Path to the versioned TOML configuration",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "log_format",
+                "long": "log-format",
+                "short": null,
+                "help": "Log rendering format",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "pretty"
+                ],
+                "possibleValues": [
+                  "pretty",
+                  "json"
+                ]
+              },
+              {
+                "id": "log_filter",
+                "long": "log-filter",
+                "short": null,
+                "help": "Tracing filter, e.g. `info,leani=debug`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "help",
+                "long": "help",
+                "short": "h",
+                "help": "Print help (see more with '--help')",
+                "required": false,
+                "action": "Help",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "version",
+                "long": "version",
+                "short": "V",
+                "help": "Print version",
+                "required": false,
+                "action": "Version",
+                "defaultValues": [],
+                "possibleValues": []
+              }
+            ],
+            "subcommands": []
+          },
+          {
+            "name": "proofs",
+            "about": "Check a corpus's blocks against the zkVM proofs Ethproofs publishes: a zkVM counts for a block when its verifier accepts a proof of the block hash the corpus holds",
+            "usage": "Usage: leani archive proofs [OPTIONS] --corpus <CORPUS> --from-block <FROM_BLOCK> --to-block <TO_BLOCK>",
+            "arguments": [
+              {
+                "id": "corpus",
+                "long": "corpus",
+                "short": null,
+                "help": "The corpus whose blocks are checked",
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "from_block",
+                "long": "from-block",
+                "short": null,
+                "help": null,
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "to_block",
+                "long": "to-block",
+                "short": null,
+                "help": null,
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "verifier",
+                "long": "verifier",
+                "short": null,
+                "help": "A zkVM's verifier as `SLUG=PATH`, with the zkVM's slug on Ethproofs, such as `zisk` or `openvm`",
+                "required": false,
+                "action": "Append",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "min_zkvms",
+                "long": "min-zkvms",
+                "short": null,
+                "help": "zkVMs whose proofs must verify for each block",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "1"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "ethproofs",
+                "long": "ethproofs",
+                "short": null,
+                "help": "The Ethproofs server",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "https://ethproofs.org"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "config",
+                "long": "config",
+                "short": null,
+                "help": "Path to the versioned TOML configuration",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "log_format",
+                "long": "log-format",
+                "short": null,
+                "help": "Log rendering format",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "pretty"
+                ],
+                "possibleValues": [
+                  "pretty",
+                  "json"
+                ]
+              },
+              {
+                "id": "log_filter",
+                "long": "log-filter",
+                "short": null,
+                "help": "Tracing filter, e.g. `info,leani=debug`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "help",
+                "long": "help",
+                "short": "h",
+                "help": "Print help (see more with '--help')",
+                "required": false,
+                "action": "Help",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "version",
+                "long": "version",
+                "short": "V",
+                "help": "Print version",
+                "required": false,
+                "action": "Version",
+                "defaultValues": [],
+                "possibleValues": []
+              }
+            ],
+            "subcommands": []
+          },
+          {
+            "name": "pin-estimate",
+            "about": "Estimate the compressed download size for pinning presets or addresses over a timeframe using index metadata only (zero data units fetched)",
+            "usage": "Usage: leani archive pin-estimate [OPTIONS]",
+            "arguments": [
+              {
+                "id": "remote",
+                "long": "remote",
+                "short": null,
+                "help": "Custom remote archive directory URL [default: `https://archive.leani.dev/v1/<network>/`]",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "signers",
+                "long": "signer",
+                "short": null,
+                "help": "Trusted release signer address; repeat for several",
+                "required": false,
+                "action": "Append",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "threshold",
+                "long": "threshold",
+                "short": null,
+                "help": "Required distinct trusted signers",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "1"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "network",
+                "long": "network",
+                "short": null,
+                "help": "Chain whose archive to inspect",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "ethereum-mainnet"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "pin_presets",
+                "long": "pin-preset",
+                "short": null,
+                "help": "Built-in protocol preset to estimate; repeat for several",
+                "required": false,
+                "action": "Append",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "pin_contracts",
+                "long": "pin-contract",
+                "short": null,
+                "help": "Contract or user address to estimate; repeat for several",
+                "required": false,
+                "action": "Append",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "pin_window",
+                "long": "pin-window",
+                "short": null,
+                "help": "Timeframe to estimate (`full`, `3y`, `2y`, `1y`, `90d`, `30d`, `latest`)",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "full"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "no_pin_logs",
+                "long": "no-pin-logs",
+                "short": null,
+                "help": "Estimate state only (skip logs corpus sampling)",
+                "required": false,
+                "action": "SetTrue",
+                "defaultValues": [
+                  "false"
+                ],
+                "possibleValues": [
+                  "true",
+                  "false"
+                ]
+              },
+              {
+                "id": "json",
+                "long": "json",
+                "short": null,
+                "help": "Emit machine-readable JSON output",
+                "required": false,
+                "action": "SetTrue",
+                "defaultValues": [
+                  "false"
+                ],
+                "possibleValues": [
+                  "true",
+                  "false"
+                ]
+              },
+              {
+                "id": "config",
+                "long": "config",
+                "short": null,
+                "help": "Path to the versioned TOML configuration",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "log_format",
+                "long": "log-format",
+                "short": null,
+                "help": "Log rendering format",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "pretty"
+                ],
+                "possibleValues": [
+                  "pretty",
+                  "json"
+                ]
+              },
+              {
+                "id": "log_filter",
+                "long": "log-filter",
+                "short": null,
+                "help": "Tracing filter, e.g. `info,leani=debug`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "help",
+                "long": "help",
+                "short": "h",
+                "help": "Print help (see more with '--help')",
+                "required": false,
+                "action": "Help",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "version",
+                "long": "version",
+                "short": "V",
+                "help": "Print version",
+                "required": false,
+                "action": "Version",
+                "defaultValues": [],
+                "possibleValues": []
+              }
+            ],
+            "subcommands": []
+          },
+          {
+            "name": "export-diffs",
+            "about": "Export historical contract state diffs (balance, nonce, code, and storage slot mutations) directly from a retro-BAL archive to Parquet or NDJSON without re-executing transactions",
+            "usage": "Usage: leani archive export-diffs [OPTIONS] --contract <ADDRESS> --from-block <FROM_BLOCK> --to-block <TO_BLOCK>",
+            "arguments": [
+              {
+                "id": "corpus",
+                "long": "corpus",
+                "short": null,
+                "help": "Local retro-BAL corpus directory (skips remote archive fetches when set)",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "remote",
+                "long": "remote",
+                "short": null,
+                "help": "Remote archive URL [default: `https://archive.leani.dev/v1/<network>/`]",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "signers",
+                "long": "signer",
+                "short": null,
+                "help": "Trusted release signer address(es) for `--remote`",
+                "required": false,
+                "action": "Append",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "threshold",
+                "long": "threshold",
+                "short": null,
+                "help": "Required distinct signer threshold for `--remote`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "1"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "network",
+                "long": "network",
+                "short": null,
+                "help": "Chain name (e.g. `ethereum-mainnet`, `sepolia`)",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "ethereum-mainnet"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "contracts",
+                "long": "contract",
+                "short": null,
+                "help": "Contract or account address(es) whose state mutations to export (repeat for multiple)",
+                "required": true,
+                "action": "Append",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "slot",
+                "long": "slot",
+                "short": null,
+                "help": "Optional 32-byte storage slot hex filter (`0x...`) to export only one slot per contract",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "from_block",
+                "long": "from-block",
+                "short": null,
+                "help": "First block (inclusive)",
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "to_block",
+                "long": "to-block",
+                "short": null,
+                "help": "Last block (inclusive)",
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "limit",
+                "long": "limit",
+                "short": null,
+                "help": "Maximum total diff rows to export per contract",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "1000000"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "format",
+                "long": "format",
+                "short": null,
+                "help": "Output format (`parquet` or `ndjson`)",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "parquet"
+                ],
+                "possibleValues": [
+                  "parquet",
+                  "ndjson"
+                ]
+              },
+              {
+                "id": "out",
+                "long": "out",
+                "short": null,
+                "help": "Output file path (required for `parquet`; defaults to stdout for `ndjson`)",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "config",
+                "long": "config",
+                "short": null,
+                "help": "Path to the versioned TOML configuration",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "log_format",
+                "long": "log-format",
+                "short": null,
+                "help": "Log rendering format",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "pretty"
+                ],
+                "possibleValues": [
+                  "pretty",
+                  "json"
+                ]
+              },
+              {
+                "id": "log_filter",
+                "long": "log-filter",
+                "short": null,
+                "help": "Tracing filter, e.g. `info,leani=debug`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "help",
+                "long": "help",
+                "short": "h",
+                "help": "Print help (see more with '--help')",
+                "required": false,
+                "action": "Help",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "version",
+                "long": "version",
+                "short": "V",
+                "help": "Print version",
+                "required": false,
+                "action": "Version",
+                "defaultValues": [],
+                "possibleValues": []
+              }
+            ],
+            "subcommands": []
+          },
+          {
+            "name": "simulate-range",
+            "about": "Run a parallel `eth_call` simulation across a historical block range using fixed-step or retro-BAL mutation-driven (`--on-touch`) stepping, exporting results to NDJSON or Parquet",
+            "usage": "Usage: leani archive simulate-range [OPTIONS] --to <ADDRESS> --data <HEX> --from-block <FROM_BLOCK> --to-block <TO_BLOCK>",
+            "arguments": [
+              {
+                "id": "corpus",
+                "long": "corpus",
+                "short": null,
+                "help": "Local retro-BAL corpus directory (skips remote archive fetches when set)",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "remote",
+                "long": "remote",
+                "short": null,
+                "help": "Remote archive URL [default: `https://archive.leani.dev/v1/<network>/`]",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "signers",
+                "long": "signer",
+                "short": null,
+                "help": "Trusted release signer address(es) for `--remote`",
+                "required": false,
+                "action": "Append",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "threshold",
+                "long": "threshold",
+                "short": null,
+                "help": "Required distinct signer threshold for `--remote`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "1"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "network",
+                "long": "network",
+                "short": null,
+                "help": "Chain name (e.g. `ethereum-mainnet`, `sepolia`)",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "ethereum-mainnet"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "to",
+                "long": "to",
+                "short": null,
+                "help": "Target contract address for the simulated `eth_call`",
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "data",
+                "long": "data",
+                "short": null,
+                "help": "ABI-encoded calldata hex (`0x...`) for the simulated `eth_call`",
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "from",
+                "long": "from",
+                "short": null,
+                "help": "Optional caller (`from`) address",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "state_override",
+                "long": "state-override",
+                "short": null,
+                "help": "Optional JSON `StateOverride` map applied at every simulated block",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "from_block",
+                "long": "from-block",
+                "short": null,
+                "help": "First block (inclusive)",
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "to_block",
+                "long": "to-block",
+                "short": null,
+                "help": "Last block (inclusive)",
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "step",
+                "long": "step",
+                "short": null,
+                "help": "Fixed block step (`from_block, from_block + step, ...`). Mutually exclusive with `--on-touch`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "on_touch",
+                "long": "on-touch",
+                "short": null,
+                "help": "Mutation-driven stepping: execute only on blocks where `--to` (or a named watch address) mutated in retro-BAL state",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "watch_slot",
+                "long": "watch-slot",
+                "short": null,
+                "help": "Optional 32-byte storage slot hex filter (`0x...`) for `--on-touch`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "max_blocks",
+                "long": "max-blocks",
+                "short": null,
+                "help": "Maximum blocks to simulate in one run",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "100000"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "jobs",
+                "long": "jobs",
+                "short": null,
+                "help": "Parallel EVM worker threads",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "4"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "format",
+                "long": "format",
+                "short": null,
+                "help": "Output format (`ndjson` or `parquet`)",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "ndjson"
+                ],
+                "possibleValues": [
+                  "parquet",
+                  "ndjson"
+                ]
+              },
+              {
+                "id": "out",
+                "long": "out",
+                "short": null,
+                "help": "Output file path (required for `parquet`; defaults to stdout for `ndjson`)",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "config",
+                "long": "config",
+                "short": null,
+                "help": "Path to the versioned TOML configuration",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "log_format",
+                "long": "log-format",
+                "short": null,
+                "help": "Log rendering format",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "pretty"
+                ],
+                "possibleValues": [
+                  "pretty",
+                  "json"
+                ]
+              },
+              {
+                "id": "log_filter",
+                "long": "log-filter",
+                "short": null,
+                "help": "Tracing filter, e.g. `info,leani=debug`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "help",
+                "long": "help",
+                "short": "h",
+                "help": "Print help (see more with '--help')",
+                "required": false,
+                "action": "Help",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "version",
+                "long": "version",
+                "short": "V",
+                "help": "Print version",
+                "required": false,
+                "action": "Version",
+                "defaultValues": [],
+                "possibleValues": []
+              }
+            ],
+            "subcommands": []
+          },
+          {
+            "name": "help",
+            "about": "Print this message or the help of the given subcommand(s)",
+            "usage": "Usage: leani archive help [COMMAND]",
+            "arguments": [],
+            "subcommands": [
+              {
+                "name": "serve",
+                "about": "Serve an archive a web server publishes, configured by these flags alone: any account, slot, code and call over JSON-RPC, at the archive's blocks, read over the network and cached on disk, and at the chain's newest, which the node follows",
+                "usage": "Usage: leani archive help serve",
+                "arguments": [],
+                "subcommands": []
+              },
+              {
+                "name": "generate",
+                "about": "Generate what an archive holds, a step at a time or all of it: its corpus re-executed from eraE, its periods and bases, its logs corpus, a hash locator, an address index and an index bundle. With no step named, every step runs in order, each going on from what an earlier run left",
+                "usage": "Usage: leani archive help generate [COMMAND]",
+                "arguments": [],
+                "subcommands": [
+                  {
+                    "name": "corpus",
+                    "about": "Experimental: re-execute an Ethereum chain from genesis to regenerate each block's access list, writing the corpus: an era file per era, which the rest of an archive is compacted from and a `retro_bal` history source reads",
+                    "usage": "Usage: leani archive help generate corpus",
+                    "arguments": [],
+                    "subcommands": []
+                  },
+                  {
+                    "name": "periods",
+                    "about": "Compact each complete run of a corpus's era files into a period file, which a read crosses with one lookup instead of one per era, and list it in the directory's `periods.json`",
+                    "usage": "Usage: leani archive help generate periods",
+                    "arguments": [],
+                    "subcommands": []
+                  },
+                  {
+                    "name": "base",
+                    "about": "Compact a corpus from genesis through an era into a base: the state after the era's last block as one file, which a read takes as its starting point. It is listed in the directory's `periods.json`",
+                    "usage": "Usage: leani archive help generate base",
+                    "arguments": [],
+                    "subcommands": []
+                  },
+                  {
+                    "name": "addresses",
+                    "about": "Index which eras hold each address, so an address's activity reads those eras instead of every era's address filter, and list the index in the directory's `periods.json`",
+                    "usage": "Usage: leani archive help generate addresses",
+                    "arguments": [],
+                    "subcommands": []
+                  },
+                  {
+                    "name": "keys",
+                    "about": "Index which eras change each key, by runs of eras, so a key's read inside a run opens those eras instead of asking every era's key filter, and list the indexes in the directory's `periods.json`",
+                    "usage": "Usage: leani archive help generate keys",
+                    "arguments": [],
+                    "subcommands": []
+                  },
+                  {
+                    "name": "locator",
+                    "about": "Add the hashes of eraE blocks and their transactions to a locator, which finds them by hash",
+                    "usage": "Usage: leani archive help generate locator",
+                    "arguments": [],
+                    "subcommands": []
+                  },
+                  {
+                    "name": "logs",
+                    "about": "Write a logs corpus from eraE: per era, each contract's logs grouped by their first topic, so a node answers `eth_getLogs` for named contracts from a few reads per era instead of every block's receipts. It covers the blocks of a state corpus's files, each block's hash checked against the corpus's",
+                    "usage": "Usage: leani archive help generate logs",
+                    "arguments": [],
+                    "subcommands": []
+                  },
+                  {
+                    "name": "index",
+                    "about": "Write an index bundle of a corpus and its periods: each file's footer, index tops and filter chunk hashes, which a node reading the files over the network keeps instead of fetching them. It goes next to the corpus's manifest, named by its hash, and the manifest lists it",
+                    "usage": "Usage: leani archive help generate index",
+                    "arguments": [],
+                    "subcommands": []
+                  }
+                ]
+              },
+              {
+                "name": "release",
+                "about": "Write the release of a corpus, its periods and its logs corpus: the one file a node reads a remote archive by, which names the corpus's last whole era, at or below its anchor, and the digest of each manifest, written next to it as a copy named by that digest. A server publishes the corpus at its root, the periods in `periods/` and the logs corpus in `logs/`; sign the release with `leani archive sign`",
+                "usage": "Usage: leani archive help release",
+                "arguments": [],
+                "subcommands": []
+              },
+              {
+                "name": "verify",
+                "about": "Check a corpus, its periods and its logs corpus before they are published: each file's size and root, every record against its hash, each file's content and changes roots recomputed from what it holds, its kind, chain and parent block, each index's routes to its units, each sidecar, period, base and address index rebuilt from the files it was derived from, and each block's access list rebuilt from an era and its reads file; then each period and base opens as a node opens it. Files must be whole, not cut into pieces",
+                "usage": "Usage: leani archive help verify",
+                "arguments": [],
+                "subcommands": []
+              },
+              {
+                "name": "check-lists",
+                "about": "Build an era of a corpus again from the block access lists execution peers send, each checked against its header's hash, and compare it with the corpus's era by changes root: the check that an era after the Amsterdam fork holds the changes the chain committed to. Peers keep lists about 63 days. An era with a reads file is checked against the headers alone instead: each block's list, rebuilt from the era file and its reads, against the hash its header commits to. It reads the chain, verified finality and execution P2P of `--config`, and needs a data directory no node uses",
+                "usage": "Usage: leani archive help check-lists",
+                "arguments": [],
+                "subcommands": []
+              },
+              {
+                "name": "build-lists",
+                "about": "Experimental: build the eras after one of a corpus from the block access lists execution peers send, each checked against its header's hash, without executing a block: the corpus after the Amsterdam fork as a node that follows the chain builds it. Each whole era is compared by changes root with the corpus's, where the corpus holds it. A run goes on from what `--out` holds. Peers keep lists about 63 days. It reads the chain, verified finality and execution P2P of `--config`, and needs a data directory no node uses",
+                "usage": "Usage: leani archive help build-lists",
+                "arguments": [],
+                "subcommands": []
+              },
+              {
+                "name": "publish",
+                "about": "Publish an archive laid out as its server lays it out: the corpus at its root, its periods in `periods/` and its logs corpus in `logs/`. It verifies them as `verify` does, then writes their release as `release` does and signs it as `sign` does, and releases nothing when a file fails. Then it lays out in `--out` every file the release names but the release and its signature, a file above its listing's piece size as its pieces",
+                "usage": "Usage: leani archive help publish",
+                "arguments": [],
+                "subcommands": []
+              },
+              {
+                "name": "upload",
+                "about": "Upload what `leani archive publish` laid out in `--dir` to an S3-compatible bucket, such as Cloudflare R2, then the corpus's `release.json` and its signature last, so a node reads a release only once every file it names is there. A file the bucket holds at its size is kept: a published name holds the root or digest of its bytes. The access key comes from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`",
+                "usage": "Usage: leani archive help upload",
+                "arguments": [],
+                "subcommands": []
+              },
+              {
+                "name": "sign",
+                "about": "Sign files, such as the `release.json` `leani archive release` wrote, with an Ethereum key as EIP-191 messages; each signature goes next to its file as a line of `<file>.sig`, which keeps other signers' signatures of the same bytes",
+                "usage": "Usage: leani archive help sign",
+                "arguments": [],
+                "subcommands": []
+              },
+              {
+                "name": "proofs",
+                "about": "Check a corpus's blocks against the zkVM proofs Ethproofs publishes: a zkVM counts for a block when its verifier accepts a proof of the block hash the corpus holds",
+                "usage": "Usage: leani archive help proofs",
+                "arguments": [],
+                "subcommands": []
+              },
+              {
+                "name": "pin-estimate",
+                "about": "Estimate the compressed download size for pinning presets or addresses over a timeframe using index metadata only (zero data units fetched)",
+                "usage": "Usage: leani archive help pin-estimate",
+                "arguments": [],
+                "subcommands": []
+              },
+              {
+                "name": "export-diffs",
+                "about": "Export historical contract state diffs (balance, nonce, code, and storage slot mutations) directly from a retro-BAL archive to Parquet or NDJSON without re-executing transactions",
+                "usage": "Usage: leani archive help export-diffs",
+                "arguments": [],
+                "subcommands": []
+              },
+              {
+                "name": "simulate-range",
+                "about": "Run a parallel `eth_call` simulation across a historical block range using fixed-step or retro-BAL mutation-driven (`--on-touch`) stepping, exporting results to NDJSON or Parquet",
+                "usage": "Usage: leani archive help simulate-range",
+                "arguments": [],
+                "subcommands": []
+              },
+              {
+                "name": "help",
+                "about": "Print this message or the help of the given subcommand(s)",
+                "usage": "Usage: leani archive help help",
                 "arguments": [],
                 "subcommands": []
               }
@@ -5039,7 +8611,7 @@
               },
               {
                 "name": "run",
-                "about": "Run a Wasm processor over finalized history and print its changes",
+                "about": "Run a Wasm or registered processor over finalized history and print its changes",
                 "usage": "Usage: leani help processor run",
                 "arguments": [],
                 "subcommands": []
@@ -5108,6 +8680,177 @@
                     "subcommands": []
                   }
                 ]
+              }
+            ]
+          },
+          {
+            "name": "erae",
+            "about": "Write eraE archives of finalized history",
+            "usage": "Usage: leani help erae [COMMAND]",
+            "arguments": [],
+            "subcommands": [
+              {
+                "name": "export",
+                "about": "Write each complete, finalized post-merge era the folder's catalog lacks, from execution P2P, and add it to the catalog",
+                "usage": "Usage: leani help erae export",
+                "arguments": [],
+                "subcommands": []
+              }
+            ]
+          },
+          {
+            "name": "archive",
+            "about": "Experimental: serve a remote archive with one command; build what an archive node reads besides a corpus: period files, bases, hash locators and index bundles; and sign their manifests",
+            "usage": "Usage: leani help archive [COMMAND]",
+            "arguments": [],
+            "subcommands": [
+              {
+                "name": "serve",
+                "about": "Serve an archive a web server publishes, configured by these flags alone: any account, slot, code and call over JSON-RPC, at the archive's blocks, read over the network and cached on disk, and at the chain's newest, which the node follows",
+                "usage": "Usage: leani help archive serve",
+                "arguments": [],
+                "subcommands": []
+              },
+              {
+                "name": "generate",
+                "about": "Generate what an archive holds, a step at a time or all of it: its corpus re-executed from eraE, its periods and bases, its logs corpus, a hash locator, an address index and an index bundle. With no step named, every step runs in order, each going on from what an earlier run left",
+                "usage": "Usage: leani help archive generate [COMMAND]",
+                "arguments": [],
+                "subcommands": [
+                  {
+                    "name": "corpus",
+                    "about": "Experimental: re-execute an Ethereum chain from genesis to regenerate each block's access list, writing the corpus: an era file per era, which the rest of an archive is compacted from and a `retro_bal` history source reads",
+                    "usage": "Usage: leani help archive generate corpus",
+                    "arguments": [],
+                    "subcommands": []
+                  },
+                  {
+                    "name": "periods",
+                    "about": "Compact each complete run of a corpus's era files into a period file, which a read crosses with one lookup instead of one per era, and list it in the directory's `periods.json`",
+                    "usage": "Usage: leani help archive generate periods",
+                    "arguments": [],
+                    "subcommands": []
+                  },
+                  {
+                    "name": "base",
+                    "about": "Compact a corpus from genesis through an era into a base: the state after the era's last block as one file, which a read takes as its starting point. It is listed in the directory's `periods.json`",
+                    "usage": "Usage: leani help archive generate base",
+                    "arguments": [],
+                    "subcommands": []
+                  },
+                  {
+                    "name": "addresses",
+                    "about": "Index which eras hold each address, so an address's activity reads those eras instead of every era's address filter, and list the index in the directory's `periods.json`",
+                    "usage": "Usage: leani help archive generate addresses",
+                    "arguments": [],
+                    "subcommands": []
+                  },
+                  {
+                    "name": "keys",
+                    "about": "Index which eras change each key, by runs of eras, so a key's read inside a run opens those eras instead of asking every era's key filter, and list the indexes in the directory's `periods.json`",
+                    "usage": "Usage: leani help archive generate keys",
+                    "arguments": [],
+                    "subcommands": []
+                  },
+                  {
+                    "name": "locator",
+                    "about": "Add the hashes of eraE blocks and their transactions to a locator, which finds them by hash",
+                    "usage": "Usage: leani help archive generate locator",
+                    "arguments": [],
+                    "subcommands": []
+                  },
+                  {
+                    "name": "logs",
+                    "about": "Write a logs corpus from eraE: per era, each contract's logs grouped by their first topic, so a node answers `eth_getLogs` for named contracts from a few reads per era instead of every block's receipts. It covers the blocks of a state corpus's files, each block's hash checked against the corpus's",
+                    "usage": "Usage: leani help archive generate logs",
+                    "arguments": [],
+                    "subcommands": []
+                  },
+                  {
+                    "name": "index",
+                    "about": "Write an index bundle of a corpus and its periods: each file's footer, index tops and filter chunk hashes, which a node reading the files over the network keeps instead of fetching them. It goes next to the corpus's manifest, named by its hash, and the manifest lists it",
+                    "usage": "Usage: leani help archive generate index",
+                    "arguments": [],
+                    "subcommands": []
+                  }
+                ]
+              },
+              {
+                "name": "release",
+                "about": "Write the release of a corpus, its periods and its logs corpus: the one file a node reads a remote archive by, which names the corpus's last whole era, at or below its anchor, and the digest of each manifest, written next to it as a copy named by that digest. A server publishes the corpus at its root, the periods in `periods/` and the logs corpus in `logs/`; sign the release with `leani archive sign`",
+                "usage": "Usage: leani help archive release",
+                "arguments": [],
+                "subcommands": []
+              },
+              {
+                "name": "verify",
+                "about": "Check a corpus, its periods and its logs corpus before they are published: each file's size and root, every record against its hash, each file's content and changes roots recomputed from what it holds, its kind, chain and parent block, each index's routes to its units, each sidecar, period, base and address index rebuilt from the files it was derived from, and each block's access list rebuilt from an era and its reads file; then each period and base opens as a node opens it. Files must be whole, not cut into pieces",
+                "usage": "Usage: leani help archive verify",
+                "arguments": [],
+                "subcommands": []
+              },
+              {
+                "name": "check-lists",
+                "about": "Build an era of a corpus again from the block access lists execution peers send, each checked against its header's hash, and compare it with the corpus's era by changes root: the check that an era after the Amsterdam fork holds the changes the chain committed to. Peers keep lists about 63 days. An era with a reads file is checked against the headers alone instead: each block's list, rebuilt from the era file and its reads, against the hash its header commits to. It reads the chain, verified finality and execution P2P of `--config`, and needs a data directory no node uses",
+                "usage": "Usage: leani help archive check-lists",
+                "arguments": [],
+                "subcommands": []
+              },
+              {
+                "name": "build-lists",
+                "about": "Experimental: build the eras after one of a corpus from the block access lists execution peers send, each checked against its header's hash, without executing a block: the corpus after the Amsterdam fork as a node that follows the chain builds it. Each whole era is compared by changes root with the corpus's, where the corpus holds it. A run goes on from what `--out` holds. Peers keep lists about 63 days. It reads the chain, verified finality and execution P2P of `--config`, and needs a data directory no node uses",
+                "usage": "Usage: leani help archive build-lists",
+                "arguments": [],
+                "subcommands": []
+              },
+              {
+                "name": "publish",
+                "about": "Publish an archive laid out as its server lays it out: the corpus at its root, its periods in `periods/` and its logs corpus in `logs/`. It verifies them as `verify` does, then writes their release as `release` does and signs it as `sign` does, and releases nothing when a file fails. Then it lays out in `--out` every file the release names but the release and its signature, a file above its listing's piece size as its pieces",
+                "usage": "Usage: leani help archive publish",
+                "arguments": [],
+                "subcommands": []
+              },
+              {
+                "name": "upload",
+                "about": "Upload what `leani archive publish` laid out in `--dir` to an S3-compatible bucket, such as Cloudflare R2, then the corpus's `release.json` and its signature last, so a node reads a release only once every file it names is there. A file the bucket holds at its size is kept: a published name holds the root or digest of its bytes. The access key comes from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`",
+                "usage": "Usage: leani help archive upload",
+                "arguments": [],
+                "subcommands": []
+              },
+              {
+                "name": "sign",
+                "about": "Sign files, such as the `release.json` `leani archive release` wrote, with an Ethereum key as EIP-191 messages; each signature goes next to its file as a line of `<file>.sig`, which keeps other signers' signatures of the same bytes",
+                "usage": "Usage: leani help archive sign",
+                "arguments": [],
+                "subcommands": []
+              },
+              {
+                "name": "proofs",
+                "about": "Check a corpus's blocks against the zkVM proofs Ethproofs publishes: a zkVM counts for a block when its verifier accepts a proof of the block hash the corpus holds",
+                "usage": "Usage: leani help archive proofs",
+                "arguments": [],
+                "subcommands": []
+              },
+              {
+                "name": "pin-estimate",
+                "about": "Estimate the compressed download size for pinning presets or addresses over a timeframe using index metadata only (zero data units fetched)",
+                "usage": "Usage: leani help archive pin-estimate",
+                "arguments": [],
+                "subcommands": []
+              },
+              {
+                "name": "export-diffs",
+                "about": "Export historical contract state diffs (balance, nonce, code, and storage slot mutations) directly from a retro-BAL archive to Parquet or NDJSON without re-executing transactions",
+                "usage": "Usage: leani help archive export-diffs",
+                "arguments": [],
+                "subcommands": []
+              },
+              {
+                "name": "simulate-range",
+                "about": "Run a parallel `eth_call` simulation across a historical block range using fixed-step or retro-BAL mutation-driven (`--on-touch`) stepping, exporting results to NDJSON or Parquet",
+                "usage": "Usage: leani help archive simulate-range",
+                "arguments": [],
+                "subcommands": []
               }
             ]
           },

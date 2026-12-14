@@ -1,0 +1,95 @@
+config_version = 1
+data_dir = "./data/chain-call-example"
+
+[chain]
+name = "ethereum-mainnet"
+chain_id = 1
+
+[budgets]
+memory_bytes = 1073741824
+temporary_disk_bytes = 5368709120
+pending_delta_bytes = 1073741824
+recent_raw_soft_bytes = 1073741824
+recent_raw_hard_bytes = 2147483648
+source_concurrency = 8
+mapper_concurrency = 8
+
+[budgets.delivery]
+maximum_retained_bytes = "1536MiB"
+maximum_history_retained_bytes = "1GiB"
+
+[budgets.store]
+maximum_physical_bytes = "2GiB"
+
+# docs:start chain-call-config
+# The chain's state at any block, read from the archive leani publishes.
+[archive.remote]
+url = "https://archive.leani.dev/v1/ethereum-mainnet/"
+signers = ["0xD8170Fe83DA7B3a1b93e2D2A551160B70bC06576"]
+
+# What the node keeps on disk of the ranges it read.
+[archive.local]
+max_disk = "20GiB"
+
+# Block headers from the archive's eraE mirror.
+[[sources.history]]
+id = "archive-erae"
+kind = "era_e"
+priority = 0
+trust = "trusted_dataset"
+endpoint = "https://archive.leani.dev/v1/ethereum-mainnet/erae/"
+
+[[processors]]
+id = "example-chain-call"
+instance = "usdc-supply"
+version = "1.0.0"
+history_mode = "on_demand"
+start_block = 26540000
+
+[processors.state]
+mode = "durable"
+
+[processors.output]
+mode = "full"
+
+[processors.delivery]
+mode = "window"
+
+[processors.checkpoint]
+mode = "automatic"
+keep = 3
+
+[processors.undo]
+mode = "unfinalized"
+safety_blocks = 256
+
+[processors.coverage]
+verification_segment_blocks = 8192
+
+# After the last block of every 7,200, about once a day.
+[processors.settings]
+every = 7200
+
+# USDC's totalSupply().
+[[processors.settings.calls]]
+name = "usdc.totalSupply"
+to = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+data = "0x18160ddd"
+# docs:end chain-call-config
+
+[sources.live]
+kind = "disabled"
+minimum_peers = 0
+
+[finality]
+kind = "disabled"
+checkpoint = ""
+
+[rpc]
+http_bind = "127.0.0.1:9547"
+ws_bind = "127.0.0.1:9548"
+historical_mode = "on_demand"
+minimum_recent_blocks = 128
+
+[api]
+bind = "127.0.0.1:9081"

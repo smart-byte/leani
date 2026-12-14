@@ -1,0 +1,375 @@
+//! The release of an archive: the manifests of its parts named by their
+//! digests, and the files a newer release replaces.
+
+use std::{fs, io::Write as _, path::Path};
+
+use alloy_primitives::B256;
+use anyhow::{Context, Result, ensure};
+use leani_archive::Periods;
+use leani_retro_bal::{BLOCKS_PER_ERA, EraFile, Listing, Manifest, ManifestFile};
+use tracing::{info, warn};
+
+use super::{
+    generate::{lock_archive, unlocated},
+    read_corpus, remove_if_there, whole_eras,
+};
+use crate::process::Exit;
+
+/// Write `release.json` in `corpus`, the release of its whole eras up to its
+/// anchor, with `periods` and `logs` cut to them, each manifest copied next
+/// to itself under the name its digest gives it. Copies of earlier releases
+/// stay, so a node reading one finds its parts while the next goes up. The
+/// genesis hash is block 0's, or for a corpus continuing a base the one of
+/// the built-in chain its chain ID names. Holds `corpus`'s lock while it
+/// writes, so another command writing the archive waits or refuses.
+pub(super) fn release(
+    corpus: &Path,
+    periods: Option<&Path>,
+    logs: Option<&Path>,
+    locator: Option<&Path>,
+) -> Result<Exit> {
+    let _lock = lock_archive(corpus)?;
+    release_held(corpus, periods, logs, locator)
+}
+
+/// [`release`] for a caller that holds `corpus`'s lock already.
+pub(super) fn release_held(
+    corpus: &Path,
+    periods: Option<&Path>,
+    logs: Option<&Path>,
+    locator: Option<&Path>,
+) -> Result<Exit> {
+    use leani_archive::{PartKind, Release, ReleaseHead};
+
+    let mut manifest = read_corpus(corpus)?;
+    let whole = whole_eras(&manifest)?.to_vec();
+    let head = whole
+        .last()
+        .context("the corpus holds no whole era")?
+        .clone();
+    let anchor = anchor_of(corpus, &manifest, head.last_block)?;
+    let genesis = genesis_hash(corpus, &manifest, &whole[0])?;
+    manifest.files = whole;
+    // The release's head stands for the anchor, which may lie in an era it
+    // leaves out; its provenance names the anchor.
+    manifest.anchor = None;
+    let path = corpus.join(leani_archive::RELEASE);
+    let previous = fs::read(&path)
+        .ok()
+        .and_then(|bytes| Release::parse(&bytes).ok());
+    let corpus_part = part(
+        corpus,
+        PartKind::Corpus,
+        previous.as_ref().map(|previous| &previous.corpus),
+        manifest.clone(),
+        |manifest| &mut manifest.sequence,
+    )?;
+    let periods_part = periods
+        .map(|directory| {
+            let kept = previous
+                .as_ref()
+                .and_then(|previous| previous.periods.as_ref());
+            released_periods(directory, head.last_block, kept)
+        })
+        .transpose()?;
+    let logs_part = logs
+        .map(|directory| {
+            let kept = previous
+                .as_ref()
+                .and_then(|previous| previous.logs.as_ref());
+            released_logs(directory, head.last_block, kept)
+        })
+        .transpose()?;
+    let released_head = ReleaseHead {
+        block: head.last_block,
+        hash: head.last_hash,
+    };
+    let unchanged = |previous: &Release| {
+        previous.head == released_head
+            && previous.corpus == corpus_part
+            && previous.periods == periods_part
+            && previous.logs == logs_part
+    };
+    let kept_locator = previous
+        .as_ref()
+        .filter(|previous| unchanged(previous))
+        .and_then(|previous| previous.locator.clone());
+    let locator_part = locator_part(kept_locator, locator, &manifest.files)?;
+    if let Some(previous) = &previous
+        && unchanged(previous)
+        && previous.locator == locator_part
+    {
+        info!(
+            release = %path.display(),
+            sequence = previous.sequence,
+            "the release holds these files already"
+        );
+        return Ok(Exit::Success);
+    }
+    let sequence = leani_retro_bal::next_sequence(previous.map_or(0, |previous| previous.sequence));
+    let created = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let release = Release {
+        format: leani_archive::RELEASE_FORMAT.to_owned(),
+        chain_id: manifest.chain_id,
+        genesis_hash: genesis,
+        sequence,
+        created,
+        head: released_head,
+        corpus: corpus_part,
+        periods: periods_part,
+        logs: logs_part,
+        locator: locator_part,
+        provenance: provenance(&anchor),
+    };
+    replace_synced(&path, &serde_json::to_vec_pretty(&release)?)?;
+    info!(
+        release = %path.display(),
+        sequence,
+        head = head.last_block,
+        "wrote the release: sign it before publishing it"
+    );
+    Ok(Exit::Success)
+}
+
+/// The genesis hash a release of the corpus `manifest` in `corpus` names:
+/// block 0's in `first`, its first file, or for a corpus continuing a base,
+/// which lacks block 0, the one of the built-in chain its chain ID names.
+fn genesis_hash(corpus: &Path, manifest: &Manifest, first: &ManifestFile) -> Result<B256> {
+    if manifest.base.is_none() {
+        return EraFile::open_local(corpus, first, Listing::Corpus, manifest.chain_id)?
+            .header(0, &leani_retro_bal::RecordCache::new(0))?
+            .map(|(hash, _, _)| B256::from(hash.0))
+            .context("the corpus's first file lacks block 0");
+    }
+    leani_chain::ChainRegistry::standard()
+        .iter()
+        .find(|chain| chain.chain_id == manifest.chain_id)
+        .map(|chain| chain.genesis_hash)
+        .with_context(|| {
+            format!(
+                "no built-in chain has chain ID {}, whose genesis the release of a corpus \
+                 continuing a base names",
+                manifest.chain_id
+            )
+        })
+}
+
+/// Where a release comes from: this build of leani and the anchor its
+/// corpus was cut at.
+fn provenance(
+    anchor: &leani_retro_bal::ManifestAnchor,
+) -> std::collections::BTreeMap<String, String> {
+    [
+        ("leani", env!("CARGO_PKG_VERSION").to_owned()),
+        (
+            "commit",
+            option_env!("LEANI_GIT_COMMIT")
+                .unwrap_or("unknown")
+                .to_owned(),
+        ),
+        ("anchor", format!("{} {}", anchor.block, anchor.hash)),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value))
+    .collect()
+}
+
+/// The part of a release for `listing`, a manifest of `kind` in `directory`:
+/// the part `previous` names when it lists the same but for its sequence,
+/// and else `listing` written as a new part. Every run that writes a
+/// directory raises its manifest's sequence, also one that only adds blocks
+/// of an era that is not whole yet: nothing a release names changes then,
+/// so its parts, and with them the release, stay as they are.
+fn part<T>(
+    directory: &Path,
+    kind: leani_archive::PartKind,
+    previous: Option<&leani_archive::ReleasePart>,
+    mut listing: T,
+    sequence: fn(&mut T) -> &mut u64,
+) -> Result<leani_archive::ReleasePart>
+where
+    T: PartialEq + serde::Serialize + serde::de::DeserializeOwned,
+{
+    let kept = previous.and_then(|previous| {
+        let name = Path::new(&previous.name).file_name()?;
+        let bytes = fs::read(directory.join(name)).ok()?;
+        Some((previous, serde_json::from_slice::<T>(&bytes).ok()?))
+    });
+    if let Some((previous, mut kept)) = kept {
+        let written = std::mem::replace(sequence(&mut listing), *sequence(&mut kept));
+        if listing == kept {
+            return Ok(previous.clone());
+        }
+        *sequence(&mut listing) = written;
+    }
+    write_part(directory, kind, &serde_json::to_vec_pretty(&listing)?)
+}
+
+/// Write `bytes` to `path` through a partial file beside it, synced before
+/// it is renamed over `path`: a crash leaves the old file or the new one
+/// whole, never a truncated or empty file under the final name.
+pub(super) fn replace_synced(path: &Path, bytes: &[u8]) -> Result<()> {
+    let partial = path.with_extension("partial");
+    let mut file =
+        fs::File::create(&partial).with_context(|| format!("write {}", partial.display()))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .with_context(|| format!("write {}", partial.display()))?;
+    fs::rename(&partial, path).with_context(|| format!("write {}", path.display()))
+}
+
+/// Write `bytes`, a release's manifest of `kind`, into `directory` under the
+/// name its digest gives it; return the part a release lists it by. A part
+/// already there with these bytes is left alone, and a new one is moved
+/// into place whole: an earlier release may name the same file.
+fn write_part(
+    directory: &Path,
+    kind: leani_archive::PartKind,
+    bytes: &[u8],
+) -> Result<leani_archive::ReleasePart> {
+    let digest = leani_retro_bal::digest(bytes);
+    let name = kind.name(&digest);
+    let path = directory.join(Path::new(&name).file_name().context("a part's name")?);
+    if fs::read(&path).ok().as_deref() != Some(bytes) {
+        replace_synced(&path, bytes)?;
+    }
+    Ok(leani_archive::ReleasePart {
+        name,
+        bytes: bytes.len() as u64,
+        digest,
+    })
+}
+
+/// The periods `directory` lists that end by block `last`, which a release
+/// of the corpus through `last` takes, written as its part.
+fn released_periods(
+    directory: &Path,
+    last: u64,
+    previous: Option<&leani_archive::ReleasePart>,
+) -> Result<leani_archive::ReleasePart> {
+    let mut listed = Periods::read(directory)?;
+    listed.files.retain(|file| file.last_block <= last);
+    listed
+        .address_indexes
+        .retain(|index| index.last_block <= last);
+    listed.keys.retain(|index| index.last_block <= last);
+    let names: Vec<String> = listed.files.iter().map(|file| file.name.clone()).collect();
+    listed.checked.retain(|name| names.contains(name));
+    part(
+        directory,
+        leani_archive::PartKind::Periods,
+        previous,
+        listed,
+        |listed| &mut listed.sequence,
+    )
+}
+
+/// The logs corpus `directory` lists through block `last`, as a release's
+/// part.
+fn released_logs(
+    directory: &Path,
+    last: u64,
+    previous: Option<&leani_archive::ReleasePart>,
+) -> Result<leani_archive::ReleasePart> {
+    let mut listed = Manifest::read_logs(directory)?
+        .with_context(|| format!("{} holds no logs corpus", directory.display()))?;
+    listed.files.retain(|file| file.last_block <= last);
+    part(
+        directory,
+        leani_archive::PartKind::Logs,
+        previous,
+        listed,
+        |listed| &mut listed.sequence,
+    )
+}
+
+/// The anchor of the corpus in `corpus`, whose manifest is `manifest`: at
+/// or past `head`, the last block of its last whole era, and the hash of the
+/// block the corpus holds there.
+fn anchor_of(
+    corpus: &Path,
+    manifest: &leani_retro_bal::Manifest,
+    head: u64,
+) -> Result<leani_retro_bal::ManifestAnchor> {
+    let anchor = manifest
+        .anchor
+        .context("the corpus has no anchor: replay it to a block whose hash is known")?;
+    ensure!(
+        anchor.block >= head,
+        "the corpus's anchor, block {}, is before its last whole era's last block {head}",
+        anchor.block
+    );
+    let block = leani_archive::Archive::new(leani_archive::Corpus::open(corpus)?)
+        .block_hash(anchor.block)?;
+    ensure!(
+        block == Some(anchor.hash),
+        "the corpus's anchor names another hash than its block {}: replay the corpus to a block \
+         whose hash is known",
+        anchor.block
+    );
+    Ok(anchor)
+}
+
+/// The locator part of a release: `kept`, the one the last release names,
+/// while nothing else the release names changed, and else the locator in
+/// `directory` as it is. A locator takes the hashes of blocks as a replay
+/// executes them, those of the era being written too; alone that makes no
+/// release, and the locator goes out with the next era. A part whose
+/// manifest in `directory` a node does not read is not kept.
+fn locator_part(
+    kept: Option<leani_archive::ReleasePart>,
+    directory: Option<&Path>,
+    files: &[ManifestFile],
+) -> Result<Option<leani_archive::ReleasePart>> {
+    let unread = |kept: &leani_archive::ReleasePart| {
+        directory.is_some_and(|directory| {
+            Path::new(&kept.name)
+                .file_name()
+                .and_then(|name| fs::read(directory.join(name)).ok())
+                .is_none_or(|bytes| leani_archive::LocatorManifest::parse(&bytes).is_err())
+        })
+    };
+    match kept.filter(|kept| !unread(kept)) {
+        Some(kept) => Ok(Some(kept)),
+        None => Ok(directory
+            .map(|directory| released_locator(directory, files))
+            .transpose()?
+            .flatten()),
+    }
+}
+
+/// The locator in `directory`, written as a release's part: `None` while
+/// it lacks an era of `files`, whose hashes it would answer as unknown.
+/// The manifest comes first: it refuses a damaged bucket, which the lookups
+/// of `unlocated` would otherwise read as a missing era.
+fn released_locator(
+    directory: &Path,
+    files: &[ManifestFile],
+) -> Result<Option<leani_archive::ReleasePart>> {
+    let manifest = leani_archive::Locator::open(directory).manifest()?;
+    if let Some(file) = unlocated(files, directory)? {
+        warn!(
+            era = file.first_block / BLOCKS_PER_ERA,
+            "the locator lacks an era the release names: the release names no locator"
+        );
+        return Ok(None);
+    }
+    write_part(
+        directory,
+        leani_archive::PartKind::Locator,
+        &serde_json::to_vec_pretty(&manifest)?,
+    )
+    .map(Some)
+}
+
+/// Remove the files a periods listing named for `replaced`, now that one
+/// of other bytes took its place.
+pub(super) fn remove_replaced(out: &Path, replaced: &ManifestFile) -> Result<()> {
+    remove_if_there(&out.join(&replaced.name))?;
+    if let Some(sidecar) = &replaced.sidecar {
+        remove_if_there(&out.join(&sidecar.name))?;
+    }
+    Ok(())
+}

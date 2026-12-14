@@ -1,7 +1,14 @@
 //! Process-wide diagnostics, structured logging, cancellation, and exit policy.
 
+mod archive;
+mod archive_lists;
+mod archive_tail;
 mod backfill;
+mod chain_follower;
+mod erae_export;
+mod peer_history;
 mod processor_admin;
+mod replay;
 mod shutdown;
 mod wasm_project;
 mod wasm_run;
@@ -12,7 +19,10 @@ use std::{
     io::IsTerminal,
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -29,8 +39,8 @@ use self::shutdown::{BackgroundTasks, forward_shutdown_signals, serve_until_shut
 use crate::{
     benchmark::{BenchmarkOptions, RealSourceBenchmarkOptions},
     cli::{
-        BenchmarkCommand, Cli, Command, ConformanceCommand, DbCommand, E2eCommand, LogFormat,
-        ProbeSource, ProcessorCommand, ResetCommand, SourceCommand, SubscribeProtocol,
+        BenchmarkCommand, Cli, Command, ConformanceCommand, DbCommand, E2eCommand, EraeCommand,
+        LogFormat, ProbeSource, ProcessorCommand, ResetCommand, SourceCommand, SubscribeProtocol,
     },
     config::{
         ArtifactStorageBackend, Config, HistoryMaterialCoordinatorMode, ProcessorConfig,
@@ -180,6 +190,7 @@ pub(crate) fn configured_store_config(
                 .maximum_history_retained_bytes
                 .bytes(),
         });
+    store.history_event_size = Some(leani_api::history_event_size);
     if config.artifact_storage.backend == ArtifactStorageBackend::TieredSegments {
         let artifacts = config.artifact_storage;
         store = store.with_artifact_segments(leani_store_sqlite::ArtifactSegmentStorageConfig {
@@ -261,8 +272,12 @@ const DURABLE_JOB_RECHECK: Duration = Duration::from_secs(5);
 /// did before the wait existed, so a recent one fails visibly instead of
 /// waiting silently for an anchor that may never come.
 const P2P_BRIDGE_WAIT_LIMIT: Duration = Duration::from_secs(120);
+/// Calls each `rpc.proof_endpoints` entry gets per second.
+const PROOF_CALLS_PER_SECOND: u32 = 10;
+/// Calls each `rpc.transaction_relays` entry gets per second.
+const RELAY_CALLS_PER_SECOND: u32 = 10;
 
-/// How long deleting a historical job waits for its task to end.
+/// How long a request waits for a historical task's final writes.
 const HISTORICAL_JOB_STOP_WAIT: Duration = Duration::from_secs(10);
 
 /// The task of one running historical job.
@@ -277,6 +292,10 @@ struct RunningJob {
 struct NativeBackfillControl {
     config: Arc<Config>,
     store: leani_store_sqlite::SqliteStore,
+    /// With no follower, the operator's archive supplies the upper bound
+    /// for new history jobs. It is never a consensus anchor in the store.
+    offline_archive: Option<leani_archive::ArchiveHandle>,
+    archive_logs: Option<(leani_archive::ArchiveHandle, Arc<LiveLogs>)>,
     /// The processors, which the API may add to or remove from; `config`
     /// holds the node's other settings, which stay.
     set: tokio::sync::watch::Receiver<Arc<ProcessorSet>>,
@@ -366,6 +385,8 @@ impl NativeBackfillControl {
         Self {
             config: Arc::new(config),
             store,
+            offline_archive: None,
+            archive_logs: None,
             set,
             cancellation,
             tasks: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
@@ -390,6 +411,23 @@ impl NativeBackfillControl {
 
     fn with_processor_set(mut self, set: tokio::sync::watch::Receiver<Arc<ProcessorSet>>) -> Self {
         self.set = set;
+        self
+    }
+
+    fn with_archive(
+        mut self,
+        archive: Option<leani_archive::ArchiveHandle>,
+        logs: Option<Arc<LiveLogs>>,
+    ) -> Self {
+        self.archive_logs = archive.clone().zip(logs);
+        if self.config.sources.live.kind.primary() == crate::config::LiveSourceKind::Disabled
+            && matches!(
+                self.config.finality.kind,
+                crate::config::FinalitySourceKind::Disabled
+            )
+        {
+            self.offline_archive = archive;
+        }
         self
     }
 
@@ -437,15 +475,49 @@ impl NativeBackfillControl {
         ),
         leani_api::BackfillControlError,
     > {
+        use leani_source_api::HistorySource as _;
         let bridge = self.p2p_bridge.read().await.clone();
-        history_sources_with_bridge(
-            &self.config,
+        let current = self.current();
+        let (mut sources, policy) = history_sources_with_bridge(
+            &current.config,
             processor,
             self.raw_history_store.as_ref(),
             bridge.as_ref(),
             requested,
         )
-        .map_err(|error| leani_api::BackfillControlError::Invalid(error.to_string()))
+        .map_err(|error| leani_api::BackfillControlError::Invalid(error.to_string()))?;
+        // Pin one release for the job. The live RPC source can change
+        // manifests between planning a chunk and opening it.
+        if let Some((archive, live)) = &self.archive_logs
+            && policy == leani_source_api::VerificationPolicy::TrustedDataset
+            && !current.config.sources.history.is_empty()
+            && current
+                .config
+                .sources
+                .history
+                .iter()
+                .all(|source| matches!(source.trust, crate::config::HistoryTrust::TrustedDataset))
+            && let Some(logs) = live.logs_source()
+            && !sources
+                .iter()
+                .any(|source| source.descriptor().id == logs.descriptor().id)
+            && let Some(index) = sources.iter().position(|source| {
+                source.descriptor().kind != leani_primitives::SourceKind::RetainedHistory
+            })
+        {
+            let job = leani_runtime::BackfillJob::for_processor(
+                processor.descriptor().instance.to_string(),
+                processor,
+                leani_primitives::ChainId(current.config.chain.chain_id),
+                requested,
+                policy,
+            )
+            .map_err(|error| leani_api::BackfillControlError::Invalid(error.to_string()))?;
+            if logs.covers_history(&job.request, archive.current().corpus().files()) {
+                sources.insert(index, logs);
+            }
+        }
+        Ok((sources, policy))
     }
 
     /// Whether `job` must wait before its sources are fixed, as
@@ -1035,6 +1107,26 @@ impl NativeBackfillControl {
                 );
             }
         }
+    }
+
+    async fn requested_status(
+        &self,
+        record: &leani_store_sqlite::JobRecord,
+    ) -> Result<leani_api::BackfillStatus, leani_api::BackfillControlError> {
+        let outcome = self.outcome(&record.id).await?;
+        let status = self.status(record, outcome.as_ref()).await?;
+        if status.state != leani_api::BackfillState::CompleteReclaimable || status.report.is_some()
+        {
+            return Ok(status);
+        }
+        // The last commit can be acknowledged before the worker saves its
+        // report. This can be the consumer's last read before deletion.
+        let running = self.tasks.lock().await.get(&record.id).cloned();
+        if let Some(running) = running {
+            let _ = tokio::time::timeout(HISTORICAL_JOB_STOP_WAIT, running.ended.cancelled()).await;
+        }
+        let outcome = self.outcome(&record.id).await?;
+        self.status(record, outcome.as_ref()).await
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1880,8 +1972,7 @@ impl leani_api::BackfillControl for NativeBackfillControl {
                     request.idempotency_key
                 )));
             }
-            let outcome = self.outcome(&record.id).await?;
-            return self.status(&record, outcome.as_ref()).await;
+            return self.requested_status(&record).await;
         }
         // Only here: a subscription created before the credential rule
         // re-submits its credential and gets its status above. A new
@@ -1902,21 +1993,26 @@ impl leani_api::BackfillControl for NativeBackfillControl {
                 .map_err(leani_api::BackfillControlError::Invalid)?;
         }
         let chain_id = leani_primitives::ChainId(self.config.chain.chain_id);
-        let finalized_head = self
+        let (finalized_number, finalized_hash) = self
             .store
             .finalized_canonical_head(chain_id)
             .await
             .map_err(|error| leani_api::BackfillControlError::Internal(error.to_string()))?
+            .map(|head| (head.number, head.hash))
+            .or_else(|| {
+                let archive = self.offline_archive.as_ref()?.current();
+                let last = archive.corpus().files().last()?;
+                Some((
+                    leani_primitives::BlockNumber(last.last_block),
+                    leani_primitives::BlockHash::new(last.last_hash.0),
+                ))
+            })
             .ok_or_else(|| {
                 leani_api::BackfillControlError::Unavailable(
                     "the chain finalized head is not available yet".to_owned(),
                 )
             })?;
-        let ranges = Self::normalized_request_ranges(
-            &request,
-            finalized_head.number.0,
-            finalized_head.hash,
-        )?;
+        let ranges = Self::normalized_request_ranges(&request, finalized_number.0, finalized_hash)?;
         let mut preexisting_coverage = Vec::new();
         let mut recompute_gaps = Vec::new();
         for requested in &ranges {
@@ -2039,13 +2135,16 @@ impl leani_api::BackfillControl for NativeBackfillControl {
             },
         };
         let delivery_batch_limits = request.batching.map_or(operator_batching, |batching| {
+            let maximum_encoded_bytes = batching
+                .maximum_encoded_bytes
+                .unwrap_or(operator_batching.maximum_encoded_bytes);
             leani_store_sqlite::BackfillDeliveryBatchLimits {
-                target_encoded_bytes: batching
-                    .target_encoded_bytes
-                    .unwrap_or(operator_batching.target_encoded_bytes),
-                maximum_encoded_bytes: batching
-                    .maximum_encoded_bytes
-                    .unwrap_or(operator_batching.maximum_encoded_bytes),
+                target_encoded_bytes: batching.target_encoded_bytes.unwrap_or(
+                    operator_batching
+                        .target_encoded_bytes
+                        .min(maximum_encoded_bytes),
+                ),
+                maximum_encoded_bytes,
                 maximum_events: batching
                     .maximum_events
                     .unwrap_or(operator_batching.maximum_events),
@@ -2254,7 +2353,7 @@ impl leani_api::BackfillControl for NativeBackfillControl {
                         ranges: ranges.clone(),
                         range,
                         preexisting_coverage,
-                        captured_finalized_target: finalized_head.number,
+                        captured_finalized_target: finalized_number,
                         idempotency_key: request.idempotency_key.clone(),
                         effective_block_limit,
                         effective_byte_limit,
@@ -2305,8 +2404,7 @@ impl leani_api::BackfillControl for NativeBackfillControl {
                 self.spawn(scheduled_job, processor).await?;
             }
         }
-        let outcome = self.outcome(&record.id).await?;
-        self.status(&record, outcome.as_ref()).await
+        self.requested_status(&record).await
     }
 
     async fn list(
@@ -2371,8 +2469,7 @@ impl leani_api::BackfillControl for NativeBackfillControl {
             .map_err(|error| leani_api::BackfillControlError::Internal(error.to_string()))?
             .ok_or_else(|| leani_api::BackfillControlError::NotFound(id.to_owned()))?;
         Self::validate_historical_job_kind(&record)?;
-        let outcome = self.outcome(&record.id).await?;
-        self.status(&record, outcome.as_ref()).await
+        self.requested_status(&record).await
     }
 
     async fn cancel(
@@ -3403,6 +3500,7 @@ pub async fn run_cli_with_registry(cli: Cli, registry: &ProcessorRegistry) -> Re
                 ProcessorCommand::Run {
                     module,
                     template,
+                    processor,
                     from_block,
                     to_block,
                     params,
@@ -3415,6 +3513,7 @@ pub async fn run_cli_with_registry(cli: Cli, registry: &ProcessorRegistry) -> Re
                 wasm_run::RunOptions {
                     module,
                     template,
+                    processor,
                     from_block,
                     to_block,
                     params,
@@ -3428,6 +3527,12 @@ pub async fn run_cli_with_registry(cli: Cli, registry: &ProcessorRegistry) -> Re
         Command::Source {
             command: SourceCommand::Probe { source },
         } => probe_source(source, &config_path).await,
+        Command::Erae {
+            command: EraeCommand::Export { out, to_era },
+        } => Box::pin(erae_export::run(&config_path, &out, to_era)).await,
+        Command::Archive { command } => {
+            Box::pin(archive::run(command, registry, &config_path)).await
+        }
         Command::Conformance { command } => conformance(command, &config_path, registry).await,
         Command::Db { command } => db(command, &config_path, registry).await,
         Command::Benchmark {
@@ -4149,7 +4254,7 @@ async fn mainnet_e2e(
     let network_telemetry = leani_source_api::NetworkTelemetry::default();
     let (committed_events, _) = tokio::sync::broadcast::channel(1_024);
     let cancellation = CancellationToken::new();
-    let lane = {
+    let (lane, verified) = {
         let config = config.clone();
         let store = store.clone();
         let processors = processors.clone();
@@ -4161,25 +4266,22 @@ async fn mainnet_e2e(
             cancellation: cancellation.clone(),
             backfill_control: None,
             verified_anchor: None,
-            checkpoint_origin: leani_finality_beacon_api::CheckpointOrigin::Operator,
-            attested_heads: leani_source_api::AttestedHeadPublisher::new(),
         };
-        let live_source = execution_p2p_source(
+        let follower = Arc::new(chain_follower::ChainFollower::start(
             &config,
             handles.network_telemetry.clone(),
-            Some(handles.attested_heads.subscribe()),
-        )?;
-        tokio::spawn(async move {
+            leani_finality_beacon_api::CheckpointOrigin::Operator,
+            readiness.finality_anchor_write_failures(),
+            &cancellation,
+        )?);
+        let verified = follower.anchors();
+        let lane = tokio::spawn(async move {
             Box::pin(run_network_lanes_once(
-                &config,
-                store,
-                processors,
-                handles,
-                live_source,
-                None,
+                &config, store, processors, handles, follower, None,
             ))
             .await
-        })
+        });
+        (lane, verified)
     };
     let started = Instant::now();
     let started_at_unix_ms = SystemTime::now()
@@ -4236,6 +4338,11 @@ async fn mainnet_e2e(
     };
     if let Err(error) = lane_result {
         errors.push(format!("network lane: {error:#}"));
+    }
+    // A resumed run's retained blocks pass the monitor without this run
+    // verifying anything.
+    if verified.is_none_or(|anchors| anchors.borrow().is_none()) {
+        errors.push("verified finality: the run verified no finalized block".to_owned());
     }
     if let Err(error) = &database_result {
         errors.push(format!("database verification: {error}"));
@@ -4640,7 +4747,7 @@ fn configured_history_candidates(
 )> {
     use leani_source_api::{HistorySource, VerificationPolicy};
     use leani_source_archive::LocalArchiveSource;
-    use leani_source_erae::{EraeConfig, EraeSource};
+    use leani_source_erae::EraeSource;
     use leani_source_xatu::{XatuBlobsHistorySource, XatuHistoryConfig};
 
     let requirements = &processor.descriptor().requirements;
@@ -4672,6 +4779,7 @@ fn configured_history_candidates(
             crate::config::HistorySourceKind::Xatu
             | crate::config::HistorySourceKind::EraE
             | crate::config::HistorySourceKind::Archive
+            | crate::config::HistorySourceKind::RetroBal
             | crate::config::HistorySourceKind::AwsPublic => true,
             crate::config::HistorySourceKind::JsonRpc => json_rpc,
             crate::config::HistorySourceKind::Parquet => false,
@@ -4714,16 +4822,12 @@ fn configured_history_candidates(
                         .context("archive history source has no manifest")?,
                 )?)
             }
+            crate::config::HistorySourceKind::RetroBal => retro_bal_source(configured)?,
             crate::config::HistorySourceKind::EraE => {
-                if config.chain.chain_id != 1 {
-                    bail!("native eraE history currently supports Ethereum mainnet only");
-                }
-                let mut erae = EraeConfig::public_mainnet()?;
+                let mut erae =
+                    erae_config_for(&*config.chain_entry()?, configured.endpoint.as_ref())?;
                 erae.id = leani_primitives::SourceId::new(&configured.id)?;
                 erae.priority = configured.priority;
-                if let Some(endpoint) = &configured.endpoint {
-                    erae.base_url = endpoint.clone();
-                }
                 erae.allow_insecure_http = configured.allow_insecure_http;
                 std::sync::Arc::new(EraeSource::new(erae)?)
             }
@@ -4861,12 +4965,46 @@ fn retained_rpc_log_sources(
     Ok(sources)
 }
 
+fn retro_bal_source(
+    configured: &crate::config::HistorySourceConfig,
+) -> Result<std::sync::Arc<dyn leani_source_api::HistorySource>> {
+    let manifest = configured
+        .manifest
+        .as_deref()
+        .context("retro_bal history source has no manifest")?;
+    let directory = manifest
+        .parent()
+        .context("a retro_bal manifest path names its corpus directory")?;
+    Ok(std::sync::Arc::new(leani_retro_bal::RetroBalSource::open(
+        leani_primitives::SourceId::new(&configured.id)?,
+        directory,
+    )?))
+}
+
+/// What a node's eraE sources read to open their files, kept with its
+/// archive's ranges and within their size on disk.
+#[derive(Debug)]
+struct KeptEraIndexes(Arc<leani_archive::DiskCache>);
+
+impl leani_source_erae::KeptIndexes for KeptEraIndexes {
+    fn get(&self, key: [u8; 32]) -> Option<Vec<u8>> {
+        self.0.whole(key.into())
+    }
+
+    fn keep(&self, key: [u8; 32], bytes: &[u8]) {
+        self.0.keep_whole(key.into(), bytes);
+    }
+}
+
+/// The history sources `config` names for RPC requests, in order of
+/// priority: an eraE source keeps what opening its files read in `kept`.
 fn configured_rpc_history_sources(
     config: &Config,
+    kept: Option<&Arc<leani_archive::DiskCache>>,
 ) -> Result<Vec<std::sync::Arc<dyn leani_source_api::HistorySource>>> {
     use leani_source_api::HistorySource;
     use leani_source_archive::LocalArchiveSource;
-    use leani_source_erae::{EraeConfig, EraeSource};
+    use leani_source_erae::EraeSource;
     use leani_source_xatu::{XatuBlobsHistorySource, XatuHistoryConfig};
 
     let mut configured = config.sources.history.iter().collect::<Vec<_>>();
@@ -4907,18 +5045,17 @@ fn configured_rpc_history_sources(
                         .context("archive history source has no manifest")?,
                 )?));
             }
+            crate::config::HistorySourceKind::RetroBal => sources.push(retro_bal_source(source)?),
             crate::config::HistorySourceKind::EraE => {
-                if config.chain.chain_id != 1 {
-                    bail!("native eraE history currently supports Ethereum mainnet only");
-                }
-                let mut erae = EraeConfig::public_mainnet()?;
+                let mut erae = erae_config_for(&*config.chain_entry()?, source.endpoint.as_ref())?;
                 erae.id = leani_primitives::SourceId::new(&source.id)?;
                 erae.priority = source.priority;
-                if let Some(endpoint) = &source.endpoint {
-                    erae.base_url = endpoint.clone();
-                }
                 erae.allow_insecure_http = source.allow_insecure_http;
-                sources.push(std::sync::Arc::new(EraeSource::new(erae)?));
+                let erae = EraeSource::new(erae)?;
+                sources.push(std::sync::Arc::new(match kept {
+                    Some(kept) => erae.with_kept_indexes(Arc::new(KeptEraIndexes(kept.clone()))),
+                    None => erae,
+                }));
             }
             crate::config::HistorySourceKind::AwsPublic => {
                 sources.push(aws_public_source(config, source)?);
@@ -5165,19 +5302,12 @@ async fn probe_erae(
 ) -> Result<Exit> {
     use leani_primitives::{BlockNumber, BlockRange};
     use leani_source_api::SourceBudget;
-    use leani_source_erae::{EraeConfig, EraeSource};
+    use leani_source_erae::EraeSource;
 
     let config = Config::load(config_path)
         .with_context(|| format!("load configuration {}", config_path.display()))?;
-    if config.chain.chain_id != 1 {
-        bail!("eraE probe currently supports Ethereum mainnet only");
-    }
     let range = BlockRange::new(BlockNumber(from_block), BlockNumber(to_block))?;
-    let mut erae = EraeConfig::public_mainnet()?;
-    if let Some(endpoint) = endpoint {
-        erae.base_url = endpoint;
-    }
-    let source = EraeSource::new(erae)?;
+    let source = EraeSource::new(erae_config_for(&*config.chain_entry()?, endpoint.as_ref())?)?;
     let buffered = usize::try_from(range.len().min(64)).unwrap_or(64);
     let (frames, report) = source
         .probe_range(
@@ -5693,6 +5823,7 @@ pub(crate) fn consensus_p2p_config(
     if !finality.bootnodes.is_empty() {
         config.bootnodes.clone_from(&finality.bootnodes);
     }
+    config.endpoints.clone_from(&finality.endpoints);
     config
 }
 
@@ -5886,6 +6017,12 @@ fn write_text(path: &Path, value: &str) -> Result<()> {
     Ok(())
 }
 
+static JSON_LOGGING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn json_logging_enabled() -> bool {
+    JSON_LOGGING.load(Ordering::Relaxed)
+}
+
 fn init_logging(format: LogFormat, filter: &str) -> Result<()> {
     let filter = EnvFilter::try_new(filter).context("invalid log filter")?;
     let registry = tracing_subscriber::registry().with(filter);
@@ -5899,15 +6036,18 @@ fn init_logging(format: LogFormat, filter: &str) -> Result<()> {
             )
             .try_init()
             .context("logging already initialized")?,
-        LogFormat::Json => registry
-            .with(
-                tracing_subscriber::fmt::layer()
-                    .json()
-                    .with_writer(std::io::stderr)
-                    .with_target(true),
-            )
-            .try_init()
-            .context("logging already initialized")?,
+        LogFormat::Json => {
+            registry
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .json()
+                        .with_writer(std::io::stderr)
+                        .with_target(true),
+                )
+                .try_init()
+                .context("logging already initialized")?;
+            JSON_LOGGING.store(true, Ordering::Relaxed);
+        }
     }
     Ok(())
 }
@@ -6315,15 +6455,908 @@ async fn bind_listener(address: std::net::SocketAddr) -> std::io::Result<tokio::
     tokio::net::TcpListener::bind(address).await
 }
 
-#[allow(clippy::too_many_lines)]
+/// What a node reading a remote archive keeps of it in `archive/` in its
+/// data directory: the newest sequence of each manifest it read, and what
+/// reads fetched, within `[archive.local] max_disk`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ArchiveLocal {
+    releases: Option<Arc<leani_archive::Releases>>,
+    cache: Option<Arc<leani_archive::DiskCache>>,
+    /// The release the archive opened, whose logs corpus the logs source
+    /// reads, so both are of one generation.
+    release: Arc<std::sync::Mutex<Option<Arc<leani_archive::VerifiedRelease>>>>,
+    /// The directory of index bundles the node keeps itself, which it
+    /// fetches each release's bundles into: `None` when an operator names
+    /// one, which the node only reads, or wants none.
+    managed_index: Option<PathBuf>,
+    /// Where the node keeps the tail of blocks past its release.
+    tail_directory: Option<PathBuf>,
+    /// The tail the archive reads past its release: opened with the first
+    /// release the node reads, and moved onto each newer one.
+    tail: Arc<std::sync::OnceLock<Arc<leani_archive::Tail>>>,
+}
+
+/// The [`ArchiveLocal`] of the node `config` describes: nothing without a
+/// remote archive.
+fn archive_local(config: &Config) -> Result<ArchiveLocal> {
+    let Some((archive, remote)) = config
+        .archive
+        .as_ref()
+        .and_then(|archive| Some((archive, archive.remote.as_ref()?)))
+    else {
+        return Ok(ArchiveLocal::default());
+    };
+    let directory = config.data_dir.join("archive");
+    let cache = archive
+        .local
+        .as_ref()
+        .map(|local| {
+            leani_archive::DiskCache::open(&directory.join("cache"), local.max_disk.bytes())
+                .with_context(|| format!("archive.local {}", directory.display()))
+        })
+        .transpose()?;
+    Ok(ArchiveLocal {
+        releases: Some(Arc::new(leani_archive::Releases::open(
+            &archive::releases_path(&config.data_dir),
+        )?)),
+        cache,
+        release: Arc::default(),
+        managed_index: (remote.index && archive.index.is_none())
+            .then(|| archive::managed_index(&config.data_dir)),
+        tail_directory: Some(directory.join("tail")),
+        tail: Arc::default(),
+    })
+}
+
+/// The signers and threshold a node trusts the releases of `remote` by.
+fn trust_of(remote: &crate::config::RemoteCorpusConfig) -> Result<leani_archive::Trust> {
+    Ok(leani_archive::Trust {
+        signers: remote
+            .signers
+            .iter()
+            .map(|signer| signer.parse())
+            .collect::<Result<Vec<_>, _>>()
+            .context("archive.remote.signers")?,
+        threshold: remote.threshold,
+    })
+}
+
+/// The logs corpus a running node reads of its remote archive, replaced
+/// with the archive once a newer release is read. A plan made of the one
+/// before stays good: a newer logs corpus only adds files after its files.
+pub(crate) struct LiveLogs {
+    descriptor: leani_source_api::SourceDescriptor,
+    current: std::sync::RwLock<Arc<dyn leani_source_api::HistorySource>>,
+    logs_source: std::sync::RwLock<Option<Arc<leani_retro_bal::LogsSource>>>,
+}
+
+impl LiveLogs {
+    #[cfg(test)]
+    fn new(logs: Arc<dyn leani_source_api::HistorySource>) -> Arc<Self> {
+        Arc::new(Self {
+            // The newer logs corpus covers more blocks; one that lacks a
+            // block plans no chunk for it.
+            descriptor: leani_source_api::SourceDescriptor {
+                range: None,
+                ..logs.descriptor().clone()
+            },
+            current: std::sync::RwLock::new(logs),
+            logs_source: std::sync::RwLock::new(None),
+        })
+    }
+
+    fn from_logs_source(logs: Arc<leani_retro_bal::LogsSource>) -> Arc<Self> {
+        let history: Arc<dyn leani_source_api::HistorySource> = logs.clone();
+        Arc::new(Self {
+            descriptor: leani_source_api::SourceDescriptor {
+                range: None,
+                ..history.descriptor().clone()
+            },
+            current: std::sync::RwLock::new(history),
+            logs_source: std::sync::RwLock::new(Some(logs)),
+        })
+    }
+
+    fn current(&self) -> Arc<dyn leani_source_api::HistorySource> {
+        self.current
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn logs_source(&self) -> Option<Arc<leani_retro_bal::LogsSource>> {
+        self.logs_source
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    fn replace(&self, logs: Arc<dyn leani_source_api::HistorySource>) {
+        *self
+            .current
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = logs;
+        *self
+            .logs_source
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    fn replace_logs_source(&self, logs: Arc<leani_retro_bal::LogsSource>) {
+        *self
+            .current
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = logs.clone();
+        *self
+            .logs_source
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(logs);
+    }
+}
+
+#[async_trait::async_trait]
+impl leani_source_api::HistorySource for LiveLogs {
+    fn descriptor(&self) -> &leani_source_api::SourceDescriptor {
+        &self.descriptor
+    }
+
+    async fn plan(
+        &self,
+        request: &leani_source_api::DataRequest,
+    ) -> Result<leani_source_api::SourcePlan, leani_source_api::SourceError> {
+        self.current().plan(request).await
+    }
+
+    async fn open(
+        &self,
+        chunk: &leani_source_api::SourceChunk,
+        budget: leani_source_api::SourceBudget,
+        cancellation: CancellationToken,
+    ) -> Result<leani_source_api::BlockFrameStream, leani_source_api::SourceError> {
+        self.current().open(chunk, budget, cancellation).await
+    }
+}
+
+/// What answers `eth_call` on the node `config` describes, as the API's
+/// capability report names it: a state index or proofs, else an archive,
+/// and nothing on a chain that does not run Ethereum's rules.
+fn call_coverage(config: &Config) -> Option<&'static str> {
+    if !config
+        .chain_entry()
+        .is_ok_and(|chain| chain.family == leani_chain::Family::Ethereum)
+    {
+        return None;
+    }
+    if config
+        .processors
+        .iter()
+        .any(|processor| processor.id == "account-state")
+        || !config.rpc.proof_endpoints.is_empty()
+        || config.state_from_peers()
+    {
+        Some("indexed_or_proven_state")
+    } else {
+        config.archive.as_ref().map(|_| "archived")
+    }
+}
+
+/// Whether JSON-RPC answers history from sources: on demand, or from an
+/// archive's logs corpus, which a chain with no other history source has
+/// as well.
+fn rpc_history_enabled(config: &Config) -> bool {
+    matches!(
+        config.rpc.historical_mode,
+        crate::config::HistoricalMode::OnDemand
+    ) || reads_logs_corpus(config)
+}
+
+/// Whether the node reads an archive's logs corpus: its own, or the one a
+/// remote archive's release names.
+fn reads_logs_corpus(config: &Config) -> bool {
+    config
+        .archive
+        .as_ref()
+        .is_some_and(|archive| archive.logs.is_some() || archive.remote.is_some())
+}
+
+/// Blocks an `eth_getLogs` query naming its contracts may span on a node
+/// that reads a logs corpus, where such a query costs a few reads an era
+/// instead of every block's receipts.
+const LOGS_CORPUS_RANGE: u64 = 10_000;
+
+/// The most blocks an `eth_getLogs` query that names its contracts may span.
+fn contract_log_range(config: &Config) -> u64 {
+    if reads_logs_corpus(config) {
+        LOGS_CORPUS_RANGE
+    } else {
+        leani_rpc::RpcConfig::default().max_log_range
+    }
+}
+
+/// How often a running node asks its remote archive's server for a newer
+/// release.
+const RELEASE_REFRESH: Duration = Duration::from_mins(10);
+
+/// Read the remote archive's release again and, when it is newer than the
+/// one `kept` holds, fetch its index bundle where the node keeps one, open
+/// the archive and the logs corpus it names, and read those from then on:
+/// whether it did. The archive is replaced before the logs, so a block of a
+/// newer logs file is always pinned to its signed hash.
+///
+/// # Errors
+///
+/// Returns why the release cannot be read, is older than one the node read
+/// before, or its archive or logs cannot be opened; the node then reads the
+/// ones it has, and tries the release again on the next refresh.
+pub(crate) async fn refresh_release(
+    live: &leani_archive::ArchiveHandle,
+    logs: Option<&LiveLogs>,
+    config: &crate::config::ArchiveConfig,
+    expected: leani_archive::Expected,
+    kept: &ArchiveLocal,
+) -> Result<bool> {
+    let Some(remote) = &config.remote else {
+        return Ok(false);
+    };
+    let current = kept
+        .release
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .map(|release| (release.release.sequence, release.release.head));
+    let trust = trust_of(remote)?;
+    let (url, checked, runtime, releases) = (
+        remote.url.clone(),
+        trust.clone(),
+        tokio::runtime::Handle::current(),
+        kept.releases.clone(),
+    );
+    let Some(release) = tokio::task::spawn_blocking(move || {
+        leani_archive::read_newer_release(
+            &url,
+            &checked,
+            expected,
+            &runtime,
+            releases.as_deref(),
+            current.map(|(sequence, _)| sequence),
+        )
+    })
+    .await??
+    else {
+        return Ok(false);
+    };
+    let release = Arc::new(release);
+    if let Some((_, head)) = current {
+        release.check_previous_head(head)?;
+    }
+    if let Some(index) = &kept.managed_index {
+        archive::server_bundles(&remote.url, index, &release.corpus.bundles).await;
+    }
+    let staged = ArchiveLocal {
+        release: Arc::new(std::sync::Mutex::new(Some(release.clone()))),
+        ..kept.clone()
+    };
+    let archive = open_archive(
+        config.clone(),
+        expected,
+        staged.clone(),
+        Some(release.clone()),
+    )
+    .await?;
+    let next_logs = match logs {
+        Some(_) => archive_logs_source(Some(config), staged).await?,
+        None => None,
+    };
+    // Recorded before it is read, so a node that cannot record it reads
+    // the one it recorded and tries this one again.
+    if let Some(releases) = &kept.releases {
+        release.record(
+            releases,
+            &leani_archive::Releases::key(
+                release.release.chain_id,
+                &trust.signers,
+                trust.threshold,
+            ),
+        )?;
+    }
+    live.replace(archive);
+    if let (Some(logs), Some(next)) = (logs, next_logs) {
+        logs.replace_logs_source(next);
+    }
+    // Only a release the node recorded moves the tail: the release it
+    // starts on again must hold the tail's head.
+    // On a thread that may wait: the move reads headers, over the network
+    // when the archive is remote and none is cached.
+    let (tail, archive, moved) = (kept.tail.clone(), live.current(), release.clone());
+    let rebased =
+        tokio::task::spawn_blocking(move || archive_tail::rebase(&tail, &archive, &moved.corpus))
+            .await?;
+    if let Err(error) = rebased {
+        warn!(
+            error = format!("{error:#}"),
+            "could not move the archive's tail onto the newer release: it moves when the node starts again"
+        );
+    }
+    if let Some(index) = &kept.managed_index {
+        archive::prune_bundles(index, &release.corpus.bundles);
+    }
+    *kept
+        .release
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(release.clone());
+    info!(
+        sequence = release.release.sequence,
+        head = release.release.head.block,
+        "reads a newer release of the archive"
+    );
+    Ok(true)
+}
+
+/// How old the release a node reads may grow before each refresh warns
+/// that its publisher lags.
+const RELEASE_LAG_ALARM: Duration = Duration::from_hours(72);
+
+/// How long before `now` the release made at `created` was, both in Unix
+/// seconds, once that is past [`RELEASE_LAG_ALARM`].
+fn release_lag(created: u64, now: u64) -> Option<Duration> {
+    Some(Duration::from_secs(now.saturating_sub(created))).filter(|age| *age > RELEASE_LAG_ALARM)
+}
+
+/// Refresh the archive `live` and the logs corpus `logs` reads every
+/// [`RELEASE_REFRESH`] until `cancellation`, keeping the ones it has when a
+/// refresh fails, and warn while the release it reads is past
+/// [`RELEASE_LAG_ALARM`].
+async fn follow_releases(
+    live: leani_archive::ArchiveHandle,
+    logs: Option<Arc<LiveLogs>>,
+    config: crate::config::ArchiveConfig,
+    expected: leani_archive::Expected,
+    kept: ArchiveLocal,
+    on_release: Option<tokio::sync::watch::Sender<u64>>,
+    cancellation: CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(RELEASE_REFRESH) => {}
+            () = cancellation.cancelled() => return,
+        }
+        match refresh_release(&live, logs.as_deref(), &config, expected, &kept).await {
+            Ok(true) => {
+                if let Some(sender) = &on_release {
+                    let _ = sender.send(live.current().corpus().head());
+                }
+            }
+            Ok(false) => {}
+            Err(error) => {
+                warn!(
+                    error = format!("{error:#}"),
+                    "could not read a newer release of the archive: reading the one it has"
+                );
+            }
+        }
+        let created = kept
+            .release
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|release| release.release.created);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        if let Some(age) = created.and_then(|created| release_lag(created, now)) {
+            warn!(
+                hours = age.as_secs() / 3_600,
+                "the archive's newest release is older than three days: its publisher lags"
+            );
+        }
+    }
+}
+
+/// Retry delay after a failed contract pinning pass.
+const PIN_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+/// Parse and deduplicate configured pinned timeframe, log mode, presets, and addresses.
+fn pinned_targets(
+    config: &Config,
+) -> Result<(
+    leani_archive::PinWindow,
+    bool,
+    Vec<String>,
+    Vec<alloy_primitives::Address>,
+)> {
+    let Some(local) = config
+        .archive
+        .as_ref()
+        .and_then(|archive| archive.local.as_ref())
+    else {
+        return Ok((leani_archive::PinWindow::Full, true, Vec::new(), Vec::new()));
+    };
+    let mut presets = Vec::with_capacity(local.pin_presets.len());
+    let mut addresses = Vec::with_capacity(local.pin_contracts.len());
+    for raw in &local.pin_presets {
+        let resolved = leani_archive::resolve_pin_preset(raw, config.chain.chain_id)
+            .map_err(|reason| anyhow::anyhow!("archive.local.pin_presets: {reason}"))?;
+        let canonical = leani_archive::pin_preset(raw)
+            .map_or_else(|| raw.to_ascii_lowercase(), |preset| preset.id.to_owned());
+        if !presets.contains(&canonical) {
+            presets.push(canonical);
+        }
+        for address in resolved {
+            if !addresses.contains(&address) {
+                addresses.push(address);
+            }
+        }
+    }
+    for raw in &local.pin_contracts {
+        let address = raw
+            .parse::<alloy_primitives::Address>()
+            .with_context(|| format!("invalid archive.local.pin_contracts address: {raw}"))?;
+        if !addresses.contains(&address) {
+            addresses.push(address);
+        }
+    }
+    Ok((local.pin_window, local.pin_logs, presets, addresses))
+}
+
+/// Run one blocking warming pass over `contracts` for the current archive
+/// release and optional logs corpus, stopping promptly when `cancellation`
+/// fires.
+async fn pin_contracts_once(
+    archive: Arc<leani_archive::Archive>,
+    logs: Option<Arc<leani_retro_bal::LogsSource>>,
+    contracts: Vec<alloy_primitives::Address>,
+    from_block: Option<u64>,
+    warm_base: bool,
+    cancellation: &CancellationToken,
+) -> Result<(leani_archive::PinReport, usize)> {
+    let stop = leani_archive::Stop::default();
+    let stop_on_cancel = stop.clone();
+    let cancel = cancellation.clone();
+    let cancel_watcher = tokio::spawn(async move {
+        cancel.cancelled().await;
+        stop_on_cancel.stop();
+    });
+    let outcome = tokio::task::spawn_blocking(move || {
+        let mut combined = leani_archive::PinReport {
+            head_block: archive.corpus().head(),
+            ..leani_archive::PinReport::default()
+        };
+        let mut log_units = 0_usize;
+        for &address in &contracts {
+            stop.check()?;
+            let report = archive.pin_contract(address, from_block, warm_base, &stop)?;
+            combined.merge(report);
+            if let Some(logs_source) = &logs {
+                let addr = leani_primitives::Address::new(address.into_array());
+                let (matched, units) = leani_archive::pinning(|| {
+                    logs_source.warm_address(&addr, from_block, || stop.check().is_err())
+                })
+                .map_err(|error| anyhow::anyhow!("warm logs for {address:#x}: {error}"))?;
+                combined.files_matched += matched;
+                log_units += units;
+            }
+        }
+        Ok::<_, anyhow::Error>((combined, log_units))
+    })
+    .await
+    .context("contract pinning task panicked")?;
+    cancel_watcher.abort();
+    outcome
+}
+
+/// Pre-fetch every pinned contract on startup (respecting the configured
+/// [`leani_archive::PinWindow`]) and incrementally warm newly published archive
+/// releases as `on_release` notifies of them.
+async fn follow_pinned_contracts(
+    live: leani_archive::ArchiveHandle,
+    logs: Option<Arc<LiveLogs>>,
+    tracker: Arc<leani_archive::PinTracker>,
+    mut on_release: tokio::sync::watch::Receiver<u64>,
+    cancellation: CancellationToken,
+) {
+    let contracts = tracker.contracts().to_vec();
+    let window = tracker.window();
+    let mut synced_head: Option<u64> = None;
+
+    loop {
+        if cancellation.is_cancelled() {
+            return;
+        }
+        let archive = live.current();
+        let current_head = archive.corpus().head();
+        let warm_base = synced_head.is_none();
+        let from_block = match synced_head {
+            Some(head) => Some(head.saturating_add(1)),
+            None => window.from_block(current_head, 12),
+        };
+
+        // Skip redundant work if this release head is already synced.
+        if synced_head.is_some_and(|head| current_head <= head) {
+            tokio::select! {
+                changed = on_release.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                () = cancellation.cancelled() => return,
+            }
+        }
+
+        tracker.set_syncing();
+        let current_logs = logs
+            .as_ref()
+            .filter(|_| tracker.pin_logs())
+            .and_then(|live_logs| live_logs.logs_source());
+        match pin_contracts_once(
+            archive,
+            current_logs,
+            contracts.clone(),
+            from_block,
+            warm_base,
+            &cancellation,
+        )
+        .await
+        {
+            Ok((report, log_units)) => {
+                let head = report.head_block;
+                let files_matched = report.files_matched;
+                let units_warmed = report.units_warmed;
+                let owned_slots_warmed = report.owned_slots_warmed;
+                synced_head = Some(head);
+                tracker.record_synced(report, log_units);
+                let status = tracker.snapshot();
+                info!(
+                    window = window.as_str(),
+                    contracts = contracts.len(),
+                    discovered = status.discovered.len(),
+                    head,
+                    files_matched,
+                    units_warmed,
+                    owned_slots_warmed,
+                    log_units_warmed = log_units,
+                    pinned_bytes = status.pinned_bytes,
+                    max_disk_bytes = status.max_disk_bytes,
+                    incremental = !warm_base,
+                    "pinned contracts warmed in local archive cache"
+                );
+                if status.budget_exceeded {
+                    warn!(
+                        pinned_bytes = status.pinned_bytes,
+                        max_disk_bytes = status.max_disk_bytes,
+                        "pinned contract data reached archive.local.max_disk; increase --max-disk to avoid evicting pinned ranges"
+                    );
+                }
+                tokio::select! {
+                    changed = on_release.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    () = cancellation.cancelled() => return,
+                }
+            }
+            Err(_) if cancellation.is_cancelled() => return,
+            Err(error) => {
+                let message = format!("{error:#}");
+                tracker.record_error(message.clone());
+                warn!(
+                    error = %message,
+                    "contract pinning pass failed; retrying"
+                );
+                tokio::select! {
+                    () = tokio::time::sleep(PIN_RETRY_DELAY) => {}
+                    changed = on_release.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    () = cancellation.cancelled() => return,
+                }
+            }
+        }
+    }
+}
+
+/// The archive `[archive]` describes, opened on a blocking thread, where a
+/// remote corpus's manifests are fetched: those of `release`, or else of the
+/// release its server gives, which it records and keeps in `kept` once the
+/// archive and its tail opened on it. A node that cannot start on that one
+/// starts on the release it recorded, with its tail.
+async fn open_archive(
+    config: crate::config::ArchiveConfig,
+    expected: leani_archive::Expected,
+    kept: ArchiveLocal,
+    release: Option<Arc<leani_archive::VerifiedRelease>>,
+) -> Result<Arc<leani_archive::Archive>> {
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let open = |release: Option<(&Arc<leani_archive::VerifiedRelease>, bool)>| {
+            open_archive_on(&config, expected, &kept, &runtime, release)
+        };
+        let Some(remote) = &config.remote else {
+            return open(None);
+        };
+        if let Some(release) = &release {
+            return open(Some((release, false)));
+        }
+        let trust = trust_of(remote)?;
+        let releases = kept.releases.as_deref();
+        // As a refresh goes: the tail is checked against the release, the
+        // release recorded, and only then the tail moved onto it.
+        let newest = || {
+            let release = Arc::new(
+                leani_archive::read_newer_release(
+                    &remote.url,
+                    &trust,
+                    expected,
+                    &runtime,
+                    releases,
+                    None,
+                )?
+                .context("the archive's server gives no release")?,
+            );
+            if let Some(index) = &kept.managed_index {
+                runtime.block_on(archive::server_bundles(
+                    &remote.url,
+                    index,
+                    &release.corpus.bundles,
+                ));
+            }
+            let archive = open(Some((&release, false)))?;
+            if let Some(releases) = releases {
+                release.record(
+                    releases,
+                    &leani_archive::Releases::key(
+                        release.release.chain_id,
+                        &trust.signers,
+                        trust.threshold,
+                    ),
+                )?;
+            }
+            archive_tail::rebase(&kept.tail, &archive, &release.corpus)?;
+            // Pruned last: until the release is recorded and the tail moved,
+            // the bundles of the release the node recorded stay in place.
+            if let Some(index) = &kept.managed_index {
+                archive::prune_bundles(index, &release.corpus.bundles);
+            }
+            Ok((archive, release))
+        };
+        let (archive, release) = match newest() {
+            Ok(started) => started,
+            Err(error) => {
+                let recorded = releases.and_then(|releases| {
+                    leani_archive::read_kept_release(
+                        &remote.url,
+                        &trust,
+                        expected,
+                        &runtime,
+                        releases,
+                    )
+                    .ok()
+                    .flatten()
+                });
+                let Some(recorded) = recorded else {
+                    return Err(error);
+                };
+                warn!(
+                    error = format!("{error:#}"),
+                    "cannot start on the release the archive's server gives: starts on the one the node recorded"
+                );
+                let release = Arc::new(recorded);
+                (open(Some((&release, true)))?, release)
+            }
+        };
+        *kept
+            .release
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(release);
+        Ok(archive)
+    })
+    .await?
+}
+
+/// [`open_archive`] on `release`, with whether the node recorded it, which
+/// moves the tail onto it at once; `None` opens a local corpus.
+fn open_archive_on(
+    config: &crate::config::ArchiveConfig,
+    expected: leani_archive::Expected,
+    kept: &ArchiveLocal,
+    runtime: &tokio::runtime::Handle,
+    release: Option<(&Arc<leani_archive::VerifiedRelease>, bool)>,
+) -> Result<Arc<leani_archive::Archive>> {
+    let chain_id = expected.chain_id;
+    // The locator the release publishes, read when none is held locally.
+    let mut published = None;
+    let corpus = if let (Some(remote), Some((release, _))) = (&config.remote, release) {
+        warn_if_stale(&remote.url, &release.release);
+        let index = config
+            .index
+            .as_deref()
+            .or(kept.managed_index.as_deref())
+            .map(|held| archive::held_bundles(held, &release.corpus.bundles))
+            .transpose()?
+            .map(Arc::new);
+        let local = leani_archive::LocalCopies {
+            corpus: config.corpus.clone(),
+            periods: config.periods.clone(),
+            index,
+            cache: kept.cache.clone(),
+        };
+        let corpus = leani_archive::open_remote(&remote.url, release, runtime, &local)?;
+        if config.locator.is_none() {
+            published = leani_archive::open_remote_locator(
+                &remote.url,
+                release,
+                runtime,
+                kept.cache.clone(),
+            )?;
+        }
+        corpus
+    } else {
+        let directory = config
+            .corpus
+            .as_deref()
+            .context("[archive] names neither a corpus nor a remote corpus")?;
+        let corpus = leani_archive::Corpus::open(directory)?;
+        match &config.periods {
+            Some(periods) => {
+                corpus.with_periods(periods, leani_archive::Periods::read(periods)?)?
+            }
+            None => corpus,
+        }
+    };
+    anyhow::ensure!(
+        corpus.chain_id() == chain_id,
+        "the archive's corpus is of chain {}, not the node's chain {chain_id}",
+        corpus.chain_id()
+    );
+    let mut archive = leani_archive::Archive::new(corpus);
+    if let (Some((release, moved)), Some(directory)) = (release, kept.tail_directory.as_deref()) {
+        archive = archive_tail::attach(
+            archive,
+            &kept.tail,
+            directory,
+            &release.corpus,
+            chain_id,
+            moved,
+        )?;
+    }
+    let locator = config
+        .locator
+        .as_deref()
+        .map(leani_archive::Locator::open)
+        .or(published);
+    Ok(Arc::new(match locator {
+        Some(locator) => archive.with_locator(locator),
+        None => archive,
+    }))
+}
+
+/// The eraE mirror of `chain` at `endpoint`, or the public one of its
+/// network.
+///
+/// # Errors
+///
+/// Returns an error for a chain no public mirror publishes when no
+/// `endpoint` names one.
+pub(crate) fn erae_config_for(
+    chain: &leani_chain::Chain,
+    endpoint: Option<&url::Url>,
+) -> Result<leani_source_erae::EraeConfig> {
+    let network = erae_network(chain);
+    let chain_id = leani_primitives::ChainId(chain.chain_id);
+    let mut config = if let Some(config) = leani_source_erae::EraeConfig::public(network, chain_id)?
+    {
+        config
+    } else {
+        let endpoint = endpoint
+            .with_context(|| format!("no public eraE mirror publishes {}: name one", chain.name))?;
+        leani_source_erae::EraeConfig::at(network, chain_id, endpoint.as_str())?
+    };
+    if let Some(endpoint) = endpoint {
+        config.base_url = endpoint.clone();
+    }
+    Ok(config)
+}
+
+/// The network `chain`'s eraE and archive files are named by: `mainnet` for
+/// `ethereum-mainnet`.
+pub(crate) fn erae_network(chain: &leani_chain::Chain) -> &str {
+    chain.name.strip_prefix("ethereum-").unwrap_or(&chain.name)
+}
+
+/// The chain a node reads an archive's releases of: its id, and its genesis
+/// hash when the chain registry knows the chain.
+pub(crate) fn expected_chain(config: &Config) -> leani_archive::Expected {
+    leani_archive::Expected {
+        chain_id: config.chain.chain_id,
+        genesis_hash: config.chain_entry().ok().map(|chain| chain.genesis_hash),
+    }
+}
+
+/// Warn when `release` is older than a node should expect of an archive
+/// that publishes on: a server may hold a node at an old generation by
+/// publishing nothing newer.
+fn warn_if_stale(url: &url::Url, release: &leani_archive::Release) {
+    const STALE_AFTER: u64 = 30 * 24 * 60 * 60;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    if now.saturating_sub(release.created) > STALE_AFTER {
+        warn!(
+            %url,
+            sequence = release.sequence,
+            created = release.created,
+            "the archive's release is older than 30 days"
+        );
+    }
+}
+
+/// The logs corpus `[archive]` names, or the one its remote archive's
+/// release names, its `logs` directory then holding copies of its files,
+/// as a history source that answers `eth_getLogs` for named contracts ahead
+/// of the others: `None` without either.
+async fn archive_logs_source(
+    archive: Option<&crate::config::ArchiveConfig>,
+    kept: ArchiveLocal,
+) -> Result<Option<Arc<leani_retro_bal::LogsSource>>> {
+    let Some(archive) = archive else {
+        return Ok(None);
+    };
+    let id = leani_primitives::SourceId::new("archive-logs")?;
+    let Some(remote) = archive.remote.clone() else {
+        return archive
+            .logs
+            .as_ref()
+            .map(|directory| {
+                Ok(Arc::new(leani_retro_bal::LogsSource::open(
+                    id, directory, 0,
+                )?))
+            })
+            .transpose();
+    };
+    let release = kept
+        .release
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .context("the remote archive's release is not read yet")?;
+    let copies = archive.logs.clone();
+    let runtime = tokio::runtime::Handle::current();
+    let published = tokio::task::spawn_blocking(move || {
+        leani_archive::open_remote_logs(&remote.url, &release, &runtime, copies, kept.cache)
+    })
+    .await??;
+    published
+        .map(|(manifest, location, opener)| {
+            Ok(Arc::new(leani_retro_bal::LogsSource::with_files(
+                id, manifest, location, opener, 0,
+            )?))
+        })
+        .transpose()
+}
+
 async fn serve(path: &Path, registry: &ProcessorRegistry) -> Result<Exit> {
+    serve_config(Config::load(path)?, registry, None).await
+}
+
+/// Run the node `config` describes, in its data directory, which `held`
+/// holds locked when the caller took it before.
+#[allow(clippy::too_many_lines)]
+async fn serve_config(
+    config: Config,
+    registry: &ProcessorRegistry,
+    held: Option<crate::local_state::RuntimeDirectoryLock>,
+) -> Result<Exit> {
     use std::sync::Arc;
 
     use leani_api::{ApiConfig as NativeApiConfig, ReadinessHandle};
     use leani_processor_blobs::{BlobSchedule, BlobsProcessor};
     use leani_store_sqlite::SqliteStore;
 
-    let config = Config::load(path)?.validate()?;
+    let config = config.validate()?;
     // Refuse on the environment and configuration before opening the store:
     // opening migrates it, and a refused start must leave an older release
     // able to open it.
@@ -6334,16 +7367,15 @@ async fn serve(path: &Path, registry: &ProcessorRegistry) -> Result<Exit> {
         .as_deref()
         .map(|name| api_bearer_token(name, std::env::var(name)))
         .transpose()?;
-    let rpc_history_enabled = matches!(
+    let on_demand = matches!(
         config.get().rpc.historical_mode,
         crate::config::HistoricalMode::OnDemand
     );
-    let external_history_sources = if rpc_history_enabled || config.get().raw_history.enabled {
-        configured_rpc_history_sources(config.get())?
-    } else {
-        Vec::new()
+    let rpc_history_enabled = rpc_history_enabled(config.get());
+    let _data_dir_lock = match held {
+        Some(held) => held,
+        None => crate::local_state::lock_runtime_directory(&config.get().data_dir)?,
     };
-    let _data_dir_lock = crate::local_state::lock_runtime_directory(&config.get().data_dir)?;
     let assembly = registry.instantiate_all_with_extensions(config.get())?;
     let processors = assembly.processors;
     let query_extensions = assembly.query_extensions;
@@ -6351,15 +7383,23 @@ async fn serve(path: &Path, registry: &ProcessorRegistry) -> Result<Exit> {
         config: config.get().clone(),
         processors: processors.clone(),
     }));
-    let store = SqliteStore::open(
-        configured_store_config(config.get(), config.get().data_dir.join("leani.sqlite"))
-            .with_processors(processor_descriptors(&processors)),
-    )
-    .await
-    .map_err(crate::uniswap_markets::explain_compact_refusal)?;
-    for processor in &processors {
-        bootstrap_processor(&store, processor.as_ref()).await?;
-    }
+    let kept = archive_local(config.get())?;
+    let external_history_sources = if on_demand || config.get().raw_history.enabled {
+        configured_rpc_history_sources(config.get(), kept.cache.as_ref())?
+    } else {
+        Vec::new()
+    };
+    let archive = match config.get().archive.clone() {
+        Some(archive) => {
+            archive::raise_open_files(archive::ARCHIVE_OPEN_FILES);
+            Some(
+                open_archive(archive, expected_chain(config.get()), kept.clone(), None)
+                    .await
+                    .context("open the archive")?,
+            )
+        }
+        None => None,
+    };
     let live_required =
         config.get().sources.live.kind.primary() != crate::config::LiveSourceKind::Disabled;
     let rpc_lanes =
@@ -6368,26 +7408,66 @@ async fn serve(path: &Path, registry: &ProcessorRegistry) -> Result<Exit> {
         config.get().finality.kind,
         crate::config::FinalitySourceKind::Disabled
     );
+    let network_lanes = live_required && finality_required && !rpc_lanes;
+    // Read before the store opens, so that a configuration left without any
+    // history source is refused before the store migrates.
+    let archive_logs = if rpc_history_enabled {
+        archive_logs_source(config.get().archive.as_ref(), kept.clone()).await?
+    } else {
+        None
+    };
+    if rpc_history_enabled
+        && external_history_sources.is_empty()
+        && !config.get().raw_history.enabled
+        && archive_logs.is_none()
+        && !network_lanes
+    {
+        anyhow::bail!(
+            "no historical source for JSON-RPC: the archive release has no logs corpus and nothing else is configured"
+        );
+    }
+    // Opened before the store migrates: a raw-history schema this binary
+    // refuses leaves the data directory as it was.
+    let raw_history_open = if config.get().raw_history.enabled {
+        let raw = config.get().raw_history;
+        let mut store_config =
+            leani_store_history::HistoryStoreConfig::new(config.get().data_dir.join("raw-history"))
+                .with_budget(leani_store_history::StorageBudget {
+                    maximum_logical_bytes: raw.maximum_logical_bytes.bytes(),
+                    maximum_physical_bytes: raw.maximum_physical_bytes.bytes(),
+                    maximum_frame_logical_bytes: raw.maximum_frame_logical_bytes.bytes(),
+                    maximum_segment_logical_bytes: raw.maximum_segment_logical_bytes.bytes(),
+                    maximum_segment_physical_bytes: raw.maximum_segment_physical_bytes.bytes(),
+                });
+        store_config.reader_connections = raw.reader_connections;
+        Some(leani_store_history::HistoryStore::open(store_config).await?)
+    } else {
+        None
+    };
+    let mut store_config =
+        configured_store_config(config.get(), config.get().data_dir.join("leani.sqlite"))
+            .with_processors(processor_descriptors(&processors));
+    let archive = archive.map(leani_archive::ArchiveHandle::from);
+    let proven_state = archive::Proven::default();
+    if let Some(archive) = &archive {
+        store_config = store_config.with_chain_state(Arc::new(
+            archive::ArchiveChainState::opened(archive.clone())
+                .proven_past_it(proven_state.clone()),
+        ));
+    }
+    let store = SqliteStore::open(store_config)
+        .await
+        .map_err(crate::uniswap_markets::explain_compact_refusal)?;
+    for processor in &processors {
+        bootstrap_processor(&store, processor.as_ref()).await?;
+    }
     let readiness = ReadinessHandle::new(live_required, finality_required);
     let rpc_readiness = leani_rpc::RpcReadiness::default();
     let network_telemetry = leani_source_api::NetworkTelemetry::default();
     let (committed_events, _) = tokio::sync::broadcast::channel(1_024);
     let cancellation = CancellationToken::new();
     let (raw_history_control, retained_history_source, raw_history_store) =
-        if config.get().raw_history.enabled {
-            let raw = config.get().raw_history;
-            let mut store_config = leani_store_history::HistoryStoreConfig::new(
-                config.get().data_dir.join("raw-history"),
-            )
-            .with_budget(leani_store_history::StorageBudget {
-                maximum_logical_bytes: raw.maximum_logical_bytes.bytes(),
-                maximum_physical_bytes: raw.maximum_physical_bytes.bytes(),
-                maximum_frame_logical_bytes: raw.maximum_frame_logical_bytes.bytes(),
-                maximum_segment_logical_bytes: raw.maximum_segment_logical_bytes.bytes(),
-                maximum_segment_physical_bytes: raw.maximum_segment_physical_bytes.bytes(),
-            });
-            store_config.reader_connections = raw.reader_connections;
-            let raw_store = leani_store_history::HistoryStore::open(store_config).await?;
+        if let Some(raw_store) = raw_history_open {
             log_raw_history_recovery(raw_store.recovery_report());
             let source_set =
                 leani_store_history::RawHistorySourceSet::new(external_history_sources.clone())
@@ -6409,12 +7489,7 @@ async fn serve(path: &Path, registry: &ProcessorRegistry) -> Result<Exit> {
                         leani_store_history::RetainedHistorySourceConfig::local(
                             leani_primitives::ChainId(config.get().chain.chain_id),
                             leani_store_history::MaterialShapeId::COMPLETE_EXECUTION,
-                            leani_primitives::CapabilitySet::from_iter([
-                                leani_primitives::Capability::Header,
-                                leani_primitives::Capability::Transactions,
-                                leani_primitives::Capability::Receipts,
-                                leani_primitives::Capability::Withdrawals,
-                            ]),
+                            COMPLETE_EXECUTION,
                             leani_store_history::VerificationClass::TrustedDataset,
                             leani_primitives::TrustModel::TrustedDataset,
                         )
@@ -6445,6 +7520,21 @@ async fn serve(path: &Path, registry: &ProcessorRegistry) -> Result<Exit> {
         } else {
             (None, None, None)
         };
+    // The lanes and the feeds of ad-hoc Wasm runs share one execution P2P
+    // source: a run's feed then reuses the lanes' peers.
+    let follower = network_lanes
+        .then(|| {
+            chain_follower::ChainFollower::start(
+                config.get(),
+                network_telemetry.clone(),
+                leani_finality_beacon_api::CheckpointOrigin::Operator,
+                readiness.finality_anchor_write_failures(),
+                &cancellation,
+            )
+            .map(Arc::new)
+        })
+        .transpose()?;
+    let mut live_logs = None;
     let history = if rpc_history_enabled {
         let history_concurrency =
             u64::try_from(config.get().budgets.source_concurrency).unwrap_or(u64::MAX);
@@ -6476,37 +7566,125 @@ async fn serve(path: &Path, registry: &ProcessorRegistry) -> Result<Exit> {
             )?);
         }
         rpc_sources.extend(external_history_sources);
-        Some(
-            leani_rpc::HistoricalRpc::new(
-                rpc_sources,
-                leani_rpc::HistoricalRpcConfig {
-                    max_input_bytes: per_request_memory,
-                    max_frame_bytes: per_request_memory.min(32 * 1_024 * 1_024),
-                    max_buffered_frames: config.get().budgets.source_concurrency,
-                    max_in_flight_requests: config.get().budgets.source_concurrency,
-                    temporary_disk_bytes: per_request_temporary_disk,
-                    ..leani_rpc::HistoricalRpcConfig::default()
-                },
-            )
-            .map_err(anyhow::Error::msg)?,
+        if let Some(logs) = archive_logs {
+            let logs = LiveLogs::from_logs_source(logs);
+            live_logs = Some(logs.clone());
+            rpc_sources.push(logs);
+        }
+        // Blocks no eraE mirror holds yet come from the live session's peers.
+        if config
+            .get()
+            .archive
+            .as_ref()
+            .is_some_and(|archive| archive.remote.is_some())
+            && let Some(follower) = &follower
+            && let Some(anchors) = follower.anchors()
+        {
+            rpc_sources.push(Arc::new(peer_history::PeerHistory::new(
+                follower.execution().clone(),
+                anchors,
+            )));
+        }
+        let history = leani_rpc::HistoricalRpc::new(
+            rpc_sources,
+            leani_rpc::HistoricalRpcConfig {
+                max_input_bytes: per_request_memory,
+                max_frame_bytes: per_request_memory.min(32 * 1_024 * 1_024),
+                max_buffered_frames: config.get().budgets.source_concurrency,
+                max_in_flight_requests: config.get().budgets.source_concurrency,
+                temporary_disk_bytes: per_request_temporary_disk,
+                ..leani_rpc::HistoricalRpcConfig::default()
+            },
         )
+        .map_err(anyhow::Error::msg)?;
+        // The blocks sources send are kept with the archive's ranges, within
+        // its disk budget.
+        let history = match kept.cache.clone() {
+            Some(cache) => history.with_frames(cache),
+            None => history,
+        };
+        // Blocks the archive holds answer only under its signed hashes.
+        Some(match &archive {
+            Some(archive) => {
+                history.with_pins(Arc::new(archive.clone()) as Arc<dyn leani_rpc::PinnedHashes>)
+            }
+            None => history,
+        })
     } else {
         None
     };
-    let (pipeline_budget, material_coordinator) = historical_services(config.get())?;
-    let network_lanes = live_required && finality_required && !rpc_lanes;
-    // The lanes and the feeds of ad-hoc Wasm runs share one execution P2P
-    // source: a run's feed then reuses the lanes' peers.
-    let attested_heads = leani_source_api::AttestedHeadPublisher::new();
-    let execution_source = network_lanes
+    let mut background = BackgroundTasks::default();
+    let (pin_window, pin_logs, pin_presets, pin_addresses) = pinned_targets(config.get())?;
+    let pin_tracker = (!pin_addresses.is_empty())
         .then(|| {
-            execution_p2p_source(
-                config.get(),
-                network_telemetry.clone(),
-                Some(attested_heads.subscribe()),
-            )
+            kept.cache.clone().map(|cache| {
+                Arc::new(leani_archive::PinTracker::new(
+                    pin_window,
+                    pin_logs,
+                    pin_presets.clone(),
+                    pin_addresses.clone(),
+                    cache,
+                ))
+            })
         })
-        .transpose()?;
+        .flatten();
+    let (release_tx, release_rx) = tokio::sync::watch::channel(
+        archive
+            .as_ref()
+            .map_or(0, |live| live.current().corpus().head()),
+    );
+    if let (Some(live), Some(archive_cfg)) = (&archive, config.get().archive.clone())
+        && archive_cfg.remote.is_some()
+    {
+        let follow = follow_releases(
+            live.clone(),
+            live_logs.clone(),
+            archive_cfg,
+            expected_chain(config.get()),
+            kept.clone(),
+            pin_tracker.is_some().then_some(release_tx),
+            cancellation.clone(),
+        );
+        background.spawn("archive release follower", async move {
+            follow.await;
+            Ok(())
+        });
+    }
+    if let (Some(live), Some(tracker)) = (&archive, pin_tracker.clone()) {
+        let pinner = follow_pinned_contracts(
+            live.clone(),
+            live_logs.clone(),
+            tracker,
+            release_rx,
+            cancellation.clone(),
+        );
+        background.spawn("archive contract pinner", async move {
+            pinner.await;
+            Ok(())
+        });
+    }
+    let (pipeline_budget, material_coordinator) = historical_services(config.get())?;
+    let execution_source = follower
+        .as_ref()
+        .map(|follower| follower.execution().clone());
+    if let (Some(follower), Some(tail)) = (&follower, kept.tail.get())
+        && let Some(anchors) = follower.anchors()
+    {
+        let feed = archive_tail::feed_tail(
+            tail.clone(),
+            Arc::new(archive_tail::PeerTailBlocks {
+                source: follower.execution().clone(),
+                anchors,
+                chain_id: leani_primitives::ChainId(config.get().chain.chain_id),
+            }),
+            archive_tail::amsterdam(&*config.get().chain_entry()?)?,
+            cancellation.clone(),
+        );
+        background.spawn("archive tail feed", async move {
+            feed.await;
+            Ok(())
+        });
+    }
     // Only the network lanes publish the P2P history bridge's anchors, and
     // `run_network_lanes` gives up before the first one off Ethereum mainnet.
     let p2p_bridge_expected = network_lanes && config.get().chain.chain_id == 1;
@@ -6521,9 +7699,9 @@ async fn serve(path: &Path, registry: &ProcessorRegistry) -> Result<Exit> {
             pipeline_budget,
         )
         .with_p2p_bridge_expected(p2p_bridge_expected)
+        .with_archive(archive.clone(), live_logs)
         .with_processor_set(processor_sets.clone()),
     );
-    let mut background = BackgroundTasks::default();
     background.spawn("durable backfill scheduler", {
         let control = backfill_control.clone();
         async move {
@@ -6567,6 +7745,8 @@ async fn serve(path: &Path, registry: &ProcessorRegistry) -> Result<Exit> {
         processors.clone(),
         query_extensions,
         NativeApiConfig {
+            call_coverage: call_coverage(config.get()),
+            archive: config.get().archive.is_some(),
             chain_id: leani_primitives::ChainId(config.get().chain.chain_id),
             history_batch_limits: leani_api::DeliveryBatchLimits {
                 target_encoded_bytes: config
@@ -6747,6 +7927,49 @@ async fn serve(path: &Path, registry: &ProcessorRegistry) -> Result<Exit> {
     let rpc_config = leani_rpc::RpcConfig {
         chain_id: leani_primitives::ChainId(config.get().chain.chain_id),
         confirmed_safe: config.get().active_confirmation().is_some(),
+        transaction_relays: leani_rpc::TransactionRelays::new(
+            rpc_settings
+                .transaction_relays
+                .iter()
+                .map(|endpoint| {
+                    leani_source_rpc::RpcClient::new(endpoint.clone(), RELAY_CALLS_PER_SECOND)
+                })
+                .collect::<Result<_, _>>()
+                .context("build a JSON-RPC transaction relay")?,
+        )
+        .with_peers_of(execution_source.as_ref()),
+        state: leani_rpc::StateReads {
+            index: processors.iter().find_map(|processor| {
+                processor
+                    .as_any()
+                    .downcast_ref::<leani_processor_account_state::AccountStateProcessor>()
+                    .cloned()
+                    .map(Arc::new)
+            }),
+            peers: execution_source
+                .as_ref()
+                .filter(|_| config.get().state_from_peers())
+                .map(|source| {
+                    Arc::new(SnapStatePeers(source.snap_peers())) as Arc<dyn leani_rpc::StatePeers>
+                }),
+            proofs: rpc_settings
+                .proof_endpoints
+                .iter()
+                .map(|endpoint| {
+                    leani_source_rpc::RpcClient::new(endpoint.clone(), PROOF_CALLS_PER_SECOND)
+                })
+                .collect::<Result<_, _>>()
+                .context("build a JSON-RPC proof endpoint")?,
+            chain_spec: {
+                let chain = config.get().chain_entry()?;
+                (chain.family == leani_chain::Family::Ethereum)
+                    .then(|| leani_chain::ethereum_chain_spec(&chain))
+                    .transpose()?
+            },
+            archive,
+            disk: kept.cache.clone(),
+            pin_tracker,
+        },
         readiness: rpc_readiness.clone(),
         websocket_enabled: true,
         history,
@@ -6755,9 +7978,15 @@ async fn serve(path: &Path, registry: &ProcessorRegistry) -> Result<Exit> {
             .iter()
             .filter_map(|origin| crate::config::allowed_origin(origin))
             .collect(),
+        allowed_hosts: rpc_settings
+            .allowed_hosts
+            .iter()
+            .filter_map(|host| crate::config::allowed_host(host))
+            .collect(),
         max_batch_requests: rpc_settings.max_batch_requests,
         max_response_bytes: usize::try_from(rpc_settings.max_response_bytes.bytes())
             .unwrap_or(usize::MAX),
+        max_contract_log_range: contract_log_range(config.get()),
         max_log_results: rpc_settings.max_log_results,
         max_log_addresses: rpc_settings.max_log_addresses,
         max_log_topic_alternatives: rpc_settings.max_log_topic_alternatives,
@@ -6772,14 +8001,26 @@ async fn serve(path: &Path, registry: &ProcessorRegistry) -> Result<Exit> {
         .unwrap_or(usize::MAX),
         shutdown: cancellation.clone(),
         websocket_sessions: websocket_sessions.clone(),
+        otterscan: rpc_settings.otterscan,
+        account_api: rpc_settings.account_api,
+        max_head_age: (config.get().sources.live.kind.primary()
+            != crate::config::LiveSourceKind::Disabled)
+            .then_some(leani_rpc::MAX_LATEST_AGE),
         ..leani_rpc::RpcConfig::default()
     };
+    // Reducers' reads past the archive wait for this: nothing above waits
+    // on the store once a reducer may run.
+    proven_state
+        .set(leani_rpc::ProvenState::new(
+            store.clone(),
+            rpc_config.clone(),
+        ))
+        .ok();
     let rpc_progress = processors
         .iter()
         .find(|processor| processor.descriptor().id.as_str() == "blobs-money")
         .or_else(|| processors.first())
-        .context("validated configuration has no processor")?
-        .clone();
+        .cloned();
     let blob_schedule = Arc::new(
         processors
             .iter()
@@ -6793,14 +8034,14 @@ async fn serve(path: &Path, registry: &ProcessorRegistry) -> Result<Exit> {
     );
     let rpc = leani_rpc::http_router_with_progress(
         store.clone(),
-        Some(rpc_progress.clone()),
+        rpc_progress.clone(),
         blob_schedule.clone(),
         rpc_config.clone(),
         committed_events.clone(),
     );
     let rpc_websocket = leani_rpc::websocket_router_with_progress(
         store.clone(),
-        Some(rpc_progress),
+        rpc_progress,
         blob_schedule,
         rpc_config,
         committed_events.clone(),
@@ -6828,7 +8069,7 @@ async fn serve(path: &Path, registry: &ProcessorRegistry) -> Result<Exit> {
             Err(error) => warn!(%error, "failed to install shutdown signal handler"),
         }
     });
-    if network_lanes {
+    if let Some(follower) = follower {
         let supervisor_config = config.get().clone();
         let supervisor_store = store.clone();
         let supervisor_processors = processor_sets.clone();
@@ -6841,8 +8082,6 @@ async fn serve(path: &Path, registry: &ProcessorRegistry) -> Result<Exit> {
             cancellation: cancellation.clone(),
             backfill_control: Some(backfill_control.clone()),
             verified_anchor: None,
-            checkpoint_origin: leani_finality_beacon_api::CheckpointOrigin::Operator,
-            attested_heads,
         };
         background.spawn("network lane supervisor", async move {
             let end = Box::pin(supervise_network_lanes(
@@ -6850,17 +8089,26 @@ async fn serve(path: &Path, registry: &ProcessorRegistry) -> Result<Exit> {
                 supervisor_store,
                 supervisor_processors,
                 supervisor_handles,
-                execution_source,
+                follower.clone(),
             ))
             .await?;
             match end {
                 // Halted lanes stay stopped and not ready until the node
-                // restarts, while the node keeps serving what it stored.
+                // restarts, while the node keeps serving what it stored and
+                // its follower keeps verified finality and the archive's tail.
                 NetworkLanesEnd::Halted => supervisor_cancellation.cancelled().await,
                 // Only a new process recovers a wedged live lane: exit
                 // non-zero so that the process supervisor restarts the node.
                 NetworkLanesEnd::Wedged => bail!("the live network lane stalled"),
                 NetworkLanesEnd::Cancelled => {}
+            }
+            // The shutdown waits for the network state, which a hung manager
+            // build can hold.
+            if tokio::time::timeout(Duration::from_secs(10), follower.execution().shutdown())
+                .await
+                .is_err()
+            {
+                warn!("the execution P2P network did not shut down within 10 seconds");
             }
             Ok(())
         });
@@ -7366,40 +8614,33 @@ struct NetworkLaneHandles {
     backfill_control: Option<Arc<NativeBackfillControl>>,
     verified_anchor:
         Option<tokio::sync::watch::Sender<Option<leani_runtime::AppliedFinalityAnchor>>>,
-    /// Where `finality.checkpoint` came from: the operator, or an anchor an
-    /// embedded subscription verified before.
-    checkpoint_origin: leani_finality_beacon_api::CheckpointOrigin,
-    /// Publishes the attested heads the finality lane verifies. The
-    /// execution live source only follows them, through a receiver.
-    attested_heads: leani_source_api::AttestedHeadPublisher,
 }
 
 fn publish_verified_anchor(
     sender: &tokio::sync::watch::Sender<Option<leani_runtime::AppliedFinalityAnchor>>,
     anchor: leani_runtime::AppliedFinalityAnchor,
 ) -> Result<bool> {
+    use leani_finality_beacon_api::{AnchorUpdate, anchor_update};
+
+    let verified = |anchor: &leani_runtime::AppliedFinalityAnchor| {
+        leani_finality_beacon_api::VerifiedFinalityAnchor {
+            beacon_slot: anchor.beacon_slot,
+            beacon_block_root: anchor.beacon_block_root,
+            execution_block_number: anchor.block.number.0,
+            execution_block_hash: anchor.block.hash,
+        }
+    };
     let mut conflict = false;
     let changed = sender.send_if_modified(|current| {
-        if let Some(previous) = current {
-            if anchor.beacon_slot < previous.beacon_slot {
-                return false;
-            }
-            if anchor.beacon_slot == previous.beacon_slot {
-                conflict = anchor.beacon_block_root != previous.beacon_block_root
-                    || anchor.block.hash != previous.block.hash
-                    || anchor.block.number != previous.block.number;
-                return false;
-            }
-            if anchor.block.number < previous.block.number
-                || (anchor.block.number == previous.block.number
-                    && anchor.block.hash != previous.block.hash)
-            {
-                conflict = true;
-                return false;
-            }
+        let update = current
+            .as_ref()
+            .map(|previous| anchor_update(&verified(previous), &verified(&anchor)));
+        conflict = update == Some(AnchorUpdate::Conflict);
+        let newer = update.is_none_or(|update| update == AnchorUpdate::Newer);
+        if newer {
+            *current = Some(anchor);
         }
-        *current = Some(anchor);
-        true
+        newer
     });
     if conflict {
         bail!(
@@ -7467,12 +8708,14 @@ pub(crate) fn spawn_embedded_network_runtime(
     let (committed_events, _) = tokio::sync::broadcast::channel(1_024);
     let (verified_anchor, verified_anchor_updates) = tokio::sync::watch::channel(None);
     let network_telemetry = leani_source_api::NetworkTelemetry::default();
-    let attested_heads = leani_source_api::AttestedHeadPublisher::new();
-    let execution_source = execution_p2p_source(
+    let follower = Arc::new(chain_follower::ChainFollower::start(
         &config,
         network_telemetry.clone(),
-        Some(attested_heads.subscribe()),
-    )?;
+        checkpoint_origin,
+        readiness.finality_anchor_write_failures(),
+        &cancellation,
+    )?);
+    let execution_source = follower.execution().clone();
     let handles = NetworkLaneHandles {
         readiness: readiness.clone(),
         rpc_readiness: leani_rpc::RpcReadiness::default(),
@@ -7481,8 +8724,6 @@ pub(crate) fn spawn_embedded_network_runtime(
         cancellation: cancellation.clone(),
         backfill_control: None,
         verified_anchor: Some(verified_anchor),
-        checkpoint_origin,
-        attested_heads,
     };
     // The node's delivery pruning and coverage compaction run beside the
     // lanes, as in `serve`: without them the delivery window fills and pauses
@@ -7504,11 +8745,7 @@ pub(crate) fn spawn_embedded_network_runtime(
         processors,
     }));
     let lanes = Box::pin(supervise_network_lanes(
-        config,
-        store,
-        set,
-        handles,
-        Some(execution_source.clone()),
+        config, store, set, handles, follower,
     ));
     // The task ends with the lanes, even when nothing needs maintenance.
     let task = tokio::spawn(async move {
@@ -7528,6 +8765,97 @@ pub(crate) fn spawn_embedded_network_runtime(
         task,
         _data_dir_lock: data_dir_lock,
     })
+}
+
+/// The execution P2P peers that serve recent state over snap, as the
+/// RPC's state reads ask for it.
+/// The execution peers of a P2P source, as what transactions are sent to.
+#[derive(Debug)]
+struct ExecutionTransactionPeers(Arc<leani_source_p2p::RethP2pSource>);
+
+impl leani_rpc::TransactionPeers for ExecutionTransactionPeers {
+    fn send<'a>(&'a self, raw: &'a [u8]) -> futures::future::BoxFuture<'a, usize> {
+        Box::pin(async move {
+            self.0.send_transaction(raw).await.unwrap_or_else(|error| {
+                tracing::debug!(%error, "a transaction was not sent to execution peers");
+                0
+            })
+        })
+    }
+
+    fn count(&self) -> usize {
+        self.0.peer_count()
+    }
+}
+
+/// [`leani_rpc::TransactionRelays::with_peers`] for a node's execution
+/// source, when it has one.
+trait WithExecutionPeers {
+    fn with_peers_of(self, source: Option<&Arc<leani_source_p2p::RethP2pSource>>) -> Self;
+}
+
+impl WithExecutionPeers for leani_rpc::TransactionRelays {
+    fn with_peers_of(self, source: Option<&Arc<leani_source_p2p::RethP2pSource>>) -> Self {
+        match source {
+            Some(source) => self.with_peers(Arc::new(ExecutionTransactionPeers(source.clone()))),
+            None => self,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SnapStatePeers(leani_source_p2p::SnapPeers);
+
+impl leani_rpc::StatePeers for SnapStatePeers {
+    fn account_proof<'a>(
+        &'a self,
+        root: alloy_primitives::B256,
+        account: alloy_primitives::B256,
+        valid: leani_rpc::ProofCheck<'a>,
+    ) -> futures::future::BoxFuture<'a, Result<Vec<alloy_primitives::Bytes>, String>> {
+        Box::pin(async move {
+            self.0
+                .account_range(root, account, valid)
+                .await
+                .map(|range| range.proof)
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    fn storage_proof<'a>(
+        &'a self,
+        root: alloy_primitives::B256,
+        account: alloy_primitives::B256,
+        slot: alloy_primitives::B256,
+        valid: leani_rpc::ProofCheck<'a>,
+    ) -> futures::future::BoxFuture<'a, Result<Vec<alloy_primitives::Bytes>, String>> {
+        Box::pin(async move {
+            self.0
+                .storage_range(root, account, slot, valid)
+                .await
+                .map(|range| range.proof)
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    fn code(
+        &self,
+        hash: alloy_primitives::B256,
+    ) -> futures::future::BoxFuture<'_, Result<alloy_primitives::Bytes, String>> {
+        Box::pin(async move { self.0.code(hash).await.map_err(|error| error.to_string()) })
+    }
+
+    fn storage(
+        &self,
+        root: alloy_primitives::B256,
+        account: alloy_primitives::B256,
+        bytes: u64,
+    ) -> futures::future::BoxFuture<'_, leani_rpc::StorageSlots> {
+        Box::pin(async move {
+            let slots = self.0.storage(root, account, bytes).await;
+            slots.map_err(|error| error.to_string())
+        })
+    }
 }
 
 /// The persistent execution P2P source. Live following needs
@@ -7587,6 +8915,7 @@ pub(crate) fn execution_p2p_source(
             config.sources.live.peer_store_flush_seconds,
         ),
         network_telemetry,
+        state_peers: config.state_from_peers(),
         ..leani_source_p2p::RethP2pConfig::default()
     };
     let source = leani_source_p2p::RethP2pSource::new(config.chain_entry()?, p2p_config)?;
@@ -7612,76 +8941,57 @@ pub(crate) async fn verified_p2p_history_anchor(
     .await
 }
 
+/// [`verified_p2p_history_anchor`] for a standalone run that keeps the
+/// finality it verifies, as a running node does, so later runs advance past
+/// the configured checkpoint's age.
+async fn persisting_p2p_history_anchor(
+    config: &Config,
+) -> Result<leani_source_p2p::P2pHistoryAnchor> {
+    p2p_history_anchor(
+        config,
+        leani_finality_beacon_api::AnchorFile::ReadWrite {
+            path: config
+                .data_dir
+                .join(leani_finality_beacon_api::FINALITY_ANCHOR_FILE),
+            write_failures: Arc::default(),
+        },
+    )
+    .await
+}
+
 async fn p2p_history_anchor(
     config: &Config,
     anchor_file: leani_finality_beacon_api::AnchorFile,
 ) -> Result<leani_source_p2p::P2pHistoryAnchor> {
-    use leani_finality_beacon_api::{BeaconApiConfig, VerifiedBeaconApi, parse_checkpoint_root};
-    use leani_finality_consensus_p2p::VerifiedConsensusP2p;
-    use leani_primitives::{BlockHash, BlockNumber, BlockRef, ConsensusAnchor, Finality};
-
-    let checkpoint = leani_finality_beacon_api::TrustedCheckpoint {
-        root: parse_checkpoint_root(&config.finality.checkpoint)?,
-        slot: (config.finality.checkpoint_slot > 0).then_some(config.finality.checkpoint_slot),
-        origin: leani_finality_beacon_api::CheckpointOrigin::Operator,
+    let checkpoint = chain_follower::trusted_checkpoint(
+        config,
+        leani_finality_beacon_api::CheckpointOrigin::Operator,
+    )?;
+    // Execution peers number the blocks Gloas headers name by hash; none is
+    // asked for a header that carries its number.
+    let headers =
+        execution_p2p_source(config, leani_source_api::NetworkTelemetry::default(), None)?;
+    let verified = chain_follower::build_verified_finality(
+        config,
+        anchor_file.clone(),
+        headers.clone(),
+        None,
+    )?
+    .context("execution P2P history requires a verified finality source")?;
+    let probed = Box::pin(verified.probe(checkpoint)).await;
+    // As a running node does, a consensus P2P light client whose peers fail
+    // the probe verifies finality from its Beacon API endpoints.
+    let (selected, _) = match (probed, chain_follower::beacon_api_fallback(config)) {
+        (Err(error), Some(fallback)) => {
+            warn!(%error, "the consensus peers failed the finality probe: asking the Beacon API endpoints");
+            let verified =
+                chain_follower::build_verified_finality(&fallback, anchor_file, headers, None)?
+                    .context("the Beacon API fallback verifies nothing")?;
+            Box::pin(verified.probe(checkpoint)).await?
+        }
+        (probed, _) => probed?,
     };
-    let selected = match config.finality.kind {
-        crate::config::FinalitySourceKind::BeaconApi => {
-            let mut finality =
-                BeaconApiConfig::new(config.chain_entry()?, config.finality.endpoints.clone());
-            finality.minimum_agreement = config.finality.minimum_agreement;
-            finality.anchor = anchor_file;
-            let source = VerifiedBeaconApi::new(finality)?;
-            let report = source.probe_root(checkpoint).await;
-            if !report.accepted {
-                bail!(
-                    "verified Beacon API finality quorum was not accepted: {}",
-                    report.disagreements.join("; ")
-                );
-            }
-            report
-                .selected
-                .context("accepted finality report omitted its selected anchor")?
-        }
-        crate::config::FinalitySourceKind::ConsensusP2p => {
-            let mut p2p_config = consensus_p2p_config(config.chain_entry()?, &config.finality);
-            p2p_config.anchor = anchor_file;
-            let source = VerifiedConsensusP2p::new(p2p_config)?;
-            let report = source.probe_checkpoint(checkpoint).await;
-            if !report.accepted {
-                bail!(
-                    "verified consensus P2P finality was not accepted: {}",
-                    report.errors.join("; ")
-                );
-            }
-            report
-                .selected
-                .context("accepted consensus P2P report omitted its selected anchor")?
-        }
-        crate::config::FinalitySourceKind::JsonRpc
-        | crate::config::FinalitySourceKind::OpGossip
-        | crate::config::FinalitySourceKind::SequencerFeed
-        | crate::config::FinalitySourceKind::Disabled => {
-            bail!("execution P2P history requires a verified finality source");
-        }
-    };
-    Ok(leani_source_p2p::P2pHistoryAnchor {
-        block: BlockRef {
-            number: BlockNumber(selected.execution_block_number),
-            hash: selected.execution_block_hash,
-            parent_hash: BlockHash::ZERO,
-            timestamp: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-        },
-        consensus: ConsensusAnchor {
-            finality: Finality::Finalized,
-            execution_block_hash: selected.execution_block_hash,
-            beacon_slot: selected.beacon_slot,
-            beacon_block_root: selected.beacon_block_root,
-        },
-    })
+    Ok(chain_follower::history_anchor(selected))
 }
 
 /// The withdrawals rule the JSON-RPC sources check blocks by, from the
@@ -8100,6 +9410,7 @@ async fn run_rpc_lanes(
             pending_delta_bytes: config.budgets.pending_delta_bytes,
             committed_events: Some(committed_events),
             recent_hard_bytes: config.budgets.recent_raw_hard_bytes,
+            skip_unavailable_input: skipping_instances(config, &processors),
             verification_policy: if matches!(
                 config.sources.live.trust,
                 crate::config::HistoryTrust::TrustedDataset
@@ -8364,7 +9675,7 @@ async fn run_op_lanes(
     store: leani_store_sqlite::SqliteStore,
     processors: Vec<Arc<dyn leani_processor_api::Processor>>,
     handles: NetworkLaneHandles,
-    live_source: Arc<leani_source_p2p::RethP2pSource>,
+    follower: &chain_follower::ChainFollower,
     op_heads: crate::l1_anchor::OpHeads,
     cancellation: &CancellationToken,
 ) -> Result<()> {
@@ -8373,6 +9684,8 @@ async fn run_op_lanes(
         SharedFinalityRuntime, SharedFinalityRuntimeConfig, SharedLiveRuntime,
         SharedLiveRuntimeConfig,
     };
+
+    let live_source = follower.execution().clone();
 
     let chain = config.chain_entry()?;
     let op_stack = chain
@@ -8434,6 +9747,7 @@ async fn run_op_lanes(
         pending_delta_bytes: config.budgets.pending_delta_bytes,
         committed_events: Some(handles.committed_events),
         recent_hard_bytes: config.budgets.recent_raw_hard_bytes,
+        skip_unavailable_input: skipping_instances(config, &processors),
         ..SharedLiveRuntimeConfig::default()
     };
     // Startup reconciliation reads only the store, whichever source follows.
@@ -8462,7 +9776,7 @@ async fn run_op_lanes(
         },
     )?
     .with_settle_depth(settle_blocks)
-    .with_settle_head(handles.attested_heads.subscribe());
+    .with_settle_head(follower.attested_heads().subscribe());
     // A store resumes from its own tip: peers serve the blocks in between. A
     // fresh one catches up from the processors' start, proven down from the
     // signed head.
@@ -8711,30 +10025,15 @@ async fn p2p_returns(
     }
 }
 
-/// Supervise the network lanes until the node shuts down or they halt. A
-/// persistent execution P2P source that cannot be built is an error.
+/// Supervise the network lanes of the chain `follower` follows until the
+/// node shuts down or they halt.
 async fn supervise_network_lanes(
     config: Config,
     store: leani_store_sqlite::SqliteStore,
     set: tokio::sync::watch::Receiver<Arc<ProcessorSet>>,
     handles: NetworkLaneHandles,
-    live_source: Option<std::sync::Arc<leani_source_p2p::RethP2pSource>>,
+    follower: Arc<chain_follower::ChainFollower>,
 ) -> Result<NetworkLanesEnd> {
-    let live_source = match live_source {
-        Some(source) => source,
-        None => match execution_p2p_source(
-            &config,
-            handles.network_telemetry.clone(),
-            Some(handles.attested_heads.subscribe()),
-        ) {
-            Ok(source) => source,
-            Err(error) => {
-                handles.network_telemetry.supervisor_halted(&error);
-                warn!(%error, "failed to construct persistent execution P2P source");
-                return Err(error.context("construct the persistent execution P2P source"));
-            }
-        },
-    };
     let op_heads = if matches!(
         config.finality.kind,
         crate::config::FinalitySourceKind::OpGossip
@@ -8742,7 +10041,7 @@ async fn supervise_network_lanes(
         match crate::l1_anchor::start_op_heads(
             &config,
             &store,
-            handles.attested_heads.clone(),
+            follower.attested_heads().clone(),
             &handles.cancellation,
         )
         .await
@@ -8759,12 +10058,8 @@ async fn supervise_network_lanes(
     };
     let end = supervise_lane_runs(&handles, || {
         let mut set = set.clone();
-        let (handles, store, live_source, op_heads) = (
-            &handles,
-            store.clone(),
-            live_source.clone(),
-            op_heads.clone(),
-        );
+        let (handles, store, follower, op_heads) =
+            (&handles, store.clone(), follower.clone(), op_heads.clone());
         Box::pin(async move {
             run_until_reconfigured(
                 &mut set,
@@ -8778,7 +10073,7 @@ async fn supervise_network_lanes(
                             cancellation,
                             ..handles.clone()
                         },
-                        live_source,
+                        follower,
                         op_heads,
                     ))
                     .await
@@ -8789,14 +10084,6 @@ async fn supervise_network_lanes(
     })
     .await;
     handles.network_telemetry.supervisor_stopped();
-    // The shutdown waits for the network state, which a hung manager build
-    // can hold.
-    if tokio::time::timeout(Duration::from_secs(10), live_source.shutdown())
-        .await
-        .is_err()
-    {
-        warn!("the execution P2P network did not shut down within 10 seconds");
-    }
     Ok(end)
 }
 
@@ -9151,7 +10438,7 @@ async fn run_network_lanes_once(
     store: leani_store_sqlite::SqliteStore,
     processors: Vec<std::sync::Arc<dyn leani_processor_api::Processor>>,
     handles: NetworkLaneHandles,
-    live_source: std::sync::Arc<leani_source_p2p::RethP2pSource>,
+    follower: Arc<chain_follower::ChainFollower>,
     op_heads: Option<crate::l1_anchor::OpHeads>,
 ) -> Result<()> {
     let cancellation = handles.cancellation.clone();
@@ -9162,7 +10449,7 @@ async fn run_network_lanes_once(
                 store,
                 processors,
                 handles,
-                live_source,
+                &follower,
                 op_heads,
                 lane_cancellation,
             ))
@@ -9173,7 +10460,7 @@ async fn run_network_lanes_once(
             store,
             processors,
             handles,
-            live_source,
+            &follower,
             lane_cancellation,
             backfills,
         ))
@@ -9231,6 +10518,36 @@ async fn with_cold_backfills(
 /// wait for.
 const COLD_BACKFILL_STOP_WARNING: Duration = Duration::from_secs(10);
 
+/// A block's whole execution material: what JSON-RPC answers blocks,
+/// transactions and receipts from.
+const COMPLETE_EXECUTION: leani_primitives::CapabilitySet =
+    leani_primitives::CapabilitySet::of(leani_primitives::Capability::Header)
+        .with(leani_primitives::Capability::Transactions)
+        .with(leani_primitives::Capability::Receipts)
+        .with(leani_primitives::Capability::Withdrawals);
+
+/// What the live lane keeps of every block for the node itself: a node
+/// without processors follows the chain for JSON-RPC alone, which answers
+/// blocks and receipts from whole material and, when it proves state from
+/// peers, the state of a block consensus has not attested yet by bringing
+/// its attested parent's state forward with the access lists in between,
+/// where the live source `serves` them: before Amsterdam no peer does;
+/// processors fetch what they need.
+fn live_retention(
+    processors: &[std::sync::Arc<dyn leani_processor_api::Processor>],
+    state_from_peers: bool,
+    serves: leani_primitives::CapabilitySet,
+) -> leani_primitives::CapabilitySet {
+    let lists = leani_primitives::Capability::StateDiffs;
+    if !processors.is_empty() {
+        leani_primitives::CapabilitySet::NONE
+    } else if state_from_peers && serves.contains(lists) {
+        COMPLETE_EXECUTION.with(lists)
+    } else {
+        COMPLETE_EXECUTION
+    }
+}
+
 /// What the live lane does with the blocks each processor skips, by
 /// instance: the instances it announces them for, and the most blocks it
 /// first fills from history for those with `live_gap_fill`. Automatic
@@ -9254,31 +10571,41 @@ fn live_gap_policies(
     (notices, fills)
 }
 
+/// The instances whose live lane sets a block aside when its reducer's input
+/// is unavailable (`on_unavailable_input = "skip"`).
+fn skipping_instances(
+    config: &Config,
+    processors: &[Arc<dyn leani_processor_api::Processor>],
+) -> std::collections::BTreeSet<String> {
+    config
+        .processors
+        .iter()
+        .zip(processors)
+        .filter(|(configured, _)| {
+            configured.on_unavailable_input == crate::config::UnavailableInput::Skip
+        })
+        .map(|(_, processor)| processor.descriptor().instance.to_string())
+        .collect()
+}
+
 #[allow(clippy::too_many_lines)]
 async fn run_network_lanes(
     config: &Config,
     store: leani_store_sqlite::SqliteStore,
     processors: Vec<std::sync::Arc<dyn leani_processor_api::Processor>>,
     handles: NetworkLaneHandles,
-    live_source: std::sync::Arc<leani_source_p2p::RethP2pSource>,
+    follower: &chain_follower::ChainFollower,
     lane_cancellation: &CancellationToken,
     backfills: &mut ColdBackfills,
 ) -> Result<()> {
-    use std::{
-        sync::Arc,
-        time::{Instant, SystemTime, UNIX_EPOCH},
-    };
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-    use leani_finality_beacon_api::{
-        BeaconApiConfig, VerifiedBeaconApi, VerifiedFinalityAnchor, parse_checkpoint_root,
-    };
-    use leani_finality_consensus_p2p::VerifiedConsensusP2p;
+    use leani_finality_beacon_api::parse_checkpoint_root;
     use leani_primitives::{BlockHash, BlockNumber, BlockRef, ChainId, ConsensusAnchor, Finality};
     use leani_runtime::{
         SharedFinalityRuntime, SharedFinalityRuntimeConfig, SharedLiveRuntime,
         SharedLiveRuntimeConfig,
     };
-    use leani_source_api::{ConsensusCheckpoint, FinalitySource};
     use leani_source_p2p::P2pHistoryAnchor;
 
     let NetworkLaneHandles {
@@ -9289,12 +10616,11 @@ async fn run_network_lanes(
         cancellation,
         backfill_control,
         verified_anchor,
-        checkpoint_origin,
-        attested_heads,
     } = handles;
     if config.sources.live.kind.primary() != crate::config::LiveSourceKind::P2p {
         bail!("network supervisor requires p2p live ingestion");
     }
+    let live_source = follower.execution().clone();
     let startup_started = Instant::now();
     let chain_id = ChainId(config.chain.chain_id);
     let beacon_network = config.chain_entry()?.beacon()?.clone();
@@ -9308,19 +10634,6 @@ async fn run_network_lanes(
         );
     }
     let checkpoint_root = parse_checkpoint_root(&config.finality.checkpoint)?;
-    let trusted_checkpoint = leani_finality_beacon_api::TrustedCheckpoint {
-        root: checkpoint_root,
-        slot: (config.finality.checkpoint_slot > 0).then_some(config.finality.checkpoint_slot),
-        origin: checkpoint_origin,
-    };
-    // Verified finality persists its newest anchor here, so a restart does
-    // not depend on the configured checkpoint's age.
-    let anchor_file = leani_finality_beacon_api::AnchorFile::ReadWrite {
-        path: config
-            .data_dir
-            .join(leani_finality_beacon_api::FINALITY_ANCHOR_FILE),
-        write_failures: readiness.finality_anchor_write_failures(),
-    };
     let confirmation_cancellation = lane_cancellation.child_token();
     let _stop_confirmation = confirmation_cancellation.clone().drop_guard();
     let confirmation_votes = config
@@ -9332,76 +10645,22 @@ async fn run_network_lanes(
                     minimum_agreement: confirmation.minimum_agreement,
                 },
                 beacon_network.clone(),
-                attested_heads.subscribe(),
+                follower.attested_heads().subscribe(),
                 leani_finality_beacon_api::Clock::default(),
                 network_telemetry.clone(),
                 confirmation_cancellation,
             )
         })
         .transpose()?;
-    let (finality_source, selected, bootstrap): (
-        Arc<dyn FinalitySource>,
-        VerifiedFinalityAnchor,
-        VerifiedFinalityAnchor,
-    ) = match config.finality.kind {
-        crate::config::FinalitySourceKind::BeaconApi => {
-            let mut beacon_config =
-                BeaconApiConfig::new(config.chain_entry()?, config.finality.endpoints.clone());
-            beacon_config.minimum_agreement = config.finality.minimum_agreement;
-            beacon_config.anchor = anchor_file;
-            // Verified optimistic updates bound what the live lane includes;
-            // execution peers number the blocks Gloas headers name by hash.
-            let source = Arc::new(
-                VerifiedBeaconApi::new(beacon_config)?
-                    .with_attested_heads(attested_heads)
-                    .with_execution_headers(live_source.clone()),
-            );
-            let probe = source.probe_root(trusted_checkpoint).await;
-            if !probe.accepted {
-                bail!(
-                    "verified Beacon API finality quorum was not accepted: {}",
-                    probe.disagreements.join("; ")
-                );
-            }
-            let selected = probe
-                .selected
-                .context("accepted finality report omitted its selected anchor")?;
-            let bootstrap = probe
-                .checkpoint_anchor
-                .context("accepted finality report omitted its checkpoint anchor")?;
-            (source, selected, bootstrap)
-        }
-        crate::config::FinalitySourceKind::ConsensusP2p => {
-            let mut p2p_config = consensus_p2p_config(config.chain_entry()?, &config.finality);
-            p2p_config.anchor = anchor_file;
-            let source = Arc::new(
-                VerifiedConsensusP2p::new(p2p_config)?
-                    .with_attested_heads(attested_heads)
-                    .with_execution_headers(live_source.clone()),
-            );
-            let probe = source.probe_checkpoint(trusted_checkpoint).await;
-            if !probe.accepted {
-                bail!(
-                    "verified consensus P2P finality was not accepted: {}",
-                    probe.errors.join("; ")
-                );
-            }
-            (
-                source,
-                probe
-                    .selected
-                    .context("accepted P2P report omitted its selected anchor")?,
-                probe
-                    .checkpoint_anchor
-                    .context("accepted P2P report omitted its checkpoint anchor")?,
-            )
-        }
-        crate::config::FinalitySourceKind::JsonRpc
-        | crate::config::FinalitySourceKind::OpGossip
-        | crate::config::FinalitySourceKind::SequencerFeed
-        | crate::config::FinalitySourceKind::Disabled => {
-            bail!("network supervisor requires a verified finality source");
-        }
+    let finality_source = follower
+        .finality()
+        .context("network supervisor requires a verified finality source")?;
+    // The follower verifies finality for every consumer, the archive's tail
+    // too: a probe that failed, or a follower that stopped, fails the lanes.
+    let (selected, bootstrap) = match follower.verified(lane_cancellation).await {
+        Ok(verified) => verified,
+        Err(_) if lane_cancellation.is_cancelled() => return Ok(()),
+        Err(error) => return Err(error),
     };
     info!(
         elapsed_ms = u64::try_from(startup_started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -9443,18 +10702,7 @@ async fn run_network_lanes(
             },
         )?;
     }
-    let checkpoint = ConsensusCheckpoint {
-        beacon_slot: bootstrap.beacon_slot,
-        beacon_block_root: bootstrap.beacon_block_root,
-        execution_block_hash: bootstrap.execution_block_hash,
-        obtained_at_unix_seconds: now,
-        source: if bootstrap.beacon_block_root == checkpoint_root {
-            "configured weak-subjectivity checkpoint"
-        } else {
-            "persisted verified finality anchor"
-        }
-        .to_owned(),
-    };
+    let checkpoint = chain_follower::bootstrap_checkpoint(bootstrap, checkpoint_root);
 
     let (live_gap_notices, live_gap_fill) = live_gap_policies(config, &processors);
     let mut live_runtime = SharedLiveRuntime::new(
@@ -9469,8 +10717,17 @@ async fn run_network_lanes(
             recent_hard_bytes: config.budgets.recent_raw_hard_bytes,
             live_gap_notices,
             live_gap_fill,
+            skip_unavailable_input: skipping_instances(config, &processors),
             confirmation_votes,
             network_telemetry,
+            retain: live_retention(
+                &processors,
+                config.state_from_peers(),
+                live_source
+                    .descriptor()
+                    .complete_capabilities
+                    .with_derivable(),
+            ),
             ..SharedLiveRuntimeConfig::default()
         },
     )?;
@@ -9884,7 +11141,7 @@ fn spawn_execution_peer_warmup(
 
 /// Most blocks, from the first retained unfinalized block through the
 /// verified finalized anchor, whose headers startup fetches to prove them.
-// ponytail: a constant, not a knob. A proof saves at most the unfinalized
+// A constant, not a setting. A proof saves at most the unfinalized
 // tail (~65-95 blocks of undo and refetch) whatever the outage, while its
 // cost grows with the outage. 8,192 headers (~27 h of slots, ~5 MB, eight
 // requests of `history_header_request_blocks`) cover both field outages
@@ -9892,7 +11149,7 @@ fn spawn_execution_peer_warmup(
 const RETAINED_PROOF_MAX_BLOCKS: u64 = 8_192;
 
 /// Longest startup waits for that proof before reverting as before.
-// ponytail: fixed, not a knob. The live lane needs the same execution peers
+// Fixed, not a setting. The live lane needs the same execution peers
 // right after, so waiting longer rarely helps; with peers connected the
 // proof is one to eight header requests.
 const RETAINED_PROOF_TIMEOUT: Duration = Duration::from_secs(60);
@@ -10732,6 +11989,154 @@ mod tests {
     use leani_processor_api::{ArtifactPolicyMode, Processor};
     use leani_testkit::{BlockLocalCounter, fixture_frame};
 
+    /// A release is late once it is more than three days old, and a clock
+    /// behind its making is not.
+    #[test]
+    fn a_release_lags_past_three_days() {
+        let created = 1_800_000_000;
+        let alarm = super::RELEASE_LAG_ALARM.as_secs();
+        assert_eq!(super::release_lag(created, created + alarm), None);
+        assert_eq!(
+            super::release_lag(created, created + alarm + 1),
+            Some(std::time::Duration::from_secs(alarm + 1))
+        );
+        assert_eq!(super::release_lag(created, created - 60), None);
+    }
+
+    /// A Sepolia node has no default history source, so its history is
+    /// off; an archive's logs corpus still answers `eth_getLogs`.
+    #[test]
+    fn an_archives_logs_turn_on_rpc_history() {
+        let chain = leani_chain::ChainRegistry::standard()
+            .get("sepolia")
+            .expect("sepolia");
+        let mut config = crate::config::Config::chain_defaults(&chain).expect("defaults");
+        assert!(!super::rpc_history_enabled(&config));
+        config.archive = Some(crate::config::ArchiveConfig {
+            corpus: Some("/srv/corpus".into()),
+            remote: None,
+            periods: None,
+            index: None,
+            locator: None,
+            logs: None,
+            local: None,
+        });
+        assert!(!super::rpc_history_enabled(&config), "state only");
+        if let Some(archive) = &mut config.archive {
+            archive.logs = Some("/srv/corpus/logs".into());
+        }
+        assert!(super::rpc_history_enabled(&config));
+    }
+
+    /// A node with an archive asks its peers for state unless its
+    /// configuration says not to; one without asks only when told to.
+    #[test]
+    fn an_archive_implies_state_from_peers() {
+        let chain = leani_chain::ChainRegistry::standard()
+            .get("sepolia")
+            .expect("sepolia");
+        let mut config = crate::config::Config::chain_defaults(&chain).expect("defaults");
+        assert!(!config.state_from_peers());
+        config.rpc.state_from_peers = Some(true);
+        assert!(config.state_from_peers());
+        config.rpc.state_from_peers = None;
+        config.archive = Some(crate::config::ArchiveConfig {
+            corpus: Some("/srv/corpus".into()),
+            remote: None,
+            periods: None,
+            index: None,
+            locator: None,
+            logs: None,
+            local: None,
+        });
+        assert!(config.state_from_peers());
+        config.rpc.state_from_peers = Some(false);
+        assert!(!config.state_from_peers());
+    }
+
+    /// The API's capability report says what answers `eth_call`: an archive
+    /// does where the node keeps no state index and asks for no proofs, and
+    /// nothing does without either.
+    #[test]
+    fn an_archive_alone_answers_calls_in_the_capability_report() {
+        let chain = leani_chain::ChainRegistry::standard()
+            .get("sepolia")
+            .expect("sepolia");
+        let mut config = crate::config::Config::chain_defaults(&chain).expect("defaults");
+        assert_eq!(super::call_coverage(&config), None);
+        config.archive = Some(crate::config::ArchiveConfig {
+            corpus: Some("/srv/corpus".into()),
+            remote: None,
+            periods: None,
+            index: None,
+            locator: None,
+            logs: None,
+            local: None,
+        });
+        assert_eq!(
+            super::call_coverage(&config),
+            Some("indexed_or_proven_state"),
+            "an archive's node asks its peers for the blocks past it"
+        );
+        config.rpc.state_from_peers = Some(false);
+        assert_eq!(super::call_coverage(&config), Some("archived"));
+    }
+
+    /// `eth_getLogs` naming its contracts spans 10,000 blocks on a node that
+    /// reads a logs corpus, which answers it without every block's receipts,
+    /// and the 1,024 of any other query on a node without one.
+    #[test]
+    fn a_logs_corpus_widens_the_range_of_logs_by_contract() {
+        let chain = leani_chain::ChainRegistry::standard()
+            .get("sepolia")
+            .expect("sepolia");
+        let mut config = crate::config::Config::chain_defaults(&chain).expect("defaults");
+        assert_eq!(super::contract_log_range(&config), 1_024);
+        config.archive = Some(crate::config::ArchiveConfig {
+            corpus: Some("/srv/corpus".into()),
+            remote: None,
+            periods: None,
+            index: None,
+            locator: None,
+            logs: None,
+            local: None,
+        });
+        assert_eq!(super::contract_log_range(&config), 1_024, "state only");
+        if let Some(archive) = &mut config.archive {
+            archive.logs = Some("/srv/corpus/logs".into());
+        }
+        assert_eq!(super::contract_log_range(&config), 10_000);
+    }
+
+    /// A node without processors follows the chain for JSON-RPC, which
+    /// answers blocks and receipts from whole material and, proving state
+    /// from peers, the state of a block consensus has not attested yet from
+    /// its access list, where the source serves them; a node with
+    /// processors fetches what they need.
+    #[test]
+    fn a_node_without_processors_keeps_whole_blocks() {
+        let lists = COMPLETE_EXECUTION.with(leani_primitives::Capability::StateDiffs);
+        assert_eq!(live_retention(&[], false, lists), COMPLETE_EXECUTION);
+        assert_eq!(live_retention(&[], true, lists), lists);
+        assert_eq!(
+            live_retention(&[], true, COMPLETE_EXECUTION),
+            COMPLETE_EXECUTION,
+            "a source without access lists, as before Amsterdam"
+        );
+        let processor: std::sync::Arc<dyn leani_processor_api::Processor> = std::sync::Arc::new(
+            leani_processor_block_summary::BlockSummaryProcessor::new(
+                leani_processor_block_summary::BlockSummaryConfig {
+                    start_block: leani_primitives::BlockNumber(0),
+                },
+            )
+            .expect("processor"),
+        );
+        assert_eq!(
+            live_retention(&[processor], true, lists),
+            leani_primitives::CapabilitySet::NONE
+        );
+    }
+
     use super::{shutdown::SHUTDOWN_DEADLINE, *};
 
     #[tokio::test]
@@ -11055,7 +12460,7 @@ mod tests {
 
     #[test]
     fn api_bearer_tokens_are_long_enough_and_never_echoed() {
-        // Audit Auth-2: an empty or short token was accepted at startup.
+        // An empty or short token was accepted at startup.
         for token in ["", " ", "fifteen-chars-x", "short-secret"] {
             let error = api_bearer_token("LEANI_API_TOKEN", Ok(token.to_owned()))
                 .expect_err("a short token fails startup");
@@ -11208,8 +12613,6 @@ mod tests {
             cancellation: CancellationToken::new(),
             backfill_control: None,
             verified_anchor: None,
-            checkpoint_origin: leani_finality_beacon_api::CheckpointOrigin::Operator,
-            attested_heads: leani_source_api::AttestedHeadPublisher::new(),
         }
     }
 
@@ -12144,6 +13547,30 @@ mod tests {
         assert!(error.to_string().contains("failed to read configuration"));
     }
 
+    #[tokio::test]
+    async fn a_raw_history_catalog_refused_at_open_leaves_the_store_unmigrated() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut config: Config =
+            toml::from_str(crate::config::VALID_CONFIG_TOML).expect("configuration fixture");
+        config.data_dir = directory.path().to_path_buf();
+        for processor in &mut config.processors {
+            "block-summary".clone_into(&mut processor.id);
+            "1.3.0".clone_into(&mut processor.version);
+        }
+        config.raw_history.enabled = true;
+        // A catalog that is a directory cannot be opened, as a refused one cannot.
+        std::fs::create_dir_all(directory.path().join("raw-history/catalog.sqlite"))
+            .expect("catalog path");
+        let error = serve_config(config, &ProcessorRegistry::standard(), None)
+            .await
+            .expect_err("the raw-history catalog is refused");
+        assert!(format!("{error:#}").contains("catalog"), "{error:#}");
+        assert!(
+            !directory.path().join("leani.sqlite").exists(),
+            "the store was migrated before the raw-history catalog was refused"
+        );
+    }
+
     #[test]
     fn configuration_discovery_uses_only_explicit_or_project_local_paths() {
         let directory = tempfile::tempdir().expect("temporary directory");
@@ -12580,6 +14007,12 @@ mod tests {
             instance: instance.to_owned(),
             history_mode,
             live_gap_fill: max_blocks.map(|max_blocks| LiveGapFillConfig { max_blocks }),
+            // Only the lane that fills also skips unavailable input.
+            on_unavailable_input: if max_blocks.is_some() {
+                crate::config::UnavailableInput::Skip
+            } else {
+                crate::config::UnavailableInput::Wait
+            },
             ..template.clone()
         })
         .collect();
@@ -12605,6 +14038,10 @@ mod tests {
             std::collections::BTreeSet::from(["announced", "filled"].map(str::to_owned))
         );
         assert_eq!(fills, BTreeMap::from([("filled".to_owned(), 64)]));
+        assert_eq!(
+            skipping_instances(&config, &processors),
+            std::collections::BTreeSet::from(["filled".to_owned()])
+        );
     }
 
     #[tokio::test]
@@ -13331,9 +14768,88 @@ markets = ["ETH/USDT"]
             config.sources.history[0].manifest.as_deref(),
             Some(manifest.as_path())
         );
-        let sources = configured_rpc_history_sources(&config)
+        let sources = configured_rpc_history_sources(&config, None)
             .expect("the manifest beside the configuration opens");
         assert_eq!(sources.len(), 1);
+    }
+
+    /// A node that reads a remote archive keeps what its eraE source read to
+    /// open a file with the archive's ranges, so a block of an era it opened
+    /// before, in this run or an earlier one, costs no opening again.
+    #[tokio::test]
+    async fn an_erae_history_source_keeps_what_it_opens_in_the_archives_cache() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mirror = directory.path().join("erae");
+        fs::create_dir_all(&mirror).expect("mirror");
+        // One block of two components between the version record and the
+        // dynamic block index, whose offsets count from the index.
+        let record = |kind: [u8; 2], payload: &[u8]| {
+            let length = u32::try_from(payload.len()).expect("length").to_le_bytes();
+            [&kind[..], &length, &[0, 0], payload].concat()
+        };
+        let mut object = record([0x65, 0x32], &[]);
+        let mut offsets = Vec::new();
+        for kind in [[0x03, 0x00], [0x04, 0x00]] {
+            offsets.push(i64::try_from(object.len()).expect("offset"));
+            object.extend(record(kind, &[0xab; 16]));
+        }
+        let index_at = i64::try_from(object.len()).expect("offset");
+        let mut index = 0_u64.to_le_bytes().to_vec();
+        for offset in offsets {
+            index.extend((offset - index_at).to_le_bytes());
+        }
+        index.extend(2_u64.to_le_bytes());
+        index.extend(1_u64.to_le_bytes());
+        object.extend(record([0x67, 0x32], &index));
+        fs::write(mirror.join("mainnet-00000-a6860fef.erae"), object).expect("object");
+        fs::write(
+            mirror.join("checksums_sha256.txt"),
+            format!("{}  mainnet-00000-a6860fef.erae\n", "ab".repeat(32)),
+        )
+        .expect("catalog");
+        let mut config: Config =
+            toml::from_str(crate::config::VALID_CONFIG_TOML).expect("configuration fixture");
+        config.sources.history[0].kind = crate::config::HistorySourceKind::EraE;
+        config.sources.history[0].endpoint =
+            Some(url::Url::from_directory_path(&mirror).expect("url"));
+        let cache = leani_archive::DiskCache::open(&directory.path().join("cache"), 1 << 20)
+            .expect("cache");
+
+        let sources = configured_rpc_history_sources(&config, Some(&cache)).expect("sources");
+        let plan = sources[0]
+            .plan(&leani_source_api::DataRequest {
+                chain_id: leani_primitives::ChainId(1),
+                range: leani_primitives::BlockRange::new(
+                    leani_primitives::BlockNumber(0),
+                    leani_primitives::BlockNumber(0),
+                )
+                .expect("range"),
+                required: leani_primitives::CapabilitySet::of(leani_primitives::Capability::Header),
+                allow_filtered: false,
+                projection: leani_source_api::FieldProjection::default(),
+                log_fields: leani_primitives::LogFieldSet::NONE,
+                filters: leani_source_api::FilterSet::default(),
+                minimum_finality: leani_primitives::Finality::Finalized,
+                verification_policy: leani_source_api::VerificationPolicy::TrustedDataset,
+                sparse: false,
+            })
+            .await
+            .expect("plan");
+        let budget = leani_source_api::SourceBudget {
+            max_input_bytes: 1 << 20,
+            max_frame_bytes: 1 << 20,
+            max_frames: 1,
+            max_buffered_frames: 1,
+            max_in_flight_requests: 1,
+            temporary_disk_bytes: 1,
+            max_resident_bytes: 1 << 20,
+        };
+        let opened = sources[0]
+            .open(&plan.chunks[0], budget, CancellationToken::new())
+            .await;
+
+        assert!(opened.is_ok(), "the source opens the era");
+        assert!(cache.bytes() > 0, "what opening read is kept");
     }
 
     /// The fixture configuration with `archive` as its only history source and
@@ -13440,7 +14956,7 @@ markets = ["ETH/USDT"]
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn two_automatic_instances_of_one_kind_reach_live() {
-        // Audit H19: the handoff and automatic job ids named the processor
+        // The handoff and automatic job ids named the processor
         // kind, so a second instance of a kind collided with the first and
         // the network lanes failed at every start.
         use leani_primitives::{BlockNumber, BlockRange, ChainId};
@@ -13771,7 +15287,7 @@ markets = ["ETH/USDT"]
 
     #[test]
     fn completed_backfills_have_nothing_remaining() {
-        // Report 2026-10-13 §4: a completed fill_missing job that skipped 380
+        // A completed fill_missing job that skipped 380
         // covered blocks reported them as remaining.
         use leani_api::BackfillState;
         assert_eq!(remaining_blocks(BackfillState::Completed, 2_000, 1_620), 0);
@@ -13788,7 +15304,7 @@ markets = ["ETH/USDT"]
 
     #[tokio::test]
     async fn archive_reconciliation_skips_compacted_history() {
-        // Report 2026-10-13 §2: the audit began at the start block,
+        // The audit began at the start block,
         // inside history that compaction had reduced to segment ends, and
         // ended the network lanes at every start.
         use leani_primitives::BlockNumber;
@@ -14057,6 +15573,176 @@ markets = ["ETH/USDT"]
         (store, control)
     }
 
+    #[tokio::test]
+    async fn swap_jobs_prefer_logs_only_for_matching_trusted_history() {
+        use leani_primitives::{BlockHash, BlockNumber, BlockRange, SourceId};
+        use leani_retro_bal::{LogBlock, LogsSource, LogsWriter};
+        let directory = tempfile::tempdir().expect("directory");
+        let corpus = archive::tests::corpus(directory.path(), 0);
+        let archive = leani_archive::ArchiveHandle::from(Arc::new(
+            leani_archive::Archive::open(&corpus).expect("archive"),
+        ));
+        let logs = |name: &str, last_hash: BlockHash| {
+            let path = directory.path().join(name);
+            let mut writer = LogsWriter::open(&path, "mainnet", 1).expect("writer");
+            let mut parent_hash = BlockHash::ZERO;
+            for number in 0..=9 {
+                let hash = if number == 9 {
+                    last_hash
+                } else {
+                    archive::tests::hash(number)
+                };
+                writer
+                    .push(&LogBlock {
+                        number,
+                        hash,
+                        parent_hash,
+                        timestamp: number,
+                        state_root: BlockHash::ZERO,
+                        logs: Vec::new(),
+                    })
+                    .expect("block");
+                parent_hash = hash;
+            }
+            writer.flush().expect("flush");
+            Arc::new(
+                LogsSource::open(SourceId::new("archive-logs").expect("id"), &path, 0)
+                    .expect("logs"),
+            )
+        };
+        let live = LiveLogs::from_logs_source(logs("matched", archive::tests::hash(9)));
+        let config: Config = toml::from_str(include_str!("../../../config/modes/full.toml"))
+            .expect("uniswap config");
+        let processor = ProcessorRegistry::standard()
+            .instantiate_all(&config)
+            .expect("processors")
+            .remove(0);
+        let store = leani_store_sqlite::SqliteStore::open(leani_store_sqlite::StoreConfig::new(
+            directory.path().join("node.sqlite"),
+        ))
+        .await
+        .expect("store");
+        let control = |config: &Config| {
+            NativeBackfillControl::new(
+                config.clone(),
+                store.clone(),
+                vec![processor.clone()],
+                CancellationToken::new(),
+                None,
+                None,
+                pipeline_budget(config),
+            )
+            .with_archive(Some(archive.clone()), Some(live.clone()))
+        };
+        let first = async |config: &Config, end| {
+            let range = BlockRange::new(BlockNumber(1), BlockNumber(end)).expect("range");
+            control(config)
+                .history_sources(processor.as_ref(), range)
+                .await
+                .expect("sources")
+                .0[0]
+                .descriptor()
+                .id
+                .to_string()
+        };
+        assert_eq!(first(&config, 9).await, "archive-logs");
+        assert_eq!(first(&config, 10).await, "erae");
+        let mut strict = config.clone();
+        strict.sources.history[0].trust = crate::config::HistoryTrust::VerifiedMaterial;
+        assert_eq!(first(&strict, 9).await, "erae");
+        strict.sources.history.truncate(1);
+        assert_eq!(first(&strict, 9).await, "erae");
+        live.replace_logs_source(logs("fork", BlockHash::new([0xab; 32])));
+        assert_eq!(first(&config, 9).await, "erae");
+    }
+
+    #[tokio::test]
+    async fn an_offline_archive_bounds_subscriptions_without_a_live_anchor() {
+        use leani_api::BackfillControl as _;
+
+        let directory = tempfile::tempdir().expect("directory");
+        let corpus = archive::tests::corpus(directory.path(), 0);
+        let archive = leani_archive::ArchiveHandle::from(Arc::new(
+            leani_archive::Archive::open(&corpus).expect("archive"),
+        ));
+        let chain = fixture_chain(9);
+        let manifest = write_frame_archive(directory.path(), &chain[1..]);
+        let processor = Arc::new(BlockLocalCounter::default().with_instance(
+            leani_processor_api::ProcessorInstanceId::new("offline-counter").expect("instance"),
+            leani_primitives::BlockHash::new([0x22; 32]),
+        ));
+        let instance = processor.descriptor().instance.to_string();
+        let mut config = archive_config(
+            directory.path(),
+            &manifest,
+            &[("synthetic-counter", &instance)],
+        );
+        config.archive = Some(
+            toml::from_str(&format!("corpus = {:?}", corpus.display().to_string()))
+                .expect("archive table"),
+        );
+        config.sources.live.kind = crate::config::LiveSourceKind::Disabled.into();
+        config.finality.kind = crate::config::FinalitySourceKind::Disabled;
+        config.processors[0].history_mode = crate::config::ProcessorHistoryMode::OnDemand;
+        config.processors[0].history_control =
+            crate::config::ProcessorHistoryControl::ApplicationSubscriptions;
+        let store = leani_store_sqlite::SqliteStore::open(
+            leani_store_sqlite::StoreConfig::new(directory.path().join("node.sqlite"))
+                .with_chain_state(Arc::new(archive::ArchiveChainState::opened(
+                    archive.clone(),
+                ))),
+        )
+        .await
+        .expect("store");
+        let budget = pipeline_budget(&config);
+        let mut startup = config.clone();
+        startup.processors.clear();
+        let (_, set) = tokio::sync::watch::channel(Arc::new(ProcessorSet {
+            config,
+            processors: vec![processor],
+        }));
+        let control = NativeBackfillControl::new(
+            startup,
+            store.clone(),
+            Vec::new(),
+            CancellationToken::new(),
+            None,
+            None,
+            budget,
+        )
+        .with_processor_set(set)
+        .with_archive(Some(archive), None);
+        let mut request = subscription(&instance, "offline", 1, 9);
+        request.to_block = Some(leani_api::BackfillUpperBound::Finalized);
+        let created = control
+            .create_subscription(request)
+            .await
+            .expect("subscription");
+        assert_eq!(created.captured_finalized_target, Some(9));
+        assert_eq!(created.to_block, 9);
+        let beyond = control
+            .create_subscription(subscription(&instance, "beyond", 1, 10))
+            .await;
+        assert!(
+            matches!(
+                beyond,
+                Err(leani_api::BackfillControlError::HistoryNotFinalized {
+                    finalized: 9,
+                    requested: 10,
+                    ..
+                })
+            ),
+            "{beyond:?}"
+        );
+        assert!(
+            store
+                .finalized_canonical_head(leani_primitives::ChainId(1))
+                .await
+                .expect("anchor")
+                .is_none()
+        );
+    }
+
     fn materialization(instance: &str, key: &str) -> leani_api::CreateMaterializationRequest {
         leani_api::CreateMaterializationRequest {
             processor: instance.to_owned(),
@@ -14070,7 +15756,7 @@ markets = ["ETH/USDT"]
 
     #[tokio::test]
     async fn deleting_a_cancelled_job_leaves_no_record_behind() {
-        // Audit CLI-4: cancel marked the job cancelled at once, and a delete
+        // Cancel marked the job cancelled at once, and a delete
         // right after it raced the task, whose own cancellation bookkeeping
         // then wrote the deleted job's outcome again.
         use leani_api::BackfillControl as _;
@@ -14387,6 +16073,111 @@ markets = ["ETH/USDT"]
             format!("{removed:?}").contains("not configured"),
             "{removed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_subscription_byte_limit_also_lowers_an_implicit_target() {
+        use leani_api::BackfillControl as _;
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let processor = Arc::new(BlockLocalCounter::default().with_instance(
+            leani_processor_api::ProcessorInstanceId::new("byte-limit").expect("instance"),
+            leani_primitives::BlockHash::new([0x0d; 32]),
+        ));
+        let instance = processor.descriptor().instance.to_string();
+        let (store, control) = on_demand_control_with(
+            directory.path(),
+            processor,
+            4,
+            crate::config::ProcessorHistoryControl::ApplicationSubscriptions,
+        )
+        .await;
+        let mut request = subscription(&instance, "small-limit", 1, 4);
+        let mut batching = leani_api::CreateBackfillBatchingRequest {
+            target_encoded_bytes: Some(65_537),
+            maximum_encoded_bytes: Some(65_536),
+            ..Default::default()
+        };
+        request.batching = Some(batching);
+        assert!(matches!(
+            control.create_subscription(request.clone()).await,
+            Err(leani_api::BackfillControlError::Invalid(_))
+        ));
+        batching.target_encoded_bytes = None;
+        request.batching = Some(batching);
+        let created = control
+            .create_subscription(request)
+            .await
+            .expect("subscription");
+        wait_for_subscription_state(&control, &created.id, leani_api::BackfillState::Draining)
+            .await;
+        let limits = store
+            .backfill_subscription_for_job(&created.id)
+            .await
+            .expect("subscription")
+            .expect("draining")
+            .delivery_batch_limits;
+        assert_eq!(limits.maximum_encoded_bytes, 65_536);
+        assert_eq!(limits.target_encoded_bytes, 65_536);
+    }
+
+    #[tokio::test]
+    async fn a_fast_acknowledgement_does_not_hide_the_finished_jobs_report() {
+        use leani_api::BackfillControl as _;
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (store, control, _, id) = draining_subscription(directory.path()).await;
+        let subscription = store
+            .backfill_subscription_for_job(&id)
+            .await
+            .expect("subscription")
+            .expect("draining");
+        assert!(
+            store
+                .mark_backfill_subscription_reclaimable(
+                    &subscription.subscription_id,
+                    subscription.completion_sequence.expect("completion"),
+                )
+                .await
+                .expect("acknowledge")
+        );
+
+        // Hold the final report back until after the consumer asks for it.
+        let outcome = store
+            .job(&NativeBackfillControl::outcome_id(&id))
+            .await
+            .expect("outcome")
+            .expect("finished");
+        NativeBackfillControl::save_outcome(
+            &store,
+            &id,
+            leani_store_sqlite::JobState::Completed,
+            None,
+            None,
+        )
+        .await
+        .expect("hold the report");
+        let ended = CancellationToken::new();
+        control.tasks.lock().await.insert(
+            id.clone(),
+            RunningJob {
+                cancellation: CancellationToken::new(),
+                ended: ended.clone(),
+            },
+        );
+        let status = control.inspect(&id);
+        tokio::pin!(status);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut status)
+                .await
+                .is_err()
+        );
+        store.save_job(&outcome).await.expect("publish the report");
+        control.tasks.lock().await.remove(&id);
+        ended.cancel();
+        let status = status.await.expect("inspection");
+        assert_eq!(status.state, leani_api::BackfillState::CompleteReclaimable);
+        assert_eq!(status.report.expect("report").frames_committed, 4);
     }
 
     #[tokio::test]
@@ -15695,7 +17486,7 @@ markets = ["ETH/USDT"]
 
     #[test]
     fn a_standalone_backfill_runs_with_the_configured_historical_pipeline() {
-        // Audit CLI-3: `leani backfill` ran with built-in pipeline defaults
+        // `leani backfill` ran with built-in pipeline defaults
         // instead of the configured ones the node's own backfills use.
         let mut config: Config =
             toml::from_str(crate::config::VALID_CONFIG_TOML).expect("configuration fixture");

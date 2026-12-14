@@ -11,7 +11,7 @@ use tracing::{info, warn};
 use super::{
     Exit, NativeBackfillControl, OnDemandP2pBridge, ShutdownSignals, backfill_processor_config,
     configured_store_config, execution_p2p_source, historical_runtime_config, historical_services,
-    historical_source_budget, history_sources_with_bridge, p2p_history_anchor,
+    historical_source_budget, history_sources_with_bridge, persisting_p2p_history_anchor,
     prove_retained_ancestry, require_ordered_backfill_start, retained_proof_range,
 };
 use crate::{
@@ -342,17 +342,28 @@ pub(super) async fn run_standalone(
     use leani_store_sqlite::SqliteStore;
 
     let configured = backfill_processor_config(&config, processor_id)?;
-    let processor = registry.instantiate(configured, config.chain.chain_id)?;
+    let processor = registry.instantiate_for(&config, configured)?.processor;
     let range = BlockRange::new(BlockNumber(from), BlockNumber(to))?;
     let _data_dir_lock = crate::local_state::lock_runtime_directory(&config.data_dir).context(
         "stop the node before standalone backfill, or pass --endpoint to submit to its API",
     )?;
-    let store = SqliteStore::open(
-        configured_store_config(&config, config.data_dir.join("leani.sqlite"))
-            .with_processors(vec![processor.descriptor().clone()]),
-    )
-    .await
-    .map_err(crate::uniswap_markets::explain_compact_refusal)?;
+    let mut store_config = configured_store_config(&config, config.data_dir.join("leani.sqlite"))
+        .with_processors(vec![processor.descriptor().clone()]);
+    // As `serve` gives it: a reducer reads the same chain state either way.
+    // The archive opens on the first read, so a run that reads none never
+    // opens it.
+    if let Some(archive) = config.archive.clone() {
+        store_config = store_config.with_chain_state(std::sync::Arc::new(
+            super::archive::ArchiveChainState::on_first_read(
+                archive,
+                super::expected_chain(&config),
+                super::archive_local(&config)?,
+            ),
+        ));
+    }
+    let store = SqliteStore::open(store_config)
+        .await
+        .map_err(crate::uniswap_markets::explain_compact_refusal)?;
     require_ordered_backfill_start(&store, processor.as_ref(), configured, from).await?;
     let cancellation = CancellationToken::new();
     let mut signals = ShutdownSignals::new()?;
@@ -364,16 +375,8 @@ pub(super) async fn run_standalone(
         .uses(crate::config::LiveSourceKind::P2p)
         && !configured.require_retained_input
     {
-        // Like a running node, retain locally verified finality so repeated
-        // standalone runs can advance beyond the original checkpoint's age.
-        let anchor_file = leani_finality_beacon_api::AnchorFile::ReadWrite {
-            path: config
-                .data_dir
-                .join(leani_finality_beacon_api::FINALITY_ANCHOR_FILE),
-            write_failures: std::sync::Arc::default(),
-        };
         let anchor = tokio::select! {
-            anchor = p2p_history_anchor(&config, anchor_file) => anchor.context("initialize verified P2P backfill fallback")?,
+            anchor = persisting_p2p_history_anchor(&config) => anchor.context("initialize verified P2P backfill fallback")?,
             signal = signals.recv() => { signal?; bail!("backfill cancelled during finality initialization"); }
         };
         if range.end() > anchor.block.number {

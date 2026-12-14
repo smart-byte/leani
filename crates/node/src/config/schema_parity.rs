@@ -541,7 +541,7 @@ fn repository() -> PathBuf {
 
 #[test]
 fn the_schema_declares_exactly_the_configuration_fields() {
-    // Audit Config-1: the schema lacked `processors[].artifacts`, the Xatu
+    // The schema lacked `processors[].artifacts`, the Xatu
     // tuning fields, and more, while refusing unknown properties, so the
     // shipped example failed it.
     let schema = Schema::load(&repository());
@@ -693,6 +693,7 @@ fn compact_configurations_validate_against_json_schema() {
         checkpoint: format!("0x{}", "11".repeat(32)),
         checkpoint_slot: 15_000_000,
         endpoints: vec![url::Url::parse("https://beacon.example/").expect("URL")],
+        kind: None,
     };
     for starter in [
         StarterConfig::blocks(
@@ -721,7 +722,7 @@ fn compact_configurations_validate_against_json_schema() {
 
 #[test]
 fn shipped_configurations_load_and_validate_against_json_schema() {
-    // Audit Config-1: nothing checked the shipped files against the schema,
+    // Nothing checked the shipped files against the schema,
     // and the example used properties it refused.
     let repository = repository();
     let schema = Schema::load(&repository);
@@ -772,11 +773,12 @@ fn shipped_configurations_load_and_validate_against_json_schema() {
         let mut schema_value = schema.0.clone();
         if name == "config/defaults/ethereum-mainnet.toml" {
             // This is the sole incomplete template: compact expansion supplies
-            // processors. Relax only that required member, not its schema.
-            schema_value["$defs"]["advancedConfig"]["required"]
-                .as_array_mut()
+            // processors. Relax only the rule that requires them, not their
+            // schema.
+            schema_value["$defs"]["advancedConfig"]
+                .as_object_mut()
                 .unwrap()
-                .retain(|field| field != "processors");
+                .remove("anyOf");
         }
         let validator = jsonschema::options()
             .should_validate_formats(true)

@@ -62,6 +62,9 @@ record, and documented RPC contracts.
   `provable_head` and `retained_block` reuse `ProvenCache`'s in-memory header
   cache alongside a 16-reader SQLite pool default to eliminate pool contention
   under concurrent `"latest"` bursts.
+- Fixed: weak-subjectivity checkpoint bootstrap confirmation emits a
+  structured `tracing::info!` JSON event when `--log-format json` and `--yes`
+  are active instead of writing plain text to stderr.
 - JSON-RPC and the Etherscan-style API note each call at debug level
   (`--log-filter info,leani_rpc=debug`): its method or action, how long it
   took and why it was refused, without its parameters or result. A JSON-RPC
@@ -113,6 +116,11 @@ record, and documented RPC contracts.
   transaction to the node's execution peers, after checking that its nonce
   is not below the sender's. A peer acknowledges nothing, so only a block
   shows that the chain took it; configured relays stay the only route.
+- Experimental: `leani archive check-lists` builds an era of a corpus again
+  from the block access lists execution peers send, each checked against its
+  header's hash, and compares it with the corpus's era; `leani archive
+  build-lists` builds the eras after one that way without executing a
+  block, and can keep each era's lists as peers sent them.
 - Experimental: an era file whose blocks commit to their access lists comes
   with a reads file (`*.erarbr`, the manifest entry's `reads`): what the
   lists hold beyond the changes the era keeps, the slots each block read
@@ -122,10 +130,24 @@ record, and documented RPC contracts.
   an era against the headers alone, each rebuilt list against the hash its
   header commits to, so no peer needs to keep the lists. A reads file adds
   about 16 % to a Sepolia era.
+- A compact configuration takes `[archive]`: alone, without `[blocks]` or
+  `[uniswap]`, the node runs no processor and serves the archive's state,
+  proving state past it from execution peers.
+- Experimental: `leani archive generate` adds the hash of each block its
+  replay executes, and its transactions' hashes, to the archive's locator,
+  so lookups by hash reach past an eraE mirror; the eraE step fills the
+  first era the locator lacks before the replay's.
 - Experimental: `leani_archiveStatus` names the blocks a node's archive
   answers, its corpus's first block and head and its tail past them, and
   how many finalized blocks lie beyond; each release refresh warns while
   the release the node reads is more than three days old.
+- Experimental: `leani archive serve` supports contract and protocol pinning
+  (`--pin-preset`, `--pin-contract`, `--pin-window`, `--no-pin-logs`), keeping
+  pinned state ranges, proxy implementations, owned token slots, and optional
+  logs warm in the local disk cache and protected from LRU eviction across
+  releases; `leani archive pin-estimate` estimates compressed state and log
+  download sizes from index metadata alone, and `leani_archiveStatus` reports
+  live warming progress under `pinned`.
 - Experimental: archive mode exposes `leani_getContractDiffs` for per-contract
   historical state diffs, extends `leani_callRange` with mutation-driven
   (`onTouch` / `slot`), explicit block-list (`blocks`), and `stateOverrides`
@@ -144,6 +166,51 @@ record, and documented RPC contracts.
 - An eraE mirror may store an era file as pieces, `<file>.0000` on, which
   its catalog lists with their SHA-256 in place of the file, so a CDN that
   caches files only up to a size caches recent eras too.
+- Experimental: `leani archive serve` runs an archive-only
+  node on an archive a web server publishes, the chain's on
+  `https://archive.leani.dev/v1/`, whose publisher's releases it trusts,
+  unless `--remote URL` names another and `--signer ADDRESS` who signs its
+  releases, with no configuration file: JSON-RPC and the Etherscan-style `/api` on
+  `127.0.0.1:8545`, a 20 GiB disk cache of fetched ranges and of the blocks
+  its history sources sent, and the server's
+  index bundles, downloaded on the first start and with each newer release
+  the ones it lacks unless `--no-index`, with a progress bar on a terminal. Flags set the data directory, the disk it may
+  take, its ports (`--port`, `--ws-port`, `--api-port`) and eraE mirror. It follows Mainnet as well, from a checkpoint two
+  providers agree on, and proves state past the archive's last block from
+  execution P2P peers first, then from any `--proof-endpoint`, none by
+  default; `--relay` sends transactions, and `--no-live` follows no chain.
+  Blocks come from the archive's own eraE mirror, its `erae/` folder,
+  unless `--erae-endpoint` names another, then from the chain's public
+  mirror for the eras it lacks, and, while it follows the chain, from its
+  execution peers for blocks no mirror holds yet, up to two eras below the
+  newest finalized block. It answers 32 history requests (blocks, receipts,
+  logs) at once, against a node's default of 8.
+- Experimental: `leani archive upload` sends what `leani archive publish
+  --out` laid out to an S3-compatible bucket, such as Cloudflare R2, named
+  by a path-style URL, then the corpus's `release.json` and its signature
+  last, so a node reads a release only once every file it names is there.
+  Files the bucket holds at their size are kept, and a request the bucket
+  drops or fails, an upload or a lookup, is made up to three times. A file
+  that still fails does not end the upload of the others, up to eight such
+  files: the run fails after them without writing the release, and the next
+  sends what the bucket lacks. The access key comes from `AWS_ACCESS_KEY_ID`
+  and `AWS_SECRET_ACCESS_KEY`.
+- Experimental: `leani archive generate --publish-to URL --key-file KEY`
+  publishes the archive to such a bucket after each run of every step: the
+  files the bucket lacks, read from the archive itself, with `--follow` the
+  eraE files it exported that the bucket's `erae/` folder lacks, each above
+  256 MiB as its pieces, and that folder's catalog, then the signed release.
+  It then removes here the files of whole eras before the newest base's that
+  later runs do not read, which stay listed, so the directory keeps the eras
+  since that base besides the state. Once a release is up it also removes from
+  the bucket the address and key indexes the release no longer names, keeping
+  those the release before named for one more publish, for the nodes still on
+  it. It refuses, as `leani archive publish` does, a locator file that changed
+  after the release named it and a release whose sequence is not above the
+  bucket's, and stores the release and its signature with `Cache-Control:
+  public, max-age=60` and the files a digest names as `immutable`. `archive
+  release`, `sign`, `publish` and `generate locator` wait for a running
+  `generate` of the same archive.
 - Experimental: an archive can start at a base instead of genesis, such as the
   last year of a chain, so it is generated, uploaded and rebuilt from the base
   on. Once `leani archive generate corpus --base` has started a corpus at a
@@ -173,6 +240,13 @@ record, and documented RPC contracts.
   finality source does not extend it, and after a restart it waits for the
   first finalized block that finality verifies. Before the chain's Amsterdam
   fork it waits for the fork without asking peers for access lists.
+- Experimental: `leani archive generate corpus --logs DIR` writes a logs
+  corpus from each executed block's receipts, which its header's receipts
+  root binds, as `leani archive generate logs` writes one from eraE, so an
+  archive has logs past what an eraE mirror holds. It goes on where the
+  state does. `leani archive generate` writes the archive's `logs/` so when
+  the archive is new or its logs reach its state, and leaves logs that lag
+  to eraE.
 - Experimental: `[archive.local] max_disk` keeps what reads fetched from a
   remote archive on disk, in `archive/` in the data directory, least
   recently used first out past that size; each range is checked against its
@@ -336,6 +410,10 @@ record, and documented RPC contracts.
   the archive instead of from that block's header. A sampling interval that
   would make one frame hold more block hashes than the frame budget fails with
   a budget error.
+- `leani processor run --processor <id>` runs a registered processor, such as
+  a built-in one, once over finalized history, its parameters as its
+  settings, as it runs a Wasm module; its changes print as the HTTP API
+  renders them.
 - Experimental: an Etherscan-compatible account API on the archive, at
   `GET /api` and `GET /v2/api` of the JSON-RPC listener of a node with
   `[archive]`, for tools that find an address's transactions through
@@ -507,6 +585,24 @@ record, and documented RPC contracts.
   run continues after the folder's last era. It exports any merged Ethereum
   chain, from the era of its merge block, in files named as the chain's mirror
   names them, the eras after Amsterdam included.
+- Experimental: `leani archive generate keys`, on its own and in a run of
+  every step, writes key indexes: per key, the eras of a run of 32 that
+  change it, listed as `keys` in `periods.json`. A read that starts inside a
+  run asks its index once and opens the eras it names, instead of asking the
+  key filter of every era back to the run's start. The eras after the last
+  complete run have an index of their own, which each era more replaces, so
+  reads at the chain's head gain as well. On Mainnet a cold read of a key at
+  a block of 2026 asks 6.6 records instead of 21.1 filter chunks, and 10.6
+  instead of 23.9 in the newest 32 eras; an index of 32 eras of 2026 is 630
+  to 790 MB and takes about half a minute to build. `leani archive verify`
+  checks each index against its eras, and `/metrics` counts the
+  `key_index_page` and `key_index_unit` records reads take.
+- Experimental: a run of every step of `leani archive generate` compacts a
+  period of each complete run of 128 eras next to those of 32, which a read
+  crosses with one lookup instead of four: with them and the key indexes, a
+  cold read of a key at a Mainnet block of 2026 asks 4.4 records, in the
+  newest 32 eras 4.6. Publishing keeps the era files of a range until the
+  longer period over them is listed.
 - Experimental: the address index is kept in up to three segments, split as
   the hash locator is: the years before the head's, the periods of its year
   and the eras of its period, listed as `address_indexes` in `periods.json`.
@@ -514,6 +610,23 @@ record, and documented RPC contracts.
   and once a year without their era files. A read that finds a segment or a
   key index of its release gone, as after a newer release replaced it, reads
   the eras by their filters instead.
+- Experimental: an archive's files are made by the steps of `leani archive
+  generate`: `corpus`, the replay, then `periods`, `base`, `logs`, `locator`,
+  `addresses`, `keys` and `index`. With no step it runs them all in order over
+  `--dir`, the archive laid out as `archive publish` reads it, with the
+  replay's state in `--state`: it says what each step will do and asks first
+  (`--yes` does not ask), and each step goes on from what it finds, a run
+  stopped midway too: a base after each era holding January 1, built on the
+  newest checked base and the periods after it, the address index extended by
+  the eras after it, the logs and locator from the first era they lack and as
+  far as the eraE mirror goes. `--follow` keeps it running: every `--every`
+  (10 minutes by default) it writes the eraE files of the eras finalized since
+  into a `file://` mirror, as `leani erae export` does, and runs every step
+  again, trying a failed run again on the next, until SIGINT or SIGTERM. A
+  corpus step without `--to-block` ends at the newest finalized block a
+  verified light client names, and the corpus manifest records that block as
+  its `anchor`. The steps use every core and write the same bytes at any
+  thread count (`--jobs`).
 - Experimental: a remote archive is read through its signed `release.json`,
   one generation naming its chain, head and the digest of each manifest, each
   published under its digest: `[archive.remote] threshold` (and `archive serve
@@ -534,6 +647,25 @@ record, and documented RPC contracts.
   index bundles or one over 4 GiB, a locator of more than three segments, an
   era file without blocks, and a range answered with other bytes than asked
   are refused.
+- Experimental: `leani archive verify` rebuilds what each file was derived
+  from instead of checking hashes alone: each index's routes to its units,
+  each sidecar's filters and owner records from its file's keys, each period
+  from its eras compacted again, each base's state root against its last
+  header, and the address and key indexes from their eras. `--against <url>`
+  then compares every file a server sends with the local copy, piece by piece.
+  `leani archive publish` checks its key and the corpus's anchor, verifies the
+  corpus with its periods and logs corpus, then releases and signs them,
+  releasing nothing when a file fails, and lays out the files to upload in
+  `--out`.
+- Experimental: archives of other chains. `leani archive generate --network`
+  and `leani archive serve --network` take a chain entry or its alias, as
+  `leani init --network` does, `ethereum-mainnet` by default, for the chain's
+  execution rules, genesis, file names and public eraE mirror (Mainnet's and
+  Sepolia's; others name one with `--erae-endpoint`). `[archive]` is refused
+  on a chain without an EVM chain specification, where `leani_getCapabilities`
+  reports traces and `leani_callRange` as unsupported, and `leani archive
+  serve` uses the default archive and signer for Mainnet and Sepolia only:
+  another chain needs `--remote` and `--signer`.
 - A BSC chain entry (`bsc-mainnet`) and its Parlia seal check: the validator
   that sealed a header is recovered from it, BSC's per-block trust anchor. BSC
   execution P2P is not wired yet (it needs BSC's status extension and fork
@@ -585,6 +717,10 @@ record, and documented RPC contracts.
   worker's sample density. Sparse storage samples skip intervening eras.
 - Backfills write ordered delivery records in groups and reuse the
   measured JSON event sizes when building subscription batches.
+- Recent contract state uses separate byte budgets for single reads and
+  recurring histories. Processors comparing different heights can keep
+  several windows per key. A wide scan can start reading ahead even
+  when the first round of lookups exceeds the point cache.
 - Historical jobs that read chain state start with smaller commit batches
   and adjust their size as the time spent holding the writer changes.
 - Recurring contract calls keep their key hints when many other calls
@@ -605,6 +741,12 @@ record, and documented RPC contracts.
   node refreshes keys according to how often the call appears, tracking
   up to four distant ranges separately for each call.
   Reducers still execute and check their calls against the block they commit.
+- Processors reuse recent block hashes and post-block state for frequently
+  read accounts and slots in immutable archive history. Isolated lookups
+  have a separate cache. Read-ahead stays in the current era and uses
+  resident records on remote archives. A cold record later in the range
+  can still leave a shorter history in memory. Indexed slots check the latest
+  applicable file before requesting filters for older history.
 - Concurrent archive reads of the same byte range share a download even
   when the node has no disk cache.
 - The build toolchain moves to Rust 1.100.0. Rebuilding the bundled Wasm
@@ -635,6 +777,14 @@ record, and documented RPC contracts.
   batch's order, where it ran them one after another: a tool that fetches
   25 transactions in one batch from a remote archive waited for their sum.
   A batch with any other call still runs in order.
+- Ethereum nodes follow consensus P2P finality by default
+  (`finality.kind = "consensus_p2p"`), with the managed Beacon API endpoints
+  behind it for the checkpoint's bootstrap and while peers fail. `leani
+  init`, `leani archive serve` and `leani subscribe` follow it, and so does
+  a compact configuration whose `[finality]` names no kind; naming
+  `kind = "beacon_api"` there keeps following the endpoints alone. A full
+  configuration names its kind and is unaffected. A rollup's L1 anchor
+  keeps following its Beacon APIs.
 - On a node that follows its chain, a read at `latest` (a block, state, a
   fee, an open log range) is refused as retryable with `head_stale` once
   the newest block is more than two minutes old, and `eth_syncing` reports
@@ -645,6 +795,16 @@ record, and documented RPC contracts.
   failed polls reconnect only once no connected peer is left or three failed
   in a row, so gossip is no longer interrupted by a slow peer or a
   rediscovery.
+- A node follows verified Beacon API or consensus P2P finality through one
+  subscription, which its network lanes share: a lane restart takes the newest
+  verified finalized block from it instead of verifying the checkpoint again,
+  and a finalized block that contradicts the newest one fails the lanes, which
+  restart. Attested heads keep coming while processors apply a slow finality
+  update, so the live lane no longer disconnects then. Halted lanes leave the
+  execution P2P network and verified finality running until the node stops. A
+  subscription that names no new finalized block or attested head for three
+  minutes is given up and its source built anew, so an endpoint or peers that
+  stop answering no longer stall the live lane until the node exits.
 - eraE history sources read the configured chain's public mirror instead of
   refusing chains other than Mainnet.
 - EraE serves receipts and logs before Byzantium (block 4,370,000), which
@@ -671,6 +831,9 @@ record, and documented RPC contracts.
   `StoreConfig`, batch literals and exhaustive matches on `StoreError`.
   See the [Rust migration guide](docs/contributing/processor-extension-contract.md#migrate-rust-integrations)
   for field defaults, coverage lookups and delivery cursors.
+- The `leani` binary allocates memory with jemalloc on Unix, as Reth does:
+  glibc's allocator slows down when many threads allocate and free at once,
+  as the replay's threads do.
 - Backfills write far less to disk: the store looks up coverage by block hash
   only above finality, and history commits finalized, so a backfill no longer
   writes a random store page for every block. A 300,000-block `evm-events`
@@ -732,6 +895,8 @@ record, and documented RPC contracts.
 - Short account history queries no longer require address indexes
   outside the requested range. Whole-storage reads skip periods whose
   index rules out every change to the account.
+- A processor's archive read deadline includes the time it spends
+  waiting for another processor to finish a shared state lookup.
 - A single history delivery larger than the node's entire history budget
   fails with its size and limit instead of waiting indefinitely for pruning.
 - Concurrent `eth_getFilterChanges` calls on the same filter no longer
@@ -791,6 +956,7 @@ record, and documented RPC contracts.
   delivery limits now lets the consumer acknowledge earlier batches before
   reporting the error. Reconnecting with tighter bounds no longer traps
   the consumer in a replay loop.
+- Cancelling a processor read stops the blocking archive walk it started.
 - Processor contract calls can follow a different branch even when an
   account or slot used only by an earlier call is unavailable.
 - Archive reads ahead validate the returned byte range before caching it.
@@ -808,18 +974,29 @@ record, and documented RPC contracts.
 - A reducer using chain state refuses to commit when the state provider
   reports a different hash for the block it is reducing. A conflict
   aborts the whole historical batch before subscribers see any changes.
+- On-demand processor jobs on an archive node can use its indexed logs
+  for named emitters when the history policy trusts datasets and the
+  relevant log and state files cover the same chain.
 - Pinned HTTP reads keep omitted log bounds, nested block tags, archive
   ranges and the blob base fee at the requested height. The fork endpoint
   refuses transaction submission and live polling filters.
 - `eth_getLogs` and state reads by block hash can use an archive locator
   without a separate header source. The corpus must confirm the full hash.
+- History jobs use the current processor configuration. Processors added
+  through the API can start subscriptions without restarting the node.
 - The archive logs reader streams through a bounded queue and enforces the
   frame count, individual frame size and resident memory budgets. Cancelling
   a read stops decoding the rest of the chunk.
+- An archive node with live following and finality disabled can accept
+  on-demand history jobs on a fresh store. Without a recorded finalized
+  head it bounds each job by the last block of the configured corpus.
 - Contract calls made by processors check new bytecode against its account
   before caching it. A reorg during a read can no longer poison a later
   call, and a backfill after a live call no longer asks for future block
   hashes that the earlier call read.
+- The chain-call example loads built-in processors alongside its own, emits
+  decoded call results to subscribers and refuses missing archives, empty
+  call lists and duplicate output names at startup.
 - A rerun of a failed release keeps each candidate its earlier attempt started
   to publish. It took the newest successful preparation run, so a candidate
   rebuilt in between, whose archives never match byte for byte, stopped every

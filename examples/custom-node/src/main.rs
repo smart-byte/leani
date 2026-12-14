@@ -465,6 +465,7 @@ mod tests {
             },
             coverage: leani::config::ProcessorCoverageConfig::default(),
             live_gap_fill: None,
+            on_unavailable_input: leani::config::UnavailableInput::Wait,
             settings: [(
                 "change_kind".to_owned(),
                 toml::Value::String("example.block_summary".to_owned()),

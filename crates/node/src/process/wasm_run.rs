@@ -1,9 +1,10 @@
-//! `leani processor run`, one Wasm processor over finalized history with its
-//! changes printed as JSON lines, and `leani processor create`.
+//! `leani processor run`, one Wasm or registered processor over finalized
+//! history with its changes printed as JSON lines, and `leani processor
+//! create`.
 //!
-//! The run is an ordinary on-demand backfill of a synthesized `wasm`
-//! instance into a throwaway data directory, so it uses the configuration's
-//! verified sources, finality, and pipeline unchanged.
+//! The run is an ordinary on-demand backfill of a synthesized instance into
+//! a throwaway data directory, so it uses the configuration's verified
+//! sources, finality, and pipeline unchanged.
 
 use std::path::{Path, PathBuf};
 
@@ -20,8 +21,9 @@ use crate::{
     subscribe::{StdoutClosed, print_row},
 };
 
-/// The synthesized instance. Its identity includes the module, parameters,
-/// and first block, so a kept `--data-dir` serves only reruns with the same.
+/// The synthesized instance. Its identity includes the processor, module,
+/// parameters, and first block, so a kept `--data-dir` serves only reruns
+/// with the same.
 const INSTANCE: &str = "run";
 const PAGE: usize = 1_000;
 
@@ -29,6 +31,7 @@ const PAGE: usize = 1_000;
 pub(super) struct RunOptions {
     pub(super) module: Option<PathBuf>,
     pub(super) template: Option<String>,
+    pub(super) processor: Option<String>,
     pub(super) from_block: u64,
     pub(super) to_block: u64,
     pub(super) params: Vec<String>,
@@ -57,35 +60,21 @@ pub(super) async fn run(
         }
     })?;
     let temporary = tempfile::tempdir().context("create a run directory")?;
-    let (module, example) = match (&options.module, &options.template) {
-        (Some(project), None) if project.is_dir() => (
-            std::fs::canonicalize(super::wasm_project::build(project).await?)
-                .context("read the built module")?,
-            None,
-        ),
-        (Some(module), None) => (
-            std::fs::canonicalize(module)
-                .with_context(|| format!("read Wasm module {}", module.display()))?,
-            None,
-        ),
-        (None, Some(name)) => {
-            let template = bundled(name)?;
-            let path = temporary.path().join(format!("{name}.wasm"));
-            std::fs::write(&path, template.module).context("write the template module")?;
-            (path, Some(template.params))
-        }
-        _ => bail!("give a module file or --template, not both"),
-    };
-    let params = match example {
-        Some(example) if options.params_json.is_none() && options.params.is_empty() => {
-            parameters(Some(example), &[])?
-        }
-        _ => parameters(options.params_json.as_deref(), &options.params)?,
-    };
+    if let Some(id) = &options.processor {
+        let settings = parameters(options.params_json.as_deref(), &options.params)?;
+        config.processors = vec![registered_config(
+            registry,
+            config.chain.chain_id,
+            id,
+            settings,
+            options.from_block,
+        )?];
+    } else {
+        config.processors = vec![wasm_config(&options, &temporary).await?];
+    }
     config.data_dir = options
         .data_dir
         .unwrap_or_else(|| temporary.path().to_path_buf());
-    config.processors = vec![processor_config(&module, params, options.from_block)?];
     let config = config
         .validate()
         .map_err(|errors| anyhow::anyhow!(errors))?
@@ -117,7 +106,8 @@ pub(super) async fn run(
             )
             .await?;
         for record in &page {
-            let line = serde_json::to_string(&change_line(processor.as_ref(), record)?)?;
+            let line =
+                serde_json::to_string(&change_line(processor.as_ref(), record, store.epoch())?)?;
             match print_row(&line) {
                 Err(error) if error.downcast_ref::<StdoutClosed>().is_some() => {
                     return Ok(Exit::Success);
@@ -130,6 +120,40 @@ pub(super) async fn run(
             return Ok(Exit::Success);
         }
     }
+}
+
+/// The run's `wasm` instance: the module a project builds, a module file, or
+/// a bundled template, with its parameters.
+async fn wasm_config(
+    options: &RunOptions,
+    temporary: &tempfile::TempDir,
+) -> Result<ProcessorConfig> {
+    let (module, example) = match (&options.module, &options.template) {
+        (Some(project), None) if project.is_dir() => (
+            std::fs::canonicalize(super::wasm_project::build(project).await?)
+                .context("read the built module")?,
+            None,
+        ),
+        (Some(module), None) => (
+            std::fs::canonicalize(module)
+                .with_context(|| format!("read Wasm module {}", module.display()))?,
+            None,
+        ),
+        (None, Some(name)) => {
+            let template = bundled(name)?;
+            let path = temporary.path().join(format!("{name}.wasm"));
+            std::fs::write(&path, template.module).context("write the template module")?;
+            (path, Some(template.params))
+        }
+        _ => bail!("give a module file or --template, not both"),
+    };
+    let params = match example {
+        Some(example) if options.params_json.is_none() && options.params.is_empty() => {
+            parameters(Some(example), &[])?
+        }
+        _ => parameters(options.params_json.as_deref(), &options.params)?,
+    };
+    processor_config(&module, params, options.from_block)
 }
 
 /// The parameters object: `--params` JSON, then each `--param KEY=VALUE`.
@@ -164,19 +188,11 @@ fn parameters(
     Ok(params)
 }
 
-/// An on-demand, finalized-only instance of `module` starting at `start_block`.
-fn processor_config(
-    module: &Path,
-    params: serde_json::Map<String, serde_json::Value>,
-    start_block: u64,
-) -> Result<ProcessorConfig> {
-    let mut configured = processor_contract(
-        leani_processor_wasm::PROCESSOR_ID,
-        INSTANCE,
-        "0.0.0",
-        start_block,
-        PublishMode::Finalized,
-    );
+/// An on-demand, finalized-only instance of the processor `id` starting at
+/// `start_block`, without settings.
+fn throwaway(id: &str, start_block: u64) -> ProcessorConfig {
+    let mut configured =
+        processor_contract(id, INSTANCE, "0.0.0", start_block, PublishMode::Finalized);
     // One pass over finalized blocks into a throwaway store: no checkpoints
     // to restore from.
     configured.state = StatePolicyConfig {
@@ -186,6 +202,39 @@ fn processor_config(
         mode: CheckpointPolicyMode::None,
         keep: 0,
     };
+    configured
+}
+
+/// [`throwaway`] of the processor `id` that `registry` builds on chain
+/// `chain_id`, with `settings` as the settings of its `[[processors]]` entry
+/// and the version its implementation reports.
+fn registered_config(
+    registry: &ProcessorRegistry,
+    chain_id: u64,
+    id: &str,
+    settings: serde_json::Map<String, serde_json::Value>,
+    start_block: u64,
+) -> Result<ProcessorConfig> {
+    let mut configured = throwaway(id, start_block);
+    for (key, value) in settings {
+        let value = toml::Value::try_from(value).with_context(|| {
+            format!(
+                "setting `{key}` must be TOML-representable: no nulls, and integers past 2^63 as strings"
+            )
+        })?;
+        configured.settings.insert(key, value);
+    }
+    configured.version = registry.implementation_version(&configured, chain_id)?;
+    Ok(configured)
+}
+
+/// [`throwaway`] of `module` with its parameters.
+fn processor_config(
+    module: &Path,
+    params: serde_json::Map<String, serde_json::Value>,
+    start_block: u64,
+) -> Result<ProcessorConfig> {
+    let mut configured = throwaway(leani_processor_wasm::PROCESSOR_ID, start_block);
     configured.settings.insert(
         "module".to_owned(),
         toml::Value::String(module.to_string_lossy().into_owned()),
@@ -199,7 +248,11 @@ fn processor_config(
     Ok(configured)
 }
 
-fn change_line(processor: &dyn Processor, record: &ChangeRecord) -> Result<serde_json::Value> {
+fn change_line(
+    processor: &dyn Processor,
+    record: &ChangeRecord,
+    store_epoch: [u8; 16],
+) -> Result<serde_json::Value> {
     Ok(serde_json::json!({
         "block": record.block.number.0,
         "blockHash": record.block.hash.to_string(),
@@ -210,8 +263,24 @@ fn change_line(processor: &dyn Processor, record: &ChangeRecord) -> Result<serde
             ChangeOperation::Upsert => "upsert",
             ChangeOperation::Delete => "delete",
         },
-        "value": processor.change_json(&record.change)?,
+        "value": change_value(processor, record, store_epoch)?,
     }))
+}
+
+/// `record`'s value as JSON: the processor's own rendering, or else the
+/// HTTP API's, which decodes the built-in processors' payloads and shows
+/// any other upsert's payload as hex.
+fn change_value(
+    processor: &dyn Processor,
+    record: &ChangeRecord,
+    store_epoch: [u8; 16],
+) -> Result<serde_json::Value> {
+    if let Some(value) = processor.change_json(&record.change)? {
+        return Ok(value);
+    }
+    let envelope = leani_api::change_envelope_json(store_epoch, processor, record.clone())
+        .map_err(|error| anyhow::anyhow!("render a change as the HTTP API does: {error}"))?;
+    Ok(envelope.get("data").cloned().unwrap_or_default())
 }
 
 fn bundled(name: &str) -> Result<&'static leani_processor_wasm::Template> {
@@ -459,6 +528,137 @@ mod tests {
             serde_json::json!({ "minValue": "100000000000000000000", "count": 9_223_372_036_854_775_807_i64 })
         );
         assert!(processor_config(Path::new("/x.wasm"), params, 1).is_ok());
+    }
+
+    /// A change its processor renders no JSON for prints as the HTTP API
+    /// shows it: a built-in's payload decoded, any other upsert's as hex,
+    /// and a delete with no value.
+    #[test]
+    fn changes_without_json_print_as_the_http_api_shows_them() {
+        use leani_primitives::{BlockHash, BlockRef, ChangeCursor, Finality};
+        use leani_processor_block_summary::{BLOCK_SUMMARY_KIND, BlockSummaryEntity};
+        use leani_store_sqlite::{ChangeDirection, DeliveryOrigin, DeliveryOriginKind};
+
+        let record =
+            |processor: &dyn Processor, change: leani_processor_api::DomainChange| ChangeRecord {
+                delivery_encoding_version: 1,
+                cursor: ChangeCursor {
+                    chain_id: ChainId(1),
+                    processor_id: processor.descriptor().id.to_string(),
+                    sequence: 1,
+                },
+                origin: DeliveryOrigin {
+                    kind: DeliveryOriginKind::HistoricalBackfill,
+                    id: processor.descriptor().instance.to_string(),
+                    publication_revision: 0,
+                },
+                block: BlockRef {
+                    number: BlockNumber(42),
+                    hash: BlockHash::new([7; 32]),
+                    parent_hash: BlockHash::ZERO,
+                    timestamp: 1_700_000_000,
+                },
+                finality: Finality::Finalized,
+                direction: ChangeDirection::Apply,
+                change,
+                emitted_at_unix_ms: 1,
+            };
+        let registry = ProcessorRegistry::standard();
+        let summary = registry
+            .instantiate(
+                &registered_config(&registry, 1, "block-summary", serde_json::Map::new(), 1)
+                    .expect("configuration"),
+                1,
+            )
+            .expect("block-summary");
+        let entity = BlockSummaryEntity {
+            chain_id: ChainId(1),
+            block_number: BlockNumber(42),
+            block_hash: BlockHash::new([7; 32]),
+            parent_hash: BlockHash::ZERO,
+            timestamp: 1_700_000_000,
+            fee_recipient: None,
+            gas_limit: Some(60_000_000),
+            gas_used: Some(30_000_000),
+            base_fee_per_gas: None,
+            blob_gas_used: None,
+            excess_blob_gas: None,
+            transaction_count: Some(3),
+            size_bytes: None,
+            finality: Finality::Finalized,
+        };
+        let decoded = change_value(
+            summary.as_ref(),
+            &record(
+                summary.as_ref(),
+                leani_processor_api::DomainChange {
+                    kind: BLOCK_SUMMARY_KIND.to_owned(),
+                    key: vec![7; 32],
+                    operation: ChangeOperation::Upsert,
+                    payload: postcard::to_allocvec(&entity).expect("entity"),
+                },
+            ),
+            [0; 16],
+        )
+        .expect("value");
+        assert_eq!(decoded["blockNumber"], 42, "{decoded}");
+
+        let counter = leani_testkit::BlockLocalCounter::named("counter");
+        let mut change = leani_processor_api::DomainChange {
+            kind: "counter".to_owned(),
+            key: vec![1],
+            operation: ChangeOperation::Upsert,
+            payload: vec![0xab, 0xcd],
+        };
+        assert_eq!(
+            change_value(&counter, &record(&counter, change.clone()), [0; 16]).expect("value"),
+            serde_json::json!({"encoding": "hex", "value": "abcd"})
+        );
+        change.operation = ChangeOperation::Delete;
+        assert_eq!(
+            change_value(&counter, &record(&counter, change), [0; 16]).expect("value"),
+            serde_json::Value::Null
+        );
+    }
+
+    /// A registered processor runs as the same throwaway instance, its
+    /// parameters as its settings.
+    #[test]
+    fn a_registered_processor_runs_as_a_throwaway_instance() {
+        let registry = ProcessorRegistry::standard();
+        let settings = parameters(
+            Some(r#"{"addresses":["0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"]}"#),
+            &[],
+        )
+        .expect("parameters");
+        let configured = registered_config(&registry, 1, "erc20-balances", settings, 19_000_000)
+            .expect("configuration");
+        assert_eq!(
+            (
+                configured.id.as_str(),
+                configured.instance.as_str(),
+                configured.start_block
+            ),
+            ("erc20-balances", INSTANCE, 19_000_000)
+        );
+        assert_eq!(configured.checkpoint.mode, CheckpointPolicyMode::None);
+        registry
+            .instantiate(&configured, 1)
+            .expect("an erc20-balances instance");
+        let summary = registered_config(&registry, 1, "block-summary", serde_json::Map::new(), 1)
+            .expect("configuration");
+        registry
+            .instantiate(&summary, 1)
+            .expect("a block-summary instance");
+        let wrong = parameters(None, &["unknown=1".to_owned()]).expect("parameters");
+        assert!(
+            registered_config(&registry, 1, "block-summary", wrong, 1).is_err(),
+            "the factory checks the settings"
+        );
+        assert!(
+            registered_config(&registry, 1, "no-such-processor", serde_json::Map::new(), 1)
+                .is_err()
+        );
     }
 
     #[test]

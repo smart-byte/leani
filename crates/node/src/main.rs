@@ -2,6 +2,12 @@ use std::{process::ExitCode, time::Duration};
 
 use leani::{Exit, run};
 
+/// The system allocators slow down under many threads that allocate at once
+/// and free what another thread allocated, as replayed transactions do.
+#[cfg(unix)]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 /// How long the process waits, once the command returned, for blocking work
 /// still in flight before it exits anyway.
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);

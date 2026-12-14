@@ -135,8 +135,11 @@ pub(crate) fn build_json(
     let chain = node.chain_entry().map_err(|error| error.to_string())?;
     let finality = match &node.l1_anchor {
         Some(anchor) => Some(anchor.finality.clone()),
-        None => matches!(node.finality.kind, FinalitySourceKind::BeaconApi)
-            .then(|| node.finality.clone()),
+        None => matches!(
+            node.finality.kind,
+            FinalitySourceKind::BeaconApi | FinalitySourceKind::ConsensusP2p
+        )
+        .then(|| node.finality.clone()),
     };
     let build = build(
         &requirements,

@@ -109,7 +109,16 @@ pub(crate) async fn init(options: InitOptions, registry: &ProcessorRegistry) -> 
         &options.working_directory,
     );
     let finality = match checkpoint_chain(&chain)? {
-        Some(beacon) => Some(checkpoint(&options, &beacon, &runtime_data_dir).await?),
+        Some(beacon) => Some(
+            checkpoint(
+                &options.checkpoint_urls,
+                options.checkpoint_quorum,
+                options.accept_checkpoint,
+                &beacon,
+                &runtime_data_dir,
+            )
+            .await?,
+        ),
         None => None,
     };
     let config = match protocol {
@@ -154,15 +163,17 @@ fn checkpoint_chain(chain: &std::sync::Arc<Chain>) -> Result<Option<std::sync::A
     })
 }
 
-/// A checkpoint of `beacon`'s beacon chain that a quorum of providers agrees
-/// on: `--checkpoint-url`'s, or else the entry's first Beacon transport and
-/// its checkpoint providers.
-async fn checkpoint(
-    options: &InitOptions,
+/// A checkpoint of `beacon`'s beacon chain that `quorum` providers agree on:
+/// `urls`, or else the entry's first Beacon transport and its checkpoint
+/// providers. `accept` takes a new quorum without asking.
+pub(crate) async fn checkpoint(
+    urls: &[Url],
+    quorum: usize,
+    accept: bool,
     beacon: &Chain,
     data_dir: &Path,
 ) -> Result<StarterFinalityConfig> {
-    let providers = if options.checkpoint_urls.is_empty() {
+    let providers = if urls.is_empty() {
         beacon
             .defaults
             .beacon_endpoints
@@ -172,15 +183,9 @@ async fn checkpoint(
             .cloned()
             .collect()
     } else {
-        options.checkpoint_urls.clone()
+        urls.to_vec()
     };
-    let checkpoint = initialize_checkpoint(
-        providers,
-        options.checkpoint_quorum,
-        options.accept_checkpoint,
-        data_dir,
-    )
-    .await?;
+    let checkpoint = initialize_checkpoint(providers, quorum, accept, data_dir).await?;
     Ok(StarterFinalityConfig {
         checkpoint: checkpoint.root,
         checkpoint_slot: checkpoint.slot,
@@ -188,6 +193,7 @@ async fn checkpoint(
             &beacon.defaults.beacon_endpoints,
             checkpoint.beacon_api_endpoints,
         ),
+        kind: None,
     })
 }
 
@@ -211,7 +217,14 @@ async fn build(
     let beacon = checkpoint_chain(chain)?.filter(|_| requirements.follow != Follow::None);
     let finality = match beacon {
         Some(beacon) => {
-            let checkpoint = checkpoint(&options, &beacon, &runtime_data_dir).await?;
+            let checkpoint = checkpoint(
+                &options.checkpoint_urls,
+                options.checkpoint_quorum,
+                options.accept_checkpoint,
+                &beacon,
+                &runtime_data_dir,
+            )
+            .await?;
             Some(
                 crate::config_builder::finality(
                     checkpoint.checkpoint,
@@ -413,7 +426,7 @@ mod tests {
 
     #[test]
     fn init_prepares_the_data_dir_its_configuration_names() {
-        // Audit Config-8: a configuration's relative `data_dir` is beside the
+        // A configuration's relative `data_dir` is beside the
         // file, so `init` must write, and use, a `data_dir` that names the
         // directory it prepares.
         let working = Path::new("/work");

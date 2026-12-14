@@ -3633,6 +3633,8 @@ js-sys 0.3.85 — https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crate
 openssl-probe 0.2.1 — https://github.com/rustls/openssl-probe
 pkg-config 0.3.33 — https://github.com/rust-lang/pkg-config-rs
 socket2 0.6.5 — https://github.com/rust-lang/socket2
+tikv-jemalloc-sys 0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7 — https://github.com/tikv/jemallocator
+tikv-jemallocator 0.6.1 — https://github.com/tikv/jemallocator
 wasm-bindgen-futures 0.4.58 — https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/futures
 wasm-bindgen-macro-support 0.2.108 — https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/macro-support
 wasm-bindgen-macro 0.2.108 — https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/macro
@@ -9118,6 +9120,7 @@ leani-source-erae 0.2.0-rc.3 — https://github.com/smart-byte/leani
 leani-source-p2p 0.2.0-rc.3 — https://github.com/smart-byte/leani
 leani-source-rpc 0.2.0-rc.3 — https://github.com/smart-byte/leani
 leani-source-xatu 0.2.0-rc.3 — https://github.com/smart-byte/leani
+leani-state-replay 0.2.0-rc.3 — https://github.com/smart-byte/leani
 leani-store-artifacts 0.2.0-rc.3 — https://github.com/smart-byte/leani
 leani-store-history 0.2.0-rc.3 — https://github.com/smart-byte/leani
 leani-store-sqlite 0.2.0-rc.3 — https://github.com/smart-byte/leani
