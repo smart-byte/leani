@@ -4617,6 +4617,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "leani-evm"
+version = "0.2.0-rc.3"
+dependencies = [
+ "alloy-consensus",
+ "alloy-primitives",
+ "alloy-rlp",
+ "async-trait",
+ "evm2",
+ "futures",
+ "leani-chain",
+ "leani-primitives",
+ "leani-processor-api",
+ "leani-testkit",
+ "postcard",
+ "reth-chainspec",
+ "reth-evm",
+ "reth-evm-ethereum",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "leani-finality-beacon-api"
 version = "0.2.0-rc.3"
 dependencies = [
@@ -4737,6 +4760,25 @@ dependencies = [
  "postcard",
  "serde",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "leani-processor-account-state"
+version = "0.2.0-rc.3"
+dependencies = [
+ "alloy-primitives",
+ "alloy-rlp",
+ "async-trait",
+ "blake3",
+ "hex",
+ "leani-primitives",
+ "leani-processor-api",
+ "leani-testkit",
+ "postcard",
+ "semver 1.0.28",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
