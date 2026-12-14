@@ -9092,6 +9092,7 @@ reth-trie-common 2.12.1 — https://github.com/paradigmxyz/reth
 reth-trie-sparse 2.12.1 — https://github.com/paradigmxyz/reth
 reth-trie 2.12.1 — https://github.com/paradigmxyz/reth
 leani-api 0.2.0-rc.3 — https://github.com/smart-byte/leani
+leani-archive 0.2.0-rc.3 — https://github.com/smart-byte/leani
 leani-chain 0.2.0-rc.3 — https://github.com/smart-byte/leani
 leani-finality-beacon-api 0.2.0-rc.3 — https://github.com/smart-byte/leani
 leani-finality-consensus-p2p 0.2.0-rc.3 — https://github.com/smart-byte/leani
@@ -9141,6 +9142,7 @@ alloy-rpc-types-admin 2.8.0 — https://github.com/alloy-rs/alloy
 alloy-rpc-types-beacon 2.8.0 — https://github.com/alloy-rs/alloy
 alloy-rpc-types-engine 2.8.0 — https://github.com/alloy-rs/alloy
 alloy-rpc-types-eth 2.8.0 — https://github.com/alloy-rs/alloy
+alloy-rpc-types-trace 2.8.0 — https://github.com/alloy-rs/alloy
 alloy-rpc-types 2.4.1 — https://github.com/alloy-rs/alloy
 alloy-serde 2.8.0 — https://github.com/alloy-rs/alloy
 alloy-sol-macro-expander 1.7.3 — https://github.com/alloy-rs/core
@@ -9157,6 +9159,7 @@ brotli-decompressor 6.0.1 — https://github.com/dropbox/rust-brotli-decompresso
 chrono 0.4.45 — https://github.com/chronotope/chrono
 concat-kdf 0.1.0 — https://github.com/RustCrypto/KDFs/
 const-str 0.4.3 — https://github.com/Nugine/const-str
+evm2-inspectors 1.0.0 — https://github.com/alloy-rs/evm2
 evm2-macros 1.0.0 — https://github.com/alloy-rs/evm2
 evm2 1.0.0 — https://github.com/alloy-rs/evm2
 fixed-map-derive 0.9.5 — https://github.com/udoprog/fixed-map

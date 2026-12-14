@@ -10,25 +10,37 @@ publish = false
 
 [dependencies]
 axum.workspace = true
+evm2.workspace = true
+evm2-inspectors.workspace = true
 futures.workspace = true
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
 alloy-rlp.workspace = true
 alloy-rpc-types-eth.workspace = true
+alloy-rpc-types-trace.workspace = true
+alloy-trie.workspace = true
 hex.workspace = true
+leani-archive = { path = "../archive" }
 leani-primitives = { path = "../primitives" }
+leani-processor-account-state = { path = "../processor-account-state" }
 leani-processor-api = { path = "../processor-api" }
 leani-processor-blobs = { path = "../processor-blobs" }
 leani-store-sqlite = { path = "../store-sqlite" }
 leani-source-api = { path = "../source-api" }
+leani-source-rpc = { path = "../source-rpc" }
+reth-chainspec.workspace = true
+reth-evm.workspace = true
+reth-evm-ethereum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
+leani-retro-bal = { path = "../retro-bal" }
 leani-store-history = { path = "../store-history" }
 leani-testkit = { path = "../testkit" }
 tempfile.workspace = true
