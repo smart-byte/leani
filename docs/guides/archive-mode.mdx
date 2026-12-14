@@ -1,23 +1,106 @@
 ---
-title: Serve archive JSON-RPC from a corpus
-description: Answer state reads, eth_call, gas estimates, access lists and traces at any block from a retro-BAL corpus, its periods and bases, locally or from a web server.
+title: Run your own Ethereum archive RPC
+description: Connect a wallet, Anvil or rotki to Leani. Read historical balances and contract state, estimate gas and trace transactions with a local JSON-RPC endpoint.
 section: guides
 order: 21
 audience:
+  - app-developer
   - operator
 status: preview
 ---
 
-**Experimental.** Archive mode's commands and answers may change before
-1.0. The corpus `leani archive generate corpus` writes and the files the
+**Experimental.** [Install Leani](/docs/getting-started/install/), then run
+one command in a terminal and leave it running.
+
+```sh
+leani archive serve
+```
+
+Leani starts an Ethereum Mainnet JSON-RPC endpoint at
+`http://127.0.0.1:8545`. On first use, check and approve the proposed
+checkpoint. The light client uses it to follow consensus. You can now
+[connect a wallet](#connect-a-wallet), [fork Mainnet](#fork-mainnet-with-anvil)
+or [connect rotki](#connect-rotki). For a historical-only node, use
+`leani archive serve --no-live`. It still fetches data over the network.
+
+Leani reads parts of signed files that record when values changed.
+For a past balance, it finds the last change at or before your block.
+For a contract call, it loads the code and storage the call touches and
+runs the EVM locally. A cold read can take several network trips.
+The publisher supplies historical state. The live light client checks
+consensus from your checkpoint. [Review the trade-offs](/docs/concepts/capability-boundary/)
+before replacing a production endpoint.
+
+## Read a past balance
+
+In another terminal, ask how much USDC the Uniswap v3 USDC/WETH 0.05% pool
+held at the end of Mainnet block 26,622,095. With Foundry installed, run
+
+```sh
+cast call 0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48 \
+  "balanceOf(address)(uint256)" 0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640 \
+  --block 26622095 --rpc-url http://127.0.0.1:8545
+```
+
+The result is `8594877233818`, or **8,594,877.233818 USDC** with six
+decimals. The balance last changed at block 26,622,092. Change the
+argument to `--block 26622097` to see **8,713,109.887289 USDC**.
+[Inspect the blocks on the homepage](/#archive).
+
+## Connect a wallet
+
+Choose the wallet's Ethereum Mainnet network and add
+`http://127.0.0.1:8545` as its RPC URL on the same machine. The chain ID
+is `1`. For an extension that sends an Origin header, start Leani
+with `--allow-origin` and that extension's exact origin. See
+[origin settings](#serve-a-remote-archive-with-one-command).
+
+Keep live following on. Check `leani_getCapabilities` for `liveReady`
+before relying on the latest balance or fee estimate. Recent state can
+come from peer proofs that Leani checks against a verified state root.
+Peers see the hashed keys requested. An optional proof endpoint sees
+the addresses and slots it proves.
+
+Your wallet keeps the keys and signs transactions. By default Leani
+broadcasts a signed transaction to public peers. Set `--relay` to choose
+a relay. The node only tracks pending transactions it sent. Verify that
+your wallet supports a custom HTTP endpoint and the
+[methods it needs](/docs/reference/ethereum-json-rpc/).
+
+## Fork Mainnet with Anvil
+
+Start [Anvil](https://www.getfoundry.sh/anvil/index.html) on another port.
+Use a block inside the range reported by `leani_archiveStatus`.
+
+```sh
+anvil --fork-url http://127.0.0.1:8545 --fork-block-number 26622095 --port 9545
+```
+
+Point your tests at `http://127.0.0.1:9545`. Anvil keeps changes to the
+fork local. To check the fork, repeat the balance call above on port 9545
+with `--block latest` before making any changes. For a fixed view without
+a writable fork, use [pinned HTTP reads](/docs/reference/ethereum-json-rpc/#pinned-http-reads)
+directly on Leani.
+
+## Connect rotki
+
+In [rotki’s RPC node settings](https://docs.rotki.com/usage-guides/settings/blockchain.html),
+add `http://127.0.0.1:8545` for Ethereum on the same host. Leani can supply
+historical balances, contract calls and receipts. rotki uses separate explorer
+services to discover transactions for an address. Adding a custom node
+does not redirect those requests. See [the account API](#answer-etherscans-account-api) for
+clients with a configurable explorer URL.
+
+## How the archive works
+
+Commands and answers may change before 1.0. The corpus `leani archive generate corpus` writes and the files the
 other `leani archive generate` steps build follow
 [version 1 of their format](/docs/reference/retro-bal-format/). Files of
 that format are published at `https://archive.leani.dev/v1/` for Ethereum
 Mainnet and Sepolia, so version 1 is frozen: a change its readers would
 misread takes a new version, in which archives are written again.
 
-An archive node answers what any account held at any block. Leani answers
-the same questions from these file sets instead of an archive database:
+The archive uses several sets of files.
 
 - a **retro-BAL corpus** that `leani archive generate corpus` writes: every change of every
   balance, nonce, code and storage slot, one file per era of 8,192 blocks,
@@ -114,12 +197,8 @@ gas before Spurious Dragon (block 2,675,000).
 ## Serve a remote archive with one command
 
 `leani archive serve` runs a node on an archive a web server publishes (see
-[Read a corpus from a web server](#read-a-corpus-from-a-web-server)), with
-no configuration file:
-
-```sh
-leani archive serve
-```
+[Read a corpus from a web server](#read-a-corpus-from-a-web-server)).
+It needs no configuration file.
 
 Without `--remote` it reads the chain's archive on
 `https://archive.leani.dev/v1/` and trusts the releases its publisher signed,
@@ -199,8 +278,9 @@ is the archive's last block. The node skips live peers, the light client
 and proof endpoints. Remote archive and history reads still use the
 network.
 
+With the node running, query a Uniswap quote in another terminal.
+
 ```sh
-leani archive serve
 cast call 0xb27308f9F90D607463bb33eA1BeBb41C27CE5AB6 \
   "quoteExactInputSingle(address,address,uint24,uint256,uint160)(uint256)" \
   0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48 \

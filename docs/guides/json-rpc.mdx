@@ -1,6 +1,6 @@
 ---
 title: Query a node with JSON-RPC
-description: Use curl or viem with the RPC endpoint of a prepared block node.
+description: Connect Ethereum clients to archive mode or query a configured indexing node with curl and viem.
 section: guides
 order: 17
 audience:
@@ -8,7 +8,12 @@ audience:
 status: preview
 ---
 
-First prepare a node with `leani init blocks` and `leani serve` as described in
+For a wallet, Anvil or historical contract reads, start
+[`leani archive serve`](/docs/guides/archive-mode/). It serves Mainnet
+at `http://127.0.0.1:8545`. Use that port in the examples below if you
+run archive mode.
+
+For the indexing example, prepare a node with `leani init blocks` and `leani serve` as described in
 [Getting started](/docs/getting-started/). Its JSON-RPC endpoint is
 `http://127.0.0.1:18545`; its separate native SDK API is on port 18080.
 

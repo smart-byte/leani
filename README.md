@@ -5,11 +5,10 @@
   </picture>
 </h1>
 
-Ethereum data without the RPC bill. Leani is an indexing node you run next
-to your app: it backfills history from public datasets, follows Ethereum and
-its rollups live, labels every block with how final it is, and serves the
-data your app needs over JSON-RPC, HTTP, and a TypeScript SDK. No API key, no
-archive node.
+Leani is a self-hosted Ethereum archive RPC and indexer. Read historical
+contract state, connect a wallet, or index events with their end-of-block
+state. Leani follows Ethereum live and also supports indexing rollups.
+Use JSON-RPC, HTTP or the TypeScript SDK without a metered RPC account.
 
 Status: release candidate (`v0.2.0-rc.3`). Read the
 [known limitations](docs/operations/preview-limitations.md) before deploying.
@@ -30,6 +29,19 @@ container image `ghcr.io/smart-byte/leani:v0.2.0-rc.3`, or
 
 Using a coding agent? `npx skills add smart-byte/leani -g` installs the Leani
 skill for Codex, Claude Code, Cursor, and others.
+
+## Run an Ethereum RPC
+
+```bash
+leani archive serve
+```
+
+Connect to `http://127.0.0.1:8545`. Leani reads historical state on demand
+from a signed archive and executes calls locally. For live Mainnet access,
+approve a checkpoint for the beacon light client. Use `--no-live` to read
+only through the archive head. Archive mode is experimental. See the
+[wallet, Anvil and rotki examples](https://leani.dev/docs/guides/archive-mode/)
+and [RPC trade-offs](https://leani.dev/docs/concepts/capability-boundary/).
 
 ## Follow the chain
 
@@ -56,12 +68,9 @@ A node replaces three services you would otherwise rent:
 
 - **A metered RPC.** JSON-RPC from your own node: blocks, transactions,
   receipts, logs, and reorg-correct subscriptions. Point viem at
-  `http://127.0.0.1:18545`. By default a node keeps no EVM state, so `eth_call`,
-  balances, and traces fail explicitly unless the `account-state` processor or
-  a proof endpoint answers them; keep a provider for the rest. Archive mode
-  (experimental) answers historical state reads, `eth_call`, and traces from a
-  published archive: see the [archive mode guide](https://leani.dev/docs/guides/archive-mode/).
-  See the [method matrix](docs/reference/ethereum-json-rpc.md).
+  `http://127.0.0.1:18545` for this blocks profile. To add historical state,
+  configure an [archive](https://leani.dev/docs/guides/archive-mode/#configure-it).
+  Check the [method matrix](docs/reference/ethereum-json-rpc.md) for coverage.
 - **A hosted indexer.** [Processors](https://leani.dev/docs/reference/processors/)
   keep only your app's data: built-in ones for blocks, blobs, token balances,
   events, and Uniswap pools, or

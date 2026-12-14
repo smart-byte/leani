@@ -18,16 +18,21 @@ The current release is intended for evaluation, processor development,
 reproducible backfills, and guarded application integrations with an
 independent fallback.
 
-- [Archive mode](/docs/guides/archive-mode/) serves the historical range
-  covered by the configured corpus. `eth_getBalance`, `eth_getStorageAt`,
-  `eth_getCode`, `eth_getTransactionCount`, and `eth_call` answer only for
-  state the `account-state` processor holds, from the chain's first Amsterdam
-  block on, or that a `rpc.proof_endpoints` endpoint proves at a retained
-  block, or, with an `[archive]` table, that its corpus holds. `eth_getProof` answers only
-  with a proof from `rpc.state_from_peers` or `rpc.proof_endpoints` that leads
-  to the verified state root of a block consensus attested; the local state
-  indexes do not serve proofs. Calls, gas estimates and traces run on that state; see
+- [Archive mode](/docs/guides/archive-mode/) is experimental. For history,
+  you trust the publisher whose release you accept. Cold reads need bandwidth
+  and can outlast an application timeout. Check `leani_archiveStatus` for
+  coverage and [RPC trade-offs](/docs/concepts/capability-boundary/) before
+  switching an existing client.
+- The beacon light client starts from a checkpoint you trust. State past the
+  archive head depends on recent proofs or verified block access lists from
+  Amsterdam on. Gaps are possible. A configured `account-state` processor
+  keeps only selected values. `eth_getProof` needs a proof from a peer or
+  configured endpoint that matches a verified state root at a retained
+  block. Local indexes cannot produce it. See
   [state reads](/docs/reference/ethereum-json-rpc/#state-reads).
+- Leani holds no wallet keys. By default it broadcasts signed transactions to
+  public peers. Use a private relay if needed. Pending filters can report
+  transactions this node sent, with no view of the wider mempool.
 - Xatu rows are trusted public dataset input. Sparse EraE material verifies
   execution commitments but still depends on an external catalog until the
   planned consensus-root anchoring is complete. Source trust is exposed and

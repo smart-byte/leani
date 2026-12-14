@@ -41,3 +41,15 @@ test('the share card image matches its declared size', async () => {
   expect(png.subarray(1, 4).toString()).toBe('PNG');
   expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([SOCIAL_IMAGE.width, SOCIAL_IMAGE.height]);
 });
+
+test('the landing page offers an archive RPC walkthrough and shows state calls', () => {
+  const component = (file: string) => readFileSync(new URL(`../src/components/${file}.astro`, import.meta.url), 'utf8');
+  expect(component('Boundary')).not.toContain('refused, explicitly');
+  expect(component('Boundary')).toContain('eth_call');
+  expect(component('Boundary')).toContain('eth_sendRawTransaction');
+  expect(component('Hero')).toContain('href="#archive"');
+  expect(component('SideNav')).toContain("'#archive'");
+  expect(component('Archive')).toContain('type="range"');
+  expect(component('Archive')).toContain('--block <span data-height>{sample}</span>');
+  expect(component('Archive')).toContain('your wallet signed');
+});

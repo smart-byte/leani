@@ -1,6 +1,6 @@
 ---
-title: Capability honesty and the EVM-free boundary
-description: Distinguish source capabilities, configured processor products, and the intentionally refused stateful Ethereum methods.
+title: RPC capabilities and trade-offs
+description: Choose between archive RPC, live state proofs and indexed data, and check which requests your node can serve.
 section: concepts
 order: 50
 audience:
@@ -11,43 +11,56 @@ status: preview
 
 import Boundary from '@docs/components/Boundary.astro';
 
-Leani exposes what the running node can answer. Capability depends on all three
-layers:
-
-1. the source can supply the required headers, bodies, receipts, logs, or
-   consensus proof;
-2. the processor or raw-history policy retained the required product; and
-3. the query can locate the requested block or transaction exactly.
-
-That is why applications should inspect `/v1/capabilities`, processor status,
-and collection metadata instead of assuming every compiled route is usable for
-every configured node.
-
-## What the EVM-free core can do
-
-With capable sources, Leani can serve blocks, transactions, receipts, logs,
-chain metadata, subscriptions, processor snapshots, generic collections, and
-processor-owned queries. Hash-only historical lookup also requires a retained
-locator or recent material.
-
-## What it refuses
-
-`eth_call`, `eth_getBalance`, `eth_getCode`, and `eth_getStorageAt` answer only
-from state leani can verify: post-values from the block access lists of
-verified blocks, which the `account-state` processor keeps from Amsterdam on,
-or Merkle proofs against a verified block's state root from
-`rpc.proof_endpoints`. Any other key fails explicitly, never as a guessed
-zero. `eth_estimateGas`, `eth_createAccessList` and `debug_traceCall` run on
-the same state. Derived
-balances or prices are processor products with documented scope; they are not
-substitutes for arbitrary historical Ethereum state.
-
-Keep an execution provider for unsupported methods and as an independent
-fallback.
+Use [archive mode](/docs/guides/archive-mode/) to point an existing Ethereum
+client at Leani. Use [processors](/docs/reference/processors/) to keep a
+queryable result or deliver changes as blocks arrive. You can combine them.
+For example, an indexer can read every Uniswap swap and call the pool at
+the end of each block, including blocks with no trade.
 
 ## Over JSON-RPC
 
 <Boundary />
 
-The exact matrix lives in
-[Ethereum JSON-RPC compatibility](/docs/reference/ethereum-json-rpc/).
+These are examples. Check the [full method matrix](/docs/reference/ethereum-json-rpc/)
+for parameters, supported tracers and limits. A node can implement a method
+and still lack the material for a particular request.
+
+## Where the answer comes from
+
+- **Archive history.** A release signed by a publisher you trust identifies the
+  files of state changes. Leani reads the last change at or before the block
+  for each key. The signature authenticates the publisher. It cannot prove
+  that the publisher reconstructed Ethereum correctly. Calls also need a
+  header, transaction traces need transaction data and old hash lookups
+  need a locator or retained index.
+- **Recent state.** Starting at an approved checkpoint, the beacon light
+  client checks consensus updates. Leani can verify account and storage
+  proofs from execution peers or configured proof endpoints against a
+  verified state root. Peers have a limited history. From Amsterdam on, the
+  node can bridge finalized blocks after the archive with block access lists.
+  Gaps can still occur if material is missing.
+- **Processor output.** An indexer retains what its configuration selects.
+  For example, `account-state` can keep selected post-block values from
+  verified block access lists. A token balance derived from transfer events
+  has [different semantics](/docs/reference/ethereum-json-rpc/#4-erc-20-balance-semantics)
+  from calling `balanceOf` on the contract.
+
+## What to check before switching
+
+1. Query `leani_getCapabilities` for the running profile and `leani_archiveStatus`
+   for the archive range. Test the oldest block, busiest log query and most
+   complex call your application needs. On the native API inspect
+   `/v1/capabilities`, processor status and collection coverage.
+2. Budget for bandwidth and cold reads. A new contract can need multiple
+   round trips. [Pin frequently used contracts](/docs/guides/archive-mode/#make-reads-faster)
+   to spend more disk space up front.
+3. Keep signing in your wallet. Leani can send signed transactions to public
+   peers or a configured relay. Pending filters cover transactions sent
+   through this node. There is no global mempool view.
+4. Check proof and trace requirements. Archive files contain no Merkle trie.
+   `eth_getProof` needs a provable, retained block. Only the documented tracers
+   run. A missing input produces an error, never a synthetic zero balance.
+
+Archive mode is experimental. Keep an independent fallback for production,
+especially when a request spans a gap in history or needs a method outside
+the [supported set](/docs/reference/ethereum-json-rpc/).

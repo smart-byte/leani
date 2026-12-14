@@ -12,16 +12,16 @@ import { DOCS_URL, EVIDENCE_URL, QUICKSTART_URL } from '../config';
 const builtInProcessors = processorReference.processors;
 ---
 <Base
-  title="Inside leani — processors, storage, and the RPC subset"
-  description="What leani's processors make of each block, what a node keeps on disk, and exactly which Ethereum JSON-RPC methods it answers."
+  title="Inside leani — processors, storage and RPC trade-offs"
+  description="What leani's processors make of each block, what a node keeps on disk, and when to use archive RPC or live state proofs."
 >
   <Header slot="before-main" />
-  <SideNav items={[['#processors', 'processors'], ['#storage', 'storage'], ['#rpc', 'rpc subset']]} />
+  <SideNav items={[['#processors', 'processors'], ['#storage', 'storage'], ['#rpc', 'RPC trade-offs']]} />
   <section class="intro wrap" aria-labelledby="inside-h">
     <h1 id="inside-h">Inside leani</h1>
     <p class="sub">
       What processors make of each block, what a node keeps on disk, and
-      exactly which Ethereum RPC methods it answers.
+      how archive RPC and live proofs answer Ethereum queries.
     </p>
   </section>
 
@@ -58,19 +58,29 @@ const builtInProcessors = processorReference.processors;
   </section>
 
   <section id="rpc" class="wrap section" aria-labelledby="rpc-h">
-    <h2 id="rpc-h"><span class="mono"># </span>An exact, capability-reported RPC subset</h2>
+    <h2 id="rpc-h"><span class="mono"># </span>Ethereum RPC coverage and trade-offs</h2>
     <p class="lede">
-      Existing Ethereum clients can use the block, transaction, receipt, log,
-      chain-metadata, and subscription methods leani advertises. Availability
-      still depends on configured sources, retained material, and hash locators.
+      Point your application at <code>http://127.0.0.1:8545</code> after starting
+      <a href="/docs/guides/archive-mode/">archive mode</a>. A node configured
+      for indexing alone can have a different port and fewer state methods.
+      These are selected examples.
     </p>
     <Boundary />
+    <ul class="tradeoffs">
+      <li><strong>Disk and bandwidth.</strong> Leani fetches file ranges on demand.
+        A first call can take several network round trips. Pin frequently used
+        contracts to spend disk space on faster repeat reads.</li>
+      <li><strong>Trust.</strong> You choose an archive signer for history.
+        A light client follows live consensus from your checkpoint. Historical
+        files cannot generate arbitrary Merkle proofs.</li>
+      <li><strong>Compatibility.</strong> Your wallet signs. The node can broadcast
+        signed transactions but has no global mempool. A trace needs a supported
+        tracer and the block’s data. Older hash lookups need a locator.</li>
+    </ul>
     <p class="foot">
-      Number and range lookups can use historical sources; lookups by hash
-      alone cover recent blocks unless a locator or retained index is enabled.
-      With no EVM and no state trie, stateful methods fail explicitly instead
-      of returning something almost right, so keep an execution provider for
-      them. Every method’s behavior is in <a href="/docs/reference/ethereum-json-rpc/">Ethereum JSON-RPC compatibility</a>.
+      Check <code>leani_getCapabilities</code> and <code>leani_archiveStatus</code>
+      on the running node. See the <a href="/docs/reference/ethereum-json-rpc/">method matrix</a>
+      and <a href="/docs/operations/preview-limitations/">known limitations</a>.
     </p>
   </section>
 
@@ -81,6 +91,9 @@ const builtInProcessors = processorReference.processors;
 </Base>
 
 <style>
+  .tradeoffs { margin-top: 1.5rem; padding-left: 1.3rem; max-width: 52rem; color: var(--ink-dim); }
+  .tradeoffs li + li { margin-top: 0.65rem; }
+  .tradeoffs strong { color: var(--ink); }
   .intro { padding-block: 4.5rem 0; }
   .intro h1 { font-size: clamp(2.2rem, 5.5vw, 3.6rem); }
   .sub { color: var(--ink-dim); font-size: 1.1rem; max-width: 46ch; margin-top: 1rem; }

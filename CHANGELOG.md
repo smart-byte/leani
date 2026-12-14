@@ -8,6 +8,9 @@ record, and documented RPC contracts.
 
 ### Added
 
+- The homepage now shows how archive RPC reads a pool balance across
+  Mainnet blocks. The archive guide covers wallets, Anvil and rotki,
+  including where live proofs and signed history differ.
 - Consensus P2P finality (`finality.kind = "consensus_p2p"`) takes the
   network's light-client gossip: a finalized block or an attested head a peer
   gossips is verified and used at once, and a slot is asked of peers only

@@ -2,6 +2,7 @@
 import Base from '../layouts/Base.astro';
 import Header from '../components/Header.astro';
 import Hero from '../components/Hero.astro';
+import Archive from '../components/Archive.astro';
 import Replaces from '../components/Replaces.astro';
 import HowItWorks from '../components/HowItWorks.astro';
 import Rollups from '../components/Rollups.astro';
@@ -11,12 +12,13 @@ import Footer from '../components/Footer.astro';
 import SideNav from '../components/SideNav.astro';
 ---
 <Base
-  title="leani — the lean Ethereum indexing node"
-  description="An indexing node you run next to your app: it backfills history from public datasets, follows Ethereum and its rollups live, labels every block with how final it is, and serves your app's data over JSON-RPC, HTTP, and a TypeScript SDK, with no API key and no per-request bill."
+  title="leani — Ethereum archive RPC and indexer"
+  description="Run an Ethereum archive RPC and indexer on your own machine. Query historical contract state, connect a wallet, fork Mainnet in Anvil and stream indexed events without an API key."
 >
   <Header slot="before-main" />
   <SideNav />
   <Hero />
+  <Archive />
   <Replaces />
   <BuiltWith />
   <HowItWorks />

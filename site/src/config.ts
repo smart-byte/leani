@@ -3,6 +3,8 @@ import buildMetadata from './generated/build-metadata.json';
 // Single source for public project links.
 export const GITHUB_URL = 'https://github.com/smart-byte/leani';
 export const DOCS_URL = '/docs/';
+export const ARCHIVE_URL = '/docs/guides/archive-mode/';
+export const ARCHIVE_COMMAND = 'leani archive serve';
 export const QUICKSTART_URL = '/docs/getting-started/';
 export const LIMITATIONS_URL = '/docs/operations/preview-limitations/';
 export const INSTALL_URL = '/docs/getting-started/install/';
