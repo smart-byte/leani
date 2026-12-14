@@ -1324,6 +1324,12 @@ pub struct ServeArchive {
     /// How many distinct signers must have signed a release.
     #[arg(long, default_value_t = 1)]
     pub threshold: usize,
+    /// A locally approved release.json with a matching release.json.sig.
+    /// Verify and record it before serving requests, refusing
+    /// rollback against any signer set used for this chain in this data
+    /// directory. Use this when rotating signers.
+    #[arg(long, value_name = "FILE")]
+    pub release_checkpoint: Option<PathBuf>,
     /// Chain the archive holds and the node follows: a built-in chain entry
     /// or its alias, such as `sepolia`.
     #[arg(long, default_value = "ethereum-mainnet")]

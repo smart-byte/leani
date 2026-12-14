@@ -8,6 +8,10 @@ record, and documented RPC contracts.
 
 ### Added
 
+- `leani archive serve --release-checkpoint FILE` checks a signed release
+  and its manifests against the heads read by this node for the same chain
+  before serving requests. This preserves rollback protection through a
+  change of signer set or threshold.
 - `leani archive verify-signatures` authenticates a small file against
   explicit signers without fetching an archive. With `--network` it also
   checks the release format, chain ID and genesis hash.

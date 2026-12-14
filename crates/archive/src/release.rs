@@ -401,6 +401,23 @@ impl Releases {
         Ok(read.get(key).and_then(|item| item.head))
     }
 
+    /// One operator can rotate the signer set of an archive, but the
+    /// finalized blocks recorded under the previous signer set still stand.
+    pub(crate) fn check_chain_history(
+        &self,
+        verified: &VerifiedRelease,
+    ) -> Result<(), ArchiveError> {
+        let prefix = format!("{}/", verified.release.chain_id);
+        let read = self.read.lock().unwrap_or_else(PoisonError::into_inner);
+        for (key, previous) in read.iter().filter(|(key, _)| key.starts_with(&prefix)) {
+            refused(&read, key, &verified.release, verified.digest)?;
+            if let Some(head) = previous.head {
+                verified.check_previous_head(head)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The directory the bytes of releases under `key` are kept in, one
     /// directory per release digest.
     fn kept_directory(&self, key: &str) -> PathBuf {

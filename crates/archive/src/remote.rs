@@ -674,6 +674,42 @@ pub fn read_release(
     Ok(verified)
 }
 
+impl Releases {
+    /// Start a reader from a local signed release and its detached signature.
+    /// Call before opening the archive, with exclusive access to its directory.
+    /// The release must agree with every head this directory recorded for the
+    /// chain, including ones signed under a different trust policy.
+    ///
+    /// The caller supplies the approved bytes. A signature alone cannot
+    /// establish that a previously unseen release is recent.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the checkpoint is oversized, untrusted or conflicts with
+    /// a previous record, its manifests failed verification or the reader
+    /// could not store it. A failure leaves the prior rollback floor in place.
+    pub fn record_checkpoint(
+        &mut self,
+        base: &Url,
+        trust: &Trust,
+        expected: Expected,
+        runtime: &Handle,
+        checkpoint: (Vec<u8>, Vec<u8>),
+    ) -> Result<(), ArchiveError> {
+        if checkpoint.0.len() > RELEASE_LIMIT || checkpoint.1.len() > SIGNATURE_LIMIT {
+            return Err(ArchiveError::Invalid(
+                "oversized release checkpoint".to_owned(),
+            ));
+        }
+        let signed = signed(base, trust, expected, Some(self), checkpoint)?;
+        let key = signed.key.clone();
+        let server = Server::new(base, runtime)?;
+        let verified = read_parts(base, &server, signed, Some(self))?;
+        self.check_chain_history(&verified)?;
+        verified.record(self, &key)
+    }
+}
+
 /// The remote archive's release as [`read_release`] reads it when its
 /// sequence is past `after`, and `None` before its manifests are fetched
 /// when it is not; a server that gives none is an error here, not the kept
@@ -2317,6 +2353,72 @@ mod tests {
                 read_kept_release(&base, &trust, expected, runtime.handle(), &releases).is_err()
             );
         }
+    }
+
+    #[test]
+    fn a_rotated_reader_keeps_the_checkpoint_across_signer_sets_and_restarts() {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("releases.json");
+        let published = Published::new();
+        let old = Trust {
+            signers: vec![signer(&[7; 32])],
+            threshold: 1,
+        };
+        let new = Trust {
+            signers: vec![signer(&[8; 32])],
+            threshold: 1,
+        };
+        let read = |trust| published.read(trust, Some(&Releases::open(&path).expect("reopen")));
+        published.release(10, &[[7; 32]], |_| {});
+        let previous = read(&old).expect("initial release");
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let checkpoint = || {
+            let pair = {
+                let files = published.files.lock().expect("files");
+                (
+                    files["/release.json"].clone(),
+                    files["/release.json.sig"].clone(),
+                )
+            };
+            Releases::open(&path).expect("reopen").record_checkpoint(
+                &published.url,
+                &new,
+                Expected {
+                    chain_id: 1,
+                    genesis_hash: Some(B256::repeat_byte(0xd4)),
+                },
+                runtime.handle(),
+                pair,
+            )
+        };
+        published.release(9, &[[8; 32]], |_| {});
+        assert!(checkpoint().is_err(), "rollback on a new signer set");
+        published.release(10, &[[8; 32]], |release| release.created += 1);
+        assert!(
+            checkpoint().is_err(),
+            "different bytes at the same sequence"
+        );
+        published.release_on(11, &[[8; 32]], B256::repeat_byte(3), |_| {});
+        assert!(checkpoint().is_err(), "different hash at the same height");
+        published.release(11, &[[7; 32]], |_| {});
+        assert!(checkpoint().is_err(), "retired signer");
+        published.release(11, &[[8; 32]], |release| release.chain_id = 2);
+        assert!(checkpoint().is_err(), "another network");
+        published.release(11, &[[8; 32]], |release| release.corpus.bytes += 1);
+        assert!(checkpoint().is_err(), "manifest does not check");
+        published.release(10, &[[8; 32]], |_| {});
+        checkpoint().expect("same bytes signed by the replacement");
+        assert_eq!(read(&new).expect("replacement").digest, previous.digest);
+        published.release(11, &[[8; 32]], |_| {});
+        checkpoint().expect("advance");
+        published.release(10, &[[8; 32]], |_| {});
+        assert!(read(&new).is_err(), "mirror replay after the checkpoint");
+        published.files.lock().expect("files").clear();
+        assert_eq!(read(&new).expect("kept").release.sequence, 11);
     }
 
     #[test]
