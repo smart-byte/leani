@@ -225,20 +225,79 @@ pub fn read_finality_anchor(
     }))
 }
 
-/// Persist `anchor` unless the file already holds one at the same or a newer
-/// slot. Returns whether the file was replaced.
+/// How a verified finalized anchor relates to the newest one before it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AnchorUpdate {
+    /// A later beacon slot names the same block or one above it.
+    Newer,
+    /// An earlier slot names the same block or one below it, or it is the
+    /// same anchor again.
+    Stale,
+    /// It contradicts the newest anchor: another root or block at its slot,
+    /// a lower block at a later slot or a higher one at an earlier slot, or
+    /// another hash for the same block.
+    Conflict,
+}
+
+/// How `next` relates to `previous`, the newest verified anchor before it:
+/// verified finality names one chain.
+#[must_use]
+pub fn anchor_update(
+    previous: &VerifiedFinalityAnchor,
+    next: &VerifiedFinalityAnchor,
+) -> AnchorUpdate {
+    use std::cmp::Ordering;
+
+    let block = next
+        .execution_block_number
+        .cmp(&previous.execution_block_number);
+    let rehashed =
+        block == Ordering::Equal && next.execution_block_hash != previous.execution_block_hash;
+    match next.beacon_slot.cmp(&previous.beacon_slot) {
+        Ordering::Less if block == Ordering::Greater || rehashed => AnchorUpdate::Conflict,
+        Ordering::Less => AnchorUpdate::Stale,
+        Ordering::Equal if next == previous => AnchorUpdate::Stale,
+        Ordering::Equal => AnchorUpdate::Conflict,
+        Ordering::Greater if block == Ordering::Less || rehashed => AnchorUpdate::Conflict,
+        Ordering::Greater => AnchorUpdate::Newer,
+    }
+}
+
+/// Persist `anchor` when it is newer than the anchor the file holds: as
+/// [`anchor_update`] says for one verified from the same checkpoint, by slot
+/// alone for one an operator's other checkpoint verified. Returns whether
+/// the file was replaced.
 ///
 /// # Errors
 ///
-/// Returns filesystem failures; the previous file is then left intact.
+/// Returns filesystem failures, and refuses an anchor that contradicts the
+/// file's: the previous file is then left intact.
 pub fn persist_finality_anchor(
     path: &Path,
     anchor: &PersistedFinalityAnchor,
 ) -> Result<bool, BeaconApiError> {
-    if let Ok(Some(current)) = read_finality_anchor(path)
-        && current.anchor.beacon_slot >= anchor.anchor.beacon_slot
-    {
-        return Ok(false);
+    if let Ok(Some(current)) = read_finality_anchor(path) {
+        let update = if current.checkpoint_root == anchor.checkpoint_root {
+            anchor_update(&current.anchor, &anchor.anchor)
+        } else if current.anchor.beacon_slot < anchor.anchor.beacon_slot {
+            AnchorUpdate::Newer
+        } else {
+            AnchorUpdate::Stale
+        };
+        match update {
+            AnchorUpdate::Newer => {}
+            AnchorUpdate::Stale => return Ok(false),
+            AnchorUpdate::Conflict => {
+                return Err(BeaconApiError::AnchorFile(format!(
+                    "{} holds the anchor of block {} at Beacon slot {}, which block {} at slot {} contradicts",
+                    path.display(),
+                    current.anchor.execution_block_number,
+                    current.anchor.beacon_slot,
+                    anchor.anchor.execution_block_number,
+                    anchor.anchor.beacon_slot
+                )));
+            }
+        }
     }
     let file = FinalityAnchorFile {
         version: FINALITY_ANCHOR_VERSION,

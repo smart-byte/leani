@@ -17,7 +17,6 @@ use reth_primitives_traits::SealedHeader;
 use crate::live_head::{MAX_UNATTESTED_SLOTS, late_reveal};
 
 /// How far ahead of the local clock a header's slot may start.
-// ponytail: fixed clock-skew allowance; make it config if operators run skewed clocks.
 const MAX_CLOCK_SKEW_SECONDS: u64 = 2;
 
 /// The verdict on one header. No verdict bans a peer: the local rule set
@@ -96,8 +95,9 @@ impl HeaderRules {
                 ));
             }
         }
-        // ponytail: block_access_list_hash needs the BAL (eth/71) and
-        // gas_limit == bid.gas_limit an authenticated bid; neither is checked.
+        // block_access_list_hash is checked against the list itself, fetched
+        // only for requests that need state diffs; gas_limit == bid.gas_limit
+        // needs an authenticated bid and is not checked.
         let Some(consensus) = &self.consensus else {
             // An op-stack header's parent beacon root is the L1 one, and its
             // slot already fixed the timestamp.

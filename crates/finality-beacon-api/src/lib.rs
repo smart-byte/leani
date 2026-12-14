@@ -43,7 +43,7 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use tree_hash::TreeHash;
-use url::Url;
+pub use url::Url;
 
 // Helios headers implement an older TreeHash trait. Hash the five SSZ container
 // fields in consensus order so the adapter can use tree_hash independently.
@@ -63,9 +63,9 @@ mod confirmation;
 mod http;
 
 pub use anchor::{
-    AnchorFile, AnchorWriter, CheckpointOrigin, FINALITY_ANCHOR_FILE, PersistedFinalityAnchor,
-    StartAnchor, TrustedCheckpoint, is_bootstrap_anchor, persist_finality_anchor,
-    read_finality_anchor, resolve_start_anchor, slot_unix_seconds,
+    AnchorFile, AnchorUpdate, AnchorWriter, CheckpointOrigin, FINALITY_ANCHOR_FILE,
+    PersistedFinalityAnchor, StartAnchor, TrustedCheckpoint, anchor_update, is_bootstrap_anchor,
+    persist_finality_anchor, read_finality_anchor, resolve_start_anchor, slot_unix_seconds,
 };
 pub use confirmation::{ConfirmationConfig, spawn_confirmation};
 use http::{BeaconTransport, HttpTransport};
@@ -1116,23 +1116,25 @@ async fn next_finality_event(
             return Some((Err(SourceError::Cancelled), state));
         }
         if let Some(anchor) = state.pending.take() {
-            match state.last_emitted {
+            let update = state
+                .last_emitted
+                .as_ref()
+                .map_or(AnchorUpdate::Newer, |last| anchor_update(last, &anchor));
+            match update {
                 // An agreement behind the emitted anchor, such as after the
                 // newest endpoint drops out, never moves finality back.
-                Some(last) if anchor.beacon_slot < last.beacon_slot => {}
-                Some(last) if anchor.beacon_slot == last.beacon_slot => {
-                    if anchor != last {
-                        state.terminal = true;
-                        return Some((
-                            Err(SourceError::Protocol(format!(
-                                "verified finality contradicts the emitted anchor at slot {}",
-                                anchor.beacon_slot
-                            ))),
-                            state,
-                        ));
-                    }
+                AnchorUpdate::Stale => {}
+                AnchorUpdate::Conflict => {
+                    state.terminal = true;
+                    return Some((
+                        Err(SourceError::Protocol(format!(
+                            "verified finality contradicts the emitted anchor at slot {}",
+                            anchor.beacon_slot
+                        ))),
+                        state,
+                    ));
                 }
-                _ => {
+                AnchorUpdate::Newer => {
                     state.last_emitted = Some(anchor);
                     return Some((
                         Ok(FinalityEvent::Finalized {
@@ -1369,6 +1371,46 @@ async fn bootstrap_endpoint(
     )
 }
 
+/// Verify the bootstrap of `root` from the first of `endpoints` whose network
+/// and bootstrap check out, for a light client whose peers serve none. The
+/// endpoints need no trust: the bootstrap verifies against `root`.
+///
+/// # Errors
+///
+/// Returns the last endpoint's error when none serves a bootstrap that
+/// verifies.
+pub async fn bootstrap_over_https(
+    network: &BeaconNetwork,
+    endpoints: &[Url],
+    root: [u8; 32],
+    max_checkpoint_age: Duration,
+    request_timeout: Duration,
+    clock: &Clock,
+) -> Result<LightClientVerifier, BeaconApiError> {
+    let client = http::client_builder(request_timeout)
+        .build()
+        .map_err(BeaconApiError::HttpClient)?;
+    let transport = HttpTransport { client };
+    let mut failure = BeaconApiError::InvalidConfig("no endpoint to bootstrap from".to_owned());
+    for endpoint in endpoints {
+        let endpoint = normalized_endpoint(endpoint);
+        match bootstrap_endpoint(
+            &transport,
+            network,
+            &endpoint,
+            root,
+            max_checkpoint_age,
+            clock,
+        )
+        .await
+        {
+            Ok(verifier) => return Ok(verifier),
+            Err(error) => failure = error,
+        }
+    }
+    Err(failure)
+}
+
 fn anchor_from_header(
     header: &helios_consensus_core::types::LightClientHeader,
     beacon_block_root: [u8; 32],
@@ -1527,7 +1569,7 @@ fn update_error(
 
 /// Select the highest slot that at least `minimum_agreement` endpoints
 /// verified finality at or beyond. Different anchors at one slot fail
-/// closed.
+/// closed, as do anchors at different slots that name different chains.
 fn select_endpoint_agreement(
     checkpoint_root: [u8; 32],
     minimum_agreement: usize,
@@ -1549,6 +1591,15 @@ fn select_endpoint_agreement(
         if at_slot.windows(2).any(|pair| pair[0] != pair[1]) {
             disagreements.push(format!(
                 "verified endpoints returned conflicting roots or execution hashes at slot {slot}"
+            ));
+        }
+    }
+    let by_slot = same_slot.values().filter_map(|at_slot| at_slot.first());
+    for (earlier, later) in by_slot.clone().zip(by_slot.skip(1)) {
+        if anchor_update(earlier, later) == AnchorUpdate::Conflict {
+            disagreements.push(format!(
+                "verified endpoints returned finality of different chains at slots {} and {}",
+                earlier.beacon_slot, later.beacon_slot
             ));
         }
     }
@@ -2785,6 +2836,104 @@ mod tests {
         assert!(encoded.contains("\"version\": 1"), "{encoded}");
     }
 
+    /// Verified finality names one chain: a later slot never names a lower
+    /// block, an earlier slot never a higher one, and one block has one hash.
+    #[test]
+    fn anchor_order_refuses_every_contradiction() {
+        let at = |slot: u64, block: u64, byte: u8| VerifiedFinalityAnchor {
+            beacon_slot: slot,
+            beacon_block_root: [byte; 32],
+            execution_block_number: block,
+            execution_block_hash: BlockHash::new([u8::try_from(block % 256).expect("byte"); 32]),
+        };
+        let other_hash = |mut anchor: VerifiedFinalityAnchor| {
+            anchor.execution_block_hash = BlockHash::new([0xee; 32]);
+            anchor
+        };
+        let newest = at(96, 20, 1);
+        for (next, update, case) in [
+            (
+                at(128, 21, 2),
+                AnchorUpdate::Newer,
+                "a later slot and block",
+            ),
+            (
+                at(128, 20, 2),
+                AnchorUpdate::Newer,
+                "a later slot naming the same block",
+            ),
+            (
+                at(64, 19, 3),
+                AnchorUpdate::Stale,
+                "an earlier slot and block",
+            ),
+            (
+                at(64, 20, 3),
+                AnchorUpdate::Stale,
+                "an earlier slot naming the same block",
+            ),
+            (newest, AnchorUpdate::Stale, "the same anchor"),
+            (
+                at(96, 20, 4),
+                AnchorUpdate::Conflict,
+                "another root at the slot",
+            ),
+            (
+                at(96, 21, 1),
+                AnchorUpdate::Conflict,
+                "another block at the slot",
+            ),
+            (
+                at(128, 19, 2),
+                AnchorUpdate::Conflict,
+                "a later slot naming a lower block",
+            ),
+            (
+                other_hash(at(128, 20, 2)),
+                AnchorUpdate::Conflict,
+                "a later slot, another hash",
+            ),
+            (
+                at(64, 21, 3),
+                AnchorUpdate::Conflict,
+                "an earlier slot naming a higher block",
+            ),
+            (
+                other_hash(at(64, 20, 3)),
+                AnchorUpdate::Conflict,
+                "an earlier slot, another hash",
+            ),
+        ] {
+            assert_eq!(anchor_update(&newest, &next), update, "{case}");
+        }
+    }
+
+    /// The persisted anchor a restart starts from never becomes one that
+    /// contradicts it.
+    #[test]
+    fn a_contradicting_anchor_never_replaces_the_persisted_one() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join(FINALITY_ANCHOR_FILE);
+        let persisted = |anchor| PersistedFinalityAnchor {
+            anchor,
+            checkpoint_root: [9; 32],
+        };
+        let first = anchor(100, 1);
+        assert!(persist_finality_anchor(&path, &persisted(first)).expect("first anchor"));
+        let lower = VerifiedFinalityAnchor {
+            execution_block_number: first.execution_block_number - 1,
+            ..anchor(132, 2)
+        };
+        assert!(persist_finality_anchor(&path, &persisted(lower)).is_err());
+        assert_eq!(
+            read_finality_anchor(&path).expect("read").expect("present"),
+            persisted(first),
+            "the contradicting anchor is refused"
+        );
+        let newer = anchor(132, 2);
+        assert!(persist_finality_anchor(&path, &persisted(newer)).expect("a newer anchor"));
+    }
+
     #[test]
     fn bootstrap_anchor_preserves_the_mainnet_checkpoint_root() {
         let bootstrap: BootstrapResponse<MainnetConsensusSpec> =
@@ -3589,6 +3738,59 @@ mod tests {
         );
         assert!(!report.accepted);
         assert_eq!(report.disagreements.len(), 1);
+    }
+
+    #[test]
+    fn anchors_of_different_chains_at_different_slots_fail_closed() {
+        // Verified finality names one chain: a later slot never finalizes a
+        // lower block, nor another hash for the same block.
+        let lower = VerifiedFinalityAnchor {
+            execution_block_number: 100,
+            ..anchor(96, 2)
+        };
+        let rehashed = VerifiedFinalityAnchor {
+            execution_block_number: 128,
+            ..anchor(96, 2)
+        };
+        for later in [lower, rehashed] {
+            let report = select_endpoint_agreement(
+                [9; 32],
+                1,
+                vec![
+                    endpoint("https://a.example", Some(anchor(64, 1))),
+                    endpoint("https://b.example", Some(later)),
+                ],
+            );
+            assert!(!report.accepted, "{later:?}");
+            assert_eq!(report.disagreements.len(), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_anchor_of_another_chain_at_a_later_slot_ends_the_subscription() {
+        let transport = Arc::new(FixtureTransport::default());
+        let source = fixture_source(
+            &["https://a.example/"],
+            &transport,
+            simulated_clock(slot_time(SIGNATURE_SLOT) + 60),
+            AnchorFile::Disabled,
+        );
+        let state = SubscriptionState {
+            source: Arc::new(source),
+            cancellation: CancellationToken::new(),
+            pending: Some(VerifiedFinalityAnchor {
+                execution_block_number: 100,
+                ..anchor(96, 2)
+            }),
+            last_emitted: Some(anchor(64, 1)),
+            terminal: false,
+        };
+        let (event, state) = next_finality_event(state).await.expect("an event");
+        assert!(
+            matches!(&event, Err(SourceError::Protocol(error)) if error.contains("contradicts")),
+            "{event:?}"
+        );
+        assert!(state.terminal);
     }
 
     #[test]

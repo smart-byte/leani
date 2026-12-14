@@ -1847,6 +1847,12 @@ impl Config {
             ..finality
         };
         match chain.family {
+            leani_chain::Family::Bsc => {
+                return Err(format!(
+                    "{} cannot be followed yet: its execution P2P needs BSC's status extension and fork schedule",
+                    chain.name
+                ));
+            }
             leani_chain::Family::Ethereum => {
                 config
                     .finality

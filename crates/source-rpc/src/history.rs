@@ -14,7 +14,9 @@ use leani_source_api::{
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-use crate::{DecodedBlock, FetchMode, RpcQuorum, decode_block, frame, unix_now_ms};
+use crate::{
+    DecodedBlock, FetchMode, RpcQuorum, WithdrawalsRule, decode_block, frame, unix_now_ms,
+};
 
 /// Blocks per chunk: each chunk is authenticated by its parent links down
 /// from one trusted tip. Chunks end on multiples of it, so an anchored
@@ -49,6 +51,7 @@ pub(crate) fn capabilities() -> CapabilitySet {
 pub struct RpcHistorySource {
     descriptor: SourceDescriptor,
     quorum: RpcQuorum,
+    withdrawals: WithdrawalsRule,
     /// For an anchored source, the hashes proven down from its anchor: the
     /// anchor's and each chunk end the proof has reached.
     proven: Option<Arc<tokio::sync::Mutex<BTreeMap<u64, B256>>>>,
@@ -63,6 +66,7 @@ impl RpcHistorySource {
         chain_id: ChainId,
         quorum: RpcQuorum,
         priority: u16,
+        withdrawals: WithdrawalsRule,
     ) -> Result<Self, SourceError> {
         Ok(Self {
             descriptor: SourceDescriptor {
@@ -81,6 +85,7 @@ impl RpcHistorySource {
                 priority,
             },
             quorum,
+            withdrawals,
             proven: None,
         })
     }
@@ -98,8 +103,9 @@ impl RpcHistorySource {
         quorum: RpcQuorum,
         priority: u16,
         anchor: (u64, B256),
+        withdrawals: WithdrawalsRule,
     ) -> Result<Self, SourceError> {
-        let mut source = Self::new(id, chain_id, quorum, priority)?;
+        let mut source = Self::new(id, chain_id, quorum, priority, withdrawals)?;
         source.descriptor.trust = TrustModel::ProtocolVerified;
         source.descriptor.range = Some(
             BlockRange::new(BlockNumber(0), BlockNumber(anchor.0))
@@ -168,6 +174,7 @@ impl RpcHistorySource {
             mode,
             Label::Finalized,
             false,
+            self.withdrawals,
         )
         .await?;
         if frames.last().map(|frame| frame.block.hash.0) != Some(trusted.0) {
@@ -257,6 +264,7 @@ impl HistorySource for RpcHistorySource {
                         mode,
                         Label::Tagged,
                         true,
+                        self.withdrawals,
                     )
                     .await
                 }
@@ -285,10 +293,11 @@ impl HistorySource for RpcHistorySource {
 /// Decode fetched blocks, each linked to the one before.
 pub(crate) fn decode_chain(
     fetched: &[(serde_json::Value, serde_json::Value)],
+    withdrawals: WithdrawalsRule,
 ) -> Result<Vec<DecodedBlock>, SourceError> {
     let blocks = fetched
         .iter()
-        .map(|(block, receipts)| decode_block(block, receipts))
+        .map(|(block, receipts)| decode_block(block, receipts, withdrawals))
         .collect::<Result<Vec<_>, _>>()?;
     for pair in blocks.windows(2) {
         if pair[1].header.parent_hash != pair[0].hash {
@@ -311,12 +320,14 @@ pub(crate) async fn fetch_range(
     mode: FetchMode,
     label: Label,
     quorum_tip: bool,
+    withdrawals: WithdrawalsRule,
 ) -> Result<Vec<leani_primitives::BlockFrame>, SourceError> {
     let observed = unix_now_ms();
     let blocks = decode_chain(
         &quorum
             .blocks(chunk.range.start().0, chunk.range.end().0, mode)
             .await?,
+        withdrawals,
     )?;
     if let (Some(first), Some(expected)) = (blocks.first(), &chunk.expected_parent)
         && BlockHash::new(first.header.parent_hash.0) != *expected

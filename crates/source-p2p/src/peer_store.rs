@@ -240,6 +240,7 @@ impl ExecutionPeerStore {
             PeerMaterialKind::Header => evidence.last_header_success_unix_ms = Some(now),
             PeerMaterialKind::Body => evidence.last_body_success_unix_ms = Some(now),
             PeerMaterialKind::Receipts => evidence.last_receipt_success_unix_ms = Some(now),
+            PeerMaterialKind::AccessLists => {}
         }
         evidence.response_latency_ms = Some(evidence.response_latency_ms.map_or(latency, |old| {
             old.saturating_mul(3).saturating_add(latency) / 4
@@ -495,6 +496,7 @@ impl ExecutionPeerStore {
                 PeerMaterialKind::Header => evidence.last_header_success_unix_ms.is_some(),
                 PeerMaterialKind::Body => evidence.last_body_success_unix_ms.is_some(),
                 PeerMaterialKind::Receipts => evidence.last_receipt_success_unix_ms.is_some(),
+                PeerMaterialKind::AccessLists => false,
             })
     }
 

@@ -27,9 +27,9 @@ use helios_consensus_core::{
 use leani_chain::{BeaconNetwork, Chain, SLOTS_PER_EPOCH};
 use leani_finality_beacon_api::{
     AnchorFile, AnchorWriter, BeaconApiError, CheckpointOrigin, Clock, DEFAULT_MAX_CHECKPOINT_AGE,
-    ExecutionNumbers, HELIOS_REVISION, LightClientVerifier, StartAnchor, TrustedCheckpoint,
-    VerifiedFinalityAnchor, current_slot, resolve_start_anchor, signed_implausibly_ahead,
-    sync_participants, until_next_attested_poll, verification_slot,
+    ExecutionNumbers, HELIOS_REVISION, HeaderAnchor, LightClientVerifier, StartAnchor,
+    TrustedCheckpoint, VerifiedFinalityAnchor, current_slot, resolve_start_anchor,
+    signed_implausibly_ahead, sync_participants, until_next_attested_poll, verification_slot,
 };
 use leani_primitives::{
     BlockNumber, Capability, CapabilitySet, ChainId, SourceId, SourceKind, TrustModel,
@@ -40,13 +40,14 @@ use leani_source_api::{
     SourceError,
 };
 use libp2p::{
-    Multiaddr, PeerId, StreamProtocol, SwarmBuilder, identity,
+    Multiaddr, PeerId, StreamProtocol, SwarmBuilder, gossipsub, identity,
     multiaddr::Protocol,
     noise,
     swarm::{SwarmEvent, dial_opts::DialOpts},
     tcp, yamux,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use snap::{read::FrameDecoder, write::FrameEncoder};
 use ssz::Decode;
 use thiserror::Error;
@@ -64,6 +65,20 @@ const STATUS_PROTOCOL: &str = "/eth2/beacon_chain/req/status/2/ssz_snappy";
 const STATUS_V1_PROTOCOL: &str = "/eth2/beacon_chain/req/status/1/ssz_snappy";
 const PING_PROTOCOL: &str = "/eth2/beacon_chain/req/ping/1/ssz_snappy";
 const GOODBYE_PROTOCOL: &str = "/eth2/beacon_chain/req/goodbye/1/ssz_snappy";
+const FINALITY_TOPIC: &str = "light_client_finality_update";
+const OPTIMISTIC_TOPIC: &str = "light_client_optimistic_update";
+/// What a gossip message's id hashes ahead of a payload that decompresses,
+/// and of one that does not.
+const MESSAGE_DOMAIN_VALID_SNAPPY: [u8; 4] = [1, 0, 0, 0];
+const MESSAGE_DOMAIN_INVALID_SNAPPY: [u8; 4] = [0, 0, 0, 0];
+/// Gossiped updates waiting for verification.
+const GOSSIP_QUEUE: usize = 64;
+/// Largest decoded update a peer may gossip: a finality update is about
+/// 2 KiB.
+const MAX_GOSSIP_SSZ_BYTES: usize = 16 * 1_024;
+/// Largest gossip frame read from a peer: its subscriptions, control
+/// messages and the updates of both topics.
+const MAX_GOSSIP_WIRE_BYTES: usize = 256 * 1_024;
 const MAX_LIGHT_CLIENT_SSZ_BYTES: usize = 2 * 1_024 * 1_024;
 const MAX_WIRE_BYTES: usize = 3 * 1_024 * 1_024;
 const MAX_CONTROL_WIRE_BYTES: usize = 1_024;
@@ -73,6 +88,22 @@ const DISCOVERY_QUERIES: usize = 3;
 /// Discovery records one connect classifies at most.
 const MAX_DISCOVERED_RECORDS: usize = 4_096;
 const PEER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
+/// What one poll for the newest head may take, of all the peers it asks: a
+/// slot's polls are 1.5 s apart, and gossip waits while one runs.
+const HEAD_POLL_BUDGET: Duration = Duration::from_millis(1_400);
+/// How long a peer that did not serve a request is asked after the others.
+const PEER_COOLING: Duration = Duration::from_secs(60);
+/// Connected peers below which more are discovered and dialed: enough to
+/// answer requests while some fail, and for light-client gossip to reach
+/// the node from several.
+const TARGET_PEERS: usize = 8;
+/// Finality polls in a row that the connected peers may fail before the
+/// node reconnects, and so discovers its peers anew.
+const MAX_FAILED_POLLS: u32 = 3;
+/// How long the node waits between looks at its peer count.
+const PEER_TOP_UP_INTERVAL: Duration = Duration::from_secs(20);
+/// Peers waiting to be dialed at once.
+const DIAL_QUEUE: usize = 64;
 const MAX_PEER_REDIALS: usize = 2;
 /// Default and largest consensus peer set dialed at once.
 pub const DEFAULT_MAXIMUM_PEERS: usize = 24;
@@ -92,11 +123,18 @@ pub struct ConsensusP2pConfig {
     pub discovery_timeout: Duration,
     pub connection_timeout: Duration,
     pub request_timeout: Duration,
+    /// How often finality is asked of peers. Between polls, gossip brings
+    /// finality and heads, and a slot whose head it did not bring is asked
+    /// for.
     pub poll_interval: Duration,
     pub max_checkpoint_age: Duration,
     /// Whether the newest verified anchor is read from, and persisted to, a
     /// file for restarts.
     pub anchor: AnchorFile,
+    /// Beacon API endpoints the checkpoint's bootstrap comes from when no
+    /// peer serves one. It verifies against the checkpoint, so they need no
+    /// trust.
+    pub endpoints: Vec<leani_finality_beacon_api::Url>,
 }
 
 impl ConsensusP2pConfig {
@@ -113,9 +151,10 @@ impl ConsensusP2pConfig {
             discovery_timeout: Duration::from_secs(15),
             connection_timeout: Duration::from_secs(20),
             request_timeout: Duration::from_secs(15),
-            poll_interval: Duration::from_secs(12),
+            poll_interval: Duration::from_secs(60),
             max_checkpoint_age: DEFAULT_MAX_CHECKPOINT_AGE,
             anchor: AnchorFile::Disabled,
+            endpoints: Vec::new(),
         }
     }
 
@@ -422,7 +461,10 @@ async fn next_finality(
             ));
         }
         let full_poll_at = tokio::time::Instant::now() + state.client.network.poll_interval;
-        loop {
+        // Until finality is due: gossip as it comes, and each slot a poll for
+        // its head while no gossip brought it. Heads are published only
+        // once finality verified.
+        let due = loop {
             let published = state
                 .client
                 .source
@@ -436,26 +478,28 @@ async fn next_finality(
                     state.client.source.clock.now(),
                     published,
                 );
-            // Heads are polled only once finality verified.
-            if state.client.source.attested_heads.is_none()
-                || state.last_emitted.is_none()
-                || head_poll_at >= full_poll_at
-            {
-                tokio::select! {
-                    () = tokio::time::sleep_until(full_poll_at) => break,
-                    () = state.cancellation.cancelled() => {
-                        state.terminal = true;
-                        return Some((Err(SourceError::Cancelled), state));
-                    }
-                }
-            }
+            let polls_heads = state.client.source.attested_heads.is_some()
+                && state.last_emitted.is_some()
+                && head_poll_at < full_poll_at;
             tokio::select! {
-                () = tokio::time::sleep_until(head_poll_at) => state.client.refresh_attested_head().await,
                 () = state.cancellation.cancelled() => {
                     state.terminal = true;
                     return Some((Err(SourceError::Cancelled), state));
                 }
+                Some(update) = state.client.network.peers.gossiped() => {
+                    if let Some(anchor) = state.client.gossiped(update).await {
+                        state.pending = Some(anchor);
+                        break false;
+                    }
+                }
+                () = tokio::time::sleep_until(full_poll_at) => break true,
+                () = tokio::time::sleep_until(head_poll_at), if polls_heads => {
+                    state.client.refresh_attested_head().await;
+                }
             }
+        };
+        if !due {
+            continue;
         }
         match state.client.refresh().await {
             Ok(anchor) => state.pending = Some(anchor),
@@ -498,6 +542,8 @@ struct P2pLightClient {
     network: P2pNetwork,
     verifier: LightClientVerifier,
     start: StartAnchor,
+    /// Finality polls that failed since the last one that verified.
+    failed_polls: u32,
 }
 
 impl P2pLightClient {
@@ -556,6 +602,7 @@ impl P2pLightClient {
             network,
             verifier,
             start,
+            failed_polls: 0,
         };
         if let Err(error) = client.refresh().await {
             return Err(client.network.failure(error.to_string()));
@@ -589,13 +636,23 @@ impl P2pLightClient {
     async fn refresh(&mut self) -> Result<VerifiedFinalityAnchor, SourceError> {
         let anchor = match self.refresh_once().await {
             Ok(anchor) => anchor,
+            // Peers that may serve the next poll stay, and with them the
+            // gossip they bring; a reconnect starts over on both.
+            Err(error)
+                if self.network.usable_peers() > 0 && self.failed_polls + 1 < MAX_FAILED_POLLS =>
+            {
+                self.failed_polls += 1;
+                return Err(SourceError::Unavailable(error));
+            }
             Err(error) => {
+                self.failed_polls = 0;
                 self.reconnect(error).await?;
                 self.refresh_once()
                     .await
                     .map_err(SourceError::Unavailable)?
             }
         };
+        self.failed_polls = 0;
         if let Some(heads) = self.source.attested_heads.clone()
             && let Some(head) = self.attested_head(heads.latest()).await
             && heads.publish(head)
@@ -607,6 +664,160 @@ impl P2pLightClient {
             );
         }
         Ok(anchor)
+    }
+
+    /// Verify an update a peer gossiped and tell gossip whether it forwards
+    /// it. A newer head is published at once; a newer finalized block is
+    /// returned once it verifies and is persisted.
+    async fn gossiped(&mut self, update: Gossiped) -> Option<VerifiedFinalityAnchor> {
+        let request = match update.kind {
+            GossipKind::Finality => LightClientRequest::Finality,
+            GossipKind::Optimistic => LightClientRequest::Optimistic,
+        };
+        let (acceptance, finalized) = match decode_light_client_response(
+            &self.source.beacon,
+            request,
+            &update.payload,
+            Some(update.digest),
+        ) {
+            Ok(LightClientResponse::Optimistic(head)) => (self.gossiped_head(&head).await, None),
+            Ok(LightClientResponse::Finality(finality)) => {
+                self.gossiped_finality(&finality, update.source).await
+            }
+            Ok(_) => (gossipsub::MessageAcceptance::Reject, None),
+            Err(PeerFailure::Invalid(error)) => {
+                debug!(source = %update.source, %error, "a peer gossiped a light-client update that does not decode");
+                (gossipsub::MessageAcceptance::Reject, None)
+            }
+            Err(PeerFailure::Unavailable(error)) => {
+                debug!(source = %update.source, %error, "a peer gossiped a light-client update of another fork");
+                (gossipsub::MessageAcceptance::Ignore, None)
+            }
+        };
+        self.network.peers.validated(&update, acceptance);
+        finalized
+    }
+
+    /// Verify and persist the finalized block a gossiped `update` names when
+    /// it is newer than the verified one.
+    async fn gossiped_finality(
+        &mut self,
+        update: &FinalityUpdate<MainnetConsensusSpec>,
+        source: PeerId,
+    ) -> (gossipsub::MessageAcceptance, Option<VerifiedFinalityAnchor>) {
+        let finalized = update.finalized_header().beacon().slot;
+        if self
+            .verifier
+            .finalized_anchor()
+            .is_ok_and(|anchor| finalized <= anchor.beacon_slot)
+        {
+            return (gossipsub::MessageAcceptance::Ignore, None);
+        }
+        match self.apply_finality(update).await {
+            Ok(anchor) => {
+                debug!(
+                    beacon_slot = anchor.beacon_slot,
+                    block = anchor.execution_block_number,
+                    "verified a gossiped finality update"
+                );
+                (gossipsub::MessageAcceptance::Accept, Some(anchor))
+            }
+            Err(Unverified::Invalid(error)) => {
+                debug!(%source, %error, "a peer gossiped a finality update that fails verification");
+                (gossipsub::MessageAcceptance::Reject, None)
+            }
+            Err(Unverified::Skipped(error) | Unverified::Failed(error)) => {
+                debug!(%source, %error, "a gossiped finality update was not applied");
+                (gossipsub::MessageAcceptance::Ignore, None)
+            }
+        }
+    }
+
+    /// Verify `update` against the sync committee, synced to its period
+    /// first, and persist the finalized anchor it names.
+    async fn apply_finality(
+        &mut self,
+        update: &FinalityUpdate<MainnetConsensusSpec>,
+    ) -> Result<VerifiedFinalityAnchor, Unverified> {
+        let signature_slot = *update.signature_slot();
+        let now = self.source.clock.now();
+        if signature_slot > verification_slot(&self.source.beacon, now) {
+            let error = format!(
+                "finality update signed at slot {signature_slot} is ahead of the local clock"
+            );
+            // A little early is a skewed clock; an epoch beyond it is a
+            // claim no honest peer makes.
+            return Err(
+                if signed_implausibly_ahead(&self.source.beacon, signature_slot, now) {
+                    Unverified::Invalid(error)
+                } else {
+                    Unverified::Skipped(error)
+                },
+            );
+        }
+        // The update's signature may need the next sync committees.
+        for period in self.verifier.update_periods_before(signature_slot) {
+            self.sync_period(period).await.map_err(Unverified::Failed)?;
+        }
+        match self
+            .verifier
+            .apply_finality_update(update, self.source.clock.now())
+        {
+            Ok(anchor) => match self.source.numbers.resolve(anchor).await {
+                Ok(anchor) => {
+                    self.source
+                        .anchor_writer
+                        .persist(anchor, self.start.checkpoint_root)
+                        .await;
+                    Ok(anchor)
+                }
+                Err(error) => Err(Unverified::Skipped(error.to_string())),
+            },
+            Err(error) if error.is_stale_update() => Err(Unverified::Skipped(error.to_string())),
+            Err(error) => Err(Unverified::Invalid(error.to_string())),
+        }
+    }
+
+    /// Publish the head a gossiped optimistic `update` attests when it is
+    /// newer and verifies.
+    async fn gossiped_head(
+        &mut self,
+        update: &OptimisticUpdate<MainnetConsensusSpec>,
+    ) -> gossipsub::MessageAcceptance {
+        let Some(heads) = self.source.attested_heads.clone() else {
+            return gossipsub::MessageAcceptance::Ignore;
+        };
+        let head = match self
+            .verifier
+            .verify_attested_head(update, self.source.clock.now())
+        {
+            Ok(head) => head,
+            Err(error) if error.is_unusable_head() => return gossipsub::MessageAcceptance::Ignore,
+            Err(error) => {
+                debug!(%error, "a peer gossiped an optimistic update that fails verification");
+                return gossipsub::MessageAcceptance::Reject;
+            }
+        };
+        let participants = sync_participants(update);
+        if superseded(&head, participants, heads.latest()) {
+            return gossipsub::MessageAcceptance::Ignore;
+        }
+        match self.source.numbers.resolve(head).await {
+            Ok(head) => {
+                if heads.publish(head.attested_head(participants)) {
+                    debug!(
+                        beacon_slot = head.beacon_slot,
+                        block = head.execution_block_number,
+                        "published a gossiped sync-committee-attested execution head"
+                    );
+                }
+                gossipsub::MessageAcceptance::Accept
+            }
+            Err(error) => {
+                debug!(%error, "a gossiped attested head has no execution block number");
+                gossipsub::MessageAcceptance::Ignore
+            }
+        }
     }
 
     /// Publish a newer verified attested head without a finality refresh.
@@ -631,16 +842,20 @@ impl P2pLightClient {
     ///
     /// Only the first peer is waited for. Once every connected peer was
     /// tried, the refresh ends instead of waiting out the request deadline
-    /// for another: the next refresh asks again.
+    /// for another: the next refresh asks again. All of it takes at most
+    /// [`HEAD_POLL_BUDGET`], and a peer that served nothing is asked after
+    /// the others for a while.
     async fn attested_head(&mut self, published: Option<AttestedHead>) -> Option<AttestedHead> {
-        let deadline = tokio::time::Instant::now() + self.network.request_timeout;
+        let deadline =
+            tokio::time::Instant::now() + self.network.request_timeout.min(HEAD_POLL_BUDGET);
         let mut tried = HashSet::new();
         loop {
-            let wait_until = if tried.is_empty() {
-                deadline
-            } else {
-                tokio::time::Instant::now()
-            };
+            let now = tokio::time::Instant::now();
+            // Out of time: a peer asked now could not answer.
+            if now >= deadline {
+                break;
+            }
+            let wait_until = if tried.is_empty() { deadline } else { now };
             let Ok(Some(peer)) = self.network.next_peer(&mut tried, wait_until).await else {
                 break;
             };
@@ -656,6 +871,7 @@ impl P2pLightClient {
                 }
                 Err(PeerFailure::Unavailable(error)) => {
                     debug!(%peer, %error, "consensus peer served no optimistic update");
+                    self.network.cool(peer);
                     continue;
                 }
                 Err(PeerFailure::Invalid(error)) => {
@@ -678,14 +894,7 @@ impl P2pLightClient {
                 }
             };
             let participants = sync_participants(&update);
-            // A better-signed copy of the published head counts as newer: a
-            // confirmation needs more signers than an attested head.
-            if published.is_some_and(|published| {
-                head.beacon_slot < published.beacon_slot
-                    || (head.beacon_slot == published.beacon_slot
-                        && (head.beacon_block_root != published.beacon_block_root
-                            || participants <= published.sync_participants))
-            }) {
+            if superseded(&head, participants, published) {
                 debug!(
                     %peer,
                     beacon_slot = head.beacon_slot,
@@ -732,43 +941,12 @@ impl P2pLightClient {
                     continue;
                 }
             };
-            let signature_slot = *update.signature_slot();
-            let now = self.source.clock.now();
-            if signature_slot > verification_slot(&self.source.beacon, now) {
-                let error = format!(
-                    "finality update signed at slot {signature_slot} is ahead of the local clock"
-                );
-                // A little early is a skewed clock; an epoch beyond it is a
-                // claim no honest peer makes, so the peer is not asked again.
-                errors.push(
-                    if signed_implausibly_ahead(&self.source.beacon, signature_slot, now) {
-                        self.network.ban(peer, error)
-                    } else {
-                        format!("{peer}: {error}")
-                    },
-                );
-                continue;
-            }
-            // The update's signature may need the next sync committees.
-            for period in self.verifier.update_periods_before(signature_slot) {
-                self.sync_period(period).await?;
-            }
-            match self
-                .verifier
-                .apply_finality_update(&update, self.source.clock.now())
-            {
-                Ok(anchor) => match self.source.numbers.resolve(anchor).await {
-                    Ok(anchor) => {
-                        self.source
-                            .anchor_writer
-                            .persist(anchor, self.start.checkpoint_root)
-                            .await;
-                        return Ok(anchor);
-                    }
-                    Err(error) => errors.push(format!("{peer}: {error}")),
-                },
-                Err(error) if error.is_stale_update() => errors.push(format!("{peer}: {error}")),
-                Err(error) => errors.push(self.network.ban(peer, error)),
+            match self.apply_finality(&update).await {
+                Ok(anchor) => return Ok(anchor),
+                Err(Unverified::Skipped(error)) => errors.push(format!("{peer}: {error}")),
+                // The peer is not asked again.
+                Err(Unverified::Invalid(error)) => errors.push(self.network.ban(peer, error)),
+                Err(Unverified::Failed(error)) => return Err(error),
             }
         }
         if errors.is_empty() {
@@ -819,6 +997,18 @@ impl P2pLightClient {
     }
 }
 
+/// Whether `published` makes `head`, signed by `participants`, no news. A
+/// better-signed copy of the published head counts as newer: a confirmation
+/// needs more signers than an attested head.
+fn superseded(head: &HeaderAnchor, participants: u64, published: Option<AttestedHead>) -> bool {
+    published.is_some_and(|published| {
+        head.beacon_slot < published.beacon_slot
+            || (head.beacon_slot == published.beacon_slot
+                && (head.beacon_block_root != published.beacon_block_root
+                    || participants <= published.sync_participants))
+    })
+}
+
 /// Bootstrap from `root`, reconnecting once when no connected peer serves a
 /// verifiable bootstrap.
 async fn bootstrap(
@@ -828,16 +1018,40 @@ async fn bootstrap(
     status_slot: u64,
     cancellation: &CancellationToken,
 ) -> Result<LightClientVerifier, ProbeFailure> {
-    match bootstrap_verified(network, source, root).await {
-        Ok(verifier) => Ok(verifier),
-        Err(RequestFailure::Fatal(error)) => Err(network.failure(error)),
-        Err(RequestFailure::Retry(error)) => {
-            *network = reconnect_network(source, root, status_slot, cancellation, error).await?;
-            bootstrap_verified(network, source, root)
-                .await
-                .map_err(|failure| network.failure(failure.into_message()))
+    let error = match bootstrap_verified(network, source, root).await {
+        Ok(verifier) => return Ok(verifier),
+        Err(RequestFailure::Fatal(error)) => return Err(network.failure(error)),
+        Err(RequestFailure::Retry(error)) => error,
+    };
+    // Peers that serve no bootstrap may still serve updates: an endpoint
+    // only starts the light client.
+    if !source.config.endpoints.is_empty() {
+        match leani_finality_beacon_api::bootstrap_over_https(
+            &source.beacon,
+            &source.config.endpoints,
+            root,
+            source.config.max_checkpoint_age,
+            source.config.request_timeout,
+            &source.clock,
+        )
+        .await
+        {
+            Ok(verifier) => {
+                info!(
+                    peers = %error,
+                    "no peer served the checkpoint's bootstrap: verified one from a Beacon API endpoint"
+                );
+                return Ok(verifier);
+            }
+            Err(failure) => {
+                warn!(%failure, "no Beacon API endpoint served the checkpoint's bootstrap");
+            }
         }
     }
+    *network = reconnect_network(source, root, status_slot, cancellation, error).await?;
+    bootstrap_verified(network, source, root)
+        .await
+        .map_err(|failure| network.failure(failure.into_message()))
 }
 
 /// Bootstrap from `root` with the first peer whose bootstrap verifies.
@@ -863,6 +1077,18 @@ async fn bootstrap_verified(
             },
         )
         .await
+}
+
+/// Why a finality update was not applied.
+#[derive(Debug)]
+enum Unverified {
+    /// It is stale, a little ahead of the local clock, or names a block the
+    /// node cannot number: another copy or a later one may apply.
+    Skipped(String),
+    /// It fails verification, whoever sends it.
+    Invalid(String),
+    /// The sync committee it needs could not be synced.
+    Failed(String),
 }
 
 /// Why no connected peer served acceptable light-client material.
@@ -952,6 +1178,24 @@ enum LightClientRequest {
     Optimistic,
 }
 
+/// The light-client updates the consensus network gossips.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GossipKind {
+    Finality,
+    Optimistic,
+}
+
+/// A light-client update a peer gossiped, decompressed. Whether gossip
+/// forwards it waits for its verification.
+#[derive(Debug)]
+struct Gossiped {
+    kind: GossipKind,
+    digest: [u8; 4],
+    payload: Vec<u8>,
+    id: gossipsub::MessageId,
+    source: PeerId,
+}
+
 /// Decoded, fork-context-checked, but still unverified peer material.
 enum LightClientResponse {
     Bootstrap(Box<Bootstrap<MainnetConsensusSpec>>),
@@ -992,6 +1236,15 @@ trait ConsensusPeers: Send {
         request: LightClientRequest,
         timeout: Duration,
     ) -> Result<LightClientResponse, PeerFailure>;
+
+    /// The next light-client update peers gossip; never, for peers that
+    /// gossip none.
+    async fn gossiped(&mut self) -> Option<Gossiped> {
+        future::pending().await
+    }
+
+    /// Tell gossip whether it forwards `update`.
+    fn validated(&mut self, _update: &Gossiped, _acceptance: gossipsub::MessageAcceptance) {}
 }
 
 /// Opens a consensus peer set of `beacon` that advertises
@@ -1054,7 +1307,7 @@ impl PeerConnector for Libp2pConnector {
             .into_iter()
             .take(config.maximum_peers)
             .collect::<Vec<_>>();
-        let (control, connected) = spawn_swarm(
+        let swarm = spawn_swarm(
             beacon.clone(),
             &peers,
             status.clone(),
@@ -1067,11 +1320,23 @@ impl PeerConnector for Libp2pConnector {
             attempted_peers,
             errors: vec![error.to_string()],
         })?;
+        tokio::spawn(keep_peers(
+            beacon.clone(),
+            config.clone(),
+            self.clock.clone(),
+            swarm.connected.clone(),
+            swarm.dials,
+            peers.iter().map(|peer| peer.peer_id).collect(),
+            cancellation.clone(),
+        ));
         let mut network = P2pNetwork::new(
             Box::new(Libp2pPeers {
                 beacon: beacon.clone(),
-                control,
-                connected,
+                control: swarm.control,
+                connected: swarm.connected,
+                gossip: swarm.gossip,
+                verdicts: swarm.verdicts,
+                drops: swarm.drops,
             }),
             config,
             cancellation,
@@ -1086,10 +1351,60 @@ impl PeerConnector for Libp2pConnector {
     }
 }
 
+/// While fewer than [`TARGET_PEERS`] consensus peers are connected, discover
+/// more and have the swarm dial those not in `dialed`: peers leave, and
+/// many a dial reaches a full or unreachable node.
+async fn keep_peers(
+    beacon: Arc<BeaconNetwork>,
+    config: ConsensusP2pConfig,
+    clock: Clock,
+    connected: watch::Receiver<Vec<PeerId>>,
+    dials: mpsc::Sender<PeerAddress>,
+    mut dialed: HashSet<PeerId>,
+    cancellation: CancellationToken,
+) {
+    let target = TARGET_PEERS.min(config.maximum_peers);
+    loop {
+        tokio::select! {
+            () = cancellation.cancelled() => return,
+            () = tokio::time::sleep(PEER_TOP_UP_INTERVAL) => {}
+        }
+        if connected.borrow().len() >= target {
+            continue;
+        }
+        let slot = current_slot(&beacon, clock.now());
+        let discovered = match discover_peers(&beacon, &config, slot, cancellation.clone()).await {
+            Ok(discovered) => discovered,
+            Err(error) => {
+                debug!(%error, "consensus discovery for more peers failed");
+                continue;
+            }
+        };
+        let fresh = discovered
+            .into_iter()
+            .filter(|peer| dialed.insert(peer.peer_id))
+            .take(config.maximum_peers)
+            .collect::<Vec<_>>();
+        debug!(
+            connected = connected.borrow().len(),
+            dialing = fresh.len(),
+            "dialing more consensus peers"
+        );
+        for peer in fresh {
+            if dials.send(peer).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
 struct Libp2pPeers {
     beacon: Arc<BeaconNetwork>,
     control: libp2p_stream::Control,
     connected: watch::Receiver<Vec<PeerId>>,
+    gossip: mpsc::Receiver<Gossiped>,
+    verdicts: mpsc::UnboundedSender<(gossipsub::MessageId, PeerId, gossipsub::MessageAcceptance)>,
+    drops: mpsc::UnboundedSender<PeerId>,
 }
 
 #[async_trait]
@@ -1100,6 +1415,17 @@ impl ConsensusPeers for Libp2pPeers {
 
     async fn changed(&mut self) -> bool {
         self.connected.changed().await.is_ok()
+    }
+
+    async fn gossiped(&mut self) -> Option<Gossiped> {
+        self.gossip.recv().await
+    }
+
+    fn validated(&mut self, update: &Gossiped, acceptance: gossipsub::MessageAcceptance) {
+        // The swarm may have stopped, and its verdicts with it.
+        let _ = self
+            .verdicts
+            .send((update.id.clone(), update.source, acceptance));
     }
 
     async fn request(
@@ -1128,7 +1454,14 @@ impl ConsensusPeers for Libp2pPeers {
             timeout,
         )
         .await
-        .map_err(PeerFailure::Unavailable)?;
+        .map_err(|error| {
+            // A peer without the light-client protocols serves this node
+            // nothing: its place goes to one that may.
+            if error.contains(UNSUPPORTED_PROTOCOL) {
+                let _ = self.drops.send(peer);
+            }
+            PeerFailure::Unavailable(error)
+        })?;
         decode_light_client_response(&self.beacon, request, &response.payload, response.context)
     }
 }
@@ -1231,6 +1564,9 @@ struct P2pNetwork {
     peer_errors: Vec<String>,
     /// Peers that served invalid material, shared with the source.
     banned: Arc<Mutex<HashSet<PeerId>>>,
+    /// Peers that did not serve a request, and until when they are asked
+    /// after the others.
+    cooling: HashMap<PeerId, tokio::time::Instant>,
 }
 
 impl std::fmt::Debug for P2pNetwork {
@@ -1270,11 +1606,22 @@ impl P2pNetwork {
             attempted_peers,
             peer_errors: Vec::new(),
             banned: Arc::default(),
+            cooling: HashMap::new(),
         }
     }
 
     fn connected_count(&self) -> usize {
         self.peers.connected().len()
+    }
+
+    /// Connected peers that are not banned.
+    fn usable_peers(&self) -> usize {
+        let banned = self.banned.lock().unwrap_or_else(PoisonError::into_inner);
+        self.peers
+            .connected()
+            .iter()
+            .filter(|peer| !banned.contains(*peer))
+            .count()
     }
 
     fn failure(&self, error: String) -> ProbeFailure {
@@ -1320,8 +1667,8 @@ impl P2pNetwork {
     }
 
     /// The next connected peer not yet tried or banned, in random order so
-    /// no single peer answers first every time. Waits for new connections
-    /// until `deadline`.
+    /// no single peer answers first every time, a cooling peer after the
+    /// others. Waits for new connections until `deadline`.
     async fn next_peer(
         &mut self,
         tried: &mut HashSet<PeerId>,
@@ -1334,12 +1681,14 @@ impl P2pNetwork {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
+            let now = tokio::time::Instant::now();
+            self.cooling.retain(|_, until| *until > now);
             let candidate = self
                 .peers
                 .connected()
                 .into_iter()
                 .filter(|peer| !tried.contains(peer) && !banned.contains(peer))
-                .min_by_key(|peer| order.hash_one(peer));
+                .min_by_key(|peer| (self.cooling.contains_key(peer), order.hash_one(peer)));
             if let Some(peer) = candidate {
                 tried.insert(peer);
                 return Ok(Some(peer));
@@ -1377,6 +1726,13 @@ impl P2pNetwork {
         self.peers
             .request(peer, request, remaining.min(PEER_ATTEMPT_TIMEOUT))
             .await
+    }
+
+    /// Ask `peer` after the others for [`PEER_COOLING`]: it did not serve a
+    /// request.
+    fn cool(&mut self, peer: PeerId) {
+        self.cooling
+            .insert(peer, tokio::time::Instant::now() + PEER_COOLING);
     }
 
     /// Ban `peer` for the source's lifetime after it served invalid
@@ -1435,6 +1791,9 @@ struct PeerResponse {
     context: Option<[u8; 4]>,
     payload: Vec<u8>,
 }
+
+/// How opening a stream fails for a protocol the peer does not speak.
+const UNSUPPORTED_PROTOCOL: &str = "does not support";
 
 async fn request_peer(
     control: &mut libp2p_stream::Control,
@@ -1783,6 +2142,150 @@ fn enr_peer_id(enr: &Enr) -> Option<PeerId> {
     Some(PeerId::from_public_key(&public))
 }
 
+#[expect(
+    unreachable_code,
+    reason = "libp2p derives dispatch for uninhabited handler events"
+)]
+mod behaviour {
+    use libp2p::{gossipsub, swarm::NetworkBehaviour};
+
+    /// The requests a light client sends and answers, and the light-client
+    /// updates its peers gossip.
+    #[derive(NetworkBehaviour)]
+    pub(super) struct ConsensusBehaviour {
+        pub(super) stream: libp2p_stream::Behaviour,
+        pub(super) gossipsub: gossipsub::Behaviour<
+            gossipsub::IdentityTransform,
+            gossipsub::WhitelistSubscriptionFilter,
+        >,
+    }
+}
+use behaviour::{ConsensusBehaviour, ConsensusBehaviourEvent};
+
+/// What a running swarm hands its peer set.
+struct SwarmHandles {
+    control: libp2p_stream::Control,
+    connected: watch::Receiver<Vec<PeerId>>,
+    gossip: mpsc::Receiver<Gossiped>,
+    verdicts: mpsc::UnboundedSender<(gossipsub::MessageId, PeerId, gossipsub::MessageAcceptance)>,
+    /// Peers for the swarm to dial.
+    dials: mpsc::Sender<PeerAddress>,
+    /// Peers for the swarm to disconnect and not dial again.
+    drops: mpsc::UnboundedSender<PeerId>,
+}
+
+/// A gossip message's id, as the consensus specs derive it from the topic
+/// and the decompressed payload.
+fn gossip_message_id(message: &gossipsub::Message) -> gossipsub::MessageId {
+    let topic = message.topic.as_str().as_bytes();
+    let decompressed = decompress_gossip(&message.data);
+    let (domain, payload) = decompressed.as_deref().map_or(
+        (MESSAGE_DOMAIN_INVALID_SNAPPY, message.data.as_slice()),
+        |payload| (MESSAGE_DOMAIN_VALID_SNAPPY, payload),
+    );
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update((topic.len() as u64).to_le_bytes());
+    hasher.update(topic);
+    hasher.update(payload);
+    gossipsub::MessageId::from(&hasher.finalize()[..20])
+}
+
+/// A gossiped payload, uncompressed, when it fits a light-client update.
+fn decompress_gossip(data: &[u8]) -> Option<Vec<u8>> {
+    let length = snap::raw::decompress_len(data).ok()?;
+    if length > MAX_GOSSIP_SSZ_BYTES {
+        return None;
+    }
+    snap::raw::Decoder::new().decompress_vec(data).ok()
+}
+
+/// The light-client gossip topics of the fork with `digest`.
+fn gossip_topics(digest: [u8; 4]) -> [(gossipsub::IdentTopic, GossipKind); 2] {
+    let digest = alloy_primitives::hex::encode(digest);
+    [
+        (FINALITY_TOPIC, GossipKind::Finality),
+        (OPTIMISTIC_TOPIC, GossipKind::Optimistic),
+    ]
+    .map(|(name, kind)| {
+        (
+            gossipsub::IdentTopic::new(format!("/eth2/{digest}/{name}/ssz_snappy")),
+            kind,
+        )
+    })
+}
+
+/// The fork digests whose topics carry gossip at `slot`: a fork's from an
+/// epoch before it activates, and the fork's before it for two epochs
+/// after, while peers move over.
+fn gossip_digests(network: &BeaconNetwork, slot: u64) -> BTreeSet<[u8; 4]> {
+    let known = known_fork_digests(network);
+    [
+        slot.saturating_sub(2 * SLOTS_PER_EPOCH),
+        slot,
+        slot.saturating_add(SLOTS_PER_EPOCH),
+    ]
+    .into_iter()
+    .map(|slot| network.fork_digest(slot))
+    .filter(|digest| known.contains(digest))
+    .collect()
+}
+
+/// Subscribe `gossipsub` to the topics of `wanted` and leave those of the
+/// other digests in `subscribed`, which it brings up to date.
+fn subscribe_gossip(
+    gossipsub: &mut gossipsub::Behaviour<
+        gossipsub::IdentityTransform,
+        gossipsub::WhitelistSubscriptionFilter,
+    >,
+    subscribed: &mut BTreeSet<[u8; 4]>,
+    wanted: &BTreeSet<[u8; 4]>,
+) {
+    for digest in wanted.difference(subscribed) {
+        for (topic, _) in gossip_topics(*digest) {
+            if let Err(error) = gossipsub.subscribe(&topic) {
+                warn!(%topic, %error, "could not subscribe to light-client gossip");
+            }
+        }
+    }
+    for digest in subscribed.difference(wanted) {
+        for (topic, _) in gossip_topics(*digest) {
+            gossipsub.unsubscribe(&topic);
+        }
+    }
+    subscribed.clone_from(wanted);
+}
+
+/// Gossip for `topics`. A consensus peer subscribes to far more topics in
+/// one message than the default filter's 100; filtering each to `topics`
+/// keeps its subscriptions to them.
+fn gossip_behaviour(
+    topics: HashSet<gossipsub::TopicHash>,
+) -> Result<
+    gossipsub::Behaviour<gossipsub::IdentityTransform, gossipsub::WhitelistSubscriptionFilter>,
+    String,
+> {
+    // The consensus network signs no gossip, and a message is only
+    // forwarded once it verifies.
+    let config = gossipsub::ConfigBuilder::default()
+        .validation_mode(gossipsub::ValidationMode::Anonymous)
+        .message_id_fn(gossip_message_id)
+        .max_transmit_size(MAX_GOSSIP_WIRE_BYTES)
+        .validate_messages()
+        .heartbeat_interval(Duration::from_millis(700))
+        .history_length(6)
+        .history_gossip(3)
+        .fanout_ttl(Duration::from_secs(60))
+        .build()
+        .map_err(|error| error.to_string())?;
+    gossipsub::Behaviour::new_with_subscription_filter(
+        gossipsub::MessageAuthenticity::Anonymous,
+        config,
+        gossipsub::WhitelistSubscriptionFilter(topics),
+    )
+    .map_err(str::to_owned)
+}
+
 #[allow(clippy::too_many_lines)]
 fn spawn_swarm(
     beacon: Arc<BeaconNetwork>,
@@ -1790,8 +2293,16 @@ fn spawn_swarm(
     status: Vec<u8>,
     clock: Clock,
     cancellation: CancellationToken,
-) -> Result<(libp2p_stream::Control, watch::Receiver<Vec<PeerId>>), ConsensusP2pError> {
+) -> Result<SwarmHandles, ConsensusP2pError> {
     let key = identity::Keypair::generate_secp256k1();
+    // Each fork has its own topics: all are allowed, and the ones of the
+    // forks around the clock subscribed, as the swarm task keeps them.
+    let topics = known_fork_digests(&beacon)
+        .into_iter()
+        .flat_map(|digest| gossip_topics(digest).map(|(topic, kind)| (topic, kind, digest)))
+        .collect::<Vec<_>>();
+    let gossipsub = gossip_behaviour(topics.iter().map(|(topic, ..)| topic.hash()).collect())
+        .map_err(ConsensusP2pError::Network)?;
     let mut swarm = SwarmBuilder::with_existing_identity(key)
         .with_tokio()
         .with_tcp(
@@ -1800,27 +2311,44 @@ fn spawn_swarm(
             yamux::Config::default,
         )
         .map_err(|error| ConsensusP2pError::Network(error.to_string()))?
-        .with_behaviour(|_| libp2p_stream::Behaviour::new())
+        .with_behaviour(|_| ConsensusBehaviour {
+            stream: libp2p_stream::Behaviour::new(),
+            gossipsub,
+        })
         .unwrap_or_else(|never| match never {})
         .with_swarm_config(|config| config.with_idle_connection_timeout(Duration::from_secs(90)))
         .build();
-    let mut control = swarm.behaviour().new_control();
+    let kinds = topics
+        .iter()
+        .map(|(topic, kind, digest)| (topic.hash(), (*kind, *digest)))
+        .collect::<HashMap<_, _>>();
+    let mut subscribed = BTreeSet::new();
+    subscribe_gossip(
+        &mut swarm.behaviour_mut().gossipsub,
+        &mut subscribed,
+        &gossip_digests(&beacon, current_slot(&beacon, clock.now())),
+    );
+    let (gossip_tx, gossip_rx) = mpsc::channel(GOSSIP_QUEUE);
+    let (verdicts_tx, mut verdicts_rx) = mpsc::unbounded_channel();
+    let (dials_tx, mut dials_rx) = mpsc::channel::<PeerAddress>(DIAL_QUEUE);
+    let (drops_tx, mut drops_rx) = mpsc::unbounded_channel::<PeerId>();
+    let mut control = swarm.behaviour().stream.new_control();
     let status_incoming = control
         .accept(StreamProtocol::new(STATUS_PROTOCOL))
         .map_err(|error| ConsensusP2pError::Network(error.to_string()))?;
-    let mut status_v1_control = swarm.behaviour().new_control();
+    let mut status_v1_control = swarm.behaviour().stream.new_control();
     let status_v1_incoming = status_v1_control
         .accept(StreamProtocol::new(STATUS_V1_PROTOCOL))
         .map_err(|error| ConsensusP2pError::Network(error.to_string()))?;
-    let mut ping_control = swarm.behaviour().new_control();
+    let mut ping_control = swarm.behaviour().stream.new_control();
     let ping_incoming = ping_control
         .accept(StreamProtocol::new(PING_PROTOCOL))
         .map_err(|error| ConsensusP2pError::Network(error.to_string()))?;
-    let mut goodbye_control = swarm.behaviour().new_control();
+    let mut goodbye_control = swarm.behaviour().stream.new_control();
     let goodbye_incoming = goodbye_control
         .accept(StreamProtocol::new(GOODBYE_PROTOCOL))
         .map_err(|error| ConsensusP2pError::Network(error.to_string()))?;
-    let peer_addresses = peers
+    let mut peer_addresses = peers
         .iter()
         .map(|peer| (peer.peer_id, peer.address.clone()))
         .collect::<HashMap<_, _>>();
@@ -1858,9 +2386,49 @@ fn spawn_swarm(
     tokio::spawn(async move {
         let mut validated = BTreeSet::new();
         let mut redial_attempts = HashMap::<PeerId, usize>::new();
+        let mut slots = tokio::time::interval(Duration::from_secs(beacon.seconds_per_slot));
+        slots.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 () = cancellation.cancelled() => break,
+                _ = slots.tick() => {
+                    let slot = current_slot(&beacon, clock.now());
+                    let gossipsub = &mut swarm.behaviour_mut().gossipsub;
+                    subscribe_gossip(gossipsub, &mut subscribed, &gossip_digests(&beacon, slot));
+                    if slot.is_multiple_of(SLOTS_PER_EPOCH) {
+                        let subscribers = gossipsub
+                            .all_peers()
+                            .filter(|(_, topics)| topics.iter().any(|topic| kinds.contains_key(*topic)))
+                            .count();
+                        let meshed = gossipsub.all_mesh_peers().count();
+                        debug!(
+                            peers = validated.len(),
+                            subscribers,
+                            meshed,
+                            "consensus peers, those subscribed to light-client gossip and those it is exchanged with"
+                        );
+                    }
+                }
+                Some((id, source, acceptance)) = verdicts_rx.recv() => {
+                    swarm
+                        .behaviour_mut()
+                        .gossipsub
+                        .report_message_validation_result(&id, &source, acceptance);
+                }
+                Some(peer) = dials_rx.recv() => {
+                    let options = DialOpts::peer_id(peer.peer_id)
+                        .addresses(vec![peer.address.clone()])
+                        .build();
+                    if let Err(error) = swarm.dial(options) {
+                        debug!(peer = %peer.peer_id, %error, "could not schedule consensus peer dial");
+                    }
+                    peer_addresses.insert(peer.peer_id, peer.address);
+                }
+                Some(peer) = drops_rx.recv() => {
+                    // No address: a closed connection is not dialed again.
+                    peer_addresses.remove(&peer);
+                    let _ = swarm.disconnect_peer_id(peer);
+                }
                 Some((peer, result)) = status_rx.recv() => {
                     match result {
                         Ok(()) => {
@@ -1875,6 +2443,46 @@ fn spawn_swarm(
                 }
                 event = swarm.select_next_some() => {
                     match event {
+                        SwarmEvent::Behaviour(ConsensusBehaviourEvent::Gossipsub(
+                            gossipsub::Event::Message {
+                                propagation_source,
+                                message_id,
+                                message,
+                            },
+                        )) => {
+                            let gossiped = kinds.get(&message.topic).and_then(|(kind, digest)| {
+                                Some(Gossiped {
+                                    kind: *kind,
+                                    digest: *digest,
+                                    payload: decompress_gossip(&message.data)?,
+                                    id: message_id.clone(),
+                                    source: propagation_source,
+                                })
+                            });
+                            // A full queue drops the update: a newer one follows.
+                            let refused = if let Some(gossiped) = gossiped {
+                                gossip_tx
+                                    .try_send(gossiped)
+                                    .err()
+                                    .map(|_| gossipsub::MessageAcceptance::Ignore)
+                            } else {
+                                debug!(
+                                    source = %propagation_source,
+                                    "a peer gossiped a light-client payload that does not decompress"
+                                );
+                                Some(gossipsub::MessageAcceptance::Reject)
+                            };
+                            if let Some(acceptance) = refused {
+                                swarm
+                                    .behaviour_mut()
+                                    .gossipsub
+                                    .report_message_validation_result(
+                                        &message_id,
+                                        &propagation_source,
+                                        acceptance,
+                                    );
+                            }
+                        }
                         SwarmEvent::ConnectionEstablished { peer_id, .. } => {
                             let mut peer_control = status_control.clone();
                             let peer_status = status.clone();
@@ -1944,7 +2552,14 @@ fn spawn_swarm(
             }
         }
     });
-    Ok((control, connected_rx))
+    Ok(SwarmHandles {
+        control,
+        connected: connected_rx,
+        gossip: gossip_rx,
+        verdicts: verdicts_tx,
+        dials: dials_tx,
+        drops: drops_tx,
+    })
 }
 
 async fn handle_status_requests(
@@ -2238,6 +2853,10 @@ mod tests {
         late: Mutex<BTreeSet<PeerId>>,
         revealed: watch::Sender<bool>,
         requests: Mutex<Vec<String>>,
+        /// Updates the peers gossip next, and what the node answered each.
+        gossip: Mutex<std::collections::VecDeque<Gossiped>>,
+        gossiped: tokio::sync::Notify,
+        verdicts: Mutex<Vec<gossipsub::MessageAcceptance>>,
         connects: AtomicUsize,
         /// The banned peers each connection was asked to skip.
         dial_bans: Mutex<Vec<HashSet<PeerId>>>,
@@ -2250,6 +2869,9 @@ mod tests {
                 late: Mutex::default(),
                 revealed: watch::channel(false).0,
                 requests: Mutex::default(),
+                gossip: Mutex::default(),
+                gossiped: tokio::sync::Notify::new(),
+                verdicts: Mutex::default(),
                 connects: AtomicUsize::default(),
                 dial_bans: Mutex::default(),
             }
@@ -2292,6 +2914,21 @@ mod tests {
             self.requests.lock().expect("requests").clone()
         }
 
+        /// Have a peer gossip `payload`, an update's SSZ, on `kind`'s topic.
+        fn gossip(&self, kind: GossipKind, payload: Vec<u8>) {
+            let mut gossip = self.gossip.lock().expect("gossip");
+            let id = u8::try_from(gossip.len()).expect("few updates");
+            gossip.push_back(Gossiped {
+                kind,
+                digest: MAINNET_BEACON.fork_digest(ATTESTED_SLOT),
+                payload,
+                id: gossipsub::MessageId::from(vec![id]),
+                source: PeerId::random(),
+            });
+            drop(gossip);
+            self.gossiped.notify_one();
+        }
+
         fn count(&self, fragment: &str) -> usize {
             self.requests()
                 .iter()
@@ -2322,6 +2959,23 @@ mod tests {
 
         async fn changed(&mut self) -> bool {
             self.revealed.changed().await.is_ok()
+        }
+
+        async fn gossiped(&mut self) -> Option<Gossiped> {
+            loop {
+                if let Some(update) = self.script.gossip.lock().expect("gossip").pop_front() {
+                    return Some(update);
+                }
+                self.script.gossiped.notified().await;
+            }
+        }
+
+        fn validated(&mut self, _update: &Gossiped, acceptance: gossipsub::MessageAcceptance) {
+            self.script
+                .verdicts
+                .lock()
+                .expect("verdicts")
+                .push(acceptance);
         }
 
         async fn request(
@@ -2623,6 +3277,84 @@ mod tests {
         assert_eq!(script.count(&format!("{} finality", peers[0])), refreshes);
     }
 
+    /// Gossip brings a head no request did: a forged one is refused, the
+    /// signed one published and forwarded, and a copy of it, like the
+    /// finality update the node already holds, neither.
+    #[tokio::test(start_paused = true)]
+    async fn gossiped_heads_are_published_once_they_verify() {
+        let (script, _) = Script::new(&[Behaviour::LowParticipation]);
+        let heads = AttestedHeadPublisher::new();
+        let source = scripted_source(
+            &script,
+            simulated_clock(slot_time(SIGNATURE_SLOT) + 60),
+            AnchorFile::Disabled,
+            Duration::from_secs(DAY),
+        )
+        .with_attested_heads(heads.clone());
+        let mut events = source
+            .subscribe(checkpoint(bootstrap_anchor()), CancellationToken::new())
+            .await
+            .expect("subscribe");
+        assert_eq!(finalized_slot(events.next().await), FINALIZED_SLOT);
+        assert_eq!(heads.latest(), None);
+        let honest = optimistic_ssz(&fixture_optimistic(Behaviour::Honest));
+        script.gossip(
+            GossipKind::Optimistic,
+            optimistic_ssz(&fixture_optimistic(Behaviour::ForgedOptimistic)),
+        );
+        script.gossip(GossipKind::Optimistic, honest.clone());
+        script.gossip(GossipKind::Optimistic, honest);
+        script.gossip(
+            GossipKind::Finality,
+            finality_ssz(&fixture_finality(Behaviour::Honest)),
+        );
+        let quiet = tokio::time::timeout(Duration::from_millis(100), events.next()).await;
+        assert!(quiet.is_err(), "no finality event is due: {quiet:?}");
+        assert_eq!(
+            heads.latest().expect("the gossiped head").beacon_slot,
+            ATTESTED_SLOT
+        );
+        let verdicts = script.verdicts.lock().expect("verdicts");
+        assert!(
+            matches!(
+                verdicts[..],
+                [
+                    gossipsub::MessageAcceptance::Reject,
+                    gossipsub::MessageAcceptance::Accept,
+                    gossipsub::MessageAcceptance::Ignore,
+                    gossipsub::MessageAcceptance::Ignore,
+                ]
+            ),
+            "{verdicts:?}"
+        );
+    }
+
+    /// A fork's topics are subscribed from an epoch before it activates, and
+    /// the fork's before it left two epochs after.
+    #[test]
+    fn gossip_topics_follow_a_fork_from_an_epoch_before_to_two_after() {
+        let fulu = MAINNET_BEACON
+            .forks
+            .iter()
+            .find(|fork| fork.name == "fulu")
+            .expect("Mainnet schedules Fulu")
+            .epoch
+            * SLOTS_PER_EPOCH;
+        let (old, new) = (
+            MAINNET_BEACON.fork_digest(fulu - 1),
+            MAINNET_BEACON.fork_digest(fulu),
+        );
+        assert_ne!(old, new);
+        let at = |slot| gossip_digests(&MAINNET_BEACON, slot);
+        assert_eq!(at(fulu - SLOTS_PER_EPOCH - 1), BTreeSet::from([old]));
+        assert_eq!(at(fulu - SLOTS_PER_EPOCH), BTreeSet::from([old, new]));
+        assert_eq!(
+            at(fulu + 2 * SLOTS_PER_EPOCH - 1),
+            BTreeSet::from([old, new])
+        );
+        assert_eq!(at(fulu + 2 * SLOTS_PER_EPOCH), BTreeSet::from([new]));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn refreshes_skip_heads_no_newer_than_the_published_one() {
         let (script, _) = Script::new(&[Behaviour::Honest, Behaviour::Honest]);
@@ -2673,15 +3405,12 @@ mod tests {
         assert!(script.count("optimistic") >= 4, "a stale peer was banned");
     }
 
-    /// Encode `update` as the SSZ `LightClientOptimisticUpdate` a peer sends:
-    /// the offset of the attested header, the sync aggregate, and the
-    /// signature slot, then the header: its beacon header, the offset of the
+    /// A light-client header as SSZ: its beacon header, the offset of the
     /// execution payload header, and the execution branch, then the payload
     /// header.
-    fn optimistic_ssz(update: &OptimisticUpdate<MainnetConsensusSpec>) -> Vec<u8> {
+    fn header_ssz(header: &helios_consensus_core::types::LightClientHeader) -> Vec<u8> {
         use ssz::Encode as _;
 
-        let header = update.attested_header();
         let beacon = header.beacon().as_ssz_bytes();
         let branch = header
             .execution_branch()
@@ -2691,13 +3420,21 @@ mod tests {
             .execution()
             .expect("a Capella header has an execution payload")
             .as_ssz_bytes();
-        let header_offset = beacon.len() + 4 + branch.len();
-        assert_eq!(header_offset, 244);
-        let mut encoded_header = beacon;
-        encoded_header
-            .extend_from_slice(&u32::try_from(header_offset).expect("offset").to_le_bytes());
-        encoded_header.extend_from_slice(&branch);
-        encoded_header.extend_from_slice(&execution);
+        let offset = beacon.len() + 4 + branch.len();
+        assert_eq!(offset, 244);
+        let mut encoded = beacon;
+        encoded.extend_from_slice(&u32::try_from(offset).expect("offset").to_le_bytes());
+        encoded.extend_from_slice(&branch);
+        encoded.extend_from_slice(&execution);
+        encoded
+    }
+
+    /// Encode `update` as the SSZ `LightClientOptimisticUpdate` a peer sends:
+    /// the offset of the attested header, the sync aggregate, and the
+    /// signature slot, then the header.
+    fn optimistic_ssz(update: &OptimisticUpdate<MainnetConsensusSpec>) -> Vec<u8> {
+        use ssz::Encode as _;
+
         let aggregate = update.sync_aggregate().as_ssz_bytes();
         let offset = 4 + aggregate.len() + 8;
         assert_eq!(offset, 172);
@@ -2707,7 +3444,36 @@ mod tests {
             .to_vec();
         encoded.extend_from_slice(&aggregate);
         encoded.extend_from_slice(&update.signature_slot().to_le_bytes());
-        encoded.extend_from_slice(&encoded_header);
+        encoded.extend_from_slice(&header_ssz(&update.attested_header()));
+        encoded
+    }
+
+    /// Encode `update` as the SSZ `LightClientFinalityUpdate` a peer sends:
+    /// the offsets of the attested and the finalized header, the finality
+    /// branch, the sync aggregate and the signature slot, then the headers.
+    fn finality_ssz(update: &FinalityUpdate<MainnetConsensusSpec>) -> Vec<u8> {
+        use ssz::Encode as _;
+
+        let (attested, finalized) = (
+            header_ssz(&update.attested_header()),
+            header_ssz(&update.finalized_header()),
+        );
+        let branch = update
+            .finality_branch()
+            .iter()
+            .flat_map(|node| node.0)
+            .collect::<Vec<_>>();
+        let aggregate = update.sync_aggregate().as_ssz_bytes();
+        let offset = 4 + 4 + branch.len() + aggregate.len() + 8;
+        let mut encoded = Vec::new();
+        for offset in [offset, offset + attested.len()] {
+            encoded.extend_from_slice(&u32::try_from(offset).expect("offset").to_le_bytes());
+        }
+        encoded.extend_from_slice(&branch);
+        encoded.extend_from_slice(&aggregate);
+        encoded.extend_from_slice(&update.signature_slot().to_le_bytes());
+        encoded.extend_from_slice(&attested);
+        encoded.extend_from_slice(&finalized);
         encoded
     }
 
@@ -3015,13 +3781,13 @@ mod tests {
             .expect("subscribe");
         assert_eq!(finalized_slot(events.next().await), FINALIZED_SLOT);
 
-        // One peer forges and the other falls behind, so each refresh
-        // exhausts the peer set and reconnects.
+        // One peer forges and the other falls behind, so every refresh
+        // exhausts the peer set, and the third in a row reconnects.
         script.set(peers[0], Behaviour::Forged);
         script.set(peers[1], Behaviour::Stale);
         let before = script.requests().len();
         let quiet =
-            tokio::time::timeout(Duration::from_secs(5 * SLOT_SECONDS), events.next()).await;
+            tokio::time::timeout(Duration::from_secs(8 * SLOT_SECONDS), events.next()).await;
         assert!(quiet.is_err(), "the stream ended: {quiet:?}");
         assert!(
             script.connects.load(Ordering::SeqCst) >= 2,

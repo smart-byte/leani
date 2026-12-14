@@ -274,7 +274,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        decode::{decode_block, frame},
+        decode::{WithdrawalsRule, decode_block, frame},
         feed::{FeedConfig, Message, signed_blocks},
     };
 
@@ -318,7 +318,7 @@ mod tests {
         assert_eq!(signed.len(), served.len());
         for (block, json) in signed.iter().zip(&served) {
             let made = sequenced_frame(block, &parent, CHAIN, &source(), 0).unwrap();
-            let decoded = decode_block(json, &Value::Null).unwrap();
+            let decoded = decode_block(json, &Value::Null, WithdrawalsRule::Other).unwrap();
             let served = frame(&decoded, CHAIN, &source(), Finality::Unattested, 0, None).unwrap();
             assert_eq!(made.block, served.block);
             assert_eq!(
@@ -341,7 +341,7 @@ mod tests {
                 .map(|transaction| transaction["hash"].clone())
                 .collect();
             let header = frame(
-                &decode_block(&header, &Value::Null).unwrap(),
+                &decode_block(&header, &Value::Null, WithdrawalsRule::Other).unwrap(),
                 CHAIN,
                 &source(),
                 Finality::Unattested,

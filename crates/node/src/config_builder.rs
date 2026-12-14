@@ -436,6 +436,7 @@ fn history_start(
                 "{}'s blocks follow no fixed cadence, so history in days has no block: give history.fromBlock instead",
                 chain.name
             )),
+            leani_chain::Family::Bsc => Err(format!("{} cannot be followed yet", chain.name)),
         },
         Some(_) => Err("history takes exactly one of fromBlock and lastDays".to_owned()),
     }
