@@ -4,16 +4,30 @@
 //! cannot be reconstructed from retained material. This is safer than
 //! manufacturing partial blocks or receipts that look like complete RPC data.
 
+mod archive;
 mod browser_guard;
+mod call;
+mod etherscan;
+mod fees;
+mod filters;
+mod fork;
+mod otterscan;
+mod send;
+mod simulate;
+mod state;
+mod trace;
+
+pub use archive::{RangeCallOutcome, simulate_call_range};
+pub use send::{TransactionPeers, TransactionRelays};
 
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use alloy_consensus::{
@@ -33,7 +47,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{
-        DefaultBodyLimit, State,
+        DefaultBodyLimit, Path, State,
         rejection::BytesRejection,
         ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code},
     },
@@ -73,6 +87,9 @@ const METHOD_NOT_FOUND: i64 = -32_601;
 const INVALID_PARAMS: i64 = -32_602;
 const INTERNAL_ERROR: i64 = -32_603;
 const DATA_UNAVAILABLE: i64 = -32_004;
+/// How old the newest block of a node that follows its chain may be for
+/// `latest` to name it: ten Ethereum slots, as other light clients allow.
+pub const MAX_LATEST_AGE: Duration = Duration::from_secs(120);
 const LIMIT_EXCEEDED: i64 = -32_005;
 /// The `-32005` reason of a response past `max_response_bytes`.
 const RESPONSE_SIZE_LIMIT_EXCEEDED: &str = "response_size_limit_exceeded";
@@ -116,9 +133,9 @@ pub fn rpc_compatibility_snapshot(
     frame: &BlockFrame,
     schedule: &BlobSchedule,
 ) -> Result<RpcCompatibilitySnapshot, RpcCompatibilityError> {
-    let block_hashes = rpc_block(frame, false).map_err(RpcCompatibilityError::from)?;
-    let block_full = rpc_block(frame, true).map_err(RpcCompatibilityError::from)?;
-    let receipts = rpc_receipts(frame, schedule)
+    let block_hashes = rpc_block(frame, false, None).map_err(RpcCompatibilityError::from)?;
+    let block_full = rpc_block(frame, true, None).map_err(RpcCompatibilityError::from)?;
+    let receipts = rpc_receipts(frame, schedule, None)
         .and_then(serialize_rpc)
         .map_err(RpcCompatibilityError::from)?;
     Ok(RpcCompatibilitySnapshot {
@@ -227,19 +244,33 @@ impl Default for RpcOutboundBudget {
     }
 }
 
+pub use state::{ProofCheck, ProvenFields, ProvenState, StatePeers, StateReads, StorageSlots};
+
 /// RPC transport and readiness settings.
 #[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct RpcConfig {
     pub chain_id: ChainId,
+    /// Where `eth_getBalance`, `eth_getStorageAt` and the other state
+    /// methods read from.
+    pub state: StateReads,
     pub max_request_bytes: usize,
     pub readiness: RpcReadiness,
     pub max_log_range: u64,
+    /// The most blocks an `eth_getLogs` query that names its contracts may
+    /// span: `max_log_range` unless a logs corpus answers such a query, which
+    /// reads a contract's logs without every block's receipts.
+    pub max_contract_log_range: u64,
     pub websocket_enabled: bool,
     pub history: Option<HistoricalRpc>,
     /// Browser origins, besides loopback ones, allowed to call RPC, as
     /// lowercase ASCII serializations such as `https://app.example`. Requests
     /// with any other `Origin` header get HTTP 403.
     pub allowed_origins: BTreeSet<String>,
+    /// `Host` names, besides `localhost`, that requests to the
+    /// Etherscan-style API may address, in lowercase. IP addresses always
+    /// pass; any other name gets HTTP 421.
+    pub allowed_hosts: BTreeSet<String>,
     pub max_batch_requests: usize,
     pub max_response_bytes: usize,
     pub max_log_results: usize,
@@ -263,18 +294,38 @@ pub struct RpcConfig {
     /// Whether `safe` names the newest confirmed block, while
     /// `[confirmation]` is active, instead of the finalized head.
     pub confirmed_safe: bool,
+    /// What `eth_sendRawTransaction` hands signed transactions to; without
+    /// relays the method is refused. Clone the config when serving multiple
+    /// listeners, so they see the same sent transactions.
+    pub transaction_relays: TransactionRelays,
+    /// On a node that follows its chain, how old the newest block may be
+    /// for `latest` to name it; past it, a read at `latest` is refused as
+    /// retryable and `eth_syncing` reports the node behind, so a wallet
+    /// never takes a head that stopped for the chain's. `None` on a node
+    /// that follows no chain, whose newest block is its last.
+    /// Serve Otterscan / Erigon explorer JSON-RPC methods (`ots_*` and
+    /// `erigon_getHeaderByNumber`). Disabled by default.
+    pub otterscan: bool,
+    /// Mount the Etherscan-compatible account HTTP API (`GET /api` and
+    /// `GET /v2/api`) on the JSON-RPC HTTP listener when an archive is
+    /// configured. Disabled by default.
+    pub account_api: bool,
+    pub max_head_age: Option<Duration>,
 }
 
 impl Default for RpcConfig {
     fn default() -> Self {
         Self {
             chain_id: ChainId(1),
+            state: StateReads::default(),
             max_request_bytes: 1_048_576,
             readiness: RpcReadiness::default(),
             max_log_range: 1_024,
+            max_contract_log_range: 1_024,
             websocket_enabled: false,
             history: None,
             allowed_origins: BTreeSet::new(),
+            allowed_hosts: BTreeSet::new(),
             max_batch_requests: DEFAULT_MAX_BATCH_REQUESTS,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             max_log_results: DEFAULT_MAX_LOG_RESULTS,
@@ -287,6 +338,10 @@ impl Default for RpcConfig {
             shutdown: CancellationToken::new(),
             websocket_sessions: TaskTracker::new(),
             confirmed_safe: false,
+            transaction_relays: TransactionRelays::default(),
+            otterscan: false,
+            account_api: false,
+            max_head_age: None,
         }
     }
 }
@@ -321,6 +376,33 @@ impl Default for HistoricalRpcConfig {
     }
 }
 
+/// The block hashes a history source's blocks must carry: an archive's,
+/// which its signed manifest roots, up to its last block.
+pub trait PinnedHashes: Send + Sync {
+    /// The hash block `number` must carry, `None` for a block the pins do
+    /// not cover.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the hash cannot be read, which leaves the block unserved.
+    fn pinned(&self, number: u64) -> Result<Option<B256>, String>;
+}
+
+impl PinnedHashes for leani_archive::ArchiveHandle {
+    fn pinned(&self, number: u64) -> Result<Option<B256>, String> {
+        self.current().pinned(number)
+    }
+}
+
+impl PinnedHashes for leani_archive::Archive {
+    fn pinned(&self, number: u64) -> Result<Option<B256>, String> {
+        if number > self.head() {
+            return Ok(None);
+        }
+        self.block_hash(number).map_err(|error| error.to_string())
+    }
+}
+
 /// Interchangeable, bounded history backends used only for the lifetime of an
 /// RPC call.
 #[derive(Clone)]
@@ -328,6 +410,8 @@ pub struct HistoricalRpc {
     sources: Arc<Vec<Arc<dyn HistorySource>>>,
     config: HistoricalRpcConfig,
     request_slots: Arc<Semaphore>,
+    pins: Option<Arc<dyn PinnedHashes>>,
+    frames: Option<Arc<leani_archive::DiskCache>>,
 }
 
 impl std::fmt::Debug for HistoricalRpc {
@@ -347,6 +431,8 @@ impl std::fmt::Debug for HistoricalRpc {
                 "available_request_slots",
                 &self.request_slots.available_permits(),
             )
+            .field("pinned", &self.pins.is_some())
+            .field("keeps_frames", &self.frames.is_some())
             .finish()
     }
 }
@@ -385,13 +471,117 @@ impl HistoricalRpc {
             sources: Arc::new(sources),
             config,
             request_slots,
+            pins: None,
+            frames: None,
         })
+    }
+
+    /// Serve a block the pins cover only under the hash they name: a source
+    /// that sends another, of another branch or bytes a mirror changed, has
+    /// failed, and the next one is asked.
+    #[must_use]
+    pub fn with_pins(mut self, pins: Arc<dyn PinnedHashes>) -> Self {
+        self.pins = Some(pins);
+        self
+    }
+
+    /// Keep the blocks sources send, whole and unfiltered, in `cache`, within
+    /// its size, and answer a later fetch of them from there: finalized
+    /// blocks never change.
+    #[must_use]
+    pub fn with_frames(mut self, cache: Arc<leani_archive::DiskCache>) -> Self {
+        self.frames = Some(cache);
+        self
+    }
+
+    /// The frames of `range` the cache keeps with what `request` asks: none
+    /// unless it keeps every one.
+    async fn kept(&self, request: &DataRequest) -> Option<Vec<BlockFrame>> {
+        let cache = self.frames.clone()?;
+        if request.filters != FilterSet::default() {
+            return None;
+        }
+        let (chain_id, range) = (request.chain_id, request.range);
+        let kept = tokio::task::spawn_blocking(move || {
+            (range.start().0..=range.end().0)
+                .map(|number| cache.whole(frame_key(chain_id, number)))
+                .collect::<Option<Vec<_>>>()
+        })
+        .await
+        .ok()??;
+        let frames = kept
+            .iter()
+            .map(|bytes| {
+                leani_primitives::durable::decode(
+                    leani_primitives::durable::DurableKind::BlockFrame,
+                    leani_primitives::BLOCK_FRAME_SCHEMA_VERSION,
+                    bytes,
+                )
+                .ok()
+            })
+            .collect::<Option<Vec<BlockFrame>>>()?;
+        validate_historical_frames(&frames, request).ok()?;
+        Some(frames)
+    }
+
+    /// Keep `frames`, sent for `request`, in the cache.
+    async fn keep(&self, request: &DataRequest, frames: &[BlockFrame]) {
+        let Some(cache) = self.frames.clone() else {
+            return;
+        };
+        if request.filters != FilterSet::default() {
+            return;
+        }
+        let encoded = frames
+            .iter()
+            .filter_map(|frame| {
+                let bytes = leani_primitives::durable::encode(
+                    leani_primitives::durable::DurableKind::BlockFrame,
+                    leani_primitives::BLOCK_FRAME_SCHEMA_VERSION,
+                    frame,
+                )
+                .ok()?;
+                Some((frame_key(request.chain_id, frame.block.number.0), bytes))
+            })
+            .collect::<Vec<_>>();
+        let _ = tokio::task::spawn_blocking(move || {
+            for (key, bytes) in encoded {
+                cache.keep_whole(key, &bytes);
+            }
+        })
+        .await;
+    }
+
+    /// Whether every frame of `frames` carries the hash the pins name for
+    /// its block.
+    async fn pinned(&self, frames: &[(u64, BlockHash)]) -> Result<bool, HistoricalRpcError> {
+        let Some(pins) = self.pins.clone() else {
+            return Ok(true);
+        };
+        let frames = frames.to_vec();
+        tokio::task::spawn_blocking(move || {
+            for (number, hash) in frames {
+                match pins.pinned(number) {
+                    Ok(Some(pinned)) if pinned.0 != hash.0 => return Ok(false),
+                    Ok(_) => {}
+                    Err(_) => return Err(HistoricalRpcError::Source),
+                }
+            }
+            Ok(true)
+        })
+        .await
+        .map_err(|_| HistoricalRpcError::Source)?
     }
 
     fn supports(&self, chain_id: ChainId, required: CapabilitySet) -> bool {
         self.sources
             .iter()
             .any(|source| self.source_supports(source.as_ref(), chain_id, required))
+    }
+
+    /// Blocks one fetch spans at most.
+    pub(crate) const fn max_range(&self) -> u64 {
+        self.config.max_range
     }
 
     fn supports_block_hash_lookup(&self, chain_id: ChainId, required: CapabilitySet) -> bool {
@@ -433,6 +623,56 @@ impl HistoricalRpc {
             && descriptor.trust >= self.config.minimum_trust.max(policy_trust)
     }
 
+    /// The uncle headers of block `number` from the first source, by
+    /// priority, whose list hashes to `ommers_hash`, the commitment of the
+    /// header the caller trusts. `None` means no source holds that list.
+    async fn ommers(
+        &self,
+        chain_id: ChainId,
+        number: BlockNumber,
+        ommers_hash: B256,
+    ) -> Result<Option<Vec<ConsensusHeader>>, HistoricalRpcError> {
+        let budget = SourceBudget {
+            max_input_bytes: self.config.max_input_bytes,
+            max_frame_bytes: self.config.max_frame_bytes,
+            max_frames: 1,
+            max_buffered_frames: self.config.max_buffered_frames,
+            max_in_flight_requests: self.config.max_in_flight_requests,
+            temporary_disk_bytes: self.config.temporary_disk_bytes,
+            max_resident_bytes: self.config.max_input_bytes,
+        };
+        let result = tokio::time::timeout(self.config.timeout, async {
+            let _permit = self
+                .request_slots
+                .acquire()
+                .await
+                .map_err(|_| HistoricalRpcError::Unavailable)?;
+            let mut candidates = self
+                .sources
+                .iter()
+                .filter(|source| source.descriptor().chain_id == chain_id)
+                .collect::<Vec<_>>();
+            candidates.sort_by_key(|source| source.descriptor().priority);
+            for source in candidates {
+                let Some(list) = source
+                    .ommers(chain_id, number, budget)
+                    .await
+                    .map_err(|error| historical_source_error(&error))?
+                else {
+                    continue;
+                };
+                if alloy_primitives::keccak256(&list) == ommers_hash
+                    && let Ok(ommers) = alloy_rlp::decode_exact::<Vec<ConsensusHeader>>(&list)
+                {
+                    return Ok(Some(ommers));
+                }
+            }
+            Ok(None)
+        })
+        .await;
+        result.unwrap_or(Err(HistoricalRpcError::Timeout))
+    }
+
     async fn block_by_hash(
         &self,
         chain_id: ChainId,
@@ -457,6 +697,9 @@ impl HistoricalRpc {
                     .block_by_hash(chain_id, hash, required)
                     .await
                     .map_err(|error| historical_source_error(&error))?
+                    && self
+                        .pinned(&[(frame.block.number.0, frame.block.hash)])
+                        .await?
                 {
                     return Ok(Some(frame));
                 }
@@ -491,6 +734,12 @@ impl HistoricalRpc {
                     .transaction_by_hash(chain_id, hash, required)
                     .await
                     .map_err(|error| historical_source_error(&error))?
+                    && self
+                        .pinned(&[(
+                            transaction.frame.block.number.0,
+                            transaction.frame.block.hash,
+                        )])
+                        .await?
                 {
                     return Ok(Some(transaction));
                 }
@@ -508,8 +757,35 @@ impl HistoricalRpc {
         required: CapabilitySet,
         filters: FilterSet,
     ) -> Result<Vec<BlockFrame>, HistoricalRpcError> {
-        if range.len() > self.config.max_range {
+        self.fetch_within(chain_id, range, required, filters, self.config.max_range)
+            .await
+    }
+
+    /// As [`Self::fetch`], of a range of `max_range` blocks at most: a
+    /// caller that bounds its ranges by what it asks, as `eth_getLogs` does
+    /// a query that names its contracts, passes its own bound.
+    async fn fetch_within(
+        &self,
+        chain_id: ChainId,
+        range: BlockRange,
+        required: CapabilitySet,
+        filters: FilterSet,
+        max_range: u64,
+    ) -> Result<Vec<BlockFrame>, HistoricalRpcError> {
+        if range.len() > max_range {
             return Err(HistoricalRpcError::RangeLimit);
+        }
+        let request = self.data_request(chain_id, range, required, filters);
+        if let Some(frames) = self.kept(&request).await {
+            // A frame kept before the pins reached its block is held to
+            // them like a fresh one: the sources are asked again otherwise.
+            let hashes: Vec<(u64, BlockHash)> = frames
+                .iter()
+                .map(|frame| (frame.block.number.0, frame.block.hash))
+                .collect();
+            if self.pinned(&hashes).await? {
+                return Ok(frames);
+            }
         }
         let cancellation = CancellationToken::new();
         let result = tokio::time::timeout(self.config.timeout, async {
@@ -518,27 +794,27 @@ impl HistoricalRpc {
                 .acquire()
                 .await
                 .map_err(|_| HistoricalRpcError::Unavailable)?;
-            self.fetch_inner(chain_id, range, required, filters, cancellation.clone())
-                .await
+            self.fetch_inner(&request, cancellation.clone()).await
         })
         .await;
-        if let Ok(result) = result {
-            result
-        } else {
+        let Ok(result) = result else {
             cancellation.cancel();
-            Err(HistoricalRpcError::Timeout)
-        }
+            return Err(HistoricalRpcError::Timeout);
+        };
+        let frames = result?;
+        self.keep(&request, &frames).await;
+        Ok(frames)
     }
 
-    async fn fetch_inner(
+    /// What a fetch of `range` asks its sources.
+    fn data_request(
         &self,
         chain_id: ChainId,
         range: BlockRange,
         required: CapabilitySet,
         filters: FilterSet,
-        cancellation: CancellationToken,
-    ) -> Result<Vec<BlockFrame>, HistoricalRpcError> {
-        let request = DataRequest {
+    ) -> DataRequest {
+        DataRequest {
             chain_id,
             range,
             required,
@@ -552,7 +828,14 @@ impl HistoricalRpc {
             minimum_finality: Finality::Finalized,
             verification_policy: self.config.verification_policy,
             sparse: false,
-        };
+        }
+    }
+
+    async fn fetch_inner(
+        &self,
+        request: &DataRequest,
+        cancellation: CancellationToken,
+    ) -> Result<Vec<BlockFrame>, HistoricalRpcError> {
         let mut candidates = self.sources.iter().cloned().collect::<Vec<_>>();
         let mut last_error = None;
         while !candidates.is_empty() {
@@ -562,7 +845,7 @@ impl HistoricalRpc {
                 .collect::<Vec<_>>();
             let selected = match select_source(
                 &descriptors,
-                &request,
+                request,
                 SelectionPolicy {
                     minimum_trust: self.config.minimum_trust,
                     prefer_complete: true,
@@ -579,7 +862,7 @@ impl HistoricalRpc {
                 .ok_or(HistoricalRpcError::Invalid)?;
             let source = candidates.remove(position);
             match self
-                .fetch_from_source(source.as_ref(), &request, cancellation.clone())
+                .fetch_from_source(source.as_ref(), request, cancellation.clone())
                 .await
             {
                 Ok(frames) => return Ok(frames),
@@ -636,8 +919,26 @@ impl HistoricalRpc {
             }
         }
         validate_historical_frames(&frames, request)?;
+        let hashes: Vec<(u64, BlockHash)> = frames
+            .iter()
+            .map(|frame| (frame.block.number.0, frame.block.hash))
+            .collect();
+        if !self.pinned(&hashes).await? {
+            return Err(HistoricalRpcError::Invalid);
+        }
         Ok(frames)
     }
+}
+
+/// The key a [`HistoricalRpc`] keeps the frame of `chain_id`'s block `number`
+/// under, with the frame schema in it: a frame of another schema is never
+/// read.
+fn frame_key(chain_id: ChainId, number: u64) -> alloy_primitives::B256 {
+    alloy_primitives::keccak256(format!(
+        "leani history frame {} {} {number}",
+        leani_primitives::BLOCK_FRAME_SCHEMA_VERSION,
+        chain_id.0
+    ))
 }
 
 fn historical_source_error(error: &SourceError) -> HistoricalRpcError {
@@ -694,7 +995,11 @@ fn validate_historical_frames(
         {
             return Err(HistoricalRpcError::Invalid);
         }
-        if let Material::Complete(header) = &frame.header
+        // A block's body carries the withdrawals its header commits to, so
+        // block answers built from a frame are whole; a request for the
+        // header alone takes no body.
+        if request.required != CapabilitySet::of(Capability::Header)
+            && let Material::Complete(header) = &frame.header
             && header.withdrawals_root.is_some()
             && !matches!(frame.withdrawals, Material::Complete(_))
         {
@@ -752,12 +1057,51 @@ async fn canonical_head(state: &RpcState) -> Result<Option<BlockRef>, RpcError> 
 /// a reorg could remove. `None` before the node knows any block.
 async fn reported_head(state: &RpcState) -> Result<Option<BlockNumber>, RpcError> {
     let tip = canonical_head(state).await?.map(|head| head.number);
-    let finalized = state
-        .store
-        .finalized_through(state.progress.descriptor())
-        .await
-        .map_err(|error| RpcError::store(&error))?;
-    Ok(tip.max(finalized))
+    let finalized = match &state.progress {
+        Some(progress) => state
+            .store
+            .finalized_through(progress.descriptor())
+            .await
+            .map_err(|error| RpcError::store(&error))?,
+        None => None,
+    };
+    // An archive's blocks are finalized history, which the chain has reached.
+    let archived = state
+        .config
+        .state
+        .archive
+        .as_ref()
+        .map(|archive| BlockNumber(archive.current().head()));
+    Ok(tip.max(finalized).max(archived))
+}
+
+/// The head a read at `latest` answers at: [`reported_head`], while the
+/// chain's newest block is no older than [`RpcConfig::max_head_age`].
+///
+/// # Errors
+///
+/// Refuses, as retryable, while the newest block is older or unknown.
+async fn latest_head(state: &RpcState) -> Result<Option<BlockNumber>, RpcError> {
+    if let Some(age) = stale_head(state).await? {
+        return Err(RpcError::head_stale(age));
+    }
+    reported_head(state).await
+}
+
+/// How long ago the chain's newest block was, when that passes
+/// [`RpcConfig::max_head_age`]: `Some(None)` while the node knows no block
+/// of the chain it follows, `None` for a fresh head and without a limit.
+pub(crate) async fn stale_head(state: &RpcState) -> Result<Option<Option<Duration>>, RpcError> {
+    let Some(limit) = state.config.max_head_age else {
+        return Ok(None);
+    };
+    let Some(tip) = canonical_head(state).await? else {
+        return Ok(Some(None));
+    };
+    let age = SystemTime::now()
+        .duration_since(UNIX_EPOCH + Duration::from_secs(tip.timestamp))
+        .unwrap_or_default();
+    Ok((age > limit).then_some(Some(age)))
 }
 
 /// Dynamically shared live readiness for JSON-RPC metadata.
@@ -778,18 +1122,33 @@ impl RpcReadiness {
 #[derive(Clone)]
 struct RpcState {
     store: SqliteStore,
-    progress: Arc<dyn Processor>,
+    /// The processor whose cursor tells indexing progress; none on a node
+    /// without processors, such as one that only serves an archive.
+    progress: Option<Arc<dyn Processor>>,
     blob_schedule: Arc<BlobSchedule>,
     config: RpcConfig,
     committed_events: broadcast::Sender<ChainEvent>,
     /// One permit per open WebSocket connection, held until it closes.
     websocket_connections: Arc<Semaphore>,
+    /// Proven accounts, kept current by the block access lists after them.
+    proven: Arc<state::ProvenCache>,
+    /// What calls read when they last ran.
+    keys_read: Arc<call::KeysRead>,
+    /// The last tip `eth_maxPriorityFeePerGas` suggested, `u64::MAX` before
+    /// any.
+    suggested_tip: Arc<std::sync::atomic::AtomicU64>,
+    /// The polling filters clients of this listener made.
+    filters: Arc<filters::Filters>,
+    /// The headers of archived blocks calls ran under.
+    rules: Arc<archive::KeptRules>,
+    /// Bounded cache of Otterscan call traces keyed by `(block_hash, tx_hash)`.
+    call_traces: Arc<otterscan::CallTraceCache>,
 }
 
 impl RpcState {
     fn new(
         store: SqliteStore,
-        progress: Arc<dyn Processor>,
+        progress: Option<Arc<dyn Processor>>,
         blob_schedule: Arc<BlobSchedule>,
         mut config: RpcConfig,
         committed_events: broadcast::Sender<ChainEvent>,
@@ -810,6 +1169,12 @@ impl RpcState {
             config,
             committed_events,
             websocket_connections,
+            proven: Arc::default(),
+            keys_read: Arc::default(),
+            suggested_tip: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+            filters: Arc::default(),
+            rules: Arc::default(),
+            call_traces: Arc::default(),
         }
     }
 }
@@ -819,7 +1184,10 @@ impl std::fmt::Debug for RpcState {
         formatter
             .debug_struct("RpcState")
             .field("store", &self.store)
-            .field("progress", &self.progress.descriptor())
+            .field(
+                "progress",
+                &self.progress.as_ref().map(|progress| progress.descriptor()),
+            )
             .field("blob_schedule", &self.blob_schedule)
             .field("config", &self.config)
             .finish_non_exhaustive()
@@ -847,15 +1215,16 @@ pub fn http_router(
 ) -> Router {
     let schedule = Arc::new(blobs.schedule().clone());
     let progress: Arc<dyn Processor> = blobs;
-    http_router_with_progress(store, progress, schedule, config, committed_events)
+    http_router_with_progress(store, Some(progress), schedule, config, committed_events)
 }
 
 /// Construct HTTP JSON-RPC using any configured processor as the durable
-/// progress cursor. The blob schedule remains an optional chain-configuration
-/// helper rather than a required configured processor.
+/// progress cursor, or none on a node without processors. The blob schedule
+/// remains an optional chain-configuration helper rather than a required
+/// configured processor.
 pub fn http_router_with_progress(
     store: SqliteStore,
-    progress: Arc<dyn Processor>,
+    progress: Option<Arc<dyn Processor>>,
     blob_schedule: Arc<BlobSchedule>,
     config: RpcConfig,
     committed_events: broadcast::Sender<ChainEvent>,
@@ -879,14 +1248,14 @@ pub fn websocket_router(
 ) -> Router {
     let schedule = Arc::new(blobs.schedule().clone());
     let progress: Arc<dyn Processor> = blobs;
-    websocket_router_with_progress(store, progress, schedule, config, committed_events)
+    websocket_router_with_progress(store, Some(progress), schedule, config, committed_events)
 }
 
 /// Construct WebSocket JSON-RPC using any configured processor as the durable
-/// progress cursor.
+/// progress cursor, or none on a node without processors.
 pub fn websocket_router_with_progress(
     store: SqliteStore,
-    progress: Arc<dyn Processor>,
+    progress: Option<Arc<dyn Processor>>,
     blob_schedule: Arc<BlobSchedule>,
     config: RpcConfig,
     committed_events: broadcast::Sender<ChainEvent>,
@@ -903,7 +1272,7 @@ pub fn websocket_router_with_progress(
 
 fn rpc_router(
     store: SqliteStore,
-    progress: Arc<dyn Processor>,
+    progress: Option<Arc<dyn Processor>>,
     blob_schedule: Arc<BlobSchedule>,
     config: RpcConfig,
     committed_events: broadcast::Sender<ChainEvent>,
@@ -912,6 +1281,10 @@ fn rpc_router(
     assert!(config.chain_id.0 > 0, "chain ID must be non-zero");
     assert!(config.max_request_bytes > 0, "body limit must be non-zero");
     assert!(config.max_log_range > 0, "log range must be non-zero");
+    assert!(
+        config.max_contract_log_range >= config.max_log_range,
+        "a query that names its contracts spans at least any other's range"
+    );
     let max_request_bytes = config.max_request_bytes;
     let state = RpcState::new(store, progress, blob_schedule, config, committed_events);
     let route = if websocket {
@@ -919,8 +1292,27 @@ fn rpc_router(
     } else {
         post(handle).get(health)
     };
-    Router::new()
-        .route("/", route)
+    let router = Router::new().route("/", route);
+    let router = if websocket {
+        router
+    } else {
+        router.route("/fork/{block}", post(handle_fork).get(fork_health))
+    };
+    // Etherscan-compatible account API on the archive, when explicitly enabled.
+    let router = if websocket || !state.config.account_api || state.config.state.archive.is_none() {
+        router
+    } else {
+        router.merge(
+            Router::new()
+                .route("/api", get(etherscan::handle))
+                .route("/v2/api", get(etherscan::handle))
+                .route_layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    browser_guard::guard_host,
+                )),
+        )
+    };
+    router
         .layer(DefaultBodyLimit::max(max_request_bytes))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -934,6 +1326,46 @@ async fn health() -> Json<Value> {
         "service": "leani-json-rpc",
         "jsonrpc": "2.0"
     }))
+}
+
+async fn fork_health(Path(raw_block): Path<String>) -> Response {
+    let Some(block) = fork::parse_fork_block(&raw_block) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "jsonrpc": JSONRPC_VERSION,
+                "id": Value::Null,
+                "error": { "code": INVALID_REQUEST, "message": "invalid fork block" }
+            })),
+        )
+            .into_response();
+    };
+    Json(json!({
+        "service": "leani-json-rpc",
+        "jsonrpc": JSONRPC_VERSION,
+        "forkBlock": block,
+        "forkBlockHex": format!("0x{block:x}"),
+    }))
+    .into_response()
+}
+
+async fn handle_fork(
+    State(state): State<RpcState>,
+    Path(raw_block): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let Some(block) = fork::parse_fork_block(&raw_block) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "jsonrpc": JSONRPC_VERSION,
+                "id": Value::Null,
+                "error": { "code": INVALID_REQUEST, "message": "invalid fork block" }
+            })),
+        )
+            .into_response();
+    };
+    handle_with_fork(state, body, Some(block)).await
 }
 
 async fn websocket_upgrade(State(state): State<RpcState>, upgrade: WebSocketUpgrade) -> Response {
@@ -956,6 +1388,9 @@ async fn websocket_upgrade(State(state): State<RpcState>, upgrade: WebSocketUpgr
 enum Subscription {
     NewHeads,
     Logs(ParsedLogFilter),
+    /// The hashes of the transactions this node sends: it follows no
+    /// mempool.
+    SentTransactions,
 }
 
 /// How long a connection being closed may take to accept its close frame
@@ -1000,6 +1435,7 @@ async fn serve_websocket(
     outbox: Outbox,
 ) -> Option<CloseFrame> {
     let mut events = state.committed_events.subscribe();
+    let mut sent = state.config.transaction_relays.announcements();
     let mut subscriptions = BTreeMap::new();
     let mut next_subscription = 1_u64;
     loop {
@@ -1044,6 +1480,25 @@ async fn serve_websocket(
                     });
                 }
                 Err(broadcast::error::RecvError::Closed) => return None,
+            },
+            hash = sent.recv() => match hash {
+                Ok(hash) => {
+                    let result: Arc<str> = Arc::from(format!("\"{hash}\""));
+                    let mut bytes = 0;
+                    for (id, subscription) in &subscriptions {
+                        if matches!(subscription, Subscription::SentTransactions)
+                            && let Err(close) = outbox.notify(id, &result, &mut bytes).await
+                        {
+                            return Some(close);
+                        }
+                    }
+                }
+                // A hash missed only by a subscriber that fell behind; none
+                // is a chain event a client must not miss.
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => {
+                    sent = state.config.transaction_relays.announcements();
+                }
             },
         }
     }
@@ -1380,7 +1835,13 @@ async fn websocket_dispatch_value(
         }
         "eth_unsubscribe" => parse_unsubscribe(request.params.as_ref())
             .map(|subscription| Value::Bool(subscriptions.remove(subscription).is_some())),
-        method => dispatch(state, method, request.params, budget).await,
+        method => {
+            let call = NotedCall::begin(method);
+            let budget = request.result_budget(budget);
+            let result = dispatch(state, method, request.params, budget).await;
+            call.answered(&result);
+            result
+        }
     };
     // A notification runs like any call; only its response is left out.
     request.id.map(|id| RpcResponse::answer(id, result))
@@ -1400,6 +1861,12 @@ fn parse_subscription(
     };
     match kind {
         "newHeads" if values.len() == 1 => Ok(Subscription::NewHeads),
+        "newPendingTransactions" if values.len() == 1 || values.get(1) == Some(&json!(false)) => {
+            Ok(Subscription::SentTransactions)
+        }
+        "newPendingTransactions" => Err(RpcError::invalid_params(
+            "pending transactions are named by hash only",
+        )),
         "logs" if values.len() <= 2 => {
             let filter = values.get(1).cloned().unwrap_or_else(|| json!({}));
             let object = filter
@@ -1461,7 +1928,7 @@ async fn queue_notifications(
         .iter()
         .filter_map(|(id, subscription)| match subscription {
             Subscription::Logs(filter) => Some((id.as_str(), filter)),
-            Subscription::NewHeads => None,
+            Subscription::NewHeads | Subscription::SentTransactions => None,
         })
         .collect::<Vec<_>>();
     let (reverted, applied) = match event {
@@ -1576,24 +2043,96 @@ fn unavailable_close(error: &RpcError) -> CloseFrame {
 }
 
 async fn handle(State(state): State<RpcState>, body: Result<Bytes, BytesRejection>) -> Response {
+    handle_with_fork(state, body, None).await
+}
+
+async fn handle_with_fork(
+    state: RpcState,
+    body: Result<Bytes, BytesRejection>,
+    fork_block: Option<u64>,
+) -> Response {
     let body = match body {
         Ok(body) => body,
         Err(rejection) => return refused_body(&rejection, state.config.max_request_bytes),
     };
-    let (mut encoder, calls) = match ResponseEncoder::for_message(&body, &state.config) {
+    let (encoder, calls) = match ResponseEncoder::for_message(&body, &state.config) {
         Ok(message) => message,
         Err(refused) => return json_body(refused),
     };
-    for call in calls {
-        if encoder.skips(&call) {
-            encoder.skip(call);
-        } else if let Some(response) = dispatch_value(&state, call, encoder.remaining()).await {
-            encoder.push(response);
+    let at_once = if calls.iter().all(runs_beside_others) {
+        BATCH_CALLS_AT_ONCE
+    } else {
+        1
+    };
+    let encoder = Mutex::new(encoder);
+    // A call starts with the bytes free when it does: one that ran beside a
+    // response that filled the message is answered as one left unrun.
+    let mut answers = futures::stream::iter(calls)
+        .map(|call| {
+            let (skipped, budget) = {
+                let encoder = encoder.lock().unwrap_or_else(PoisonError::into_inner);
+                (encoder.skips(&call), encoder.remaining())
+            };
+            let state = &state;
+            async move {
+                if skipped {
+                    Err(call)
+                } else {
+                    Ok(dispatch_value_with_fork(state, call, budget, fork_block).await)
+                }
+            }
+        })
+        .buffered(at_once);
+    while let Some(answer) = answers.next().await {
+        let mut encoder = encoder.lock().unwrap_or_else(PoisonError::into_inner);
+        match answer {
+            Err(unrun) => encoder.skip(unrun),
+            Ok(Some(response)) => encoder.push(response),
+            Ok(None) => {}
         }
     }
+    drop(answers);
     encoder
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
         .finish()
         .map_or_else(|| StatusCode::NO_CONTENT.into_response(), json_body)
+}
+
+/// Calls of one batch that run at once. A tool that fetches a page of
+/// transactions in one batch waits for the whole batch, and each call may
+/// wait on a remote archive: one after another, 25 of them take longer than
+/// such a tool waits, and a batch that runs whole takes as long as its
+/// slowest call. Past about 50 reads of a remote archive in hand, no more
+/// get done in a second and each takes longer.
+const BATCH_CALLS_AT_ONCE: usize = 50;
+
+/// Whether `call` may run beside the other calls of its batch: a lookup that
+/// depends on no call before it and whose answer is bounded by what one
+/// transaction, block header or account holds. Every answer in hand is held
+/// until those before it are written, so a call whose answer may fill the
+/// response, as logs, traces and whole blocks may, runs in a batch that
+/// takes its calls one after another, as does one that sends a transaction
+/// or works a filter.
+fn runs_beside_others(call: &Value) -> bool {
+    match call["method"].as_str() {
+        Some(
+            "eth_getTransactionByHash"
+            | "eth_getTransactionReceipt"
+            | "eth_getBalance"
+            | "eth_getTransactionCount"
+            | "eth_getCode"
+            | "eth_getAccountInfo"
+            | "eth_getStorageAt"
+            | "eth_call"
+            | "eth_blockNumber"
+            | "eth_chainId"
+            | "net_version",
+        ) => true,
+        // With its transactions a block is as large as blocks get.
+        Some("eth_getBlockByNumber" | "eth_getBlockByHash") => call["params"][1] != true,
+        _ => false,
+    }
 }
 
 fn json_body(body: String) -> Response {
@@ -1747,8 +2286,13 @@ fn response_too_large(id: Value, limit: usize) -> RpcResponse {
 
 /// Answer one call. `budget` is the number of response bytes still free;
 /// results that can grow past it stop early.
-async fn dispatch_value(state: &RpcState, value: Value, budget: usize) -> Option<RpcResponse> {
-    let Some(request) = RpcRequest::parse(value) else {
+async fn dispatch_value_with_fork(
+    state: &RpcState,
+    value: Value,
+    budget: usize,
+    fork_block: Option<u64>,
+) -> Option<RpcResponse> {
+    let Some(mut request) = RpcRequest::parse(value) else {
         return Some(RpcResponse::error(
             Value::Null,
             INVALID_REQUEST,
@@ -1756,11 +2300,123 @@ async fn dispatch_value(state: &RpcState, value: Value, budget: usize) -> Option
             None,
         ));
     };
-    let result = dispatch(state, &request.method, request.params, budget).await;
+    let call = NotedCall::begin(&request.method);
+    let budget = request.result_budget(budget);
+    let result = if let Some(height) = fork_block {
+        match request.method.as_str() {
+            "eth_blockNumber" => {
+                require_no_params(request.params).map(|()| Value::String(hex_quantity(height)))
+            }
+            "eth_blobBaseFee" => {
+                blob_base_fee(
+                    state,
+                    request.params,
+                    BlockSelector::Number(BlockNumber(height)),
+                )
+                .await
+            }
+            method if fork::LIVE_ONLY.contains(&method) => Err(RpcError::method_not_found()),
+            "leani_getCapabilities" => require_no_params(request.params).map(|()| {
+                let mut answer = capabilities(state);
+                for method in fork::LIVE_ONLY {
+                    answer["methods"][method] = json!({"supported": false, "reason": "live_only"});
+                }
+                answer
+            }),
+            "eth_maxPriorityFeePerGas" => match require_no_params(request.params) {
+                Ok(()) => Box::pin(fees::suggested_fees_at(state, BlockNumber(height)))
+                    .await
+                    .map(|(tip, _)| Value::String(format!("{tip:#x}"))),
+                Err(error) => Err(error),
+            },
+            "eth_gasPrice" => match require_no_params(request.params) {
+                Ok(()) => Box::pin(fees::suggested_fees_at(state, BlockNumber(height)))
+                    .await
+                    .map(|(tip, base_fee)| {
+                        Value::String(format!("{:#x}", tip.saturating_add(u128::from(base_fee))))
+                    }),
+                Err(error) => Err(error),
+            },
+            _ => {
+                if let Some(params) = request.params.as_mut() {
+                    fork::pin_params(&request.method, params, height);
+                }
+                dispatch(state, &request.method, request.params, budget).await
+            }
+        }
+    } else {
+        dispatch(state, &request.method, request.params, budget).await
+    };
+    call.answered(&result);
     // A notification runs like any call; only its response is left out.
     request.id.map(|id| RpcResponse::answer(id, result))
 }
 
+/// A call noted at debug level once it ends: its method, how long it took
+/// and, refused, the error. Parameters and results stay out: they name what
+/// the caller looks at. A call dropped before its answer is one its caller
+/// gave up on by closing the connection, which is the call a client's
+/// timeout hides from every other line.
+struct NotedCall<'a> {
+    method: &'a str,
+    began: Instant,
+    answered: bool,
+}
+
+impl<'a> NotedCall<'a> {
+    fn begin(method: &'a str) -> Self {
+        Self {
+            method,
+            began: Instant::now(),
+            answered: false,
+        }
+    }
+
+    fn ms(&self) -> u64 {
+        u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn answered(mut self, result: &Result<Value, RpcError>) {
+        self.answered = true;
+        let ms = self.ms();
+        match noted(self.method, result) {
+            (method, None) => tracing::debug!(%method, ms, "JSON-RPC call answered"),
+            (method, Some((code, reason))) => {
+                tracing::debug!(%method, ms, code, reason, "JSON-RPC call refused");
+            }
+        }
+    }
+}
+
+impl Drop for NotedCall<'_> {
+    fn drop(&mut self) {
+        if !self.answered {
+            let (method, ms) = (named(self.method), self.ms());
+            tracing::debug!(%method, ms, "JSON-RPC call given up on");
+        }
+    }
+}
+
+/// A method as a log line names it. A caller picks the method's text: one
+/// no method has is not repeated.
+fn named(method: &str) -> &str {
+    if method.len() <= 64 { method } else { "(long)" }
+}
+
+/// What a log line names of a call: its method and, refused, the error's
+/// code and reason.
+fn noted<'a>(
+    method: &'a str,
+    result: &'a Result<Value, RpcError>,
+) -> (&'a str, Option<(i64, &'a str)>) {
+    let refused = result.as_ref().err().map(|error| {
+        let reason = error.data.as_ref().and_then(|data| data["reason"].as_str());
+        (error.code, reason.unwrap_or_default())
+    });
+    (named(method), refused)
+}
+
+#[allow(clippy::too_many_lines)]
 async fn dispatch(
     state: &RpcState,
     method: &str,
@@ -1779,6 +2435,32 @@ async fn dispatch(
             require_no_params(params)?;
             Ok(Value::String(state.config.chain_id.0.to_string()))
         }
+        // What a wallet asks while it connects. The node holds no keys.
+        "eth_accounts" => {
+            require_no_params(params)?;
+            Ok(json!([]))
+        }
+        "net_listening" => {
+            require_no_params(params)?;
+            Ok(Value::Bool(true))
+        }
+        "net_peerCount" => {
+            require_no_params(params)?;
+            let peers = state.config.transaction_relays.peer_count();
+            Ok(Value::String(hex_quantity(peers as u64)))
+        }
+        "web3_sha3" => {
+            let data = params
+                .as_ref()
+                .and_then(Value::as_array)
+                .filter(|values| values.len() == 1)
+                .and_then(|values| values[0].as_str())
+                .and_then(|hex| hex.strip_prefix("0x"))
+                .and_then(|hex| alloy_primitives::hex::decode(hex).ok())
+                .ok_or_else(|| RpcError::invalid_params("expected one hex string"))?;
+            Ok(Value::String(alloy_primitives::keccak256(data).to_string()))
+        }
+        "eth_blobBaseFee" => blob_base_fee(state, params, BlockSelector::Latest).await,
         "eth_chainId" => {
             require_no_params(params)?;
             Ok(Value::String(hex_quantity(state.config.chain_id.0)))
@@ -1794,18 +2476,26 @@ async fn dispatch(
         "eth_syncing" => {
             require_no_params(params)?;
             let canonical = canonical_head(state).await?;
-            if state.config.readiness.live_ready() && canonical.is_some() {
+            let live_ready = state.config.readiness.live_ready();
+            let fresh = stale_head(state).await?.is_none();
+            if live_ready && canonical.is_some() && fresh {
                 Ok(Value::Bool(false))
             } else {
                 let current = reported_head(state).await?.map_or(0, |head| head.0);
-                let starting = processor_start_block(state.progress.descriptor()).min(current);
+                let starting = progress_start(state, current);
                 Ok(json!({
                     "startingBlock": hex_quantity(starting),
                     "currentBlock": hex_quantity(current),
                     "highestBlock": hex_quantity(current),
                     "leani": {
-                        "liveReady": false,
-                        "reason": if canonical.is_some() { "live_head_not_anchored" } else { "canonical_head_unknown" }
+                        "liveReady": live_ready,
+                        "reason": if canonical.is_none() {
+                            "canonical_head_unknown"
+                        } else if live_ready {
+                            "head_stale"
+                        } else {
+                            "live_head_not_anchored"
+                        }
                     }
                 }))
             }
@@ -1819,21 +2509,103 @@ async fn dispatch(
             eth_get_block_transaction_count(state, params, true).await
         }
         "eth_getTransactionByBlockNumberAndIndex" => {
-            eth_get_transaction_by_block(state, params, false).await
+            eth_get_transaction_by_block(state, params, false, false).await
         }
         "eth_getTransactionByBlockHashAndIndex" => {
-            eth_get_transaction_by_block(state, params, true).await
+            eth_get_transaction_by_block(state, params, true, false).await
         }
+        "eth_getRawTransactionByBlockNumberAndIndex" => {
+            eth_get_transaction_by_block(state, params, false, true).await
+        }
+        "eth_getRawTransactionByBlockHashAndIndex" => {
+            eth_get_transaction_by_block(state, params, true, true).await
+        }
+        "eth_getHeaderByNumber" => eth_get_header(state, params, false).await,
+        "eth_getHeaderByHash" => eth_get_header(state, params, true).await,
         "eth_getBlockReceipts" => eth_get_block_receipts(state, params).await,
-        "eth_getTransactionByHash" => eth_get_transaction_by_hash(state, params).await,
+        "eth_getTransactionByHash" => eth_get_transaction_by_hash(state, params, false).await,
+        "eth_getRawTransactionByHash" => eth_get_transaction_by_hash(state, params, true).await,
         "eth_getTransactionReceipt" => eth_get_transaction_receipt(state, params).await,
         "eth_config" => eth_config(state, params).await,
         "eth_getLogs" => eth_get_logs(state, params, budget).await,
+        "eth_newFilter" => filters::new_log_filter(state, params).await,
+        "eth_newBlockFilter" => filters::new_block_filter(state, params).await,
+        "eth_newPendingTransactionFilter" => filters::new_sent_filter(state, params),
+        "eth_getFilterChanges" => filters::changes(state, params, budget).await,
+        "eth_getFilterLogs" => filters::logs(state, params, budget).await,
+        "eth_uninstallFilter" => filters::uninstall(state, params.as_ref()),
+        "eth_getBalance" => {
+            state::with_deadline(state::account_field(
+                state,
+                params,
+                state::AccountField::Balance,
+            ))
+            .await
+        }
+        "eth_getTransactionCount" => {
+            state::with_deadline(state::account_field(
+                state,
+                params,
+                state::AccountField::Nonce,
+            ))
+            .await
+        }
+        "eth_getCode" => {
+            state::with_deadline(state::account_field(
+                state,
+                params,
+                state::AccountField::Code,
+            ))
+            .await
+        }
+        "eth_getAccountInfo" => {
+            Box::pin(state::with_deadline(state::account_info(state, params))).await
+        }
+        "eth_getStorageAt" => {
+            Box::pin(state::with_deadline(state::storage_at(state, params))).await
+        }
+        "eth_getProof" => state::with_deadline(state::get_proof(state, params)).await,
+        "eth_call" => state::with_deadline(call::answer(state, params, call::Answer::Output)).await,
+        "eth_estimateGas" => {
+            state::with_deadline(call::answer(state, params, call::Answer::Gas)).await
+        }
+        "eth_simulateV1" => state::with_deadline(simulate::answer(state, params)).await,
+        "eth_createAccessList" => {
+            state::with_deadline(call::answer(state, params, call::Answer::AccessList)).await
+        }
+        "debug_traceCall" => state::with_deadline(trace::debug_trace_call(state, params)).await,
+        method if archive::serves(method) => {
+            Box::pin(archive::dispatch(state, method, params)).await
+        }
+        method if state.config.otterscan && otterscan::serves(method) => {
+            Box::pin(otterscan::dispatch(state, method, params, budget)).await
+        }
+        "eth_getBlockAccessList" => state::block_access_list(state, params, false).await,
+        "eth_getBlockAccessListRaw" => state::block_access_list(state, params, true).await,
         "leani_getCapabilities" => {
             require_no_params(params)?;
             Ok(capabilities(state))
         }
-        "eth_feeHistory" => Err(RpcError::data_unavailable(method)),
+        "eth_feeHistory" => {
+            state::with_deadline(Box::pin(fees::eth_fee_history(state, params))).await
+        }
+        "eth_sendRawTransaction" => Box::pin(send::send_raw_transaction(state, params)).await,
+        "eth_sendRawTransactionSync" => {
+            Box::pin(send::send_raw_transaction_sync(state, params)).await
+        }
+        "eth_maxPriorityFeePerGas" => {
+            require_no_params(params)?;
+            let (tip, _) = Box::pin(fees::suggested_fees(state)).await?;
+            Ok(Value::String(format!("{tip:#x}")))
+        }
+        "eth_gasPrice" => {
+            require_no_params(params)?;
+            let (tip, base_fee) = Box::pin(fees::suggested_fees(state)).await?;
+            Ok(Value::String(format!(
+                "{:#x}",
+                tip.saturating_add(u128::from(base_fee))
+            )))
+        }
         _ => Err(RpcError::method_not_found()),
     }
 }
@@ -1991,7 +2763,17 @@ fn capabilities(state: &RpcState) -> Value {
     let mut methods = Map::new();
     for method in [
         "web3_clientVersion",
+        "web3_sha3",
         "net_version",
+        "net_listening",
+        "net_peerCount",
+        "eth_accounts",
+        "eth_newFilter",
+        "eth_newBlockFilter",
+        "eth_newPendingTransactionFilter",
+        "eth_getFilterChanges",
+        "eth_getFilterLogs",
+        "eth_uninstallFilter",
         "eth_chainId",
         "eth_blockNumber",
         "eth_syncing",
@@ -2040,6 +2822,31 @@ fn capabilities(state: &RpcState) -> Value {
             CapabilitySet::of(Capability::Header).with(Capability::Transactions),
             false,
         ),
+        (
+            "eth_getRawTransactionByBlockNumberAndIndex",
+            CapabilitySet::of(Capability::Header).with(Capability::Transactions),
+            true,
+        ),
+        (
+            "eth_getRawTransactionByBlockHashAndIndex",
+            CapabilitySet::of(Capability::Header).with(Capability::Transactions),
+            false,
+        ),
+        (
+            "eth_getRawTransactionByHash",
+            CapabilitySet::of(Capability::Header).with(Capability::Transactions),
+            false,
+        ),
+        (
+            "eth_getHeaderByNumber",
+            CapabilitySet::of(Capability::Header),
+            true,
+        ),
+        (
+            "eth_getHeaderByHash",
+            CapabilitySet::of(Capability::Header),
+            false,
+        ),
     ] {
         let on_demand = state.config.history.as_ref().is_some_and(|history| {
             if on_demand_by_number {
@@ -2077,7 +2884,8 @@ fn capabilities(state: &RpcState) -> Value {
             } else {
                 "retained_recent_window"
             },
-            "maximumRange": state.config.max_log_range
+            "maximumRange": state.config.max_log_range,
+            "maximumContractRange": state.config.max_contract_log_range
         }),
     );
     for method in ["eth_subscribe(newHeads)", "eth_subscribe(logs)"] {
@@ -2090,21 +2898,129 @@ fn capabilities(state: &RpcState) -> Value {
             }),
         );
     }
-    for method in ["eth_feeHistory", "eth_call", "eth_getBalance"] {
+    for method in ["eth_getBlockAccessList", "eth_getBlockAccessListRaw"] {
         methods.insert(
             method.to_owned(),
             json!({
-                "supported": false,
-                "reason": if method == "eth_call" || method == "eth_getBalance" {
-                    "evm_state_unavailable"
-                } else {
-                    "raw_execution_material_not_retained"
-                }
+                "supported": true,
+                "coverage": "retained_recent_window"
             }),
         );
     }
+    let state_coverage = match (
+        state.config.state.index.is_some(),
+        state.config.state.proves(),
+    ) {
+        (true, true) => Some("indexed_then_proven"),
+        (true, false) => Some("indexed_keys"),
+        (false, true) => Some("proven_retained_blocks"),
+        (false, false) => None,
+    };
+    for method in [
+        "eth_getBalance",
+        "eth_getTransactionCount",
+        "eth_getCode",
+        "eth_getAccountInfo",
+        "eth_getStorageAt",
+        "eth_call",
+        "eth_estimateGas",
+        "eth_createAccessList",
+        "eth_simulateV1",
+        "debug_traceCall",
+    ] {
+        // A call runs a block under its chain's Ethereum fork rules.
+        let coverage = state_coverage
+            .or_else(|| state.config.state.archive.is_some().then_some("archived"))
+            .filter(|_| {
+                matches!(
+                    method,
+                    "eth_getBalance"
+                        | "eth_getTransactionCount"
+                        | "eth_getCode"
+                        | "eth_getAccountInfo"
+                        | "eth_getStorageAt"
+                ) || state.config.state.chain_spec.is_some()
+            });
+        methods.insert(
+            method.to_owned(),
+            coverage.map_or_else(
+                || json!({"supported": false, "reason": "evm_state_unavailable"}),
+                |coverage| json!({"supported": true, "coverage": coverage}),
+            ),
+        );
+    }
+    // Only a peer's or an endpoint's trie nodes make a proof: the index and
+    // the archive hold values.
+    methods.insert(
+        "eth_getProof".to_owned(),
+        if state.config.state.proves() {
+            json!({"supported": true, "coverage": "proven_retained_blocks"})
+        } else {
+            json!({"supported": false, "reason": "evm_state_unavailable"})
+        },
+    );
+    methods.insert(
+        "eth_feeHistory".to_owned(),
+        json!({
+            "supported": true,
+            "coverage": if state.config.history.is_some() {
+                "retained_recent_and_on_demand"
+            } else {
+                "retained_recent"
+            }
+        }),
+    );
+    // Fee suggestions read retained blocks only.
+    for method in ["eth_gasPrice", "eth_maxPriorityFeePerGas"] {
+        methods.insert(
+            method.to_owned(),
+            json!({"supported": true, "coverage": "retained_recent"}),
+        );
+    }
+    for method in ["eth_sendRawTransaction", "eth_sendRawTransactionSync"] {
+        methods.insert(
+            method.to_owned(),
+            if state.config.transaction_relays.is_empty() {
+                json!({"supported": false, "reason": "transaction_relays_not_configured"})
+            } else if state.config.transaction_relays.sends_to_peers() {
+                json!({"supported": true, "coverage": "sent_to_peers"})
+            } else {
+                json!({"supported": true, "coverage": "relayed"})
+            },
+        );
+    }
+    for method in archive::METHODS.into_iter().chain(otterscan::METHODS) {
+        let is_otterscan = otterscan::serves(method);
+        // Traces and range calls execute blocks, which needs the chain's EVM rules.
+        let executes = matches!(
+            method,
+            "debug_traceTransaction"
+                | "debug_traceBlockByNumber"
+                | "trace_transaction"
+                | "trace_block"
+                | "leani_callRange"
+                | "ots_traceTransaction"
+                | "ots_getInternalOperations"
+        );
+        methods.insert(
+            method.to_owned(),
+            if is_otterscan && !state.config.otterscan {
+                json!({"supported": false, "reason": "otterscan_api_disabled"})
+            } else if state.config.state.archive.is_none() {
+                json!({"supported": false, "reason": "archive_not_configured"})
+            } else if executes && state.config.state.chain_spec.is_none() {
+                json!({"supported": false, "reason": "evm_state_unavailable"})
+            } else {
+                json!({"supported": true, "coverage": "archived"})
+            },
+        );
+    }
     json!({
-        "profile": "leani-evm-free-v1",
+        "profile": if state.config.state.configured() {
+            "leani-state-v1"
+        } else {
+            "leani-evm-free-v1"
+        },
         "chainId": state.config.chain_id.0,
         "http": true,
         "webSocket": state.config.websocket_enabled,
@@ -2140,11 +3056,10 @@ async fn eth_get_block_by_number(
     params: Option<Value>,
 ) -> Result<Value, RpcError> {
     let (selector, full) = parse_block_lookup(params.as_ref(), false)?;
-    let frame = resolve_canonical_frame(state, selector, rpc_block_capabilities()).await?;
-    frame
-        .map(|frame| rpc_block(&frame, full))
-        .transpose()
-        .map(|value| value.unwrap_or(Value::Null))
+    match resolve_canonical_frame(state, selector, rpc_block_capabilities()).await? {
+        Some(frame) => rpc_block_with_uncles(state, &frame, full).await,
+        None => Ok(Value::Null),
+    }
 }
 
 async fn eth_get_block_by_hash(state: &RpcState, params: Option<Value>) -> Result<Value, RpcError> {
@@ -2152,11 +3067,10 @@ async fn eth_get_block_by_hash(state: &RpcState, params: Option<Value>) -> Resul
     let BlockSelector::Hash(hash) = selector else {
         return Err(RpcError::invalid_params("expected a block hash"));
     };
-    let frame = resolve_hash_frame(state, hash, rpc_block_capabilities()).await?;
-    frame
-        .map(|frame| rpc_block(&frame, full))
-        .transpose()
-        .map(|value| value.unwrap_or(Value::Null))
+    match resolve_hash_frame(state, hash, rpc_block_capabilities()).await? {
+        Some(frame) => rpc_block_with_uncles(state, &frame, full).await,
+        None => Ok(Value::Null),
+    }
 }
 
 async fn eth_get_block_receipts(
@@ -2168,7 +3082,11 @@ async fn eth_get_block_receipts(
     let Some(frame) = frame else {
         return Ok(Value::Null);
     };
-    serialize_rpc(rpc_receipts(&frame, &state.blob_schedule)?)
+    serialize_rpc(rpc_receipts(
+        &frame,
+        &state.blob_schedule,
+        state.config.state.chain_spec.as_deref(),
+    )?)
 }
 
 async fn eth_get_block_transaction_count(
@@ -2188,10 +3106,14 @@ async fn eth_get_block_transaction_count(
     )))
 }
 
+/// `eth_getTransactionBy*AndIndex`, and with `raw` its
+/// `eth_getRawTransactionBy*AndIndex` form, which answers the transaction's
+/// EIP-2718 bytes.
 async fn eth_get_transaction_by_block(
     state: &RpcState,
     params: Option<Value>,
     hash: bool,
+    raw: bool,
 ) -> Result<Value, RpcError> {
     let values = params
         .as_ref()
@@ -2228,18 +3150,90 @@ async fn eth_get_transaction_by_block(
     if index >= transactions.len() {
         return Ok(Value::Null);
     }
+    if raw {
+        return rpc_raw_transaction(&frame, index);
+    }
     serialize_rpc(rpc_transaction(&frame, index)?)
 }
 
-async fn eth_get_transaction_by_hash(
+/// `eth_getHeaderByNumber`, or with `hash` `eth_getHeaderByHash`: the
+/// block's header as `eth_getBlockByNumber` renders it, without its body.
+async fn eth_get_header(
     state: &RpcState,
     params: Option<Value>,
+    hash: bool,
 ) -> Result<Value, RpcError> {
-    let hash = parse_single_transaction_hash(params.as_ref())?;
-    let Some((frame, index)) = find_transaction(state, hash, rpc_block_capabilities()).await?
+    let selector = if hash {
+        let value = params
+            .as_ref()
+            .and_then(Value::as_array)
+            .filter(|values| values.len() == 1)
+            .map(|values| &values[0])
+            .ok_or_else(|| RpcError::invalid_params("expected one block hash"))?;
+        BlockSelector::Hash(parse_block_hash_value(value)?)
+    } else {
+        parse_single_block_selector(params.as_ref())?
+    };
+    let Some(frame) =
+        resolve_any_frame(state, selector, CapabilitySet::of(Capability::Header)).await?
     else {
         return Ok(Value::Null);
     };
+    serialize_rpc(rpc_header(&frame)?)
+}
+
+/// The EIP-2718 bytes of transaction `index` of `frame`, once they hash to
+/// the transaction's hash.
+fn rpc_raw_transaction(frame: &BlockFrame, index: usize) -> Result<Value, RpcError> {
+    let transactions = complete(&frame.transactions, "complete_transactions_not_retained")?;
+    let transaction = transactions
+        .get(index)
+        .ok_or_else(|| RpcError::data_unavailable_reason("transaction_index_not_retained"))?;
+    let encoded = transaction
+        .encoded
+        .as_deref()
+        .ok_or_else(|| RpcError::data_unavailable_reason("canonical_transaction_not_retained"))?;
+    if alloy_primitives::keccak256(encoded).0 != *transaction.hash.as_array() {
+        return Err(RpcError::data_unavailable_reason(
+            "canonical_transaction_hash_mismatch",
+        ));
+    }
+    Ok(Value::String(hex_bytes(encoded)))
+}
+
+/// `eth_getTransactionByHash`, and with `raw` `eth_getRawTransactionByHash`,
+/// which answers the transaction's EIP-2718 bytes.
+async fn eth_get_transaction_by_hash(
+    state: &RpcState,
+    params: Option<Value>,
+    raw: bool,
+) -> Result<Value, RpcError> {
+    let hash = parse_single_transaction_hash(params.as_ref())?;
+    let mut found = find_recent_transaction(state, hash).await?;
+    if found.is_none() {
+        if let Some(pending) = send::pending(state, hash.into()).await {
+            if raw {
+                use alloy_eips::eip2718::Encodable2718 as _;
+                return Ok(Value::String(hex_bytes(&pending.inner().encoded_2718())));
+            }
+            return serialize_rpc(RpcTransaction::from_transaction(
+                pending,
+                TransactionInfo {
+                    hash: Some(hash.into()),
+                    ..TransactionInfo::default()
+                },
+            ));
+        }
+        found = find_older_transaction(state, hash, rpc_block_capabilities())
+            .await
+            .or_else(|error| replaced(state, hash, error))?;
+    }
+    let Some((frame, index)) = found else {
+        return Ok(Value::Null);
+    };
+    if raw {
+        return rpc_raw_transaction(&frame, index);
+    }
     serialize_rpc(rpc_transaction(&frame, index)?)
 }
 
@@ -2248,11 +3242,22 @@ async fn eth_get_transaction_receipt(
     params: Option<Value>,
 ) -> Result<Value, RpcError> {
     let hash = parse_single_transaction_hash(params.as_ref())?;
-    let Some((frame, index)) = find_transaction(state, hash, rpc_receipt_capabilities()).await?
-    else {
+    let found = match find_recent_transaction(state, hash).await? {
+        Some(found) => Some(found),
+        // A sent transaction no block includes has no receipt yet.
+        None if send::pending(state, hash.into()).await.is_some() => None,
+        None => find_older_transaction(state, hash, rpc_receipt_capabilities())
+            .await
+            .or_else(|error| replaced(state, hash, error))?,
+    };
+    let Some((frame, index)) = found else {
         return Ok(Value::Null);
     };
-    let receipts = rpc_receipts(&frame, &state.blob_schedule)?;
+    let receipts = rpc_receipts(
+        &frame,
+        &state.blob_schedule,
+        state.config.state.chain_spec.as_deref(),
+    )?;
     receipts
         .into_iter()
         .nth(index)
@@ -2358,7 +3363,7 @@ async fn resolve_canonical_frame(
     required: CapabilitySet,
 ) -> Result<Option<BlockFrame>, RpcError> {
     let (number, on_demand) = match selector {
-        BlockSelector::Latest => (reported_head(state).await?, true),
+        BlockSelector::Latest => (latest_head(state).await?, true),
         BlockSelector::Finalized => (Some(finalized_head(state).await?), true),
         BlockSelector::Safe => (Some(safe_head(state).await?), true),
         BlockSelector::Number(number) => (Some(number), true),
@@ -2389,7 +3394,19 @@ async fn resolve_canonical_frame(
             )
             .await
         {
-            Ok(mut frames) => return Ok(frames.pop()),
+            Ok(mut frames) => {
+                let frame = frames.pop();
+                if let Some(frame) = &frame
+                    && state.config.state.archive.as_ref().is_some_and(|archive| {
+                        frame.block.number.0 <= archive.current().corpus().head()
+                    })
+                {
+                    state
+                        .proven
+                        .remember_archived_block(frame.block.hash, frame.block.number);
+                }
+                return Ok(frame);
+            }
             // No source covers the block, which may not exist yet.
             Err(HistoricalRpcError::Unavailable) => {
                 RpcError::history(HistoricalRpcError::Unavailable)
@@ -2438,12 +3455,15 @@ async fn safe_head(state: &RpcState) -> Result<BlockNumber, RpcError> {
 /// canonical head, and the block its progress processor has reached.
 async fn above_known_head(state: &RpcState, number: BlockNumber) -> Result<bool, RpcError> {
     let tip = reported_head(state).await?;
-    let cursor = state
-        .store
-        .processor_cursor(state.progress.descriptor())
-        .await
-        .map_err(|error| RpcError::store(&error))?
-        .map(|cursor| cursor.block_number);
+    let cursor = match &state.progress {
+        Some(progress) => state
+            .store
+            .processor_cursor(progress.descriptor())
+            .await
+            .map_err(|error| RpcError::store(&error))?
+            .map(|cursor| cursor.block_number),
+        None => None,
+    };
     Ok(tip.max(cursor).is_some_and(|head| number > head))
 }
 
@@ -2463,6 +3483,17 @@ async fn resolve_hash_frame(
     hash: BlockHash,
     required: CapabilitySet,
 ) -> Result<Option<BlockFrame>, RpcError> {
+    if let Some(number) = state.proven.archived_block_number(hash)
+        && let Some(frame) = Box::pin(resolve_canonical_frame(
+            state,
+            BlockSelector::Number(number),
+            required,
+        ))
+        .await?
+        && frame.block.hash == hash
+    {
+        return Ok(Some(frame));
+    }
     let recent = state
         .store
         .recent_frame_by_hash(state.config.chain_id, hash)
@@ -2470,6 +3501,20 @@ async fn resolve_hash_frame(
         .map_err(|error| RpcError::store(&error))?;
     if recent.is_some() {
         return Ok(recent);
+    }
+    if let Some(frame) = Box::pin(archive::locate_block(state, hash, required)).await? {
+        if state
+            .config
+            .state
+            .archive
+            .as_ref()
+            .is_some_and(|archive| frame.block.number.0 <= archive.current().corpus().head())
+        {
+            state
+                .proven
+                .remember_archived_block(frame.block.hash, frame.block.number);
+        }
+        return Ok(Some(frame));
     }
     // Without a hash lookup the hash may name any block, one at or below the
     // head included; only a lookup that does not know it answers `null`.
@@ -2497,13 +3542,59 @@ const fn rpc_receipt_capabilities() -> CapabilitySet {
         .with(Capability::Receipts)
 }
 
-fn rpc_block(frame: &BlockFrame, full: bool) -> Result<Value, RpcError> {
-    let header = decode_header(frame)?;
-    if header.ommers_hash != EMPTY_OMMER_ROOT_HASH {
+/// [`rpc_block`] with the hashes of the block's uncles, read from history
+/// when its header commits to any.
+async fn rpc_block_with_uncles(
+    state: &RpcState,
+    frame: &BlockFrame,
+    full: bool,
+) -> Result<Value, RpcError> {
+    let uncles = ommers(state, &decode_header(frame)?)
+        .await?
+        .iter()
+        .map(ConsensusHeader::hash_slow)
+        .collect::<Vec<_>>();
+    rpc_block(frame, full, Some(&uncles))
+}
+
+/// The uncle headers of the block `header` heads, none when it commits to
+/// none. A block whose uncles no history source holds is unavailable.
+pub(crate) async fn ommers(
+    state: &RpcState,
+    header: &ConsensusHeader,
+) -> Result<Vec<ConsensusHeader>, RpcError> {
+    if header.ommers_hash == EMPTY_OMMER_ROOT_HASH {
+        return Ok(Vec::new());
+    }
+    let Some(history) = state.config.history.as_ref() else {
         return Err(RpcError::data_unavailable_reason(
             "ommer_bodies_not_retained",
         ));
-    }
+    };
+    history
+        .ommers(
+            state.config.chain_id,
+            BlockNumber(header.number),
+            header.ommers_hash,
+        )
+        .await
+        .map_err(RpcError::history)?
+        .ok_or_else(|| RpcError::data_unavailable_reason("ommer_bodies_not_retained"))
+}
+
+/// The block `frame` holds, naming `uncles` as its uncles' hashes; without
+/// them, a block whose header commits to uncles is unavailable.
+fn rpc_block(frame: &BlockFrame, full: bool, uncles: Option<&[B256]>) -> Result<Value, RpcError> {
+    let header = decode_header(frame)?;
+    let uncles = match uncles {
+        _ if header.ommers_hash == EMPTY_OMMER_ROOT_HASH => Vec::new(),
+        Some(uncles) => uncles.to_vec(),
+        None => {
+            return Err(RpcError::data_unavailable_reason(
+                "ommer_bodies_not_retained",
+            ));
+        }
+    };
     let transactions = complete(&frame.transactions, "complete_transactions_not_retained")?;
     let block_transactions = if full {
         BlockTransactions::Full(
@@ -2536,7 +3627,9 @@ fn rpc_block(frame: &BlockFrame, full: bool) -> Result<Value, RpcError> {
         None
     };
     let rpc_header = rpc_header_from_consensus(frame, header)?;
-    serialize_rpc(RpcBlock::new(rpc_header, block_transactions).with_withdrawals(withdrawals))
+    let mut block = RpcBlock::new(rpc_header, block_transactions).with_withdrawals(withdrawals);
+    block.uncles = uncles;
+    serialize_rpc(block)
 }
 
 fn rpc_header(frame: &BlockFrame) -> Result<RpcHeader, RpcError> {
@@ -2578,6 +3671,17 @@ fn decode_header(frame: &BlockFrame) -> Result<ConsensusHeader, RpcError> {
     Ok(header)
 }
 
+/// The sender of a transaction a canonical block holds. Blocks before
+/// Homestead hold signatures with a high `s`, which EIP-2 refuses only from
+/// Homestead on.
+pub(crate) fn canonical_signer(
+    transaction: &impl SignerRecoverable,
+) -> Result<alloy_primitives::Address, RpcError> {
+    transaction
+        .recover_signer_unchecked()
+        .map_err(|_| RpcError::data_unavailable_reason("transaction_signer_recovery_failed"))
+}
+
 fn rpc_transaction(frame: &BlockFrame, index: usize) -> Result<RpcTransaction, RpcError> {
     let transactions = complete(&frame.transactions, "complete_transactions_not_retained")?;
     let transaction = transactions
@@ -2594,9 +3698,7 @@ fn rpc_transaction(frame: &BlockFrame, index: usize) -> Result<RpcTransaction, R
             "canonical_transaction_hash_mismatch",
         ));
     }
-    let signer = decoded
-        .recover_signer()
-        .map_err(|_| RpcError::data_unavailable_reason("transaction_signer_recovery_failed"))?;
+    let signer = canonical_signer(&decoded)?;
     let recovered = Recovered::new_unchecked(decoded, signer);
     if transaction
         .from
@@ -2627,6 +3729,7 @@ fn rpc_transaction(frame: &BlockFrame, index: usize) -> Result<RpcTransaction, R
 fn rpc_receipts(
     frame: &BlockFrame,
     schedule: &BlobSchedule,
+    chain_spec: Option<&reth_chainspec::ChainSpec>,
 ) -> Result<Vec<RpcTransactionReceipt>, RpcError> {
     let transactions = complete(&frame.transactions, "complete_transactions_not_retained")?;
     let receipts = complete(&frame.receipts, "complete_receipts_not_retained")?;
@@ -2641,7 +3744,7 @@ fn rpc_receipts(
     let blob_gas_price = receipts
         .iter()
         .any(|receipt| receipt.blob_gas_used.is_some())
-        .then(|| protocol_blob_gas_price(schedule, frame, header.excess_blob_gas))
+        .then(|| protocol_blob_gas_price(chain_spec, schedule, frame, header.excess_blob_gas))
         .transpose()?;
     let mut next_log_index = 0_u64;
     transactions
@@ -2649,73 +3752,171 @@ fn rpc_receipts(
         .zip(receipts)
         .enumerate()
         .map(|(index, (transaction, receipt))| {
-            let encoded = receipt.encoded.as_deref().ok_or_else(|| {
-                RpcError::data_unavailable_reason("canonical_receipt_not_retained")
-            })?;
-            let decoded = ConsensusReceiptEnvelope::decode_2718_exact(encoded)
-                .map_err(|_| RpcError::data_unavailable_reason("canonical_receipt_is_invalid"))?;
-            let tx_index = u64::try_from(index).unwrap_or(u64::MAX);
-            let rpc_inner = decoded.map_logs(|log| {
-                let rpc_log = RpcLog {
-                    inner: log,
-                    block_hash: Some(B256::from(*frame.block.hash.as_array())),
-                    block_number: Some(frame.block.number.0),
-                    block_timestamp: Some(frame.block.timestamp),
-                    transaction_hash: Some(B256::from(*transaction.hash.as_array())),
-                    transaction_index: Some(tx_index),
-                    log_index: Some(next_log_index),
-                    removed: false,
-                };
-                next_log_index = next_log_index.saturating_add(1);
-                rpc_log
-            });
-            let from = transaction
-                .from
-                .map(alloy_primitives::Address::from)
-                .ok_or_else(|| RpcError::data_unavailable_reason("transaction_sender_missing"))?;
-            let to = transaction.to.map(alloy_primitives::Address::from);
-            let mut rpc = RpcTransactionReceipt {
-                inner: rpc_inner,
-                transaction_hash: B256::from(*transaction.hash.as_array()),
-                transaction_index: Some(tx_index),
-                block_hash: Some(B256::from(*frame.block.hash.as_array())),
-                block_number: Some(frame.block.number.0),
-                gas_used: receipt
-                    .gas_used
-                    .ok_or_else(|| RpcError::data_unavailable_reason("receipt_gas_used_missing"))?,
-                effective_gas_price: receipt
-                    .effective_gas_price
-                    .map(quantity_to_u256)
-                    .map(u256_to_u128)
-                    .transpose()?
-                    .ok_or_else(|| {
-                        RpcError::data_unavailable_reason("receipt_effective_gas_price_missing")
-                    })?,
-                blob_gas_used: receipt.blob_gas_used,
-                blob_gas_price: receipt.blob_gas_used.and(blob_gas_price),
-                from,
-                to,
-                contract_address: None,
-            };
-            let nonce = transaction
-                .nonce
-                .ok_or_else(|| RpcError::data_unavailable_reason("transaction_nonce_missing"))?;
-            rpc.contract_address = rpc.calculate_create_address(nonce);
-            Ok(rpc)
+            build_rpc_receipt(
+                frame,
+                index,
+                transaction,
+                receipt,
+                blob_gas_price,
+                &mut next_log_index,
+            )
         })
         .collect()
 }
 
+/// Decodes only the receipts at `indices` (preserving caller order) without
+/// RLP-decoding unrelated receipts in the block.
+fn rpc_receipts_at(
+    frame: &BlockFrame,
+    indices: &[usize],
+    schedule: &BlobSchedule,
+    chain_spec: Option<&reth_chainspec::ChainSpec>,
+) -> Result<Vec<RpcTransactionReceipt>, RpcError> {
+    let transactions = complete(&frame.transactions, "complete_transactions_not_retained")?;
+    let receipts = complete(&frame.receipts, "complete_receipts_not_retained")?;
+    if transactions.len() != receipts.len() {
+        return Err(RpcError::data_unavailable_reason(
+            "transaction_receipt_count_mismatch",
+        ));
+    }
+    let header = complete(&frame.header, "complete_header_not_retained")?;
+    let needs_blob_price = indices
+        .iter()
+        .filter_map(|&index| receipts.get(index))
+        .any(|receipt| receipt.blob_gas_used.is_some());
+    let blob_gas_price = needs_blob_price
+        .then(|| protocol_blob_gas_price(chain_spec, schedule, frame, header.excess_blob_gas))
+        .transpose()?;
+    indices
+        .iter()
+        .map(|&index| {
+            let (transaction, receipt) = transactions
+                .get(index)
+                .zip(receipts.get(index))
+                .ok_or_else(|| {
+                    RpcError::data_unavailable_reason("transaction_receipt_not_retained")
+                })?;
+            let mut next_log_index = receipts[..index]
+                .iter()
+                .map(|prior| u64::try_from(prior.logs.len()).unwrap_or(0))
+                .sum::<u64>();
+            build_rpc_receipt(
+                frame,
+                index,
+                transaction,
+                receipt,
+                blob_gas_price,
+                &mut next_log_index,
+            )
+        })
+        .collect()
+}
+
+fn build_rpc_receipt(
+    frame: &BlockFrame,
+    index: usize,
+    transaction: &leani_primitives::TransactionEnvelope,
+    receipt: &leani_primitives::ReceiptEnvelope,
+    blob_gas_price: Option<u128>,
+    next_log_index: &mut u64,
+) -> Result<RpcTransactionReceipt, RpcError> {
+    let encoded = receipt
+        .encoded
+        .as_deref()
+        .ok_or_else(|| RpcError::data_unavailable_reason("canonical_receipt_not_retained"))?;
+    let decoded = ConsensusReceiptEnvelope::decode_2718_exact(encoded)
+        .map_err(|_| RpcError::data_unavailable_reason("canonical_receipt_is_invalid"))?;
+    let tx_index = u64::try_from(index).unwrap_or(u64::MAX);
+    let rpc_inner = decoded.map_logs(|log| {
+        let rpc_log = RpcLog {
+            inner: log,
+            block_hash: Some(B256::from(*frame.block.hash.as_array())),
+            block_number: Some(frame.block.number.0),
+            block_timestamp: Some(frame.block.timestamp),
+            transaction_hash: Some(B256::from(*transaction.hash.as_array())),
+            transaction_index: Some(tx_index),
+            log_index: Some(*next_log_index),
+            removed: false,
+        };
+        *next_log_index = next_log_index.saturating_add(1);
+        rpc_log
+    });
+    let from = transaction
+        .from
+        .map(alloy_primitives::Address::from)
+        .ok_or_else(|| RpcError::data_unavailable_reason("transaction_sender_missing"))?;
+    let to = transaction.to.map(alloy_primitives::Address::from);
+    let mut rpc = RpcTransactionReceipt {
+        inner: rpc_inner,
+        transaction_hash: B256::from(*transaction.hash.as_array()),
+        transaction_index: Some(tx_index),
+        block_hash: Some(B256::from(*frame.block.hash.as_array())),
+        block_number: Some(frame.block.number.0),
+        gas_used: receipt
+            .gas_used
+            .ok_or_else(|| RpcError::data_unavailable_reason("receipt_gas_used_missing"))?,
+        effective_gas_price: receipt
+            .effective_gas_price
+            .map(quantity_to_u256)
+            .map(u256_to_u128)
+            .transpose()?
+            .ok_or_else(|| {
+                RpcError::data_unavailable_reason("receipt_effective_gas_price_missing")
+            })?,
+        blob_gas_used: receipt.blob_gas_used,
+        blob_gas_price: receipt.blob_gas_used.and(blob_gas_price),
+        from,
+        to,
+        contract_address: None,
+    };
+    let nonce = transaction
+        .nonce
+        .ok_or_else(|| RpcError::data_unavailable_reason("transaction_nonce_missing"))?;
+    rpc.contract_address = rpc.calculate_create_address(nonce);
+    Ok(rpc)
+}
+
+async fn blob_base_fee(
+    state: &RpcState,
+    params: Option<Value>,
+    selector: BlockSelector,
+) -> Result<Value, RpcError> {
+    require_no_params(params)?;
+    let frame = resolve_canonical_frame(state, selector, CapabilitySet::of(Capability::Header))
+        .await?
+        .ok_or_else(|| RpcError::data_unavailable_reason("canonical_head_unknown"))?;
+    let header = complete(&frame.header, "complete_header_not_retained")?;
+    let fee = protocol_blob_gas_price(
+        state.config.state.chain_spec.as_deref(),
+        &state.blob_schedule,
+        &frame,
+        header.excess_blob_gas,
+    )?;
+    Ok(Value::String(format!("0x{fee:x}")))
+}
+
 /// The protocol blob gas price of `frame`'s block: the blob base fee under the
-/// fork active at its header timestamp, from the schedule and fee function the
-/// blobs processor uses.
+/// fork active at its header timestamp, from the chain's fork schedule when
+/// the node has one, else from the schedule and fee function the blobs
+/// processor uses, which covers only the chain that processor indexes.
 fn protocol_blob_gas_price(
+    chain_spec: Option<&reth_chainspec::ChainSpec>,
     schedule: &BlobSchedule,
     frame: &BlockFrame,
     excess_blob_gas: Option<u64>,
 ) -> Result<u128, RpcError> {
+    use reth_chainspec::EthChainSpec as _;
+
     let excess_blob_gas = excess_blob_gas
         .ok_or_else(|| RpcError::data_unavailable_reason("header_excess_blob_gas_missing"))?;
+    if let Some(chain_spec) = chain_spec.filter(|chain| chain.chain_id() == frame.chain_id.0) {
+        return chain_spec
+            .blob_params_at_timestamp(frame.block.timestamp)
+            .map(|params| params.calc_blob_fee(excess_blob_gas))
+            .ok_or_else(|| {
+                RpcError::data_unavailable_reason("blob_gas_price_schedule_unavailable")
+            });
+    }
     let parameters = schedule
         .parameters_at_timestamp(frame.block.timestamp)
         .filter(|_| schedule.chain_id == frame.chain_id.0)
@@ -2768,6 +3969,38 @@ async fn find_transaction(
     required: CapabilitySet,
 ) -> Result<Option<(BlockFrame, usize)>, RpcError> {
     if let Some(found) = find_recent_transaction(state, hash).await? {
+        return Ok(Some(found));
+    }
+    find_older_transaction(state, hash, required).await
+}
+
+/// `null` for a transaction this node sent that is pending no more but that
+/// no locator finds: another one at its nonce replaced it, or its block left
+/// the recent window; `error` for any other.
+fn replaced<T>(
+    state: &RpcState,
+    hash: TransactionHash,
+    error: RpcError,
+) -> Result<Option<T>, RpcError> {
+    let unlocated = error
+        .data
+        .as_ref()
+        .is_some_and(|data| data["reason"] == "transaction_hash_locator_unavailable");
+    if unlocated && state.config.transaction_relays.sent(hash.into()) {
+        Ok(None)
+    } else {
+        Err(error)
+    }
+}
+
+/// A transaction the recent window does not hold, from the archive's
+/// locator or from history.
+async fn find_older_transaction(
+    state: &RpcState,
+    hash: TransactionHash,
+    required: CapabilitySet,
+) -> Result<Option<(BlockFrame, usize)>, RpcError> {
+    if let Some(found) = Box::pin(archive::locate_transaction(state, hash, required)).await? {
         return Ok(Some(found));
     }
     let Some(history) = &state.config.history else {
@@ -2844,6 +4077,22 @@ async fn eth_get_logs(
     params: Option<Value>,
     budget: usize,
 ) -> Result<Value, RpcError> {
+    log_page(state, params, budget, None).await
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LogPosition {
+    next: u64,
+    /// The first unreturned log index is only valid on this fork.
+    resume: Option<(BlockHash, u32)>,
+}
+
+async fn log_page(
+    state: &RpcState,
+    params: Option<Value>,
+    budget: usize,
+    position: Option<&mut LogPosition>,
+) -> Result<Value, RpcError> {
     let filter = parse_log_filter(params.as_ref(), &state.config)?;
     let recent_bounds = state
         .store
@@ -2851,15 +4100,25 @@ async fn eth_get_logs(
         .await
         .map_err(|error| RpcError::store(&error))?;
     let (from, to) = if let Some(hash) = filter.block_hash {
-        let block = state
+        let number = match state
             .store
             .canonical_block_by_hash(state.config.chain_id, hash)
             .await
             .map_err(|error| RpcError::store(&error))?
-            .ok_or_else(|| RpcError::data_unavailable_reason("block_hash_not_retained"))?;
-        (block.number, block.number)
+        {
+            Some(block) => block.number,
+            None => archive::block_number(state, hash)
+                .await?
+                .ok_or_else(|| RpcError::data_unavailable_reason("block_hash_not_retained"))?,
+        };
+        (number, number)
     } else {
-        let latest = reported_head(state).await?;
+        let open = |bound| matches!(bound, None | Some(BlockSelector::Latest));
+        let latest = if open(filter.from) || open(filter.to) {
+            latest_head(state).await?
+        } else {
+            None
+        };
         (
             log_range_bound(state, filter.from, latest).await?,
             log_range_bound(state, filter.to, latest).await?,
@@ -2871,15 +4130,17 @@ async fn eth_get_logs(
         ));
     }
     let length = to.0.saturating_sub(from.0).saturating_add(1);
-    if length > state.config.max_log_range {
+    let limit = filter.range_limit(&state.config);
+    if length > limit {
         return Err(RpcError::data_unavailable_reason(
             "requested_range_exceeds_rpc_limit",
         ));
     }
+    let range = BlockRange::new(from, to)
+        .map_err(|_| RpcError::invalid_params("fromBlock must not exceed toBlock"))?;
     let frames = resolve_log_frames(
         state,
-        BlockRange::new(from, to)
-            .map_err(|_| RpcError::invalid_params("fromBlock must not exceed toBlock"))?,
+        range,
         &filter,
         recent_bounds.map(BlockRange::start),
         recent_bounds.map(BlockRange::end),
@@ -2894,39 +4155,64 @@ async fn eth_get_logs(
     {
         return Err(RpcError::data_unavailable_reason("block_hash_not_retained"));
     }
+    collect_logs(state, range, frames, &filter, budget, position)
+}
+
+fn collect_logs(
+    state: &RpcState,
+    range: BlockRange,
+    frames: Vec<BlockFrame>,
+    filter: &ParsedLogFilter,
+    budget: usize,
+    position: Option<&mut LogPosition>,
+) -> Result<Value, RpcError> {
     let max_results = state.config.max_log_results;
+    let resume = position.as_ref().and_then(|pos| pos.resume);
     let mut output = Vec::new();
     // The encoded array's brackets; each log adds its length and a comma.
     let mut output_bytes = 2_usize;
     for frame in frames {
-        let scope = historical_log_filters(BlockRange::single(frame.block.number), &filter).scope;
+        let scope = historical_log_filters(BlockRange::single(frame.block.number), filter).scope;
         let allow_dataset = state.config.history.as_ref().is_some_and(|history| {
             history.config.verification_policy == VerificationPolicy::TrustedDataset
         });
         let logs = logs_cover(&frame, &scope, allow_dataset)
             .ok_or_else(|| RpcError::data_unavailable_reason("complete_logs_not_retained"))?;
         for log in logs {
-            if !filter.matches(log) {
+            if resume.is_some_and(|(hash, index)| frame.block.hash == hash && log.log_index < index)
+                || !filter.matches(log)
+            {
                 continue;
-            }
-            if output.len() == max_results {
-                return Err(RpcError::too_many_logs(
-                    max_results,
-                    from,
-                    frame.block.number,
-                ));
             }
             // Stop building a result the response limit would refuse anyway.
             output_bytes = output_bytes
                 .saturating_add(usize::from(!output.is_empty()))
                 .saturating_add(rpc_log_json_len(&frame, log, false));
-            if output_bytes > budget {
+            if output.len() == max_results || output_bytes > budget {
+                if !output.is_empty()
+                    && let Some(pos) = position
+                {
+                    pos.next = frame.block.number.0;
+                    pos.resume = Some((frame.block.hash, log.log_index));
+                    return Ok(Value::Array(output));
+                }
+                if output.len() == max_results {
+                    return Err(RpcError::too_many_logs(
+                        max_results,
+                        range.start(),
+                        frame.block.number,
+                    ));
+                }
                 return Err(RpcError::over_response_budget(
                     state.config.max_response_bytes,
                 ));
             }
             output.push(rpc_log_value(&frame, log, false)?);
         }
+    }
+    if let Some(pos) = position {
+        pos.next = range.end().0.saturating_add(1);
+        pos.resume = None;
     }
     Ok(Value::Array(output))
 }
@@ -2977,6 +4263,13 @@ async fn resolve_log_frames(
             "requested_range_outside_recent_window",
         ));
     };
+    // A query that names its contracts spans its own range limit, which
+    // `eth_get_logs` checked; any other spans the history's.
+    let max_range = if filter.addresses.is_empty() {
+        history.max_range()
+    } else {
+        state.config.max_contract_log_range.max(history.max_range())
+    };
     let history_end = recent_earliest.map_or(range.end(), |earliest| {
         BlockNumber(range.end().0.min(earliest.0.saturating_sub(1)))
     });
@@ -2986,11 +4279,12 @@ async fn resolve_log_frames(
         let historical_range = BlockRange::new(range.start(), history_end)
             .map_err(|_| RpcError::data_unavailable_reason("historical_log_range_invalid"))?;
         history
-            .fetch(
+            .fetch_within(
                 state.config.chain_id,
                 historical_range,
                 CapabilitySet::of(Capability::Logs),
                 historical_log_filters(historical_range, filter),
+                max_range,
             )
             .await
             .map_err(RpcError::history)?
@@ -3024,11 +4318,12 @@ async fn resolve_log_frames(
         let suffix_range = BlockRange::new(start, range.end())
             .map_err(|_| RpcError::data_unavailable_reason("historical_log_range_invalid"))?;
         let suffix = history
-            .fetch(
+            .fetch_within(
                 state.config.chain_id,
                 suffix_range,
                 CapabilitySet::of(Capability::Logs),
                 historical_log_filters(suffix_range, filter),
+                max_range,
             )
             .await
             .map_err(RpcError::history)?;
@@ -3116,6 +4411,7 @@ fn rpc_log_value(
         "topics": log.topics.iter().map(|topic| hex_bytes(topic)).collect::<Vec<_>>(),
         "data": hex_bytes(&log.data),
         "blockNumber": hex_quantity(frame.block.number.0),
+        "blockTimestamp": hex_quantity(frame.block.timestamp),
         "transactionHash": hex_bytes(transaction_hash.as_array()),
         "transactionIndex": hex_quantity(u64::from(log.transaction_index)),
         "blockHash": hex_bytes(frame.block.hash.as_array()),
@@ -3141,6 +4437,7 @@ fn rpc_log_json_len(frame: &BlockFrame, log: &leani_primitives::Log, removed: bo
         r#""topics":[]"#.len() + topics * hex_string(64) + topics.saturating_sub(1),
         r#""data":"#.len() + hex_string(log.data.len().saturating_mul(2)),
         r#""blockNumber":"#.len() + quantity(frame.block.number.0),
+        r#""blockTimestamp":"#.len() + quantity(frame.block.timestamp),
         r#""transactionHash":"#.len() + hex_string(64),
         r#""transactionIndex":"#.len() + quantity(u64::from(log.transaction_index)),
         r#""blockHash":"#.len() + hex_string(64),
@@ -3161,6 +4458,14 @@ struct ParsedLogFilter {
 }
 
 impl ParsedLogFilter {
+    fn range_limit(&self, config: &RpcConfig) -> u64 {
+        if self.addresses.is_empty() {
+            config.max_log_range
+        } else {
+            config.max_contract_log_range
+        }
+    }
+
     fn matches(&self, log: &leani_primitives::Log) -> bool {
         if !self.addresses.is_empty() && !self.addresses.contains(&log.address) {
             return false;
@@ -3343,6 +4648,18 @@ fn hex_quantity(value: u64) -> String {
     format!("0x{value:x}")
 }
 
+/// The block the progress processor starts at, at most `current`; `current`
+/// on a node without processors.
+fn progress_start(state: &RpcState, current: u64) -> u64 {
+    state
+        .progress
+        .as_ref()
+        .map_or(current, |progress| {
+            processor_start_block(progress.descriptor())
+        })
+        .min(current)
+}
+
 fn processor_start_block(descriptor: &ProcessorDescriptor) -> u64 {
     match descriptor.start {
         StartPoint::Block(block) => block.0,
@@ -3363,6 +4680,18 @@ struct RpcRequest {
 }
 
 impl RpcRequest {
+    /// A poll advances its cursor before the response is encoded. Leave
+    /// room for the envelope and the caller's possibly escaped id.
+    fn result_budget(&self, remaining: usize) -> usize {
+        if self.method == "eth_getFilterChanges"
+            && let Some(id) = &self.id
+        {
+            let empty = encode_response(&RpcResponse::success(id.clone(), Value::Null));
+            return remaining.saturating_sub(empty.len() - "null".len());
+        }
+        remaining
+    }
+
     /// `call` as a JSON-RPC 2.0 request, or `None` when it is invalid. An ID,
     /// when present, is a string, a number, or `null`.
     fn parse(call: Value) -> Option<Self> {
@@ -3546,14 +4875,18 @@ impl RpcError {
         }
     }
 
-    fn data_unavailable(method: &str) -> Self {
+    /// A block range the archive does not hold whole; `first` and `last`
+    /// name the blocks it does, and a range past `last` may be held by a
+    /// later release.
+    fn outside_archive(first: u64, last: u64, retryable: bool) -> Self {
         Self {
             code: DATA_UNAVAILABLE,
             message: Cow::Borrowed("Data unavailable"),
             data: Some(json!({
-                "method": method,
-                "reason": "raw_execution_material_not_retained",
-                "retryable": false
+                "reason": "outside_archive",
+                "firstBlock": format!("{first:#x}"),
+                "lastBlock": format!("{last:#x}"),
+                "retryable": retryable
             })),
             over_budget: false,
         }
@@ -3566,6 +4899,21 @@ impl RpcError {
             data: Some(json!({
                 "reason": reason,
                 "retryable": false
+            })),
+            over_budget: false,
+        }
+    }
+
+    /// The chain's newest block is `age` old, or unknown: past what `latest`
+    /// may name on a node that follows its chain.
+    fn head_stale(age: Option<Duration>) -> Self {
+        Self {
+            code: DATA_UNAVAILABLE,
+            message: Cow::Borrowed("Data unavailable"),
+            data: Some(json!({
+                "reason": "head_stale",
+                "retryable": true,
+                "head_age_seconds": age.map(|age| age.as_secs()),
             })),
             over_budget: false,
         }
@@ -3605,7 +4953,7 @@ impl RpcError {
 mod tests {
     use axum::{
         body::{Body, to_bytes},
-        http::{Request, header},
+        http::{Method, Request, header},
     };
     use futures::SinkExt;
     use leani_testkit::{
@@ -3633,7 +4981,7 @@ mod tests {
         (router, store, directory)
     }
 
-    async fn test_state_and_store() -> (RpcState, SqliteStore, tempfile::TempDir) {
+    pub(crate) async fn test_state_and_store() -> (RpcState, SqliteStore, tempfile::TempDir) {
         let directory = tempfile::tempdir().expect("tempdir");
         let store = SqliteStore::open(leani_store_sqlite::StoreConfig::new(
             directory.path().join("rpc.sqlite"),
@@ -3645,7 +4993,7 @@ mod tests {
         let progress: Arc<dyn Processor> = blobs.clone();
         let state = RpcState::new(
             store.clone(),
-            progress,
+            Some(progress),
             Arc::new(blobs.schedule().clone()),
             RpcConfig::default(),
             committed_events,
@@ -3706,7 +5054,7 @@ mod tests {
         let (committed_events, _) = broadcast::channel(8);
         let router = http_router_with_progress(
             store,
-            Arc::new(counter),
+            Some(Arc::new(counter)),
             Arc::new(BlobSchedule::mainnet()),
             RpcConfig::default(),
             committed_events,
@@ -4171,7 +5519,7 @@ mod tests {
         let (committed_events, _) = broadcast::channel(8);
         let router = http_router_with_progress(
             store,
-            progress,
+            Some(progress),
             Arc::new(BlobSchedule::mainnet()),
             RpcConfig::default(),
             committed_events,
@@ -4419,8 +5767,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_fork_prices_blobs_from_its_own_header() {
+        let (state, store, _directory) = test_state_and_store().await;
+        let frame = blob_receipt_frame(1_746_612_311, 107_610_112);
+        store.store_recent_frame(&frame).await.expect("frame");
+        let next = fixture_frame(21, frame.block.hash);
+        store.store_recent_frame(&next).await.expect("next");
+        let response = dispatch_value_with_fork(
+            &state,
+            rpc_call("eth_blobBaseFee", json!([])),
+            1024,
+            Some(20),
+        )
+        .await
+        .expect("answer");
+        assert_eq!(response.result, Some(json!("0x802a9119")));
+    }
+
+    #[tokio::test]
     async fn blob_gas_price_uses_the_fork_at_the_header_timestamp() {
-        // Audit probe (H23): `blobGasPrice` used Cancun's update fraction for
+        // `blobGasPrice` used Cancun's update fraction for
         // every fork, so Prague and later receipts were wrong whenever the
         // excess blob gas was non-trivial.
         let cases = [
@@ -4485,6 +5851,34 @@ mod tests {
         );
     }
 
+    /// A chain the blobs processor does not index prices its blob receipts
+    /// from its own fork schedule, as Sepolia does here, and Mainnet's
+    /// prices agree with the processor's schedule.
+    #[test]
+    fn blob_receipts_are_priced_by_the_chains_own_schedule() {
+        let mut frame = blob_receipt_frame(1_746_612_311, 107_610_112);
+        let mainnet = rpc_receipts(&frame, &BlobSchedule::mainnet(), None).expect("mainnet");
+        assert_eq!(
+            rpc_receipts(
+                &frame,
+                &BlobSchedule::mainnet(),
+                Some(&reth_chainspec::MAINNET)
+            )
+            .expect("mainnet by its chain spec")[0]
+                .blob_gas_price,
+            mainnet[0].blob_gas_price
+        );
+        frame.chain_id = ChainId(11_155_111);
+        assert!(rpc_receipts(&frame, &BlobSchedule::mainnet(), None).is_err());
+        let sepolia = rpc_receipts(
+            &frame,
+            &BlobSchedule::mainnet(),
+            Some(&reth_chainspec::SEPOLIA),
+        )
+        .expect("sepolia");
+        assert!(sepolia[0].blob_gas_price.is_some());
+    }
+
     #[test]
     fn protocol_blob_fee_agrees_with_alloy_for_every_scheduled_fraction() {
         // Alloy's independent EIP-4844 `fake_exponential` works in 512 bits
@@ -4513,7 +5907,7 @@ mod tests {
     #[test]
     fn type_3_receipt_snapshot_reports_every_receipt_field() {
         let frame = blob_receipt_frame(1_746_612_311, 107_610_112);
-        let receipts = rpc_receipts(&frame, &BlobSchedule::mainnet())
+        let receipts = rpc_receipts(&frame, &BlobSchedule::mainnet(), None)
             .and_then(serialize_rpc)
             .expect("receipts");
         assert_eq!(
@@ -4694,6 +6088,50 @@ mod tests {
         assert_eq!(retained.stats().locator_uses, 1);
     }
 
+    /// A block a history source sent is kept in the archive's disk cache:
+    /// the same block again, or less of it, comes from there without asking
+    /// a source, also from a cache opened again, as after a restart.
+    #[tokio::test]
+    async fn historical_blocks_once_fetched_come_from_the_disk_cache() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let range = BlockRange::single(BlockNumber(9));
+        let capabilities = CapabilitySet::of(Capability::Header).with(Capability::Transactions);
+        let frame = rpc_frame(9);
+        let mut descriptor = fixture_source_descriptor("history", range);
+        descriptor.capabilities = capabilities;
+        descriptor.complete_capabilities = capabilities;
+        let source = Arc::new(ScriptedHistorySource::from_frames(
+            descriptor,
+            vec![frame.clone()],
+        ));
+        let cache = || leani_archive::DiskCache::open(directory.path(), 1 << 20).expect("cache");
+        let history = test_history(vec![source.clone()]).with_frames(cache());
+
+        let fetched = history
+            .fetch(ChainId(1), range, capabilities, FilterSet::default())
+            .await
+            .expect("fetched");
+        let kept = history
+            .fetch(
+                ChainId(1),
+                range,
+                CapabilitySet::of(Capability::Header),
+                FilterSet::default(),
+            )
+            .await
+            .expect("kept");
+        let restarted = test_history(vec![source.clone()])
+            .with_frames(cache())
+            .fetch(ChainId(1), range, capabilities, FilterSet::default())
+            .await
+            .expect("kept on disk");
+
+        assert_eq!(fetched, vec![frame.clone()]);
+        assert_eq!(kept, vec![frame.clone()]);
+        assert_eq!(restarted, vec![frame]);
+        assert_eq!(source.open_calls(), 1);
+    }
+
     #[tokio::test]
     async fn historical_router_fails_over_at_the_request_boundary() {
         let range = BlockRange::single(BlockNumber(9));
@@ -4773,6 +6211,93 @@ mod tests {
         assert_eq!(logs.len(), 3);
         assert_eq!(logs[0]["blockNumber"], "0x1");
         assert_eq!(logs[2]["blockNumber"], "0x3");
+    }
+
+    /// A logs corpus answers `eth_getLogs` for a named contract ahead of
+    /// the other history sources; a query that names no contract goes to
+    /// them.
+    #[tokio::test]
+    async fn logs_of_named_contracts_come_from_a_logs_corpus() {
+        let (mut state, _store, directory) = test_state_and_store().await;
+        let mut frames = Vec::new();
+        let mut parent = BlockHash::ZERO;
+        for number in 1..=4 {
+            let frame = with_log(
+                fixture_frame(number, parent),
+                u8::try_from(number).expect("marker"),
+            );
+            parent = frame.block.hash;
+            frames.push(frame);
+        }
+        let corpus = directory.path().join("logs");
+        let mut writer = leani_retro_bal::LogsWriter::open(&corpus, "mainnet", 1).expect("writer");
+        for frame in &frames {
+            let marker = 0xc0 + u8::try_from(frame.block.number.0).expect("marker");
+            writer
+                .push(&leani_retro_bal::LogBlock {
+                    number: frame.block.number.0,
+                    hash: frame.block.hash,
+                    parent_hash: frame.block.parent_hash,
+                    timestamp: frame.block.timestamp,
+                    state_root: BlockHash::ZERO,
+                    logs: vec![leani_primitives::Log {
+                        address: Address::new([0x11; 20]),
+                        topics: vec![[0x22; 32]],
+                        data: vec![marker],
+                        transaction_hash: Some(TransactionHash::new([marker; 32])),
+                        transaction_index: 0,
+                        log_index: 0,
+                    }],
+                })
+                .expect("push");
+        }
+        writer.flush().expect("flush");
+        state.config.history = Some(test_history(vec![
+            history_source(
+                "receipts",
+                BlockRange::new(BlockNumber(1), BlockNumber(4)).expect("range"),
+                CapabilitySet::of(Capability::Logs),
+                5,
+                frames,
+            ),
+            Arc::new(
+                leani_retro_bal::LogsSource::open(
+                    leani_primitives::SourceId::new("archive-logs").expect("id"),
+                    &corpus,
+                    0,
+                )
+                .expect("logs source"),
+            ),
+        ]));
+        let router = configured_router(state, false, |_| {});
+        let logs = |filter: Value| {
+            let router = router.clone();
+            async move {
+                let (_, body) = call(
+                    router,
+                    json!({"jsonrpc": "2.0", "id": 1, "method": "eth_getLogs", "params": [filter]}),
+                )
+                .await;
+                let body = body.expect("body");
+                body["result"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{body}"))
+                    .iter()
+                    .map(|log| log["data"].as_str().expect("data").to_owned())
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(
+            logs(json!({"fromBlock": "0x1", "toBlock": "0x4", "address": hex_bytes(&[0x11; 20])}))
+                .await,
+            ["0xc1", "0xc2", "0xc3", "0xc4"],
+            "from the logs corpus"
+        );
+        assert_eq!(
+            logs(json!({"fromBlock": "0x1", "toBlock": "0x4"})).await,
+            ["0x01", "0x02", "0x03", "0x04"],
+            "from the receipts"
+        );
     }
 
     #[tokio::test]
@@ -4893,19 +6418,17 @@ mod tests {
     /// The next block after `parent`, linked by hash in its header too.
     fn rpc_frame_after(parent: &BlockFrame) -> BlockFrame {
         let number = parent.block.number.0 + 1;
-        let mut frame = rpc_frame_with_header(&ConsensusHeader {
+        rpc_frame_with_header(&ConsensusHeader {
             number,
             parent_hash: B256::from(*parent.block.hash.as_array()),
             timestamp: 1_700_000_000 + number,
             ..Default::default()
-        });
-        frame.block.parent_hash = parent.block.hash;
-        frame
+        })
     }
 
-    fn rpc_frame_with_header(header: &ConsensusHeader) -> BlockFrame {
+    pub(crate) fn rpc_frame_with_header(header: &ConsensusHeader) -> BlockFrame {
         let hash = header.hash_slow();
-        let mut frame = fixture_frame(header.number, BlockHash::ZERO);
+        let mut frame = fixture_frame(header.number, BlockHash::new(header.parent_hash.0));
         frame.block.hash = BlockHash::new(hash.0);
         frame.block.timestamp = header.timestamp;
         frame.header = Material::Complete(leani_primitives::HeaderEnvelope {
@@ -4924,6 +6447,384 @@ mod tests {
             transaction_count: Some(0),
         });
         frame
+    }
+
+    /// `eth_feeHistory` runs under the state read deadline: a source too
+    /// slow to send its blocks in time gives way to a timeout instead of
+    /// holding a history request for as long as they take.
+    #[tokio::test]
+    async fn fee_history_gives_up_at_the_read_deadline() {
+        let (mut state, _store, _directory) = test_state_and_store().await;
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(4)).expect("range");
+        let mut descriptor = fixture_source_descriptor("slow", range);
+        descriptor.capabilities =
+            CapabilitySet::of(Capability::Header).with(Capability::Transactions);
+        descriptor.complete_capabilities = descriptor.capabilities;
+        let chunks = (1..=4)
+            .map(|number| ScriptedChunk {
+                range: BlockRange::single(BlockNumber(number)),
+                schema_version: descriptor.schema_version.clone(),
+                estimated_bytes: None,
+                steps: vec![
+                    HistoryStep::Delay(2 * crate::state::STATE_READ_DEADLINE),
+                    HistoryStep::Frame(Box::new(rpc_frame(number))),
+                ],
+            })
+            .collect();
+        let source = Arc::new(ScriptedHistorySource::new(descriptor, chunks));
+        // A history request has a timeout of its own, by default as long as
+        // the deadline: a longer one leaves the deadline to end this request.
+        state.config.history = Some(
+            HistoricalRpc::new(
+                vec![source.clone()],
+                HistoricalRpcConfig {
+                    timeout: 4 * crate::state::STATE_READ_DEADLINE,
+                    ..HistoricalRpcConfig::default()
+                },
+            )
+            .expect("historical RPC"),
+        );
+        let router = http_router_with_progress(
+            state.store,
+            state.progress,
+            state.blob_schedule,
+            state.config,
+            state.committed_events,
+        );
+        let answer = tokio::spawn(call(
+            router,
+            rpc_call("eth_feeHistory", json!(["0x4", "0x4", []])),
+        ));
+        // The clock is paused only once the request waits for its first
+        // block, with every read of the store behind it: a paused clock runs
+        // ahead to the store pool's timeout while a read is under way.
+        while source.open_calls() == 0 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::pause();
+        let answer = answer.await.expect("request").1.expect("body");
+        assert_eq!(
+            answer["error"]["data"]["reason"],
+            json!("state_read_timeout"),
+            "{answer}"
+        );
+    }
+
+    /// `eth_feeHistory` asks for its blocks at once: blocks that each take
+    /// half the read deadline to arrive answer within it together, where
+    /// one after another they would run past it.
+    #[tokio::test]
+    async fn fee_history_asks_for_its_blocks_at_once() {
+        let (mut state, _store, _directory) = test_state_and_store().await;
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(4)).expect("range");
+        let mut descriptor = fixture_source_descriptor("slow", range);
+        descriptor.capabilities =
+            CapabilitySet::of(Capability::Header).with(Capability::Transactions);
+        descriptor.complete_capabilities = descriptor.capabilities;
+        let frames =
+            std::iter::successors(Some(rpc_frame(1)), |parent| Some(rpc_frame_after(parent)));
+        let chunks = frames
+            .take(4)
+            .map(|frame| ScriptedChunk {
+                range: BlockRange::single(frame.block.number),
+                schema_version: descriptor.schema_version.clone(),
+                estimated_bytes: None,
+                steps: vec![
+                    HistoryStep::Delay(crate::state::STATE_READ_DEADLINE / 2),
+                    HistoryStep::Frame(Box::new(frame)),
+                ],
+            })
+            .collect();
+        let source = Arc::new(ScriptedHistorySource::new(descriptor, chunks));
+        state.config.history = Some(
+            HistoricalRpc::new(
+                vec![source.clone()],
+                HistoricalRpcConfig {
+                    max_in_flight_requests: 4,
+                    ..HistoricalRpcConfig::default()
+                },
+            )
+            .expect("historical RPC"),
+        );
+        let router = http_router_with_progress(
+            state.store,
+            state.progress,
+            state.blob_schedule,
+            state.config,
+            state.committed_events,
+        );
+        let answer = tokio::spawn(call(
+            router,
+            rpc_call("eth_feeHistory", json!(["0x4", "0x4", []])),
+        ));
+        // As above: the clock is paused once the request waits for every
+        // block.
+        while source.open_calls() < 4 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::pause();
+        let answer = answer.await.expect("request").1.expect("body");
+        let fees = answer["result"]["baseFeePerGas"].as_array();
+        assert_eq!(fees.map(Vec::len), Some(5), "{answer}");
+    }
+
+    /// `eth_feeHistory` without reward percentiles reads headers alone, and
+    /// after London's parent, whose header has no base fee, names London's
+    /// initial base fee as the next block's.
+    #[tokio::test]
+    async fn fee_history_reads_headers_alone_and_starts_at_londons_base_fee() {
+        let (state, store, _directory) = test_state_and_store().await;
+        let london_parent = 12_964_999;
+        let mut frame = rpc_frame_with_header(&ConsensusHeader {
+            number: london_parent,
+            gas_limit: 30_000_000,
+            gas_used: 15_000_000,
+            ..Default::default()
+        });
+        frame.transactions = Material::Missing(leani_primitives::MissingReason::NotRequested);
+        frame.receipts = Material::Missing(leani_primitives::MissingReason::NotRequested);
+        frame.withdrawals = Material::Missing(leani_primitives::MissingReason::NotRequested);
+        store
+            .store_recent_frame(&frame)
+            .await
+            .expect("recent frame");
+        let router = configured_router(state, false, |config| {
+            config.state.chain_spec = Some(reth_chainspec::MAINNET.clone());
+        });
+        let answer = call(
+            router,
+            rpc_call(
+                "eth_feeHistory",
+                json!(["0x1", format!("{london_parent:#x}"), []]),
+            ),
+        )
+        .await
+        .1
+        .expect("body");
+        assert_eq!(
+            answer["result"]["baseFeePerGas"],
+            json!(["0x0", "0x3b9aca00"]),
+            "{answer}"
+        );
+        assert_eq!(answer["result"]["gasUsedRatio"], json!([0.5]), "{answer}");
+    }
+
+    /// `trace_block` ends a block's traces with its rewards, as archive nodes
+    /// list them: the miner's, with a bonus per uncle, then each uncle's from
+    /// the uncle header history holds, and none for genesis; a block whose
+    /// uncles no source holds is refused.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn parity_block_traces_end_with_the_block_and_uncle_rewards() {
+        use leani_retro_bal::{CorpusWriter, RetroBlock};
+
+        let (state, store, directory) = test_state_and_store().await;
+        let corpus = directory.path().join("corpus");
+        let mut writer = CorpusWriter::open(
+            &corpus,
+            "mainnet",
+            1,
+            &std::collections::BTreeSet::new(),
+            &std::collections::BTreeSet::new(),
+            0,
+        )
+        .expect("writer");
+        let hash = |number: u64| BlockHash::new(B256::from(U256::from(number + 1)).0);
+        for number in 0..=3_u64 {
+            writer
+                .push(&RetroBlock {
+                    number,
+                    hash: hash(number),
+                    parent_hash: number.checked_sub(1).map_or(BlockHash::ZERO, hash),
+                    timestamp: number,
+                    state_root: BlockHash::ZERO,
+                    diffs: Vec::new(),
+                })
+                .expect("push");
+        }
+        writer.flush().expect("flush");
+        let miner = alloy_primitives::Address::repeat_byte(0x4d);
+        let uncle = ConsensusHeader {
+            number: 1,
+            beneficiary: alloy_primitives::Address::repeat_byte(0x55),
+            ..Default::default()
+        };
+        let listed = alloy_rlp::encode(vec![uncle.clone()]);
+        let mut hashes = Vec::new();
+        for (number, ommers_hash) in [
+            (0, EMPTY_OMMER_ROOT_HASH),
+            (1, EMPTY_OMMER_ROOT_HASH),
+            (2, alloy_primitives::keccak256(&listed)),
+            (3, B256::repeat_byte(1)),
+        ] {
+            let mut frame = rpc_frame_with_header(&ConsensusHeader {
+                number,
+                beneficiary: miner,
+                ommers_hash,
+                ..Default::default()
+            });
+            frame.transactions = Material::Complete(Vec::new());
+            hashes.push(B256::from(*frame.block.hash.as_array()));
+            store
+                .store_recent_frame(&frame)
+                .await
+                .expect("recent frame");
+        }
+        let range = BlockRange::new(BlockNumber(0), BlockNumber(3)).expect("range");
+        let bodies: Arc<dyn HistorySource> = Arc::new(
+            ScriptedHistorySource::from_frames(
+                fixture_source_descriptor("bodies", range),
+                Vec::new(),
+            )
+            .with_ommers(BlockNumber(2), listed),
+        );
+        let archive = Arc::new(leani_archive::Archive::open(&corpus).expect("archive"));
+        let router = configured_router(state, false, |config| {
+            config.state.archive = Some(archive.into());
+            config.state.chain_spec = Some(reth_chainspec::MAINNET.clone());
+            config.history = Some(test_history(vec![bodies]));
+        });
+        let answer = |block: &'static str| {
+            let router = router.clone();
+            async move {
+                call(router, rpc_call("trace_block", json!([block])))
+                    .await
+                    .1
+                    .expect("body")
+            }
+        };
+        let reward = |number: usize, author: alloy_primitives::Address, kind: &str, value: &str| {
+            json!({
+                "action": {"author": format!("{author:#x}"), "rewardType": kind, "value": value},
+                "blockHash": format!("{:#x}", hashes[number]),
+                "blockNumber": number,
+                "result": null,
+                "subtraces": 0,
+                "traceAddress": [],
+                "transactionHash": null,
+                "transactionPosition": null,
+                "type": "reward",
+            })
+        };
+
+        let genesis = answer("0x0").await;
+        assert_eq!(genesis["result"], json!([]), "{genesis}");
+        let rewarded = answer("0x1").await;
+        assert_eq!(
+            rewarded["result"],
+            json!([reward(1, miner, "block", "0x4563918244f40000")]),
+            "{rewarded}"
+        );
+        let uncled = answer("0x2").await;
+        assert_eq!(
+            uncled["result"],
+            json!([
+                reward(2, miner, "block", "0x478eae0e571ba000"),
+                reward(2, uncle.beneficiary, "uncle", "0x3cb71f51fc558000"),
+            ]),
+            "{uncled}"
+        );
+        let unheld = answer("0x3").await;
+        assert_eq!(
+            unheld["error"]["data"]["reason"], "ommer_bodies_not_retained",
+            "{unheld}"
+        );
+    }
+
+    /// A block whose header commits to uncles names their hashes, read from
+    /// history, by number and by hash; a list other than the one its header
+    /// commits to is refused, not served.
+    #[tokio::test]
+    async fn blocks_name_the_uncles_their_header_commits_to() {
+        let (state, store, _directory) = test_state_and_store().await;
+        let uncle = ConsensusHeader {
+            number: 4,
+            ..Default::default()
+        };
+        let listed = alloy_rlp::encode(vec![uncle.clone()]);
+        let ommers_hash = alloy_primitives::keccak256(&listed);
+        let mut hashes = Vec::new();
+        for number in [5, 6] {
+            let mut frame = rpc_frame_with_header(&ConsensusHeader {
+                number,
+                ommers_hash,
+                ..Default::default()
+            });
+            frame.transactions = Material::Complete(Vec::new());
+            hashes.push(B256::from(*frame.block.hash.as_array()));
+            store
+                .store_recent_frame(&frame)
+                .await
+                .expect("recent frame");
+        }
+        let other = alloy_rlp::encode(vec![ConsensusHeader {
+            number: 3,
+            ..Default::default()
+        }]);
+        let range = BlockRange::new(BlockNumber(5), BlockNumber(6)).expect("range");
+        let bodies: Arc<dyn HistorySource> = Arc::new(
+            ScriptedHistorySource::from_frames(
+                fixture_source_descriptor("bodies", range),
+                Vec::new(),
+            )
+            .with_ommers(BlockNumber(5), listed)
+            .with_ommers(BlockNumber(6), other),
+        );
+        let router = configured_router(state, false, |config| {
+            config.history = Some(test_history(vec![bodies]));
+        });
+        let answer = |method: &'static str, block: String| {
+            let router = router.clone();
+            async move {
+                call(router, rpc_call(method, json!([block, false])))
+                    .await
+                    .1
+                    .expect("body")
+            }
+        };
+
+        let uncles = json!([format!("{:#x}", uncle.hash_slow())]);
+        let by_number = answer("eth_getBlockByNumber", "0x5".to_owned()).await;
+        assert_eq!(by_number["result"]["uncles"], uncles, "{by_number}");
+        assert_eq!(
+            by_number["result"]["sha3Uncles"],
+            json!(format!("{ommers_hash:#x}"))
+        );
+        let by_hash = answer("eth_getBlockByHash", format!("{:#x}", hashes[0])).await;
+        assert_eq!(by_hash["result"]["uncles"], uncles, "{by_hash}");
+        let mismatched = answer("eth_getBlockByNumber", "0x6".to_owned()).await;
+        assert_eq!(
+            mismatched["error"]["data"]["reason"], "ommer_bodies_not_retained",
+            "{mismatched}"
+        );
+    }
+
+    /// Block, header and call reads trust a header only as the frame's own
+    /// block: its hash, number, parent and timestamp, with no bytes after it.
+    #[test]
+    fn a_header_that_disagrees_with_its_frame_is_unavailable() {
+        assert!(decode_header(&rpc_frame(5)).is_ok());
+        let edits: [fn(&mut BlockFrame); 5] = [
+            |frame| frame.block.hash = BlockHash::new([1; 32]),
+            |frame| frame.block.number.0 += 1,
+            |frame| frame.block.parent_hash = BlockHash::new([1; 32]),
+            |frame| frame.block.timestamp += 1,
+            |frame| {
+                if let Material::Complete(header) = &mut frame.header {
+                    header.rlp.as_mut().expect("header rlp").push(0);
+                }
+            },
+        ];
+        for (index, edit) in edits.into_iter().enumerate() {
+            let mut frame = rpc_frame(5);
+            edit(&mut frame);
+            let error = decode_header(&frame).expect_err("an inconsistent header");
+            assert_eq!(
+                error.data,
+                Some(json!({"reason": "canonical_header_rlp_is_inconsistent", "retryable": false})),
+                "edit {index}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -4959,7 +6860,7 @@ mod tests {
 
     #[tokio::test]
     async fn cross_origin_and_non_json_requests_are_refused_before_dispatch() {
-        // Audit probe (H26), inverted: a 3 KB `text/plain` batch sent with a
+        // A 3 KB `text/plain` batch sent with a
         // foreign Origin used to be answered with 4.2 MB of logs.
         let (state, store, _directory) = test_state_and_store().await;
         store
@@ -5029,9 +6930,82 @@ mod tests {
         }
     }
 
+    /// A page of an origin that may call can read the answer: its JSON call
+    /// needs a preflight granted and the origin named on the response. Any
+    /// other origin gets neither.
+    #[tokio::test]
+    async fn an_allowed_origin_is_granted_its_preflight_and_named_on_the_answer() {
+        let (state, _store, _directory) = test_state_and_store().await;
+        let router = configured_router(state, false, |config| {
+            config.allowed_origins = BTreeSet::from(["https://app.example".to_owned()]);
+        });
+        let preflight = |origin: &'static str| {
+            let router = router.clone();
+            async move {
+                router
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::OPTIONS)
+                            .uri("/")
+                            .header(header::ORIGIN, origin)
+                            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                            .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "content-type")
+                            .body(Body::empty())
+                            .expect("request"),
+                    )
+                    .await
+                    .expect("response")
+            }
+        };
+        for origin in ["https://app.example", "http://localhost:5173"] {
+            let response = preflight(origin).await;
+            assert_eq!(response.status(), StatusCode::NO_CONTENT, "{origin}");
+            let headers = response.headers();
+            assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], origin);
+            assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_METHODS], "GET, POST");
+            assert_eq!(
+                headers[header::ACCESS_CONTROL_ALLOW_HEADERS],
+                "content-type"
+            );
+            assert_eq!(headers[header::VARY], "origin");
+        }
+        let refused = preflight("https://untrusted.example").await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert!(
+            !refused
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        );
+
+        let call = |origin: Option<&'static str>| {
+            let mut request = Request::post("/").header(header::CONTENT_TYPE, "application/json");
+            if let Some(origin) = origin {
+                request = request.header(header::ORIGIN, origin);
+            }
+            let body = r#"{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}"#;
+            router
+                .clone()
+                .oneshot(request.body(Body::from(body)).expect("request"))
+        };
+        let answer = call(Some("https://app.example")).await.expect("response");
+        assert_eq!(answer.status(), StatusCode::OK);
+        assert_eq!(
+            answer.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "https://app.example"
+        );
+        assert_eq!(answer.headers()[header::VARY], "origin");
+        // A caller that is no page gets no browser headers.
+        let answer = call(None).await.expect("response");
+        assert!(
+            !answer
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        );
+    }
+
     #[tokio::test]
     async fn cross_origin_websocket_upgrades_are_refused_and_subscriptions_are_bounded() {
-        // Audit probe (H26), inverted: a foreign Origin used to open a
+        // A foreign Origin used to open a
         // WebSocket and hold 2,048 subscriptions on it.
         let (state, _store, _directory) = test_state_and_store().await;
         let (address, server) = serve(configured_router(state, true, |_| {})).await;
@@ -5283,6 +7257,104 @@ mod tests {
         );
     }
 
+    /// A query that names its contracts may span `max_contract_log_range`
+    /// blocks, which a logs corpus answers without every block's receipts;
+    /// any other spans `max_log_range` at most.
+    #[tokio::test]
+    async fn get_logs_spans_more_blocks_when_it_names_its_contracts() {
+        let (state, store, _directory) = test_state_and_store().await;
+        let mut parent = BlockHash::ZERO;
+        for number in 7..=10 {
+            let frame = frame_with_logs(number, parent, 1, 1);
+            parent = frame.block.hash;
+            store
+                .store_recent_frame(&frame)
+                .await
+                .expect("recent frame");
+        }
+        let router = configured_router(state, false, |config| {
+            config.max_log_range = 2;
+            config.max_contract_log_range = 3;
+        });
+        let logs = |filter: Value| json!({"jsonrpc": "2.0", "id": 1, "method": "eth_getLogs", "params": [filter]});
+        let named = "0x00000000000000000000000000000000000000aa";
+        let refused =
+            |body: &Value| body["error"]["data"]["reason"] == "requested_range_exceeds_rpc_limit";
+
+        let (_, any) = call(
+            router.clone(),
+            logs(json!({"fromBlock": "0x7", "toBlock": "0x9"})),
+        )
+        .await;
+        assert!(
+            refused(&any.expect("body")),
+            "three blocks of every contract"
+        );
+        let (_, contract) = call(
+            router.clone(),
+            logs(json!({"address": named, "fromBlock": "0x7", "toBlock": "0x9"})),
+        )
+        .await;
+        let contract = contract.expect("body");
+        assert!(
+            contract["result"].is_array(),
+            "three blocks of one contract: {contract}"
+        );
+        let (_, long) = call(
+            router,
+            logs(json!({"address": named, "fromBlock": "0x7", "toBlock": "0xa"})),
+        )
+        .await;
+        assert!(refused(&long.expect("body")), "four blocks of one contract");
+    }
+
+    /// The wider range of a query that names its contracts holds where
+    /// history answers it: such a fetch spans the query's range, any other
+    /// the history's own.
+    #[tokio::test]
+    async fn history_answers_the_wider_range_of_logs_by_contract() {
+        let (mut state, _store, _directory) = test_state_and_store().await;
+        let mut frames = Vec::new();
+        let mut parent = BlockHash::ZERO;
+        for number in 1..=4 {
+            let frame = with_log(fixture_frame(number, parent), 7);
+            parent = frame.block.hash;
+            frames.push(frame);
+        }
+        state.config.history = Some(
+            HistoricalRpc::new(
+                vec![history_source(
+                    "receipts",
+                    BlockRange::new(BlockNumber(1), BlockNumber(4)).expect("range"),
+                    CapabilitySet::of(Capability::Logs),
+                    5,
+                    frames,
+                )],
+                HistoricalRpcConfig {
+                    max_range: 2,
+                    max_input_bytes: 1_000_000,
+                    max_frame_bytes: 500_000,
+                    temporary_disk_bytes: 1_000_000,
+                    ..HistoricalRpcConfig::default()
+                },
+            )
+            .expect("historical RPC"),
+        );
+        let router = configured_router(state, false, |config| {
+            config.max_log_range = 2;
+            config.max_contract_log_range = 4;
+        });
+        let (_, body) = call(
+            router,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "eth_getLogs", "params": [{
+                "address": hex_bytes(&[0x11; 20]), "fromBlock": "0x1", "toBlock": "0x4"
+            }]}),
+        )
+        .await;
+        let body = body.expect("body");
+        assert_eq!(body["result"].as_array().map(Vec::len), Some(4), "{body}");
+    }
+
     #[tokio::test]
     async fn log_filters_cap_addresses_and_topic_alternatives() {
         let (state, store, _directory) = test_state_and_store().await;
@@ -5407,6 +7479,59 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
     }
 
+    /// `<scheme>://*` allows every extension of that browser, whose ids
+    /// differ by installation, and nothing else: no other browser's
+    /// extensions and no site.
+    #[tokio::test]
+    async fn an_extension_wildcard_allows_that_browsers_extensions_alone() {
+        let (state, _store, _directory) = test_state_and_store().await;
+        let router = configured_router(state, false, |config| {
+            config.allowed_origins =
+                BTreeSet::from(["moz-extension://*".to_owned(), "https://*".to_owned()]);
+        });
+        for (origin, status) in [
+            (
+                "moz-extension://2c127fa4-62a7-4e6f-a2c8-9a1b0d3e5f77",
+                StatusCode::OK,
+            ),
+            (
+                "chrome-extension://nkbihfbeogaeaoehlefnkodbefgpgknn",
+                StatusCode::FORBIDDEN,
+            ),
+            ("https://app.example", StatusCode::FORBIDDEN),
+        ] {
+            let (actual, _) = post_raw(
+                router.clone(),
+                Some("application/json"),
+                Some(origin),
+                json!({"jsonrpc": "2.0", "id": 1, "method": "eth_chainId"}).to_string(),
+            )
+            .await;
+            assert_eq!(actual, status, "{origin}");
+        }
+    }
+
+    /// A log line names a call's method and, refused, its error's code and
+    /// reason: what a slow or failing client met. A method of any length
+    /// does not fill the log.
+    #[test]
+    fn a_call_is_noted_by_its_method_and_its_refusal() {
+        assert_eq!(
+            noted("eth_chainId", &Ok(json!("0x1"))),
+            ("eth_chainId", None)
+        );
+        let refused = Err(RpcError::data_unavailable_reason("head_stale"));
+        assert_eq!(
+            noted("eth_getBalance", &refused),
+            ("eth_getBalance", Some((-32_004, "head_stale")))
+        );
+        let unknown = Err(RpcError::method_not_found());
+        assert_eq!(
+            noted(&"x".repeat(200), &unknown),
+            ("(long)", Some((METHOD_NOT_FOUND, "")))
+        );
+    }
+
     /// A JSON-RPC 2.0 call of `method` with `params` and ID 1.
     fn rpc_call(method: &str, params: Value) -> Value {
         let mut call = json!({"jsonrpc": "2.0", "id": 1, "method": method});
@@ -5435,6 +7560,287 @@ mod tests {
         )
         .await;
         assert_unavailable(body, "recent_reorg_during_read");
+    }
+
+    /// A polling filter answers what is new since its last poll: a log
+    /// filter the logs `eth_getLogs` names in the new blocks, a block filter
+    /// their hashes, each once; an uninstalled filter is gone.
+    #[tokio::test]
+    async fn polling_filters_answer_what_is_new_since_the_last_poll() {
+        let (router, store, _directory) = test_router_and_store().await;
+        let ask = |method: &'static str, params: Value| {
+            let router = router.clone();
+            async move {
+                call(router, rpc_call(method, params))
+                    .await
+                    .1
+                    .expect("body")
+            }
+        };
+        let first = fixture_frame(26_000_000, BlockHash::ZERO);
+        store.store_recent_frame(&first).await.expect("first");
+        let logs = ask("eth_newFilter", json!([{}])).await["result"].clone();
+        let blocks = ask("eth_newBlockFilter", json!([])).await["result"].clone();
+        let sent = ask("eth_newPendingTransactionFilter", json!([])).await["result"].clone();
+        assert!(logs.is_string() && blocks.is_string() && logs != blocks);
+        for filter in [&logs, &blocks, &sent] {
+            let changes = ask("eth_getFilterChanges", json!([filter])).await;
+            assert_eq!(
+                changes["result"],
+                json!([]),
+                "nothing is new yet: {changes}"
+            );
+        }
+
+        let second = fixture_frame(26_000_001, first.block.hash);
+        store.store_recent_frame(&second).await.expect("second");
+        let range = json!([{"fromBlock": "0x18cba81", "toBlock": "0x18cba81"}]);
+        let expected = ask("eth_getLogs", range).await["result"].clone();
+        assert!(expected.is_array(), "{expected}");
+        let changes = ask("eth_getFilterChanges", json!([logs])).await;
+        assert_eq!(changes["result"], expected, "{changes}");
+        let changes = ask("eth_getFilterChanges", json!([blocks])).await;
+        assert_eq!(
+            changes["result"],
+            json!([hex_bytes(second.block.hash.as_array())]),
+            "{changes}"
+        );
+        for filter in [&logs, &blocks] {
+            let again = ask("eth_getFilterChanges", json!([filter])).await;
+            assert_eq!(
+                again["result"],
+                json!([]),
+                "a change is named once: {again}"
+            );
+        }
+        let all = ask("eth_getFilterLogs", json!([logs])).await;
+        assert!(all["result"].is_array(), "{all}");
+        let other = ask("eth_getFilterLogs", json!([blocks])).await;
+        assert_eq!(other["error"]["code"], -32_602, "{other}");
+
+        assert_eq!(
+            ask("eth_uninstallFilter", json!([logs])).await["result"],
+            true
+        );
+        assert_eq!(
+            ask("eth_uninstallFilter", json!([logs])).await["result"],
+            false
+        );
+        let gone = ask("eth_getFilterChanges", json!([logs])).await;
+        assert_eq!(gone["error"]["code"], -32_602, "{gone}");
+    }
+
+    #[tokio::test]
+    async fn polling_logs_page_a_backlog_and_wait_for_finality() {
+        let (mut state, store, _directory) = test_state_and_store().await;
+        state.config.max_log_range = 1;
+        let first = rpc_frame(7);
+        store.store_recent_frame(&first).await.expect("first");
+        let latest = filters::new_log_filter(&state, Some(json!([{}])))
+            .await
+            .expect("latest");
+        let final_only = filters::new_log_filter(&state, Some(json!([{"toBlock":"finalized"}])))
+            .await
+            .expect("finalized");
+        let second = with_log(rpc_frame_after(&first), 8);
+        let mut third = with_log(rpc_frame_after(&second), 9);
+        third.finality = Finality::Unattested;
+        for frame in [&second, &third] {
+            store.store_recent_frame(frame).await.expect("store");
+        }
+        let poll = async |id: &Value| {
+            filters::changes(&state, Some(json!([id])), 1 << 20)
+                .await
+                .expect("poll")
+        };
+        assert_eq!(poll(&latest).await[0]["blockNumber"], "0x8");
+        assert_eq!(poll(&latest).await[0]["blockNumber"], "0x9");
+        assert_eq!(poll(&final_only).await[0]["blockNumber"], "0x8");
+        assert_eq!(poll(&final_only).await, json!([]));
+        third.finality = Finality::Finalized;
+        store.store_recent_frame(&third).await.expect("promote");
+        assert_eq!(poll(&final_only).await[0]["blockNumber"], "0x9");
+    }
+
+    #[tokio::test]
+    async fn a_log_page_offset_only_applies_to_the_same_block_hash() {
+        let (mut state, _store, _directory) = test_state_and_store().await;
+        state.config.max_log_results = 1;
+        let filter = parse_log_filter(Some(&json!([{}])), &state.config).expect("all logs");
+        let range = BlockRange::single(BlockNumber(8));
+        let mut position = LogPosition {
+            next: 8,
+            resume: None,
+        };
+        for fork in [1, 2] {
+            let mut frame = frame_with_logs(8, BlockHash::new([0; 32]), 3, 10);
+            frame.block.hash = BlockHash::new([fork; 32]);
+            let page = collect_logs(
+                &state,
+                range,
+                vec![frame],
+                &filter,
+                1 << 20,
+                Some(&mut position),
+            )
+            .expect("first page on fork");
+            assert_eq!(page[0]["logIndex"], "0x0");
+            assert_eq!(position.resume, Some((BlockHash::new([fork; 32]), 1)));
+        }
+    }
+
+    #[tokio::test]
+    async fn polling_dense_logs_reads_a_linear_number_of_history_frames() {
+        check_dense_log_reads(1, 1 << 20, 144).await;
+        check_dense_log_reads(1024, 640, 4 * 80).await;
+    }
+
+    async fn check_dense_log_reads(max_results: usize, budget: usize, maximum_reads: usize) {
+        let (mut state, store, _directory) = test_state_and_store().await;
+        state.config.max_log_results = max_results;
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(80)).expect("range");
+        let mut descriptor = fixture_source_descriptor("dense-logs", range);
+        descriptor.capabilities = CapabilitySet::of(Capability::Logs);
+        descriptor.complete_capabilities = descriptor.capabilities;
+        let mut head = fixture_frame(0, BlockHash::ZERO).block;
+        let chunks = (1..=80)
+            .map(|height| {
+                let count = if height <= 64 {
+                    2
+                } else {
+                    u32::from(height == 80)
+                };
+                let frame = frame_with_logs(height, head.hash, count, 10);
+                head = frame.block;
+                ScriptedChunk {
+                    range: BlockRange::single(head.number),
+                    schema_version: descriptor.schema_version.clone(),
+                    estimated_bytes: None,
+                    steps: vec![HistoryStep::Frame(Box::new(frame))],
+                }
+            })
+            .collect();
+        let source = Arc::new(ScriptedHistorySource::new(descriptor, chunks));
+        state.config.history = Some(test_history(vec![source.clone()]));
+        let id = filters::new_log_filter(&state, Some(json!([{"fromBlock":"0x1"}])))
+            .await
+            .expect("filter");
+        store
+            .store_canonical_anchor(ChainId(1), head, Finality::Finalized)
+            .await
+            .expect("head");
+        let poll = || filters::changes(&state, Some(json!([id])), budget);
+        for height in 1..=64 {
+            for index in 0..2 {
+                let page = poll().await.expect("one log");
+                assert_eq!(page.as_array().expect("logs").len(), 1);
+                assert_eq!(page[0]["blockNumber"], hex_quantity(height));
+                assert_eq!(page[0]["logIndex"], hex_quantity(index));
+            }
+        }
+        let last = poll().await.expect("match after empty blocks");
+        assert_eq!(last[0]["blockNumber"], hex_quantity(80));
+        assert_eq!(poll().await.expect("caught up"), json!([]));
+        assert!(
+            source.open_calls() <= maximum_reads,
+            "read {} frames to deliver 129 logs",
+            source.open_calls()
+        );
+    }
+
+    #[tokio::test]
+    async fn polling_logs_can_page_in_one_block_at_the_byte_limit() {
+        check_log_pages(false).await;
+    }
+
+    #[tokio::test]
+    async fn polling_logs_can_page_in_one_block_at_the_result_limit() {
+        check_log_pages(true).await;
+    }
+
+    async fn check_log_pages(by_count: bool) {
+        let (mut state, store, _directory) = test_state_and_store().await;
+        let first = rpc_frame(7);
+        store.store_recent_frame(&first).await.expect("first");
+        let id = filters::new_log_filter(&state, Some(json!([{}])))
+            .await
+            .expect("filter");
+        let mut second = rpc_frame_after(&first);
+        second.logs = frame_with_logs(8, first.block.hash, 3, 10).logs;
+        let third = with_log(rpc_frame_after(&second), 9);
+        for frame in [&second, &third] {
+            store.store_recent_frame(frame).await.expect("store");
+        }
+        let query = || Some(json!([{"fromBlock":"0x8","toBlock":"0x9"}]));
+        let expected = eth_get_logs(&state, query(), 1 << 20)
+            .await
+            .expect("all logs");
+        let expected = expected.as_array().expect("logs");
+        assert_eq!(expected.len(), 4);
+        let one = serde_json::to_vec(&expected[..1]).expect("encode").len();
+        let budget = if by_count {
+            state.config.max_log_results = 1;
+            1 << 20
+        } else {
+            one
+        };
+        assert!(eth_get_logs(&state, query(), budget).await.is_err());
+        let poll = |bytes| filters::changes(&state, Some(json!([id])), bytes);
+        assert!(
+            poll(one - 1)
+                .await
+                .expect_err("first log cannot fit")
+                .over_budget
+        );
+        for log in expected {
+            assert_eq!(poll(budget).await.expect("one log"), json!([log]));
+        }
+        assert_eq!(poll(budget).await.expect("caught up"), json!([]));
+    }
+
+    #[tokio::test]
+    async fn concurrent_filter_polls_do_not_deliver_one_block_twice() {
+        let (state, store, _directory) = test_state_and_store().await;
+        let first = rpc_frame(7);
+        store.store_recent_frame(&first).await.expect("first");
+        let id = filters::new_block_filter(&state, None)
+            .await
+            .expect("filter");
+        let second = rpc_frame_after(&first);
+        store.store_recent_frame(&second).await.expect("second");
+        let poll = || filters::changes(&state, Some(json!([id])), 70);
+        let (a, b) = tokio::try_join!(poll(), poll()).expect("poll");
+        let hashes: Vec<_> = [a, b]
+            .into_iter()
+            .flat_map(|page| page.as_array().expect("page").clone())
+            .collect();
+        assert_eq!(hashes, vec![json!(hex_bytes(second.block.hash.as_array()))]);
+        assert_eq!(poll().await.expect("caught up"), json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_filter_keeps_changes_that_do_not_fit_the_response() {
+        let (state, store, _directory) = test_state_and_store().await;
+        let first = rpc_frame(7);
+        store.store_recent_frame(&first).await.expect("first");
+        let id = filters::new_block_filter(&state, None)
+            .await
+            .expect("filter");
+        let second = rpc_frame_after(&first);
+        store.store_recent_frame(&second).await.expect("second");
+        let mut call = rpc_call("eth_getFilterChanges", json!([id]));
+        call["id"] = json!("long request id".repeat(4));
+        let expected = json!([hex_bytes(second.block.hash.as_array())]);
+        let bytes =
+            encode_response(&RpcResponse::success(call["id"].clone(), expected.clone())).len();
+        let short = dispatch_value_with_fork(&state, call.clone(), bytes - 1, None)
+            .await
+            .expect("short");
+        assert!(short.over_budget, "{short:?}");
+        let retry = dispatch_value_with_fork(&state, call, bytes, None)
+            .await
+            .expect("retry");
+        assert_eq!(retry.result, Some(expected));
     }
 
     fn assert_unavailable(body: Option<Value>, reason: &str) {
@@ -5758,6 +8164,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn archived_logs_and_state_by_hash_do_not_require_a_block_body_or_header_source() {
+        use leani_retro_bal::{CorpusWriter, RetroBlock};
+
+        let (mut state, _store, directory) = test_state_and_store().await;
+        let frame = with_log(fixture_frame(0, BlockHash::ZERO), 1);
+        let blocks = filters::new_block_filter(&state, None)
+            .await
+            .expect("filter");
+        let hash = frame.block.hash;
+        let path = directory.path().join("corpus");
+        let mut writer =
+            CorpusWriter::open(&path, "mainnet", 1, &BTreeSet::new(), &BTreeSet::new(), 0)
+                .expect("writer");
+        writer
+            .push(&RetroBlock {
+                number: 0,
+                hash,
+                parent_hash: BlockHash::ZERO,
+                timestamp: frame.block.timestamp,
+                state_root: BlockHash::ZERO,
+                diffs: vec![],
+            })
+            .expect("block");
+        writer.flush().expect("flush");
+        let locator = leani_archive::Locator::open(&directory.path().join("locator"));
+        let wrong = B256::repeat_byte(0x55);
+        let mut adding = locator.adding(4096).expect("adding");
+        adding
+            .add(&[(0, hash.into(), vec![]), (0, wrong, vec![])])
+            .expect("hashes");
+        adding.finish().expect("finish");
+        let archive = Arc::new(
+            leani_archive::Archive::open(&path)
+                .expect("archive")
+                .with_locator(locator),
+        );
+        state.config.state.archive = Some(archive.into());
+        assert_eq!(
+            filters::changes(&state, Some(json!([blocks])), 1024)
+                .await
+                .expect("poll"),
+            json!([hex_bytes(hash.as_array())])
+        );
+        state.config.history = Some(test_history(vec![history_source(
+            "logs-only",
+            BlockRange::single(BlockNumber(0)),
+            CapabilitySet::of(Capability::Logs),
+            0,
+            vec![frame],
+        )]));
+        let router = configured_router(state, false, |_| {});
+        let logs = |hash: B256| rpc_call("eth_getLogs", json!([{"blockHash":hash}]));
+        let body = call(router.clone(), logs(hash.into()))
+            .await
+            .1
+            .expect("body");
+        assert_eq!(
+            body["result"][0]["blockHash"],
+            hex_bytes(hash.as_array()),
+            "{body}"
+        );
+        assert_unavailable(
+            call(router.clone(), logs(wrong)).await.1,
+            "block_hash_not_retained",
+        );
+        let balance = |hash: B256| {
+            rpc_call(
+                "eth_getBalance",
+                json!([hex_bytes(&[1; 20]), {"blockHash":hash}]),
+            )
+        };
+        assert_unavailable(
+            call(router.clone(), balance(wrong)).await.1,
+            "block_not_retained",
+        );
+        let body = call(router, balance(hash.into())).await.1.expect("body");
+        assert_eq!(body["result"], "0x0", "{body}");
+    }
+
+    #[tokio::test]
     async fn block_hash_logs_come_from_the_requested_block() {
         // Audit JSON-RPC-6: `blockHash` was resolved to a number and the logs
         // were read by number, so a reorg in between, or history holding
@@ -6020,8 +8506,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unsubscribe_notification_runs_without_a_response() {
-        // Audit F6 probe `audit_probe_unsubscribe_notification_is_not_executed`,
-        // inverted: a call without an ID was dropped before it ran, so an
+        // A call without an ID was dropped before it ran, so an
         // `eth_unsubscribe` notification left its subscription active.
         let (state, _store, _directory) = test_state_and_store().await;
         let mut subscriptions = BTreeMap::from([("0x1".to_owned(), Subscription::NewHeads)]);
@@ -6040,7 +8525,7 @@ mod tests {
 
     #[tokio::test]
     async fn notifications_run_and_only_calls_are_answered() {
-        // Audit F6: notifications were never run, in batches too.
+        // Notifications were never run, in batches too.
         let (mut state, store, _directory) = test_state_and_store().await;
         let mut subscriptions = BTreeMap::from([
             ("0x1".to_owned(), Subscription::NewHeads),
@@ -6196,8 +8681,7 @@ mod tests {
 
     #[tokio::test]
     async fn subscription_output_per_chain_event_stays_within_its_budget() {
-        // Audit F2 probe `audit_probe_subscription_output_bypasses_limits`,
-        // inverted: with responses capped at 1 KiB and `eth_getLogs` at one
+        // With responses capped at 1 KiB and `eth_getLogs` at one
         // log, 128 subscriptions to every log turned one block with two
         // 1 KiB logs into 256 notifications of 647,648 bytes.
         let (state, _store, _directory) = test_state_and_store().await;
@@ -6256,7 +8740,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_client_that_stops_reading_is_closed_before_its_output_grows_past_the_budget() {
-        // Audit F2: a connection that stopped reading held its slot, and
+        // A connection that stopped reading held its slot, and
         // every notification it could not take, for good.
         let (mut state, _store, _directory) = test_state_and_store().await;
         state.committed_events = broadcast::channel(1_024).0;
@@ -6373,7 +8857,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_log_is_encoded_once_for_every_subscription_it_matches() {
-        // Audit F2: 128 subscriptions to every log encoded each log 128
+        // 128 subscriptions to every log encoded each log 128
         // times, all at once.
         let (state, _store, _directory) = test_state_and_store().await;
         let Subscription::Logs(filter) = every_log(&state.config)["0x1"].clone() else {
@@ -6413,7 +8897,7 @@ mod tests {
 
     #[tokio::test]
     async fn notifications_past_the_room_in_the_queue_close_the_connection() {
-        // Audit F2: notifications a connection could not take piled up
+        // Notifications a connection could not take piled up
         // without a bound.
         let (state, _store, _directory) = test_state_and_store().await;
         let subscriptions = every_log(&state.config);
@@ -6496,6 +8980,244 @@ mod tests {
             quantity("startingBlock") <= quantity("currentBlock"),
             "{syncing}"
         );
+    }
+
+    /// A transaction of a block from before Homestead may carry a high-`s`
+    /// signature, which EIP-2 refuses only from Homestead on: its sender is
+    /// recovered as the chain recovered it.
+    #[tokio::test]
+    async fn a_high_s_signature_of_an_old_block_names_its_sender() {
+        use alloy_consensus::{SignableTransaction as _, TxLegacy};
+        use alloy_eips::eip2718::Encodable2718 as _;
+
+        let (router, store, _directory) = test_router_and_store().await;
+        let transaction = TxLegacy {
+            gas_price: 50_000_000_000,
+            gas_limit: 21_000,
+            to: alloy_primitives::TxKind::Call(Address::ZERO.into()),
+            ..TxLegacy::default()
+        };
+        let low = alloy_consensus::crypto::secp256k1::sign_message(
+            B256::repeat_byte(0x42),
+            transaction.signature_hash(),
+        )
+        .expect("sign");
+        let sender = transaction
+            .clone()
+            .into_signed(low)
+            .recover_signer()
+            .expect("signer");
+        let order = U256::from_str_radix(
+            "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",
+            16,
+        )
+        .expect("the curve's order");
+        let high = alloy_primitives::Signature::new(low.r(), order - low.s(), !low.v());
+        let signed = alloy_consensus::TxEnvelope::Legacy(transaction.into_signed(high));
+        assert!(signed.recover_signer().is_err(), "EIP-2 refuses it");
+        let mut frame = rpc_frame(7);
+        frame.transactions = Material::Complete(vec![leani_primitives::TransactionEnvelope {
+            hash: TransactionHash::new(signed.tx_hash().0),
+            transaction_type: 0,
+            index: 0,
+            encoded: Some(signed.encoded_2718()),
+            from: None,
+            to: None,
+            nonce: None,
+            gas_limit: None,
+            value: None,
+            input: None,
+            max_fee_per_gas: None,
+            max_priority_fee_per_gas: None,
+            max_fee_per_blob_gas: None,
+            blob_versioned_hashes: Vec::new(),
+            size_bytes: None,
+        }]);
+        frame.receipts = Material::Missing(leani_primitives::MissingReason::NotRequested);
+        store.store_recent_frame(&frame).await.expect("frame");
+        let (_, body) = call(
+            router,
+            rpc_call(
+                "eth_getTransactionByBlockNumberAndIndex",
+                json!(["0x7", "0x0"]),
+            ),
+        )
+        .await;
+        let body = body.expect("body");
+        assert_eq!(body["result"]["from"], json!(sender), "{body}");
+    }
+
+    /// A transaction's raw form is the EIP-2718 bytes it hashes to, by
+    /// block and index or by hash, and a header reads as the block's without
+    /// its body.
+    #[tokio::test]
+    async fn raw_transactions_and_headers_read_as_their_blocks_hold_them() {
+        use alloy_consensus::{SignableTransaction as _, TxLegacy};
+        use alloy_eips::eip2718::Encodable2718 as _;
+
+        let (router, store, _directory) = test_router_and_store().await;
+        let transaction = TxLegacy {
+            chain_id: Some(1),
+            gas_price: 1_000_000_000,
+            gas_limit: 21_000,
+            to: alloy_primitives::TxKind::Call(Address::ZERO.into()),
+            ..TxLegacy::default()
+        };
+        let signature = alloy_consensus::crypto::secp256k1::sign_message(
+            B256::repeat_byte(0x42),
+            transaction.signature_hash(),
+        )
+        .expect("sign");
+        let signed = alloy_consensus::TxEnvelope::Legacy(transaction.into_signed(signature));
+        let mut frame = rpc_frame(7);
+        frame.transactions = Material::Complete(vec![leani_primitives::TransactionEnvelope {
+            hash: TransactionHash::new(signed.tx_hash().0),
+            transaction_type: 0,
+            index: 0,
+            encoded: Some(signed.encoded_2718()),
+            from: None,
+            to: None,
+            nonce: None,
+            gas_limit: None,
+            value: None,
+            input: None,
+            max_fee_per_gas: None,
+            max_priority_fee_per_gas: None,
+            max_fee_per_blob_gas: None,
+            blob_versioned_hashes: Vec::new(),
+            size_bytes: None,
+        }]);
+        frame.receipts = Material::Missing(leani_primitives::MissingReason::NotRequested);
+        store.store_recent_frame(&frame).await.expect("frame");
+        let ask = |method: &'static str, params: Value| {
+            let router = router.clone();
+            async move {
+                call(router, rpc_call(method, params))
+                    .await
+                    .1
+                    .expect("body")
+            }
+        };
+        let raw = json!(alloy_primitives::hex::encode_prefixed(
+            signed.encoded_2718()
+        ));
+        let block_hash = hex_bytes(frame.block.hash.as_array());
+        for (method, params) in [
+            (
+                "eth_getRawTransactionByBlockNumberAndIndex",
+                json!(["0x7", "0x0"]),
+            ),
+            (
+                "eth_getRawTransactionByBlockHashAndIndex",
+                json!([block_hash, "0x0"]),
+            ),
+            ("eth_getRawTransactionByHash", json!([signed.tx_hash()])),
+        ] {
+            assert_eq!(ask(method, params).await["result"], raw, "{method}");
+        }
+        let past = ask(
+            "eth_getRawTransactionByBlockNumberAndIndex",
+            json!(["0x7", "0x1"]),
+        )
+        .await;
+        assert_eq!(past["result"], Value::Null, "{past}");
+        let block = ask("eth_getBlockByNumber", json!(["0x7", false])).await["result"].clone();
+        for (method, params) in [
+            ("eth_getHeaderByNumber", json!(["0x7"])),
+            ("eth_getHeaderByHash", json!([block_hash])),
+        ] {
+            let header = ask(method, params).await["result"].clone();
+            assert_eq!(header["hash"], block["hash"], "{method}: {header}");
+            assert_eq!(header["stateRoot"], block["stateRoot"], "{method}");
+            assert!(header.get("transactions").is_none(), "{method}: {header}");
+        }
+    }
+
+    /// What a wallet asks while it connects answers on every node: no
+    /// accounts, a listening node, its peer count, and Keccak-256.
+    #[tokio::test]
+    async fn a_connecting_wallets_probes_answer() {
+        let (router, _store, _directory) = test_router_and_store().await;
+        for (method, params, expected) in [
+            ("eth_accounts", json!([]), json!([])),
+            ("net_listening", json!([]), json!(true)),
+            ("net_peerCount", json!([]), json!("0x0")),
+            (
+                "web3_sha3",
+                json!(["0x68656c6c6f20776f726c64"]),
+                json!("0x47173285a8d7341e5e972fc677286384f802f8ef42a5ec5f03bbfa254cb01fad"),
+            ),
+        ] {
+            let (_, body) = call(router.clone(), rpc_call(method, params)).await;
+            assert_eq!(body.expect("body")["result"], expected, "{method}");
+        }
+        let (_, body) = call(router, rpc_call("web3_sha3", json!(["hello"]))).await;
+        assert_eq!(body.expect("body")["error"]["code"], -32_602);
+    }
+
+    /// On a node that follows its chain, `latest` names the newest block
+    /// only while it is fresh. Past the limit a read at `latest` is refused
+    /// as retryable and `eth_syncing` says the head is stale, while the
+    /// block's number still answers; without a limit, as on a node that
+    /// follows no chain, the block stays the latest.
+    #[tokio::test]
+    async fn a_head_that_stopped_is_not_served_as_latest() {
+        let (state, store, _directory) = test_state_and_store().await;
+        state.config.readiness.set_live_ready(true);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        let reads = [
+            json!({"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["latest",false]}),
+            json!({"jsonrpc":"2.0","id":1,"method":"eth_feeHistory","params":["0x1","latest",[]]}),
+            json!({"jsonrpc":"2.0","id":1,"method":"eth_gasPrice"}),
+            json!({"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"address":format!("0x{}", "11".repeat(20))}]}),
+        ];
+        for (number, age, limit, stale) in [
+            (26_000_000_u64, 300, Some(MAX_LATEST_AGE), true),
+            (26_000_001, 0, Some(MAX_LATEST_AGE), false),
+            (26_000_002, 300, None, false),
+        ] {
+            let mut block = fixture_frame(number, BlockHash::ZERO).block;
+            block.timestamp = now - age;
+            store
+                .store_canonical_anchor(ChainId(1), block, Finality::Finalized)
+                .await
+                .unwrap();
+            let router = configured_router(state.clone(), false, |config| {
+                config.max_head_age = limit;
+            });
+            for read in &reads {
+                let (_, response) = call(router.clone(), read.clone()).await;
+                let error = response.expect("body")["error"]["data"].clone();
+                assert_eq!(
+                    error["reason"] == "head_stale",
+                    stale,
+                    "{read} at age {age} with limit {limit:?}: {error}"
+                );
+                if stale {
+                    assert_eq!(error["retryable"], true, "{error}");
+                }
+            }
+            let (_, syncing) = call(
+                router.clone(),
+                json!({"jsonrpc":"2.0","id":2,"method":"eth_syncing"}),
+            )
+            .await;
+            let syncing = syncing.expect("body")["result"].clone();
+            if stale {
+                assert_eq!(syncing["leani"]["reason"], "head_stale", "{syncing}");
+            } else {
+                assert_eq!(syncing, false);
+            }
+            let (_, head) = call(
+                router,
+                json!({"jsonrpc":"2.0","id":3,"method":"eth_blockNumber"}),
+            )
+            .await;
+            assert_eq!(head.expect("body")["result"], hex_quantity(number));
+        }
     }
 
     #[tokio::test]
@@ -6793,5 +9515,4685 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// With an archive, state reads at its blocks answer from its corpus
+    /// at each block's position, and a block past its last falls back to
+    /// the other sources, which here know nothing.
+    #[tokio::test]
+    async fn state_reads_at_archived_blocks_answer_from_the_archive() {
+        use leani_primitives::{
+            StateDiff,
+            alloy::eip7928::{
+                AccountChanges, BalanceChange, BlockAccessIndex, SlotChanges, StorageChange,
+            },
+        };
+        use leani_retro_bal::{CorpusWriter, RetroBlock};
+
+        let (state, _store, directory) = test_state_and_store().await;
+        let alice = alloy_primitives::Address::repeat_byte(0xa1);
+        let token = alloy_primitives::Address::repeat_byte(0x70);
+        let corpus = directory.path().join("corpus");
+        let mut writer = CorpusWriter::open(
+            &corpus,
+            "mainnet",
+            1,
+            &std::collections::BTreeSet::new(),
+            &std::collections::BTreeSet::new(),
+            0,
+        )
+        .expect("writer");
+        let hash = |number: u64| BlockHash::new(B256::from(U256::from(number + 1)).0);
+        for number in 0..=5_u64 {
+            let mut diffs = Vec::new();
+            if number == 0 || number == 3 {
+                let mut changes = AccountChanges::new(alice);
+                changes.balance_changes = vec![BalanceChange::new(
+                    BlockAccessIndex(1),
+                    U256::from(if number == 0 { 100 } else { 70 }),
+                )];
+                diffs.push(StateDiff::retro_account(changes, &[]));
+            }
+            if number == 2 {
+                let mut changes = AccountChanges::new(token);
+                changes.storage_changes = vec![SlotChanges::new(
+                    U256::from(1),
+                    vec![StorageChange::new(BlockAccessIndex(1), U256::from(9))],
+                )];
+                diffs.push(StateDiff::retro_account(changes, &[]));
+            }
+            writer
+                .push(&RetroBlock {
+                    number,
+                    hash: hash(number),
+                    parent_hash: number.checked_sub(1).map_or(BlockHash::ZERO, hash),
+                    timestamp: number,
+                    state_root: BlockHash::ZERO,
+                    diffs,
+                })
+                .expect("push");
+        }
+        writer.flush().expect("flush");
+        let archive = Arc::new(leani_archive::Archive::open(&corpus).expect("archive"));
+        let router = configured_router(state, false, |config| {
+            config.state.archive = Some(archive.into());
+        });
+        let answer = |method: &'static str, params: Value| {
+            let router = router.clone();
+            async move {
+                call(router, rpc_call(method, params))
+                    .await
+                    .1
+                    .expect("body")
+            }
+        };
+        let alice_hex = format!("{alice:#x}");
+        let token_hex = format!("{token:#x}");
+        let balance = answer("eth_getBalance", json!([alice_hex, "0x2"])).await;
+        assert_eq!(balance["result"], "0x64", "{balance}");
+        let balance = answer("eth_getBalance", json!([alice_hex, "0x3"])).await;
+        assert_eq!(balance["result"], "0x46");
+        let slot = answer("eth_getStorageAt", json!([token_hex, "0x1", "0x1"])).await;
+        assert_eq!(slot["result"], format!("{:#066x}", 0));
+        let slot = answer("eth_getStorageAt", json!([token_hex, "0x1", "0x2"])).await;
+        assert_eq!(slot["result"], format!("{:#066x}", 9));
+        let head = answer("eth_blockNumber", json!([])).await;
+        assert_eq!(
+            head["result"], "0x5",
+            "without a chain, the archive's last block"
+        );
+        let past = answer("eth_getBalance", json!([alice_hex, "0x9"])).await;
+        assert_eq!(past["error"]["code"], -32_004, "{past}");
+    }
+
+    /// State past an archive's release head answers from a tail built
+    /// from block access lists as peers send them as it does from a
+    /// replay's corpus of the same blocks: the tail's era holds the
+    /// replay's changes root, though not its preimages.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn state_past_the_release_answers_from_a_tail_of_access_lists() {
+        use leani_primitives::{
+            StateDiff,
+            alloy::eip7928::{
+                AccountChanges, BalanceChange, BlockAccessIndex, SlotChanges, StorageChange,
+            },
+        };
+        use leani_retro_bal::{BLOCKS_PER_ERA, CorpusWriter, EraFile, Manifest, RetroBlock};
+
+        const RELEASE: u64 = BLOCKS_PER_ERA - 1;
+        // A whole era of the tail written, and blocks after it in memory.
+        const LAST: u64 = 2 * BLOCKS_PER_ERA + 98;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let alice = alloy_primitives::Address::repeat_byte(0xa1);
+        let token = alloy_primitives::Address::repeat_byte(0x70);
+        // Alice's entry of a balance mapping at slot 0, which a replay
+        // learns the preimage of and an access list does not carry.
+        let preimage = alloy_primitives::Bytes::from([alice.into_word().0, [0; 32]].concat());
+        let slot = U256::from_be_bytes(alloy_primitives::keccak256(&preimage).0);
+        let hash = |number: u64| BlockHash::new(B256::from(U256::from(number + 1)).0);
+        let block = |number: u64, diffs| RetroBlock {
+            number,
+            hash: hash(number),
+            parent_hash: number.checked_sub(1).map_or(BlockHash::ZERO, hash),
+            timestamp: number,
+            state_root: BlockHash::ZERO,
+            diffs,
+        };
+        // In address order, as a block access list holds them.
+        let changes = |number: u64| {
+            let mut accounts = Vec::new();
+            if number.is_multiple_of(5) {
+                let mut changes = AccountChanges::new(token);
+                changes.storage_changes = vec![SlotChanges::new(
+                    slot,
+                    vec![StorageChange::new(BlockAccessIndex(1), U256::from(number))],
+                )];
+                accounts.push(changes);
+            }
+            if number.is_multiple_of(3) {
+                let mut changes = AccountChanges::new(alice);
+                changes.balance_changes = vec![BalanceChange::new(
+                    BlockAccessIndex(1),
+                    U256::from(number + 1),
+                )];
+                accounts.push(changes);
+            }
+            accounts
+        };
+        let replayed = |number: u64| {
+            changes(number)
+                .into_iter()
+                .map(|account| {
+                    let preimages = if account.address == token {
+                        vec![preimage.clone()]
+                    } else {
+                        Vec::new()
+                    };
+                    StateDiff::retro_account(account, &preimages)
+                })
+                .collect()
+        };
+        let corpus_to = |name: &str, last: u64| {
+            let path = directory.path().join(name);
+            let mut writer = CorpusWriter::open(
+                &path,
+                "mainnet",
+                1,
+                &std::collections::BTreeSet::new(),
+                &std::collections::BTreeSet::new(),
+                0,
+            )
+            .expect("writer");
+            for number in 0..=last {
+                writer.push(&block(number, replayed(number))).expect("push");
+            }
+            writer.flush().expect("flush");
+            path
+        };
+        let whole = corpus_to("whole", LAST);
+        let published = corpus_to("published", RELEASE);
+        let last = Manifest::read(&published)
+            .expect("manifest")
+            .expect("a corpus")
+            .files
+            .pop()
+            .expect("a file");
+        let base = leani_retro_bal::ManifestBase {
+            name: last.name,
+            last_block: last.last_block,
+            last_hash: last.last_hash,
+            content_root: last.content_root.expect("a content root"),
+        };
+        let at = directory.path().join("tail");
+        let tail = Arc::new(leani_archive::Tail::open(&at, "mainnet", 1, &base).expect("tail"));
+        for number in RELEASE + 1..=LAST {
+            let listed = StateDiff::from_block_access_list(&alloy_rlp::encode(changes(number)))
+                .expect("access list");
+            tail.push(&block(number, listed)).expect("push");
+        }
+        let era = |corpus: &std::path::Path| {
+            let file = Manifest::read(corpus)
+                .expect("manifest")
+                .expect("a corpus")
+                .files
+                .into_iter()
+                .find(|file| file.first_block == BLOCKS_PER_ERA)
+                .expect("era 1");
+            EraFile::open(&corpus.join(&file.name), &file.root).expect("era")
+        };
+        let (ours, theirs) = (era(&at), era(&whole));
+        assert_eq!(ours.changes_root(), theirs.changes_root());
+        assert_ne!(
+            ours.content_root(),
+            theirs.content_root(),
+            "the replay's preimages"
+        );
+
+        // Each router's store lives in its directory, which stays as long as
+        // the router answers: the store opens further connections as reads
+        // overlap.
+        let router_of = |archive: leani_archive::Archive| async move {
+            let (state, _store, directory) = test_state_and_store().await;
+            let router = configured_router(state, false, |config| {
+                config.state.archive = Some(Arc::new(archive).into());
+                config.account_api = true;
+            });
+            (router, directory)
+        };
+        let (with_tail, _with_tail_store) = router_of(
+            leani_archive::Archive::open(&published)
+                .expect("published")
+                .with_tail(tail),
+        )
+        .await;
+        let (replay, _replay_store) =
+            router_of(leani_archive::Archive::open(&whole).expect("whole")).await;
+        let body = |router: &axum::Router, method: &'static str, params: Value| {
+            let router = router.clone();
+            async move {
+                call(router, rpc_call(method, params))
+                    .await
+                    .1
+                    .expect("body")
+            }
+        };
+        let answer = |router: &axum::Router, method: &'static str, params: Value| {
+            let body = body(router, method, params);
+            async move { body.await["result"].clone() }
+        };
+        let (alice, token) = (format!("{alice:#x}"), format!("{token:#x}"));
+        let slot = format!("{slot:#x}");
+        for number in [
+            RELEASE - 1,
+            RELEASE + 1,
+            RELEASE + 5,
+            RELEASE + 6,
+            2 * BLOCKS_PER_ERA - 1,
+            LAST - 1,
+            LAST,
+        ] {
+            let block = format!("{number:#x}");
+            for (method, params) in [
+                ("eth_getBalance", json!([alice, block])),
+                ("eth_getStorageAt", json!([token, slot, block])),
+            ] {
+                let ours = body(&with_tail, method, params.clone()).await;
+                assert!(
+                    ours["result"].is_string(),
+                    "{method} at block {number}: {ours}"
+                );
+                assert_eq!(
+                    ours,
+                    body(&replay, method, params).await,
+                    "{method} at block {number}"
+                );
+            }
+        }
+        let last = format!("{LAST:#x}");
+        assert_eq!(
+            answer(&with_tail, "eth_getBalance", json!([alice, last])).await,
+            format!("{:#x}", LAST + 1),
+            "the last block's own change"
+        );
+        assert_eq!(
+            answer(&with_tail, "eth_getStorageAt", json!([token, slot, last])).await,
+            format!("{:#066x}", LAST / 5 * 5),
+            "the last change before it"
+        );
+        assert_eq!(answer(&with_tail, "eth_blockNumber", json!([])).await, last);
+        // Activity covers the archive's corpus, not its tail: `latest` ends
+        // the range at the corpus's head.
+        let activity = body(
+            &with_tail,
+            "leani_getAddressActivity",
+            json!([alice, "0x0", "latest"]),
+        )
+        .await;
+        assert!(activity["result"].is_object(), "{activity}");
+        assert_eq!(
+            body(&with_tail, "leani_archiveStatus", json!([])).await["result"],
+            json!({
+                "firstBlock": "0x0",
+                "corpusHead": format!("{RELEASE:#x}"),
+                "head": format!("{LAST:#x}"),
+                "tailBlocks": format!("{:#x}", LAST - RELEASE),
+                "finalized": null,
+                "behind": null,
+            })
+        );
+        let pin_cache_dir = tempfile::tempdir().expect("pin cache");
+        let pin_cache =
+            leani_archive::DiskCache::open(pin_cache_dir.path(), 1 << 20).expect("disk cache");
+        let pinned_contract = alloy_primitives::Address::repeat_byte(0xcc);
+        let discovered_impl = alloy_primitives::Address::repeat_byte(0xdd);
+        let tracker = Arc::new(leani_archive::PinTracker::new(
+            leani_archive::PinWindow::Years1,
+            true,
+            vec!["uniswap-v3".to_owned()],
+            vec![pinned_contract],
+            pin_cache.clone(),
+        ));
+        tracker.record_synced(
+            leani_archive::PinReport {
+                files_scanned: 2,
+                files_matched: 1,
+                units_warmed: 3,
+                owned_slots_warmed: 2,
+                discovered: vec![discovered_impl],
+                head_block: RELEASE,
+            },
+            1,
+        );
+        let (pin_state, _pin_store, _pin_dir) = test_state_and_store().await;
+        let with_pins = configured_router(pin_state, false, |config| {
+            config.state.archive =
+                Some(Arc::new(leani_archive::Archive::open(&published).expect("published")).into());
+            config.state.disk = Some(pin_cache);
+            config.state.pin_tracker = Some(tracker.clone());
+        });
+        let pinned_status =
+            body(&with_pins, "leani_archiveStatus", json!([])).await["result"]["pinned"].clone();
+        assert_eq!(pinned_status["state"], "synced");
+        assert_eq!(pinned_status["window"], "1y");
+        assert_eq!(pinned_status["pinLogs"], true);
+        assert_eq!(pinned_status["presets"], json!(["uniswap-v3"]));
+        assert_eq!(pinned_status["syncedHead"], format!("{RELEASE:#x}"));
+        assert_eq!(pinned_status["filesMatched"], 1);
+        assert_eq!(pinned_status["unitsWarmed"], 3);
+        assert_eq!(pinned_status["ownedSlotsWarmed"], 2);
+        assert_eq!(pinned_status["logUnitsWarmed"], 1);
+        assert_eq!(
+            pinned_status["contracts"],
+            json!([format!("{pinned_contract:#x}")])
+        );
+        assert_eq!(
+            pinned_status["discovered"],
+            json!([format!("{discovered_impl:#x}")])
+        );
+        assert_eq!(pinned_status["maxDiskBytes"], 1 << 20);
+        assert_eq!(pinned_status["budgetExceeded"], false);
+        assert_eq!(pinned_status["lastError"], Value::Null);
+        tracker.record_error("operator-only-diagnostic".to_owned());
+        let failed = body(&with_pins, "leani_archiveStatus", json!([])).await;
+        assert_eq!(failed["result"]["pinned"]["state"], "error");
+        assert!(failed["result"]["pinned"]["lastError"].is_string());
+        assert!(!failed.to_string().contains("operator-only-diagnostic"));
+        let past = body(
+            &with_tail,
+            "leani_getAddressActivity",
+            json!([alice, "0x0", last]),
+        )
+        .await;
+        assert_eq!(
+            past["error"]["data"],
+            json!({
+                "reason": "outside_archive",
+                "firstBlock": "0x0",
+                "lastBlock": format!("{RELEASE:#x}"),
+                "retryable": true
+            }),
+            "a range into the tail is refused, not cut at the corpus: {past}"
+        );
+        // An Etherscan list reads the corpus's activity, so its latest block
+        // is the corpus's last, and a trace needs the changes of each of a
+        // block's transactions, which a tail does not hold.
+        let response = with_tail
+            .clone()
+            .oneshot(
+                Request::get(format!(
+                    "/api?module=account&action=txlist&address={:#x}",
+                    alloy_primitives::Address::repeat_byte(0xde)
+                ))
+                .body(Body::empty())
+                .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let listed: Value = serde_json::from_slice(
+            &to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+        )
+        .expect("json");
+        assert_eq!(listed["message"], "No transactions found", "{listed}");
+        let traced = body(
+            &with_tail,
+            "debug_traceBlockByNumber",
+            json!([last, {"tracer": "callTracer"}]),
+        )
+        .await;
+        assert_eq!(
+            traced["error"]["data"]["reason"], "block_not_archived",
+            "{traced}"
+        );
+    }
+
+    /// Etherscan's account API on an archive: an address's transfers,
+    /// token transfers, withdrawals and internal transfers, found through
+    /// the blocks whose changes the corpus records for it.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn etherscan_lists_an_addresss_activity_from_the_archive() {
+        use alloy_consensus::{SignableTransaction as _, TxLegacy};
+        use alloy_eips::eip2718::Encodable2718 as _;
+        use leani_primitives::{
+            StateDiff,
+            alloy::eip7928::{
+                AccountChanges, BalanceChange, BlockAccessIndex, CodeChange, NonceChange,
+                SlotChanges, StorageChange,
+            },
+        };
+        use leani_retro_bal::{CorpusWriter, RetroBlock};
+
+        const SEPOLIA: u64 = 11_155_111;
+        let (state, store, directory) = test_state_and_store().await;
+        let sign = |key: u8, nonce: u64, to: alloy_primitives::Address, value: u64| {
+            let transaction = TxLegacy {
+                chain_id: Some(SEPOLIA),
+                nonce,
+                gas_limit: 100_000,
+                to: alloy_primitives::TxKind::Call(to),
+                value: U256::from(value),
+                ..TxLegacy::default()
+            };
+            let signature = alloy_consensus::crypto::secp256k1::sign_message(
+                B256::repeat_byte(key),
+                transaction.signature_hash(),
+            )
+            .expect("sign");
+            alloy_consensus::TxEnvelope::Legacy(transaction.into_signed(signature))
+        };
+        let signer = |key: u8| {
+            sign(key, 0, alloy_primitives::Address::ZERO, 0)
+                .recover_signer()
+                .expect("signer")
+        };
+        let (alice, carol) = (signer(0xa1), signer(0xc1));
+        let bob = alloy_primitives::Address::repeat_byte(0xb0);
+        let token = alloy_primitives::Address::repeat_byte(0x70);
+        let forwarder = alloy_primitives::Address::repeat_byte(0xf0);
+        // `INVALID`: a call to it fails, using all its gas.
+        let breaker = alloy_primitives::Address::repeat_byte(0xfe);
+        // `PUSH0 PUSH0 PUSH0 PUSH0 CALLVALUE PUSH20 alice GAS CALL STOP`: the
+        // value it receives goes on to alice.
+        let mut forwarding = vec![0x5f, 0x5f, 0x5f, 0x5f, 0x34, 0x73];
+        forwarding.extend_from_slice(alice.as_slice());
+        forwarding.extend_from_slice(&[0x5a, 0xf1, 0x00]);
+        // Alice's balance in the token, at mapping slot 0.
+        let mut preimage = [0_u8; 64];
+        preimage[12..32].copy_from_slice(alice.as_slice());
+        let token_slot = U256::from_be_bytes(alloy_primitives::keccak256(preimage).0);
+        let transactions = [
+            vec![],
+            vec![sign(0xa1, 0, bob, 5)],
+            vec![sign(0xc1, 0, token, 0)],
+            vec![],
+            vec![sign(0xc1, 1, forwarder, 9), sign(0xc1, 2, breaker, 0)],
+        ];
+        let at = BlockAccessIndex(1);
+        let account = |address, balance: Option<u64>, nonce: Option<u64>| {
+            let mut changes = AccountChanges::new(address);
+            changes.balance_changes = balance
+                .map(|balance| vec![BalanceChange::new(at, U256::from(balance))])
+                .unwrap_or_default();
+            changes.nonce_changes = nonce
+                .map(|nonce| vec![NonceChange::new(at, nonce)])
+                .unwrap_or_default();
+            StateDiff::retro_account(changes, &[])
+        };
+        let corpus = directory.path().join("corpus");
+        let mut writer = CorpusWriter::open(
+            &corpus,
+            "sepolia",
+            SEPOLIA,
+            &std::collections::BTreeSet::new(),
+            &std::collections::BTreeSet::new(),
+            0,
+        )
+        .expect("writer");
+        let hash = |number: u64| BlockHash::new(B256::from(U256::from(number + 1)).0);
+        for number in 0..=4_u64 {
+            let diffs = match number {
+                0 => {
+                    let mut code = AccountChanges::new(forwarder);
+                    code.code_changes = vec![CodeChange::new(at, forwarding.clone().into())];
+                    let mut failing = AccountChanges::new(breaker);
+                    failing.code_changes = vec![CodeChange::new(at, vec![0xfe].into())];
+                    vec![
+                        account(alice, Some(100), None),
+                        account(carol, Some(1_000), None),
+                        StateDiff::retro_account(code, &[]),
+                        StateDiff::retro_account(failing, &[]),
+                    ]
+                }
+                1 => vec![
+                    account(alice, Some(95), Some(1)),
+                    account(bob, Some(5), None),
+                ],
+                2 => {
+                    let mut balances = AccountChanges::new(token);
+                    balances.storage_changes = vec![SlotChanges::new(
+                        token_slot,
+                        vec![StorageChange::new(at, U256::from(7))],
+                    )];
+                    vec![
+                        account(carol, None, Some(1)),
+                        StateDiff::retro_account(balances, &[preimage.to_vec().into()]),
+                    ]
+                }
+                // A withdrawal of 3 gwei, after the block's no transactions.
+                3 => vec![account(alice, Some(3_000_000_095), None)],
+                _ => {
+                    // Carol's second transaction, the breaker's, failed.
+                    let mut sent = AccountChanges::new(carol);
+                    sent.balance_changes = vec![BalanceChange::new(at, U256::from(991))];
+                    sent.nonce_changes = vec![
+                        NonceChange::new(at, 2),
+                        NonceChange::new(BlockAccessIndex(2), 3),
+                    ];
+                    vec![
+                        account(alice, Some(3_000_000_104), None),
+                        StateDiff::retro_account(sent, &[]),
+                    ]
+                }
+            };
+            let mut diffs = diffs;
+            // A corpus block lists its accounts in address order.
+            diffs.sort_by_key(|diff| diff.address);
+            writer
+                .push(&RetroBlock {
+                    number,
+                    hash: hash(number),
+                    parent_hash: number.checked_sub(1).map_or(BlockHash::ZERO, hash),
+                    timestamp: number,
+                    state_root: BlockHash::ZERO,
+                    diffs,
+                })
+                .expect("push");
+        }
+        writer.flush().expect("flush");
+
+        let withdrawal = alloy_eips::eip4895::Withdrawal {
+            index: 0,
+            validator_index: 9,
+            address: alice,
+            amount: 3,
+        };
+        let mut parent = BlockHash::ZERO;
+        for (number, transactions) in (0..).zip(&transactions) {
+            let mut frame = rpc_frame_with_header(&ConsensusHeader {
+                number,
+                parent_hash: parent.into(),
+                timestamp: 1_700_000_000 + 12 * number,
+                gas_limit: 30_000_000,
+                base_fee_per_gas: Some(0),
+                withdrawals_root: (number == 3)
+                    .then(|| alloy_consensus::proofs::calculate_withdrawals_root(&[withdrawal])),
+                ..Default::default()
+            });
+            frame.chain_id = ChainId(SEPOLIA);
+            frame.transactions = Material::Complete(
+                transactions
+                    .iter()
+                    .zip(0..)
+                    .map(
+                        |(transaction, index)| leani_primitives::TransactionEnvelope {
+                            hash: TransactionHash::new(transaction.tx_hash().0),
+                            transaction_type: 0,
+                            index,
+                            encoded: Some(transaction.encoded_2718()),
+                            from: Some(Address::new(
+                                transaction.recover_signer().expect("signer").0.0,
+                            )),
+                            to: alloy_consensus::Transaction::to(transaction)
+                                .map(|to| Address::new(to.0.0)),
+                            nonce: Some(alloy_consensus::Transaction::nonce(transaction)),
+                            gas_limit: None,
+                            value: None,
+                            input: None,
+                            max_fee_per_gas: None,
+                            max_priority_fee_per_gas: None,
+                            max_fee_per_blob_gas: None,
+                            blob_versioned_hashes: Vec::new(),
+                            size_bytes: None,
+                        },
+                    )
+                    .collect(),
+            );
+            // Only the plain transfer ran no code.
+            let gas_used = match number {
+                1 => 21_000,
+                4 => 100_000,
+                _ => 40_000,
+            };
+            let logs = if number == 2 {
+                let topic = |address: alloy_primitives::Address| {
+                    B256::left_padding_from(address.as_slice()).0
+                };
+                vec![leani_primitives::Log {
+                    address: Address::new(token.0.0),
+                    topics: vec![
+                        alloy_primitives::keccak256("Transfer(address,address,uint256)").0,
+                        topic(carol),
+                        topic(alice),
+                    ],
+                    data: U256::from(7).to_be_bytes::<32>().to_vec(),
+                    transaction_hash: Some(TransactionHash::new(transactions[0].tx_hash().0)),
+                    transaction_index: 0,
+                    log_index: 0,
+                }]
+            } else {
+                Vec::new()
+            };
+            frame.receipts = Material::Complete(
+                transactions
+                    .iter()
+                    .zip(0..)
+                    .map(|(transaction, index)| leani_primitives::ReceiptEnvelope {
+                        transaction_hash: TransactionHash::new(transaction.tx_hash().0),
+                        transaction_type: 0,
+                        transaction_index: index,
+                        // The last block's receipts name no status, as before
+                        // Byzantium, and its transaction used all of its gas:
+                        // only a run tells whether it failed.
+                        encoded: Some(
+                            ConsensusReceiptEnvelope::Legacy(alloy_consensus::ReceiptWithBloom {
+                                receipt: alloy_consensus::Receipt::<alloy_primitives::Log> {
+                                    status: if number == 4 {
+                                        alloy_consensus::Eip658Value::PostState(B256::ZERO)
+                                    } else {
+                                        alloy_consensus::Eip658Value::Eip658(true)
+                                    },
+                                    cumulative_gas_used: gas_used * (u64::from(index) + 1),
+                                    logs: Vec::new(),
+                                },
+                                logs_bloom: alloy_primitives::Bloom::ZERO,
+                            })
+                            .encoded_2718(),
+                        ),
+                        success: (number != 4).then_some(true),
+                        gas_used: Some(gas_used),
+                        effective_gas_price: Some(U256::ZERO.into()),
+                        blob_gas_used: None,
+                        blob_gas_price: None,
+                        logs: logs.clone(),
+                    })
+                    .collect(),
+            );
+            frame.logs = Material::Complete(logs);
+            if number == 3 {
+                frame.withdrawals = Material::Complete(vec![leani_primitives::Withdrawal {
+                    index: 0,
+                    validator_index: 9,
+                    address: Address::new(alice.0.0),
+                    amount_gwei: 3,
+                }]);
+            }
+            if let Material::Complete(header) = &mut frame.header {
+                header.transaction_count = Some(u32::try_from(transactions.len()).expect("count"));
+            }
+            store
+                .store_recent_frame(&frame)
+                .await
+                .expect("recent frame");
+            parent = frame.block.hash;
+        }
+        let archive = Arc::new(leani_archive::Archive::open(&corpus).expect("archive"));
+        // Disabled by default: /v2/api returns 404 and ots_* returns -32601.
+        let default_router = {
+            let archive = archive.clone();
+            configured_router(state.clone(), false, move |config| {
+                config.chain_id = ChainId(SEPOLIA);
+                config.state.archive = Some(archive.into());
+                config.state.chain_spec = Some(reth_chainspec::SEPOLIA.clone());
+            })
+        };
+        let default_api = default_router
+            .clone()
+            .oneshot(
+                Request::get(format!(
+                    "/v2/api?chainid={SEPOLIA}&module=account&action=balance&address={alice:#x}"
+                ))
+                .body(Body::empty())
+                .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(default_api.status(), StatusCode::NOT_FOUND);
+        let (_, disabled) = call(
+            default_router.clone(),
+            rpc_call("leani_getCapabilities", json!([])),
+        )
+        .await;
+        assert_eq!(
+            disabled.expect("body")["result"]["methods"]["ots_traceTransaction"]["reason"],
+            "otterscan_api_disabled"
+        );
+        let (_, default_ots) = call(default_router, rpc_call("ots_getApiLevel", json!([]))).await;
+        assert_eq!(
+            default_ots.expect("body")["error"]["code"],
+            METHOD_NOT_FOUND
+        );
+
+        let archived = |max_response_bytes: usize| {
+            let archive = archive.clone();
+            configured_router(state.clone(), false, move |config| {
+                config.chain_id = ChainId(SEPOLIA);
+                config.state.archive = Some(archive.into());
+                config.state.chain_spec = Some(reth_chainspec::SEPOLIA.clone());
+                config.max_response_bytes = max_response_bytes;
+                config.account_api = true;
+                config.otterscan = true;
+            })
+        };
+        let router = archived(1 << 20);
+        let request = |router: Router, query: String, site: Option<&'static str>| async move {
+            let mut request = Request::get(format!("/v2/api?chainid={SEPOLIA}&{query}"));
+            if let Some(site) = site {
+                request = request.header("sec-fetch-site", site);
+            }
+            let response = router
+                .oneshot(request.body(Body::empty()).expect("request"))
+                .await
+                .expect("response");
+            let status = response.status();
+            let body = to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            (
+                status,
+                serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null),
+            )
+        };
+        let get = |query: String| {
+            let router = router.clone();
+            async move { request(router, query, None).await.1 }
+        };
+        let list = |action: &str, address: alloy_primitives::Address, more: &str| {
+            get(format!(
+                "module=account&action={action}&address={address:#x}{more}"
+            ))
+        };
+        let lower = |address: alloy_primitives::Address| format!("{address:#x}");
+
+        let sent = list("txlist", alice, "").await;
+        assert_eq!(sent["status"], "1", "{sent}");
+        let entry = &sent["result"][0];
+        assert_eq!(
+            (
+                &entry["hash"],
+                &entry["from"],
+                &entry["to"],
+                &entry["value"]
+            ),
+            (
+                &json!(transactions[1][0].tx_hash()),
+                &json!(lower(alice)),
+                &json!(lower(bob)),
+                &json!("5")
+            ),
+            "{sent}"
+        );
+        assert_eq!(
+            (&entry["blockNumber"], &entry["timeStamp"]),
+            (&json!("1"), &json!("1700000012"))
+        );
+        assert_eq!(sent["result"].as_array().map(Vec::len), Some(1));
+        let received = list("txlist", bob, "").await;
+        assert_eq!(received["result"][0]["hash"], entry["hash"], "{received}");
+        let later = list("txlist", alice, "&startblock=2").await;
+        assert_eq!(
+            (&later["status"], &later["message"], &later["result"]),
+            (&json!("0"), &json!("No transactions found"), &json!([]))
+        );
+        let paged = list("txlist", carol, "&page=2&offset=1").await;
+        assert_eq!(
+            paged["result"][0]["hash"],
+            json!(transactions[4][0].tx_hash()),
+            "{paged}"
+        );
+        // Newest first stops at the entries asked for: the newest one fits
+        // a response limit the older ones with it do not.
+        let newest = list("txlist", carol, "&sort=desc&page=1&offset=1").await;
+        let second = list("txlist", carol, "&sort=desc&page=2&offset=1").await;
+        assert_eq!(
+            (&newest["result"][0]["hash"], &second["result"][0]["hash"]),
+            (
+                &json!(transactions[4][1].tx_hash()),
+                &json!(transactions[4][0].tx_hash())
+            ),
+            "{newest} {second}"
+        );
+        let (_, within) = request(
+            archived(newest["result"][0].to_string().len() + 64),
+            format!("module=account&action=txlist&address={carol:#x}&sort=desc&page=1&offset=1"),
+            None,
+        )
+        .await;
+        assert_eq!(within["result"], newest["result"], "{within}");
+        let carols = list("txlist", carol, "").await;
+        let outcomes: Vec<(&Value, &Value)> = carols["result"]
+            .as_array()
+            .expect("carol's transactions")
+            .iter()
+            .map(|entry| (&entry["isError"], &entry["txreceipt_status"]))
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                (&json!("0"), &json!("1")),
+                (&json!("0"), &json!("")),
+                (&json!("1"), &json!(""))
+            ],
+            "the statusless ones that used all their gas, run: {carols}"
+        );
+
+        let tokens = list("tokentx", alice, "").await;
+        let entry = &tokens["result"][0];
+        assert_eq!(
+            (
+                &entry["from"],
+                &entry["to"],
+                &entry["value"],
+                &entry["contractAddress"]
+            ),
+            (
+                &json!(lower(carol)),
+                &json!(lower(alice)),
+                &json!("7"),
+                &json!(lower(token))
+            ),
+            "{tokens}"
+        );
+        let withdrawals = list("txsBeaconWithdrawal", alice, "").await;
+        assert_eq!(
+            withdrawals["result"],
+            json!([{
+                "withdrawalIndex": "0", "validatorIndex": "9", "address": lower(alice),
+                "amount": "3", "blockNumber": "3", "timestamp": "1700000036",
+            }]),
+            "{withdrawals}"
+        );
+        let internal = list("txlistinternal", alice, "").await;
+        let entry = &internal["result"][0];
+        assert_eq!(
+            (
+                &entry["hash"],
+                &entry["from"],
+                &entry["to"],
+                &entry["value"],
+                &entry["traceId"]
+            ),
+            (
+                &json!(transactions[4][0].tx_hash()),
+                &json!(lower(forwarder)),
+                &json!(lower(alice)),
+                &json!("9"),
+                &json!("0")
+            ),
+            "{internal}"
+        );
+        assert_eq!(internal["result"].as_array().map(Vec::len), Some(1));
+
+        let balance = get(format!("module=account&action=balance&address={alice:#x}")).await;
+        assert_eq!(balance["result"], "3000000104", "{balance}");
+        for (closest, block) in [("before", "2"), ("after", "3")] {
+            let found = get(format!(
+                "module=block&action=getblocknobytime&timestamp=1700000030&closest={closest}"
+            ))
+            .await;
+            assert_eq!(found["result"], block, "{closest}: {found}");
+        }
+        let foreign = get("module=account&action=balance&address=0x0&chainid=1".to_owned()).await;
+        assert_eq!(foreign["message"], "NOTOK", "{foreign}");
+
+        // The internal transactions of one transaction, as rotki asks for
+        // them.
+        let by_hash = get(format!(
+            "module=account&action=txlistinternal&txhash={}",
+            transactions[4][0].tx_hash()
+        ))
+        .await;
+        assert_eq!(
+            (
+                &by_hash["result"][0]["from"],
+                &by_hash["result"][0]["value"]
+            ),
+            (&json!(lower(forwarder)), &json!("9")),
+            "{by_hash}"
+        );
+        let window = list("txlist", alice, "&page=2&offset=10000").await;
+        assert!(
+            window["result"]
+                .as_str()
+                .is_some_and(|result| result.contains("Result window is too large")),
+            "{window}"
+        );
+        let (status, _) = request(
+            router.clone(),
+            format!("module=account&action=txlist&address={alice:#x}"),
+            Some("cross-site"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // An answer past the response limit asks for a smaller range, as
+        // Etherscan's timeouts do.
+        let (_, too_large) = request(
+            archived(64),
+            format!("module=account&action=txlist&address={alice:#x}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            (&too_large["message"], &too_large["result"]),
+            (&json!(etherscan::TOO_LARGE), &Value::Null),
+            "{too_large}"
+        );
+
+        // Otterscan's methods answer from the same archive.
+        let ots = |method: &'static str, params: Value| {
+            let router = router.clone();
+            async move {
+                let (_, body) = call(router, rpc_call(method, params)).await;
+                body.expect("body")
+            }
+        };
+        let hash = |block: usize, position: usize| json!(transactions[block][position].tx_hash());
+        assert_eq!(ots("ots_getApiLevel", json!([])).await["result"], 8);
+        let header = ots("erigon_getHeaderByNumber", json!([4])).await;
+        assert_eq!(header["result"]["number"], "0x4", "{header}");
+        for (account, coded) in [(forwarder, true), (alice, false)] {
+            let has = ots("ots_hasCode", json!([account, 4])).await;
+            assert_eq!(has["result"], coded, "{account}: {has}");
+        }
+        let details = ots("ots_getBlockDetails", json!([4])).await;
+        let block = &details["result"]["block"];
+        assert_eq!(block["transactionCount"], 2, "{details}");
+        assert!(block["transactions"].is_null(), "{details}");
+        // Sepolia's first blocks were mined: each paid its miner 2 ether.
+        assert_eq!(
+            details["result"]["issuance"],
+            json!({
+                "blockReward": "0x1bc16d674ec80000",
+                "uncleReward": "0x0",
+                "issuance": "0x1bc16d674ec80000",
+            }),
+            "{details}"
+        );
+        assert_eq!(details["result"]["totalFees"], "0x0", "{details}");
+        let by_hash = ots("ots_getBlockDetailsByHash", json!([block["hash"]])).await;
+        assert_eq!(by_hash["result"], details["result"], "{by_hash}");
+        let latest_details = ots("ots_getBlockDetails", json!(["latest"])).await;
+        assert_eq!(
+            latest_details["result"], details["result"],
+            "{latest_details}"
+        );
+        let latest_txs = ots("ots_getBlockTransactions", json!(["latest", 0, 1])).await;
+        assert_eq!(
+            latest_txs["result"]["fullblock"]["transactions"][0]["hash"],
+            hash(4, 1),
+            "{latest_txs}"
+        );
+        // Pages count from the block's last transaction.
+        for (page, position) in [(0, 1), (1, 0)] {
+            let listed = ots("ots_getBlockTransactions", json!([4, page, 1])).await;
+            let listed = &listed["result"];
+            assert_eq!(listed["fullblock"]["transactionCount"], 2, "{listed}");
+            let transactions = listed["fullblock"]["transactions"]
+                .as_array()
+                .expect("page");
+            assert_eq!(transactions.len(), 1, "{listed}");
+            assert_eq!(transactions[0]["hash"], hash(4, position), "{listed}");
+            assert_eq!(listed["receipts"][0]["transactionHash"], hash(4, position));
+            assert!(listed["receipts"][0]["logs"].is_null(), "{listed}");
+        }
+        let failed = ots("ots_getTransactionError", json!([hash(4, 1)])).await;
+        assert_eq!(failed["result"], "0x", "{failed}");
+        let traced = ots("ots_traceTransaction", json!([hash(4, 0)])).await;
+        let calls: Vec<_> = traced["result"]
+            .as_array()
+            .expect("calls")
+            .iter()
+            .map(|call| (&call["depth"], &call["from"], &call["to"], &call["value"]))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                (
+                    &json!(0),
+                    &json!(lower(carol)),
+                    &json!(lower(forwarder)),
+                    &json!("0x9")
+                ),
+                (
+                    &json!(1),
+                    &json!(lower(forwarder)),
+                    &json!(lower(alice)),
+                    &json!("0x9")
+                ),
+            ],
+            "{traced}"
+        );
+        let moved = ots("ots_getInternalOperations", json!([hash(4, 0)])).await;
+        assert_eq!(
+            moved["result"],
+            json!([{"type": 0, "from": lower(forwarder), "to": lower(alice), "value": "0x9"}]),
+            "{moved}"
+        );
+        for (nonce, sent) in [
+            (0, hash(2, 0)),
+            (1, hash(4, 0)),
+            (2, hash(4, 1)),
+            (3, Value::Null),
+        ] {
+            let found = ots("ots_getTransactionBySenderAndNonce", json!([carol, nonce])).await;
+            assert_eq!(found["result"], sent, "nonce {nonce}: {found}");
+        }
+        // Code an account has had since genesis was made by no transaction.
+        for account in [forwarder, alice] {
+            let creator = ots("ots_getContractCreator", json!([account])).await;
+            assert!(creator["result"].is_null(), "{account}: {creator}");
+        }
+        // An address's transactions, newest first, a page ending with a
+        // whole block: (address, the block searched from, page size, before)
+        // and (its transactions, first page, last page).
+        let carols = [hash(4, 1), hash(4, 0), hash(2, 0)];
+        for ((address, block, size, before), (listed, first, last)) in [
+            ((carol, 0, 25, true), (&carols[..], true, true)),
+            ((carol, 0, 1, true), (&carols[..2], true, false)),
+            ((carol, 4, 25, true), (&carols[2..], false, true)),
+            ((carol, 2, 25, false), (&carols[..2], true, false)),
+            ((carol, 0, 1, false), (&carols[2..], false, true)),
+            // What moved her ether or her tokens, and what she sent.
+            (
+                (alice, 0, 25, true),
+                (&[hash(4, 0), hash(2, 0), hash(1, 0)][..], true, true),
+            ),
+        ] {
+            let method = if before {
+                "ots_searchTransactionsBefore"
+            } else {
+                "ots_searchTransactionsAfter"
+            };
+            let page = ots(method, json!([address, block, size])).await;
+            let page = &page["result"];
+            let hashes: Vec<&Value> = page["txs"]
+                .as_array()
+                .expect("transactions")
+                .iter()
+                .map(|transaction| &transaction["hash"])
+                .collect();
+            assert_eq!(
+                hashes,
+                listed.iter().collect::<Vec<_>>(),
+                "{method}: {page}"
+            );
+            let receipts = page["receipts"].as_array().expect("receipts");
+            assert!(
+                receipts.iter().zip(listed).all(|(receipt, hash)| {
+                    &receipt["transactionHash"] == hash && receipt["timestamp"].is_string()
+                }),
+                "{page}"
+            );
+            assert_eq!(
+                (&page["firstPage"], &page["lastPage"]),
+                (&json!(first), &json!(last)),
+                "{method} from {block}: {page}"
+            );
+        }
+        let large = ots("ots_searchTransactionsBefore", json!([carol, 0, 26])).await;
+        assert_eq!(large["error"]["code"], -32602, "{large}");
+        let odd = ots("ots_getBlockDetails", json!([])).await;
+        assert_eq!(odd["error"]["code"], -32602, "{odd}");
+        let unknown = ots("ots_getEverything", json!([])).await;
+        assert_eq!(unknown["error"]["code"], -32601, "{unknown}");
+
+        // A head past the archive's last block leaves blocks the archive
+        // cannot list.
+        let mut beyond = rpc_frame_with_header(&ConsensusHeader {
+            number: 5,
+            parent_hash: parent.into(),
+            timestamp: 1_700_000_060,
+            ..Default::default()
+        });
+        beyond.chain_id = ChainId(SEPOLIA);
+        store
+            .store_recent_frame(&beyond)
+            .await
+            .expect("recent frame");
+        let past = list("txlist", alice, "&endblock=5").await;
+        assert_eq!(past["message"], "NOTOK", "{past}");
+        // Otterscan's lookups search the blocks the archive holds, whatever
+        // the head is.
+        let found = ots("ots_getTransactionBySenderAndNonce", json!([carol, 1])).await;
+        assert_eq!(found["result"], hash(4, 0), "{found}");
+        let creator = ots("ots_getContractCreator", json!([forwarder])).await;
+        assert!(
+            creator["result"].is_null() && creator["error"].is_null(),
+            "{creator}"
+        );
+        let latest = list("txlist", alice, "").await;
+        assert_eq!(
+            latest["status"], "1",
+            "the latest is the archive's last block: {latest}"
+        );
+        let now = get(
+            "module=block&action=getblocknobytime&timestamp=1800000000&closest=before".to_owned(),
+        )
+        .await;
+        assert_eq!(now["result"], "4", "{now}");
+        let (status, _) = request(
+            router.clone(),
+            format!("module=account&action=txlist&address={alice:#x}"),
+            Some("same-site"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // A page that rebinds its own name to this node still sends that
+        // name as `Host`, and a GET carries no `Origin` to refuse it by:
+        // only `localhost`, an IP address or a configured name is answered.
+        let hosted = |router: Router, host: &'static str| async move {
+            let query = format!("module=account&action=txlist&address={alice:#x}");
+            router
+                .oneshot(
+                    Request::get(format!("/api?chainid={SEPOLIA}&{query}"))
+                        .header(header::HOST, host)
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("response")
+                .status()
+        };
+        for host in [
+            "rebound.example:8545",
+            "localhost.rebound.example",
+            "127.0.0.1.rebound.example",
+            "leani:8545",
+        ] {
+            assert_eq!(
+                hosted(router.clone(), host).await,
+                StatusCode::MISDIRECTED_REQUEST,
+                "{host}"
+            );
+        }
+        for host in ["localhost:8545", "127.0.0.1:8545", "[::1]:8545", "10.0.0.5"] {
+            assert_eq!(hosted(router.clone(), host).await, StatusCode::OK, "{host}");
+        }
+        let named = {
+            let archive = archive.clone();
+            configured_router(state.clone(), false, move |config| {
+                config.chain_id = ChainId(SEPOLIA);
+                config.state.archive = Some(archive.into());
+                config.state.chain_spec = Some(reth_chainspec::SEPOLIA.clone());
+                config.allowed_hosts = BTreeSet::from(["leani".to_owned()]);
+                config.account_api = true;
+            })
+        };
+        assert_eq!(hosted(named, "LEANI:8545").await, StatusCode::OK);
+        // JSON-RPC itself is posted with an `Origin`, which the listener
+        // checks, so it answers any `Host`.
+        let posted = router
+            .clone()
+            .oneshot(
+                Request::post("/")
+                    .header(header::HOST, "rebound.example:8545")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}"#,
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(posted.status(), StatusCode::OK);
+
+        // A node without an archive serves no Etherscan API even when enabled.
+        let unarchived = configured_router(state.clone(), false, |config| {
+            config.chain_id = ChainId(SEPOLIA);
+            config.account_api = true;
+        });
+        for path in ["/api", "/v2/api"] {
+            let response = unarchived
+                .clone()
+                .oneshot(
+                    Request::get(format!(
+                        "{path}?module=block&action=getblocknobytime&timestamp=1"
+                    ))
+                    .body(Body::empty())
+                    .expect("request"),
+                )
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
+    /// A slot's every change over a range from the archive, paged by whole
+    /// blocks, and its value after each step's block.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn storage_history_pages_a_slots_changes_and_samples_it() {
+        use leani_primitives::{
+            StateDiff,
+            alloy::eip7928::{AccountChanges, BlockAccessIndex, SlotChanges, StorageChange},
+        };
+        use leani_retro_bal::{CorpusWriter, RetroBlock};
+
+        const LAST: u64 = 10_004;
+        let (state, _store, directory) = test_state_and_store().await;
+        let contract = alloy_primitives::Address::repeat_byte(0x10);
+        let corpus = directory.path().join("corpus");
+        let mut writer = CorpusWriter::open(
+            &corpus,
+            "mainnet",
+            1,
+            &std::collections::BTreeSet::new(),
+            &std::collections::BTreeSet::new(),
+            0,
+        )
+        .expect("writer");
+        let hash = |number: u64| BlockHash::new(B256::from(U256::from(number + 1)).0);
+        for number in 0..=LAST {
+            // From block 1 on, slot 1 holds the block's number plus one.
+            let diffs = if number == 0 {
+                Vec::new()
+            } else {
+                let mut changes = AccountChanges::new(contract);
+                changes.storage_changes = vec![SlotChanges::new(
+                    U256::from(1),
+                    vec![StorageChange::new(
+                        BlockAccessIndex(1),
+                        U256::from(number + 1),
+                    )],
+                )];
+                vec![StateDiff::retro_account(changes, &[])]
+            };
+            writer
+                .push(&RetroBlock {
+                    number,
+                    hash: hash(number),
+                    parent_hash: number.checked_sub(1).map_or(BlockHash::ZERO, hash),
+                    timestamp: number,
+                    state_root: BlockHash::ZERO,
+                    diffs,
+                })
+                .expect("push");
+        }
+        writer.flush().expect("flush");
+        let archive = Arc::new(leani_archive::Archive::open(&corpus).expect("archive"));
+        let router = configured_router(state.clone(), false, move |config| {
+            config.state.archive = Some(archive.into());
+        });
+        let history = |params: Value| {
+            let router = router.clone();
+            async move {
+                call(
+                    router,
+                    json!({"jsonrpc": "2.0", "id": 1, "method": "leani_getStorageHistory", "params": params}),
+                )
+                .await
+                .1
+                .expect("body")
+            }
+        };
+        let word = |value: u64| json!(format!("{:#066x}", U256::from(value)));
+        let slot = json!(format!("{:#066x}", U256::from(1)));
+
+        let first = history(json!([contract, slot, "0x0", "latest"])).await;
+        let result = &first["result"];
+        assert_eq!(result["before"], word(0), "{first}");
+        let changes = result["changes"].as_array().expect("changes");
+        assert_eq!(changes.len(), 10_000, "a page holds whole blocks");
+        assert_eq!(
+            changes[0],
+            json!({"blockNumber": "0x1", "index": "0x1", "value": word(2)})
+        );
+        assert_eq!(result["nextBlock"], "0x2711");
+        let rest = history(json!([contract, slot, "0x2711", "latest"])).await;
+        assert_eq!(rest["result"]["before"], word(10_001), "{rest}");
+        assert_eq!(rest["result"]["changes"].as_array().map(Vec::len), Some(4));
+        assert_eq!(rest["result"]["nextBlock"], Value::Null);
+
+        // Few samples of a slot that changes every block read each sample's
+        // value; many read the slot's changes.
+        let sparse = history(json!([contract, slot, "0x0", "0x14", {"step": "0x5"}])).await;
+        assert_eq!(
+            sparse["result"]["values"],
+            json!([
+                {"blockNumber": "0x0", "value": word(0)},
+                {"blockNumber": "0x5", "value": word(6)},
+                {"blockNumber": "0xa", "value": word(11)},
+                {"blockNumber": "0xf", "value": word(16)},
+                {"blockNumber": "0x14", "value": word(21)},
+            ]),
+            "{sparse}"
+        );
+        let sampled = history(json!([contract, slot, "0x0", "0x2710", {"step": "0x9c4"}])).await;
+        let decimal = history(json!([contract, slot, "0x0", "0x2710", {"step": 2_500}])).await;
+        assert_eq!(
+            decimal["result"], sampled["result"],
+            "a step as a plain number"
+        );
+        assert_eq!(
+            sampled["result"]["values"],
+            json!([
+                {"blockNumber": "0x0", "value": word(0)},
+                {"blockNumber": "0x9c4", "value": word(2_501)},
+                {"blockNumber": "0x1388", "value": word(5_001)},
+                {"blockNumber": "0x1d4c", "value": word(7_501)},
+                {"blockNumber": "0x2710", "value": word(10_001)},
+            ]),
+            "{sampled}"
+        );
+
+        for (params, code) in [
+            (json!([contract, slot, "0x5", "0x4"]), INVALID_PARAMS),
+            (
+                json!([contract, slot, "0x0", "0x5", {"step": "0x0"}]),
+                INVALID_PARAMS,
+            ),
+            (
+                json!([contract, slot, "0x0", "latest", {"step": "0x1"}]),
+                LIMIT_EXCEEDED,
+            ),
+            (json!([contract, "slot 1", "0x0", "0x5"]), INVALID_PARAMS),
+            (json!([contract, slot, "0x0", "0x5", "0x1"]), INVALID_PARAMS),
+            (
+                json!([contract, slot, "0x0", "0x5", {"Step": "0x1"}]),
+                INVALID_PARAMS,
+            ),
+        ] {
+            let answer = history(params.clone()).await;
+            assert_eq!(answer["error"]["code"], code, "{params}: {answer}");
+        }
+        // With the second era's file gone, a stepped read whose samples all
+        // lie in the first era still answers; a read through it fails.
+        let second = std::fs::read_dir(&corpus)
+            .expect("corpus")
+            .map(|entry| entry.expect("entry").path())
+            .find(|path| path.to_string_lossy().contains("-00001-"))
+            .expect("the second era's file");
+        std::fs::remove_file(&second).expect("remove");
+        let reopened = Arc::new(leani_archive::Archive::open(&corpus).expect("archive"));
+        let fresh = configured_router(state.clone(), false, move |config| {
+            config.state.archive = Some(reopened.into());
+        });
+        let ask = |params: Value| {
+            let router = fresh.clone();
+            async move {
+                call(
+                    router,
+                    json!({"jsonrpc": "2.0", "id": 1, "method": "leani_getStorageHistory", "params": params}),
+                )
+                .await
+                .1
+                .expect("body")
+            }
+        };
+        // An unwritten slot: its changes would be read through the range.
+        let unwritten = json!(format!("{:#066x}", U256::from(2)));
+        let first_era =
+            ask(json!([contract, unwritten, "0x0", "0x2000", {"step": "0x2001"}])).await;
+        assert_eq!(
+            first_era["result"]["values"],
+            json!([{"blockNumber": "0x0", "value": word(0)}]),
+            "{first_era}"
+        );
+        let through = ask(json!([contract, slot, "0x0", "0x2000"])).await;
+        assert!(through.get("error").is_some(), "{through}");
+        let (_, unarchived) = call(
+            configured_router(state, false, |_| {}),
+            json!({"jsonrpc": "2.0", "id": 1, "method": "leani_getStorageHistory", "params": [contract, slot, "0x0", "0x1"]}),
+        )
+        .await;
+        let unarchived = unarchived.expect("body");
+        assert_eq!(
+            unarchived["error"]["data"]["reason"], "archive_not_configured",
+            "{unarchived}"
+        );
+    }
+
+    /// A corpus of Sepolia blocks `0..=last` in which `reader`, whose code
+    /// returns its slot 0, holds 1 from block 0, 5 from block 5, 12 from
+    /// block 12 and 99 from block `last`, `reverter`, whose code reverts,
+    /// has code from block 10 on, and [`NUMBERER`] returns the block's
+    /// number.
+    fn range_corpus(
+        directory: &std::path::Path,
+        reader: alloy_primitives::Address,
+        reverter: alloy_primitives::Address,
+        last: u64,
+    ) -> Arc<leani_archive::Archive> {
+        use leani_primitives::{
+            StateDiff,
+            alloy::eip7928::{
+                AccountChanges, BlockAccessIndex, CodeChange, SlotChanges, StorageChange,
+            },
+        };
+        use leani_retro_bal::{CorpusWriter, RetroBlock};
+
+        // `PUSH0 SLOAD PUSH0 MSTORE PUSH1 32 PUSH0 RETURN`.
+        let returns_slot =
+            alloy_primitives::Bytes::from_static(&[0x5f, 0x54, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]);
+        // `PUSH0 PUSH0 REVERT`.
+        let reverts = alloy_primitives::Bytes::from_static(&[0x5f, 0x5f, 0xfd]);
+        // `NUMBER PUSH0 MSTORE PUSH1 32 PUSH0 RETURN`.
+        let numbers =
+            alloy_primitives::Bytes::from_static(&[0x43, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]);
+        let corpus = directory.join("range-corpus");
+        let mut writer = CorpusWriter::open(
+            &corpus,
+            "sepolia",
+            11_155_111,
+            &std::collections::BTreeSet::new(),
+            &std::collections::BTreeSet::new(),
+            0,
+        )
+        .expect("writer");
+        let hash = |number: u64| BlockHash::new(B256::from(U256::from(number + 1)).0);
+        let at = BlockAccessIndex(1);
+        for number in 0..=last {
+            let mut reading = AccountChanges::new(reader);
+            let value = match number {
+                0 => {
+                    reading.code_changes = vec![CodeChange::new(at, returns_slot.clone())];
+                    Some(1)
+                }
+                5 => Some(5),
+                12 => Some(12),
+                _ if number == last => Some(99),
+                _ => None,
+            };
+            if let Some(value) = value {
+                reading.storage_changes = vec![SlotChanges::new(
+                    U256::ZERO,
+                    vec![StorageChange::new(at, U256::from(value))],
+                )];
+            }
+            let mut diffs = Vec::new();
+            if value.is_some() {
+                diffs.push(StateDiff::retro_account(reading, &[]));
+            }
+            if number == 10 {
+                let mut reverting = AccountChanges::new(reverter);
+                reverting.code_changes = vec![CodeChange::new(at, reverts.clone())];
+                diffs.push(StateDiff::retro_account(reverting, &[]));
+            }
+            if number == 0 {
+                let mut numbering = AccountChanges::new(NUMBERER);
+                numbering.code_changes = vec![CodeChange::new(at, numbers.clone())];
+                diffs.push(StateDiff::retro_account(numbering, &[]));
+            }
+            diffs.sort_by_key(|diff| diff.address);
+            writer
+                .push(&RetroBlock {
+                    number,
+                    hash: hash(number),
+                    parent_hash: number.checked_sub(1).map_or(BlockHash::ZERO, hash),
+                    timestamp: number,
+                    state_root: BlockHash::ZERO,
+                    diffs,
+                })
+                .expect("push");
+        }
+        writer.flush().expect("flush");
+        Arc::new(leani_archive::Archive::open(&corpus).expect("archive"))
+    }
+
+    /// Returns the number of the block it runs in.
+    const NUMBERER: alloy_primitives::Address = alloy_primitives::Address::repeat_byte(0x30);
+
+    /// A range's state reads what point reads at each block read, whether
+    /// it loads each key's history once or reads every block's values.
+    #[tokio::test]
+    async fn range_state_reads_what_point_reads_read_at_each_block() {
+        use evm2::evm::DatabaseRef as _;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let reader = alloy_primitives::Address::repeat_byte(0x10);
+        let reverter = alloy_primitives::Address::repeat_byte(0x20);
+        let archive = range_corpus(directory.path(), reader, reverter, 20);
+        // Loads of every key, loads one change in all, and no loads.
+        for (histories, left) in [(true, 1_000), (true, 1), (false, 0)] {
+            let loads = histories.then(|| archive::Loads {
+                per_key: 1_000,
+                left: std::cell::Cell::new(left),
+            });
+            let range = archive::RangeState::new(
+                archive.clone(),
+                (3, 20),
+                loads,
+                leani_archive::Stop::default(),
+            );
+            for block in [3, 4, 5, 9, 10, 12, 19, 20] {
+                range.at(block);
+                let point = archive::ArchiveState::new(
+                    archive.clone(),
+                    leani_archive::At::block(block),
+                    leani_archive::Stop::default(),
+                );
+                for address in [reader, reverter, alloy_primitives::Address::ZERO] {
+                    assert_eq!(
+                        range.get_account(&address).expect("range account"),
+                        point.get_account(&address).expect("point account"),
+                        "{address} at {block}, histories: {histories}, left: {left}"
+                    );
+                }
+                assert_eq!(
+                    range.get_storage(&reader, &U256::ZERO).expect("range slot"),
+                    point.get_storage(&reader, &U256::ZERO).expect("point slot"),
+                    "slot at {block}, histories: {histories}, left: {left}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn simulation_reads_the_entire_sample_in_the_order_requested() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let reader = alloy_primitives::Address::repeat_byte(0x10);
+        let archive = range_corpus(
+            directory.path(),
+            reader,
+            alloy_primitives::Address::repeat_byte(0x20),
+            21,
+        );
+        let request = serde_json::from_value(json!({"to": reader})).expect("call");
+        let heights = [4, 12, 4, 21, 0, 5];
+        // The fixture uses block numbers as timestamps and PUSH0 in its code.
+        let chain = Arc::new(
+            reth_chainspec::ChainSpecBuilder::from(&*reth_chainspec::SEPOLIA)
+                .shanghai_activated()
+                .build(),
+        );
+        let cancelled = leani_archive::Stop::default();
+        cancelled.stop();
+        let error = crate::simulate_call_range(
+            &archive,
+            &chain,
+            &request,
+            &alloy_rpc_types_eth::state::StateOverride::default(),
+            &heights,
+            2,
+            &cancelled,
+        )
+        .expect_err("stopped range");
+        assert!(error.contains("state_read_timeout"), "{error}");
+        for threads in [6, 1, 2] {
+            let answers = crate::simulate_call_range(
+                &archive,
+                &chain,
+                &request,
+                &alloy_rpc_types_eth::state::StateOverride::default(),
+                &heights,
+                threads,
+                &leani_archive::Stop::default(),
+            )
+            .expect("simulation");
+            assert_eq!(answers.len(), heights.len());
+            for ((answer, height), expected) in
+                answers.iter().zip(heights).zip([1, 12, 1, 99, 1, 5])
+            {
+                assert_eq!(answer.block_number, height);
+                assert!(answer.ok, "{answer:?}");
+                assert_eq!(
+                    answer.result,
+                    Some(format!("{expected:#066x}")),
+                    "block {height}, {threads} threads"
+                );
+            }
+        }
+    }
+
+    /// One call at each sampled block of a range answers as `eth_call` does
+    /// at that block; a sample whose call reverts answers its error.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn call_range_answers_as_eth_call_at_each_sampled_block() {
+        const SEPOLIA: u64 = 11_155_111;
+        let (state, store, directory) = test_state_and_store().await;
+        let reader = alloy_primitives::Address::repeat_byte(0x10);
+        let reverter = alloy_primitives::Address::repeat_byte(0x20);
+        let archive = range_corpus(directory.path(), reader, reverter, 21);
+        for number in 0..=21 {
+            let mut frame = rpc_frame_with_header(&ConsensusHeader {
+                number,
+                timestamp: 1_700_000_000 + 12 * number,
+                gas_limit: 30_000_000,
+                base_fee_per_gas: Some(0),
+                ..Default::default()
+            });
+            frame.chain_id = ChainId(SEPOLIA);
+            store
+                .store_recent_frame(&frame)
+                .await
+                .expect("recent frame");
+        }
+        let router = configured_router(state.clone(), false, move |config| {
+            config.chain_id = ChainId(SEPOLIA);
+            config.state.archive = Some(archive.into());
+            config.state.chain_spec = Some(reth_chainspec::SEPOLIA.clone());
+        });
+        let rpc = |method: &'static str, params: Value| {
+            let router = router.clone();
+            async move {
+                call(
+                    router,
+                    json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+                )
+                .await
+                .1
+                .expect("body")
+            }
+        };
+        let word = |value: u64| json!(format!("{:#066x}", U256::from(value)));
+
+        let reads = rpc(
+            "leani_callRange",
+            json!([{"to": reader}, "0x0", "0x14", "0x4"]),
+        )
+        .await;
+        let answers = reads["result"].as_array().expect("answers");
+        assert_eq!(
+            answers
+                .iter()
+                .map(|answer| answer["result"].clone())
+                .collect::<Vec<_>>(),
+            [word(1), word(1), word(5), word(12), word(12), word(12)],
+            "{reads}"
+        );
+        for answer in answers {
+            let single = rpc(
+                "eth_call",
+                json!([{"to": reader}, answer["blockNumber"].clone()]),
+            )
+            .await;
+            assert_eq!(single["result"], answer["result"], "{answer}");
+        }
+        let last = rpc(
+            "leani_callRange",
+            json!([{"to": reader}, "0x14", "latest", "0x1"]),
+        )
+        .await;
+        assert_eq!(
+            last["result"],
+            json!([
+                {"blockNumber": "0x14", "result": word(12)},
+                {"blockNumber": "0x15", "result": word(99)},
+            ]),
+            "{last}"
+        );
+
+        // Each block's call runs under its own header.
+        let numbers = rpc(
+            "leani_callRange",
+            json!([{"to": NUMBERER}, "0x0", "0x14", "0x4"]),
+        )
+        .await;
+        assert_eq!(
+            numbers["result"]
+                .as_array()
+                .expect("answers")
+                .iter()
+                .map(|answer| answer["result"].clone())
+                .collect::<Vec<_>>(),
+            [word(0), word(4), word(8), word(12), word(16), word(20)],
+            "{numbers}"
+        );
+        let reverting = rpc(
+            "leani_callRange",
+            json!([{"to": reverter}, "0x8", "0xc", "0x2"]),
+        )
+        .await;
+        let answers = reverting["result"].as_array().expect("answers");
+        assert_eq!(answers[0], json!({"blockNumber": "0x8", "result": "0x"}));
+        assert_eq!(answers[1]["error"]["code"], 3, "{reverting}");
+        assert_eq!(answers[2]["error"]["code"], 3, "{reverting}");
+
+        let zero_step = rpc(
+            "leani_callRange",
+            json!([{"to": reader}, "0x0", "0x4", "0x0"]),
+        )
+        .await;
+        assert_eq!(zero_step["error"]["code"], INVALID_PARAMS, "{zero_step}");
+
+        // Mutation-driven stepping (`onTouch: true`) executes only on blocks where
+        // `reader` mutated in state, skipping untouched blocks.
+        let touched = rpc(
+            "leani_callRange",
+            json!([{"to": reader}, "0x0", "0x14", {"onTouch": true}]),
+        )
+        .await;
+        let touched_answers = touched["result"].as_array().expect("touched answers");
+        assert!(!touched_answers.is_empty(), "{touched}");
+        assert!(
+            touched_answers.len() < 21,
+            "must skip untouched blocks: {touched}"
+        );
+
+        // Explicit `blocks` + 5th-param `stateOverrides` overrides storage across the range.
+        let zero_slot = format!("{:#066x}", U256::ZERO);
+        let overridden_val = format!("{:#066x}", U256::from(777));
+        let overridden = rpc(
+            "leani_callRange",
+            json!([
+                {"to": reader},
+                "0x0",
+                "0x14",
+                {"blocks": ["0x2", "0x6"]},
+                { format!("{reader:#x}"): { "stateDiff": { zero_slot: overridden_val } } }
+            ]),
+        )
+        .await;
+        assert_eq!(
+            overridden["result"],
+            json!([
+                {"blockNumber": "0x2", "result": word(777)},
+                {"blockNumber": "0x6", "result": word(777)},
+            ]),
+            "{overridden}"
+        );
+
+        // `leani_getContractDiffs` returns contract storage/code diffs with optional slot filter.
+        let diffs = rpc(
+            "leani_getContractDiffs",
+            json!([reader, "0x0", "0x14", {"slot": format!("{:#066x}", U256::ZERO)}]),
+        )
+        .await;
+        let diff_entries = diffs["result"]["diffs"].as_array().expect("diffs");
+        assert!(!diff_entries.is_empty(), "{diffs}");
+        assert!(
+            diff_entries.iter().all(|d| d["kind"] == "slot"),
+            "slot filter must return only slot diffs: {diffs}"
+        );
+
+        let (_, unarchived) = call(
+            configured_router(state, false, |_| {}),
+            json!({"jsonrpc": "2.0", "id": 1, "method": "leani_callRange", "params": [{"to": reader}, "0x0", "0x4", "0x1"]}),
+        )
+        .await;
+        let unarchived = unarchived.expect("body");
+        assert_eq!(
+            unarchived["error"]["data"]["reason"], "archive_not_configured",
+            "{unarchived}"
+        );
+    }
+
+    /// An archived call runs under its block's header alone: a history
+    /// source holding post-Shanghai headers without their bodies or
+    /// withdrawals answers `eth_call` and `leani_callRange`.
+    #[tokio::test]
+    async fn archived_calls_need_only_their_blocks_headers() {
+        const SEPOLIA: u64 = 11_155_111;
+        let (mut state, _store, directory) = test_state_and_store().await;
+        let reader = alloy_primitives::Address::repeat_byte(0x10);
+        let reverter = alloy_primitives::Address::repeat_byte(0x20);
+        let archive = range_corpus(directory.path(), reader, reverter, 21);
+        let mut parent = B256::ZERO;
+        let frames = (0..=21)
+            .map(|number| {
+                let header = ConsensusHeader {
+                    number,
+                    parent_hash: parent,
+                    timestamp: 1_700_000_000 + 12 * number,
+                    gas_limit: 30_000_000,
+                    base_fee_per_gas: Some(0),
+                    withdrawals_root: Some(alloy_consensus::EMPTY_ROOT_HASH),
+                    ..Default::default()
+                };
+                parent = header.hash_slow();
+                let mut frame = rpc_frame_with_header(&header);
+                frame.chain_id = ChainId(SEPOLIA);
+                frame
+            })
+            .collect();
+        let mut descriptor = leani_testkit::fixture_source_descriptor(
+            "headers",
+            BlockRange::new(BlockNumber(0), BlockNumber(21)).expect("range"),
+        );
+        descriptor.chain_id = ChainId(SEPOLIA);
+        descriptor.capabilities = CapabilitySet::of(Capability::Header);
+        descriptor.complete_capabilities = descriptor.capabilities;
+        let headers = ScriptedHistorySource::from_frames(descriptor, frames);
+        state.config.history = Some(test_history(vec![Arc::new(headers.clone())]));
+        let router = configured_router(state, false, move |config| {
+            config.chain_id = ChainId(SEPOLIA);
+            config.state.archive = Some(archive.into());
+            config.state.chain_spec = Some(reth_chainspec::SEPOLIA.clone());
+        });
+        let rpc = |method: &'static str, params: Value| {
+            let router = router.clone();
+            async move {
+                call(
+                    router,
+                    json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+                )
+                .await
+                .1
+                .expect("body")
+            }
+        };
+        let word = |value: u64| json!(format!("{:#066x}", U256::from(value)));
+        let single = rpc("eth_call", json!([{"to": NUMBERER}, "0x4"])).await;
+        assert_eq!(single["result"], word(4), "{single}");
+        let fetches = headers.plan_calls();
+        let again = rpc("eth_call", json!([{"to": NUMBERER}, "0x4"])).await;
+        assert_eq!(again["result"], word(4), "{again}");
+        assert_eq!(
+            headers.plan_calls(),
+            fetches,
+            "a block of the corpus does not change: its header is fetched once"
+        );
+        let range = rpc(
+            "leani_callRange",
+            json!([{"to": NUMBERER}, "0x0", "0x14", "0x4"]),
+        )
+        .await;
+        assert_eq!(
+            range["result"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{range}"))
+                .iter()
+                .map(|answer| answer["result"].clone())
+                .collect::<Vec<_>>(),
+            [word(0), word(4), word(8), word(12), word(16), word(20)],
+            "{range}"
+        );
+        assert_eq!(
+            headers.plan_calls() - fetches,
+            1,
+            "samples close together take their headers in one fetch"
+        );
+    }
+
+    /// A history source's block at or below the archive's last block counts
+    /// only under the hash the archive signs: a mirror's self-consistent
+    /// header of another branch answers neither a call nor a block, and the
+    /// source that serves the archive's block does.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn history_frames_must_carry_the_archives_block_hashes() {
+        use leani_primitives::{
+            StateDiff,
+            alloy::eip7928::{AccountChanges, BlockAccessIndex, CodeChange},
+        };
+        use leani_retro_bal::{CorpusWriter, RetroBlock};
+
+        const SEPOLIA: u64 = 11_155_111;
+        let (state, store, directory) = test_state_and_store().await;
+        let numberer = alloy_primitives::Address::repeat_byte(0x30);
+        // `NUMBER PUSH0 MSTORE PUSH1 32 PUSH0 RETURN`.
+        let code =
+            alloy_primitives::Bytes::from_static(&[0x43, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]);
+        let headers = |tamper: bool| {
+            let mut parent = B256::ZERO;
+            (0..=2_u64)
+                .map(|number| {
+                    let header = ConsensusHeader {
+                        number,
+                        parent_hash: parent,
+                        timestamp: 1_700_000_000 + 12 * number + u64::from(tamper && number == 2),
+                        gas_limit: 30_000_000,
+                        base_fee_per_gas: Some(0),
+                        withdrawals_root: Some(alloy_consensus::EMPTY_ROOT_HASH),
+                        ..Default::default()
+                    };
+                    parent = header.hash_slow();
+                    header
+                })
+                .collect::<Vec<_>>()
+        };
+        let corpus = directory.path().join("pinned-corpus");
+        let mut writer = CorpusWriter::open(
+            &corpus,
+            "sepolia",
+            SEPOLIA,
+            &std::collections::BTreeSet::new(),
+            &std::collections::BTreeSet::new(),
+            0,
+        )
+        .expect("writer");
+        for header in &headers(false) {
+            let mut diffs = Vec::new();
+            if header.number == 0 {
+                let mut deployed = AccountChanges::new(numberer);
+                deployed.code_changes = vec![CodeChange::new(BlockAccessIndex(0), code.clone())];
+                diffs.push(StateDiff::retro_account(deployed, &[]));
+            }
+            writer
+                .push(&RetroBlock {
+                    number: header.number,
+                    hash: BlockHash::new(header.hash_slow().0),
+                    parent_hash: BlockHash::new(header.parent_hash.0),
+                    timestamp: header.timestamp,
+                    state_root: BlockHash::ZERO,
+                    diffs,
+                })
+                .expect("push");
+        }
+        writer.flush().expect("flush");
+        let archive = Arc::new(leani_archive::Archive::open(&corpus).expect("archive"));
+        let source = |tamper: bool| -> Arc<dyn HistorySource> {
+            let frames = headers(tamper)
+                .iter()
+                .map(|header| {
+                    let mut frame = rpc_frame_with_header(header);
+                    frame.chain_id = ChainId(SEPOLIA);
+                    frame.transactions = Material::Complete(Vec::new());
+                    frame
+                })
+                .collect();
+            let mut descriptor = leani_testkit::fixture_source_descriptor(
+                if tamper { "other-branch" } else { "canonical" },
+                BlockRange::new(BlockNumber(0), BlockNumber(2)).expect("range"),
+            );
+            descriptor.chain_id = ChainId(SEPOLIA);
+            descriptor.capabilities =
+                CapabilitySet::of(Capability::Header).with(Capability::Transactions);
+            descriptor.complete_capabilities = descriptor.capabilities;
+            Arc::new(ScriptedHistorySource::from_frames(descriptor, frames))
+        };
+        let router = |sources: Vec<Arc<dyn HistorySource>>, pinned: bool| {
+            let mut state = state.clone();
+            let history = test_history(sources);
+            state.config.history = Some(if pinned {
+                history.with_pins(archive.clone())
+            } else {
+                history
+            });
+            let archive = archive.clone();
+            configured_router(state, false, move |config| {
+                config.chain_id = ChainId(SEPOLIA);
+                config.state.archive = Some(archive.into());
+                config.state.chain_spec = Some(reth_chainspec::SEPOLIA.clone());
+            })
+        };
+        let number_at_two = |router: Router| async move {
+            call(
+                router,
+                json!({"jsonrpc": "2.0", "id": 1, "method": "eth_call", "params": [{"to": numberer}, "0x2"]}),
+            )
+            .await
+            .1
+            .expect("body")
+        };
+        let two = json!(format!("{:#066x}", U256::from(2)));
+        let refused = number_at_two(router(vec![source(true)], true)).await;
+        assert!(refused["error"].is_object(), "{refused}");
+        let unpinned = number_at_two(router(vec![source(true)], false)).await;
+        assert_eq!(unpinned["result"], two, "without pins: {unpinned}");
+        let canonical = number_at_two(router(vec![source(true), source(false)], true)).await;
+        assert_eq!(canonical["result"], two, "{canonical}");
+
+        // The archive answers state by number, so a read named by the hash
+        // of a block the node holds canonical is answered from it only when
+        // its block at that height is the one named.
+        let other = headers(true)[2].clone();
+        let mut frame = rpc_frame_with_header(&other);
+        frame.chain_id = ChainId(SEPOLIA);
+        store
+            .store_recent_frame(&frame)
+            .await
+            .expect("recent frame");
+        let by_hash = call(
+            router(vec![source(false)], true),
+            rpc_call(
+                "eth_getBalance",
+                json!([numberer, {"blockHash": other.hash_slow()}]),
+            ),
+        )
+        .await
+        .1
+        .expect("body");
+        assert_eq!(
+            by_hash["error"]["data"]["reason"], "block_not_archived",
+            "{by_hash}"
+        );
+    }
+
+    /// A frame kept from before the archive's release reached its block is
+    /// held to the hash the release names once it does, as a fresh one is.
+    #[tokio::test]
+    async fn a_kept_history_frame_must_carry_the_archives_block_hash() {
+        struct Pins(AtomicBool);
+        impl PinnedHashes for Pins {
+            fn pinned(&self, _number: u64) -> Result<Option<B256>, String> {
+                Ok(self
+                    .0
+                    .load(Ordering::Acquire)
+                    .then(|| B256::repeat_byte(0xaa)))
+            }
+        }
+        let directory = tempfile::tempdir().expect("tempdir");
+        let range = BlockRange::single(BlockNumber(7));
+        let mut descriptor = fixture_source_descriptor("mirror", range);
+        descriptor.capabilities = CapabilitySet::of(Capability::Header);
+        descriptor.complete_capabilities = descriptor.capabilities;
+        let source = Arc::new(ScriptedHistorySource::from_frames(
+            descriptor,
+            vec![rpc_frame(7)],
+        ));
+        let pins = Arc::new(Pins(AtomicBool::new(false)));
+        let history = test_history(vec![source])
+            .with_frames(leani_archive::DiskCache::open(directory.path(), 1 << 20).expect("cache"))
+            .with_pins(pins.clone());
+        let fetch = || {
+            history.fetch(
+                ChainId(1),
+                range,
+                CapabilitySet::of(Capability::Header),
+                FilterSet::default(),
+            )
+        };
+        assert_eq!(fetch().await.expect("before the release").len(), 1);
+        pins.0.store(true, Ordering::Release);
+        assert!(
+            matches!(fetch().await, Err(HistoricalRpcError::Invalid)),
+            "a kept frame of another hash than the release names"
+        );
+    }
+
+    /// Before Spurious Dragon a call that sends value to an absent account
+    /// pays 25,000 gas to create it, and to one that exists with nothing in
+    /// it does not: the corpus records where such an account starts
+    /// existing, so archived calls run there too.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn a_call_before_spurious_dragon_pays_to_create_only_an_absent_account() {
+        use leani_primitives::{
+            EmptyAccountChange, StateDiff,
+            alloy::eip7928::{AccountChanges, BalanceChange, BlockAccessIndex, CodeChange},
+        };
+        use leani_retro_bal::{CorpusWriter, RetroBlock};
+
+        let (mut state, _store, directory) = test_state_and_store().await;
+        let sender = alloy_primitives::Address::repeat_byte(0x30);
+        let (empty, absent) = (
+            alloy_primitives::Address::repeat_byte(0x40),
+            alloy_primitives::Address::repeat_byte(0x41),
+        );
+        // `CALL(0x1000, CALLDATALOAD(0), 1, 0, 0, 0, 0) POP MSTORE(0, GAS)
+        // RETURN(0, 32)`, in Frontier's opcodes.
+        let code = alloy_primitives::Bytes::from_static(&[
+            0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x01, 0x60, 0x00, 0x35, 0x61,
+            0x10, 0x00, 0xf1, 0x50, 0x5a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ]);
+        let corpus = directory.path().join("existence-corpus");
+        let mut writer = CorpusWriter::open(
+            &corpus,
+            "mainnet",
+            1,
+            &std::collections::BTreeSet::new(),
+            &std::collections::BTreeSet::new(),
+            0,
+        )
+        .expect("writer");
+        let hash = |number: u64| BlockHash::new(B256::from(U256::from(number + 1)).0);
+        for number in 0..=2 {
+            let mut diffs = Vec::new();
+            if number == 0 {
+                let mut deployed = AccountChanges::new(sender);
+                deployed.code_changes = vec![CodeChange::new(BlockAccessIndex(0), code.clone())];
+                deployed.balance_changes =
+                    vec![BalanceChange::new(BlockAccessIndex(0), U256::from(10))];
+                diffs.push(StateDiff::retro_account(deployed, &[]));
+            }
+            if number == 1 {
+                diffs.push(StateDiff::retro_account_existing(
+                    AccountChanges::new(empty),
+                    &[],
+                    &[EmptyAccountChange {
+                        block_access_index: 1,
+                        exists: true,
+                    }],
+                ));
+            }
+            writer
+                .push(&RetroBlock {
+                    number,
+                    hash: hash(number),
+                    parent_hash: number.checked_sub(1).map_or(BlockHash::ZERO, hash),
+                    timestamp: 1_438_269_988 + 15 * number,
+                    state_root: BlockHash::ZERO,
+                    diffs,
+                })
+                .expect("push");
+        }
+        writer.flush().expect("flush");
+        let archive = Arc::new(leani_archive::Archive::open(&corpus).expect("archive"));
+        let mut parent = B256::ZERO;
+        let frames = (0..=2)
+            .map(|number| {
+                let header = ConsensusHeader {
+                    number,
+                    parent_hash: parent,
+                    timestamp: 1_438_269_988 + 15 * number,
+                    gas_limit: 5_000,
+                    ..Default::default()
+                };
+                parent = header.hash_slow();
+                rpc_frame_with_header(&header)
+            })
+            .collect();
+        let mut descriptor = leani_testkit::fixture_source_descriptor(
+            "headers",
+            BlockRange::new(BlockNumber(0), BlockNumber(2)).expect("range"),
+        );
+        descriptor.capabilities = CapabilitySet::of(Capability::Header);
+        descriptor.complete_capabilities = descriptor.capabilities;
+        let headers = ScriptedHistorySource::from_frames(descriptor, frames);
+        state.config.history = Some(test_history(vec![Arc::new(headers)]));
+        let router = configured_router(state, false, move |config| {
+            config.state.archive = Some(archive.into());
+            config.state.chain_spec = Some(reth_chainspec::MAINNET.clone());
+        });
+        let gas_left = |target: alloy_primitives::Address, block: &'static str| {
+            let router = router.clone();
+            async move {
+                let mut data = [0_u8; 32];
+                data[12..].copy_from_slice(target.as_slice());
+                let answer = call(
+                    router,
+                    json!({"jsonrpc": "2.0", "id": 1, "method": "eth_call", "params": [
+                        {"to": sender, "data": format!("0x{}", alloy_primitives::hex::encode(data)), "gas": "0x100000"},
+                        block,
+                    ]}),
+                )
+                .await
+                .1
+                .expect("body");
+                let left = answer["result"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{answer}"))
+                    .to_owned();
+                U256::from_str_radix(left.trim_start_matches("0x"), 16).expect("gas left")
+            }
+        };
+        let to_absent = gas_left(absent, "0x2").await;
+        assert_eq!(gas_left(empty, "0x2").await - to_absent, U256::from(25_000));
+        assert_eq!(gas_left(empty, "0x0").await, to_absent, "before it exists");
+    }
+
+    /// Write a Sepolia corpus of four blocks to `corpus`, their headers to
+    /// `store`: one contract, whose address is returned, with code that
+    /// answers the value at the end of the chain of six slots that slot 0
+    /// starts, 42.
+    async fn chain_corpus(
+        store: &SqliteStore,
+        corpus: &std::path::Path,
+    ) -> alloy_primitives::Address {
+        use leani_primitives::{
+            StateDiff,
+            alloy::eip7928::{
+                AccountChanges, BlockAccessIndex, CodeChange, SlotChanges, StorageChange,
+            },
+        };
+        use leani_retro_bal::{CorpusWriter, RetroBlock};
+
+        const SEPOLIA: u64 = 11_155_111;
+        // `PUSH0`, six `SLOAD`s, `PUSH0 MSTORE PUSH1 32 PUSH0 RETURN`: the
+        // value at the end of the chain of slots that slot 0 starts.
+        let chain = alloy_primitives::Bytes::from_static(&[
+            0x5f, 0x54, 0x54, 0x54, 0x54, 0x54, 0x54, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3,
+        ]);
+        let contract = alloy_primitives::Address::repeat_byte(0x40);
+        let mut writer = CorpusWriter::open(
+            corpus,
+            "sepolia",
+            SEPOLIA,
+            &std::collections::BTreeSet::new(),
+            &std::collections::BTreeSet::new(),
+            0,
+        )
+        .expect("writer");
+        let hash = |number: u64| BlockHash::new(B256::from(U256::from(number + 1)).0);
+        let at = BlockAccessIndex(1);
+        for number in 0..=3_u64 {
+            let mut diffs = Vec::new();
+            if number == 0 {
+                let mut changes = AccountChanges::new(contract);
+                changes.code_changes = vec![CodeChange::new(at, chain.clone())];
+                changes.storage_changes = [(0, 5), (5, 9), (9, 11), (11, 13), (13, 17), (17, 42)]
+                    .into_iter()
+                    .map(|(slot, value)| {
+                        SlotChanges::new(
+                            U256::from(slot),
+                            vec![StorageChange::new(at, U256::from(value))],
+                        )
+                    })
+                    .collect();
+                diffs.push(StateDiff::retro_account(changes, &[]));
+            }
+            writer
+                .push(&RetroBlock {
+                    number,
+                    hash: hash(number),
+                    parent_hash: number.checked_sub(1).map_or(BlockHash::ZERO, hash),
+                    timestamp: number,
+                    state_root: BlockHash::ZERO,
+                    diffs,
+                })
+                .expect("push");
+            let mut frame = rpc_frame_with_header(&ConsensusHeader {
+                number,
+                timestamp: 1_700_000_000 + 12 * number,
+                gas_limit: 30_000_000,
+                base_fee_per_gas: Some(0),
+                ..Default::default()
+            });
+            frame.chain_id = ChainId(SEPOLIA);
+            store
+                .store_recent_frame(&frame)
+                .await
+                .expect("recent frame");
+        }
+        writer.flush().expect("flush");
+        contract
+    }
+
+    /// A call whose reads depend on values it read before answers what it
+    /// reads in full, though its rounds run it on stand-ins first: a chain
+    /// of slots, each naming the next, ends at the last one's value. A
+    /// single call on a corpus read file by file runs once, reading on
+    /// demand, and one on a corpus read as a remote one is, in rounds,
+    /// whose runs read the links memory holds themselves.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn archived_calls_follow_reads_that_depend_on_earlier_reads() {
+        const SEPOLIA: u64 = 11_155_111;
+        let (state, store, directory) = test_state_and_store().await;
+        let corpus = directory.path().join("chain-corpus");
+        let contract = chain_corpus(&store, &corpus).await;
+        let archive = Arc::new(leani_archive::Archive::open(&corpus).expect("archive"));
+        let router = |archive: Arc<leani_archive::Archive>| {
+            configured_router(state.clone(), false, move |config| {
+                config.chain_id = ChainId(SEPOLIA);
+                config.state.archive = Some(archive.into());
+                config.state.chain_spec = Some(reth_chainspec::SEPOLIA.clone());
+            })
+        };
+        let remote = router(Arc::new(leani_archive::Archive::new(
+            leani_archive::Corpus::open(&corpus)
+                .expect("corpus")
+                .with_prefetch(32),
+        )));
+        let router = router(archive);
+        let rpc = |method: &'static str, params: Value| {
+            let router = router.clone();
+            async move {
+                call(
+                    router,
+                    json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+                )
+                .await
+                .1
+                .expect("body")
+            }
+        };
+        let word = json!(format!("{:#066x}", U256::from(42)));
+        let single = rpc("eth_call", json!([{"to": contract}, "0x2"])).await;
+        assert_eq!(single["result"], word, "{single}");
+        let rounds = call(
+            remote,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "eth_call", "params": [{"to": contract}, "0x2"]}),
+        )
+        .await
+        .1
+        .expect("body");
+        assert_eq!(rounds["result"], word, "{rounds}");
+        // The call in rounds left the keys it read for the next one, at
+        // whatever block: a state that carries them loads them before its
+        // first run, which then lacks none.
+        let request: alloy_rpc_types_eth::TransactionRequest =
+            serde_json::from_value(json!({"to": contract})).expect("request");
+        let mut asked = state.clone();
+        asked.config.chain_id = ChainId(SEPOLIA);
+        asked.config.state.chain_spec = Some(reth_chainspec::SEPOLIA.clone());
+        asked.config.state.archive = Some(
+            Arc::new(leani_archive::Archive::new(
+                leani_archive::Corpus::open(&corpus)
+                    .expect("corpus")
+                    .with_prefetch(32),
+            ))
+            .into(),
+        );
+        let plain = alloy_rpc_types_eth::state::StateOverride::default();
+        let answer = call::run(
+            &asked,
+            request.clone(),
+            BlockSelector::Number(BlockNumber(2)),
+            None,
+            plain.clone(),
+            call::Answer::Output,
+        )
+        .await
+        .expect("answer");
+        assert_eq!(answer, word);
+        let name = call::kept_name(&request, &plain, &call::Answer::Output);
+        let kept = call::kept_keys(&asked, name.expect("a name"))
+            .await
+            .expect("the keys the call read");
+        assert!(kept.accounts.contains(&contract), "{kept:?}");
+        assert_eq!(kept.storage[&contract].len(), 6, "{kept:?}");
+        // The round that loaded the chain's first link left the links after
+        // it in memory, where the next run read them: no round had to read
+        // the contract whole.
+        assert!(kept.storages.is_empty(), "{kept:?}");
+        let db = archive::ArchiveState::new(
+            Arc::new(leani_archive::Archive::open(&corpus).expect("archive")),
+            leani_archive::At::block(3),
+            leani_archive::Stop::default(),
+        );
+        db.carry(&kept);
+        let runs = std::cell::Cell::new(0);
+        let end = archive::in_rounds(&db, |db| {
+            use evm2::evm::DatabaseRef;
+            runs.set(runs.get() + 1);
+            (0..6).fold(U256::ZERO, |slot, _| {
+                db.get_storage(&contract, &slot).expect("slot")
+            })
+        });
+        assert_eq!((end, runs.get()), (U256::from(42), 1));
+        for step in ["0x1", "0x2"] {
+            let range = rpc(
+                "leani_callRange",
+                json!([{"to": contract}, "0x0", "0x3", step]),
+            )
+            .await;
+            for answer in range["result"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{range}"))
+            {
+                assert_eq!(answer["result"], word, "step {step}: {range}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn archive_simulations_read_only_their_payloads_state() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (state, store, directory) = test_state_and_store().await;
+        let path = directory.path().join("chain-corpus");
+        let account = chain_corpus(&store, &path).await;
+        let opens = Arc::new(AtomicUsize::new(0));
+        let count = opens.clone();
+        let corpus = leani_archive::Corpus::with_manifest(
+            leani_retro_bal::Manifest::read(&path)
+                .expect("manifest")
+                .expect("corpus"),
+            path,
+            Box::new(move |_| {
+                count.fetch_add(1, Ordering::Relaxed);
+                Err(std::io::Error::other("private origin"))
+            }),
+        )
+        .expect("remote corpus")
+        .with_prefetch(32);
+        let router = configured_router(state, false, move |config| {
+            config.chain_id = ChainId(11_155_111);
+            config.state.archive = Some(Arc::new(leani_archive::Archive::new(corpus)).into());
+            config.state.chain_spec = Some(reth_chainspec::SEPOLIA.clone());
+        });
+        let simulate = |block: Value| {
+            let router = router.clone();
+            async move {
+                let payload = json!({"blockStateCalls": [block]});
+                call(router, rpc_call("eth_simulateV1", json!([payload, "0x2"])))
+                    .await
+                    .1
+                    .expect("body")
+            }
+        };
+        let empty = simulate(json!({"calls": []})).await;
+        assert_eq!(empty["result"][0]["calls"], json!([]), "{empty}");
+        assert_eq!(opens.load(Ordering::Relaxed), 0);
+        let invalid = simulate(json!({
+            "stateOverrides": {account.to_string(): {"state": {}, "stateDiff": {}}},
+            "calls": [],
+        }))
+        .await;
+        assert_eq!(invalid["error"]["code"], INVALID_PARAMS, "{invalid}");
+        assert_eq!(opens.load(Ordering::Relaxed), 0);
+        for block in [
+            json!({"calls": [{"from": account, "to": account}]}),
+            json!({"stateOverrides": {account.to_string(): {"balance": "0x1"}}, "calls": []}),
+        ] {
+            let before = opens.load(Ordering::Relaxed);
+            let failure = simulate(block).await;
+            assert!(opens.load(Ordering::Relaxed) > before);
+            assert_eq!(failure["error"]["code"], INTERNAL_ERROR, "{failure}");
+            assert_eq!(failure["error"]["data"]["reason"], "archive_read_failed");
+            assert!(!failure.to_string().contains("private origin"));
+        }
+    }
+
+    /// `eth_simulateV1` at an archived block runs a call on what the calls
+    /// before it wrote: a contract a call sent ether to still has its code
+    /// for the next one, which the archive hands out with an account and
+    /// never by its hash.
+    #[tokio::test]
+    async fn simulated_calls_at_an_archived_block_see_the_calls_before_them() {
+        const SEPOLIA: u64 = 11_155_111;
+        let (state, store, directory) = test_state_and_store().await;
+        let corpus = directory.path().join("chain-corpus");
+        let contract = chain_corpus(&store, &corpus).await;
+        let archive = Arc::new(leani_archive::Archive::open(&corpus).expect("archive"));
+        let router = configured_router(state, false, move |config| {
+            config.chain_id = ChainId(SEPOLIA);
+            config.state.archive = Some(archive.into());
+            config.state.chain_spec = Some(reth_chainspec::SEPOLIA.clone());
+        });
+        let sender = alloy_primitives::Address::repeat_byte(0x51);
+        let payload = json!({"blockStateCalls": [{
+            "stateOverrides": {sender.to_string(): {"balance": "0x10"}},
+            "calls": [
+                {"from": sender, "to": contract, "value": "0x1"},
+                {"from": sender, "to": contract},
+            ],
+        }]});
+        let body = call(router, rpc_call("eth_simulateV1", json!([payload, "0x2"])))
+            .await
+            .1
+            .expect("body");
+        let calls = body["result"][0]["calls"].as_array();
+        let calls = calls.unwrap_or_else(|| panic!("{body}"));
+        let word = json!(format!("{:#066x}", U256::from(42)));
+        for call in calls {
+            assert_eq!(
+                (&call["status"], &call["returnData"]),
+                (&json!("0x1"), &word),
+                "{body}"
+            );
+        }
+        assert_eq!(calls.len(), 2);
+    }
+
+    /// A block from history whose header commits to withdrawals comes with
+    /// them, or the source's answer is refused: a block answer is whole.
+    #[tokio::test]
+    async fn historical_blocks_without_their_withdrawals_are_refused() {
+        let (mut state, _store, _directory) = test_state_and_store().await;
+        let frame = rpc_frame_with_header(&ConsensusHeader {
+            number: 9,
+            timestamp: 1_700_000_000,
+            base_fee_per_gas: Some(0),
+            withdrawals_root: Some(alloy_consensus::EMPTY_ROOT_HASH),
+            ..Default::default()
+        });
+        state.config.history = Some(test_history(vec![history_source(
+            "blocks",
+            BlockRange::single(frame.block.number),
+            CapabilitySet::of(Capability::Header).with(Capability::Transactions),
+            0,
+            vec![frame],
+        )]));
+        let router = configured_router(state, false, |_| {});
+        let (_, body) = call(
+            router,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "eth_getBlockByNumber", "params": ["0x9", false]}),
+        )
+        .await;
+        let body = body.expect("body");
+        assert_eq!(
+            body["error"]["data"]["reason"], "historical_source_returned_invalid_material",
+            "{body}"
+        );
+    }
+
+    /// A range longer than one job's blocks splits into jobs whose answers
+    /// come back in block order, each block under its own header.
+    #[tokio::test]
+    async fn call_range_splits_long_ranges_into_jobs_in_order() {
+        const SEPOLIA: u64 = 11_155_111;
+        const LAST: u64 = 150;
+        let (state, store, directory) = test_state_and_store().await;
+        let reader = alloy_primitives::Address::repeat_byte(0x10);
+        let reverter = alloy_primitives::Address::repeat_byte(0x20);
+        let archive = range_corpus(directory.path(), reader, reverter, LAST);
+        for number in 0..=LAST {
+            let mut frame = rpc_frame_with_header(&ConsensusHeader {
+                number,
+                timestamp: 1_700_000_000 + 12 * number,
+                gas_limit: 30_000_000,
+                base_fee_per_gas: Some(0),
+                ..Default::default()
+            });
+            frame.chain_id = ChainId(SEPOLIA);
+            store
+                .store_recent_frame(&frame)
+                .await
+                .expect("recent frame");
+        }
+        let router = configured_router(state, false, move |config| {
+            config.chain_id = ChainId(SEPOLIA);
+            config.state.archive = Some(archive.into());
+            config.state.chain_spec = Some(reth_chainspec::SEPOLIA.clone());
+        });
+        let range = |to: alloy_primitives::Address| {
+            let router = router.clone();
+            async move {
+                let (_, body) = call(
+                    router,
+                    json!({"jsonrpc": "2.0", "id": 1, "method": "leani_callRange", "params": [{"to": to}, "0x0", "0x96", "0x1"]}),
+                )
+                .await;
+                body.expect("body")["result"]
+                    .as_array()
+                    .expect("answers")
+                    .iter()
+                    .map(|answer| {
+                        (
+                            answer["blockNumber"].as_str().expect("number").to_owned(),
+                            answer["result"].as_str().expect("result").to_owned(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+        let word = |value: u64| format!("{:#066x}", U256::from(value));
+        let slots = range(reader).await;
+        let numbers = range(NUMBERER).await;
+        assert_eq!(slots.len(), 151);
+        for block in 0..=LAST {
+            let value = match block {
+                0..=4 => 1,
+                5..=11 => 5,
+                LAST => 99,
+                _ => 12,
+            };
+            let index = usize::try_from(block).expect("index");
+            assert_eq!(slots[index], (format!("{block:#x}"), word(value)));
+            assert_eq!(numbers[index], (format!("{block:#x}"), word(block)));
+        }
+    }
+
+    /// A block trace runs each transaction on the state at its own position,
+    /// and a transaction's callTracer logs are numbered after the logs of the
+    /// block's earlier transactions, traced alone or with its block, as Geth
+    /// numbers them.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn traces_run_on_each_positions_state_and_number_logs_across_the_block() {
+        use alloy_consensus::{SignableTransaction as _, TxLegacy};
+        use alloy_eips::eip2718::Encodable2718 as _;
+        use leani_primitives::{
+            StateDiff,
+            alloy::eip7928::{
+                AccountChanges, BlockAccessIndex, CodeChange, SlotChanges, StorageChange,
+            },
+        };
+        use leani_retro_bal::{CorpusWriter, RetroBlock};
+
+        const SEPOLIA: u64 = 11_155_111;
+        let (state, store, directory) = test_state_and_store().await;
+        let contract = alloy_primitives::Address::repeat_byte(0x10);
+        // `PUSH0 SLOAD PUSH0 MSTORE PUSH0 PUSH0 LOG0 PUSH1 32 PUSH0 RETURN`:
+        // one log, and slot 0 returned.
+        let code = alloy_primitives::Bytes::from_static(&[
+            0x5f, 0x54, 0x5f, 0x52, 0x5f, 0x5f, 0xa0, 0x60, 0x20, 0x5f, 0xf3,
+        ]);
+        let corpus = directory.path().join("corpus");
+        let mut writer = CorpusWriter::open(
+            &corpus,
+            "sepolia",
+            SEPOLIA,
+            &std::collections::BTreeSet::new(),
+            &std::collections::BTreeSet::new(),
+            0,
+        )
+        .expect("writer");
+        let hash = |number: u64| BlockHash::new(B256::from(U256::from(number + 1)).0);
+        let slot = |value: u64| {
+            SlotChanges::new(
+                U256::ZERO,
+                vec![StorageChange::new(BlockAccessIndex(1), U256::from(value))],
+            )
+        };
+        for number in 0..=3_u64 {
+            let mut changes = AccountChanges::new(contract);
+            match number {
+                0 => {
+                    changes.code_changes = vec![CodeChange::new(BlockAccessIndex(1), code.clone())];
+                    changes.storage_changes = vec![slot(1)];
+                }
+                // The block's first transaction sets the slot to 2.
+                2 => changes.storage_changes = vec![slot(2)],
+                _ => {}
+            }
+            writer
+                .push(&RetroBlock {
+                    number,
+                    hash: hash(number),
+                    parent_hash: number.checked_sub(1).map_or(BlockHash::ZERO, hash),
+                    timestamp: number,
+                    state_root: BlockHash::ZERO,
+                    diffs: if matches!(number, 0 | 2) {
+                        vec![StateDiff::retro_account(changes, &[])]
+                    } else {
+                        Vec::new()
+                    },
+                })
+                .expect("push");
+        }
+        writer.flush().expect("flush");
+
+        let mut frame = rpc_frame_with_header(&ConsensusHeader {
+            number: 2,
+            timestamp: 1_700_000_002,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(0),
+            ..Default::default()
+        });
+        frame.chain_id = ChainId(SEPOLIA);
+        let calls = [0x01, 0x02].map(|key| {
+            let call = TxLegacy {
+                chain_id: Some(SEPOLIA),
+                gas_limit: 100_000,
+                to: alloy_primitives::TxKind::Call(contract),
+                ..TxLegacy::default()
+            };
+            let signature = alloy_consensus::crypto::secp256k1::sign_message(
+                B256::repeat_byte(key),
+                call.signature_hash(),
+            )
+            .expect("sign");
+            alloy_consensus::TxEnvelope::Legacy(call.into_signed(signature))
+        });
+        frame.transactions = Material::Complete(
+            calls
+                .iter()
+                .zip(0..)
+                .map(|(call, index)| leani_primitives::TransactionEnvelope {
+                    hash: TransactionHash::new(call.tx_hash().0),
+                    transaction_type: 0,
+                    index,
+                    encoded: Some(call.encoded_2718()),
+                    from: None,
+                    to: Some(Address::new(contract.0.0)),
+                    nonce: Some(0),
+                    gas_limit: Some(100_000),
+                    value: None,
+                    input: None,
+                    max_fee_per_gas: None,
+                    max_priority_fee_per_gas: None,
+                    max_fee_per_blob_gas: None,
+                    blob_versioned_hashes: Vec::new(),
+                    size_bytes: None,
+                })
+                .collect(),
+        );
+        frame.logs = Material::Complete(
+            (0..2)
+                .map(|index| leani_primitives::Log {
+                    address: Address::new(contract.0.0),
+                    topics: Vec::new(),
+                    data: Vec::new(),
+                    transaction_hash: None,
+                    transaction_index: index,
+                    log_index: index,
+                })
+                .collect(),
+        );
+        frame.receipts = Material::Missing(leani_primitives::MissingReason::NotRequested);
+        if let Material::Complete(header) = &mut frame.header {
+            header.transaction_count = Some(2);
+        }
+        store
+            .store_recent_frame(&frame)
+            .await
+            .expect("recent frame");
+        let archive = Arc::new(leani_archive::Archive::open(&corpus).expect("archive"));
+        let router = configured_router(state, false, |config| {
+            config.chain_id = ChainId(SEPOLIA);
+            config.state.archive = Some(archive.into());
+            config.state.chain_spec = Some(reth_chainspec::SEPOLIA.clone());
+        });
+        let answer = |method: &'static str, params: Value| {
+            let router = router.clone();
+            async move {
+                call(router, rpc_call(method, params))
+                    .await
+                    .1
+                    .expect("body")
+            }
+        };
+        let with_log = json!({"tracer": "callTracer", "tracerConfig": {"withLog": true}});
+        let word = |value: u64| json!(format!("0x{value:064x}"));
+
+        let block = answer("debug_traceBlockByNumber", json!(["0x2", with_log])).await;
+        let traces = block["result"].as_array().expect("traces");
+        assert_eq!(traces[0]["result"]["output"], word(1), "{block}");
+        assert_eq!(traces[0]["result"]["logs"][0]["index"], "0x0");
+        assert_eq!(traces[1]["result"]["output"], word(2), "{block}");
+        assert_eq!(traces[1]["result"]["logs"][0]["index"], "0x1");
+
+        let second = format!("{:#x}", calls[1].tx_hash());
+        let alone = answer("debug_traceTransaction", json!([second, with_log])).await;
+        assert_eq!(alone["result"]["output"], word(2), "{alone}");
+        assert_eq!(alone["result"]["logs"][0]["index"], "0x1", "{alone}");
+
+        // A call traced at a transaction's index runs on the state before
+        // it, not the block's end.
+        let traced_at = |index: Option<u64>| {
+            let mut options = json!({"tracer": "callTracer"});
+            if let Some(index) = index {
+                options["txIndex"] = json!(format!("{index:#x}"));
+            }
+            answer(
+                "debug_traceCall",
+                json!([{"to": format!("{contract:#x}")}, "0x2", options]),
+            )
+        };
+        for (index, output) in [(0, 1), (1, 2)] {
+            let at_index = traced_at(Some(index)).await;
+            assert_eq!(
+                at_index["result"]["output"],
+                word(output),
+                "{index}: {at_index}"
+            );
+        }
+        let end = traced_at(None).await;
+        assert_ne!(end["result"]["output"], word(1), "the block's end: {end}");
+        let past = traced_at(Some(2)).await;
+        assert!(
+            past["error"].is_object(),
+            "a txIndex past the block's: {past}"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn state_reads_answer_from_the_index_and_never_guess_zero() {
+        use leani_primitives::{
+            StateDiff,
+            alloy::eip7928::{AccountChanges, BalanceChange, BlockAccessIndex, NonceChange},
+        };
+        use leani_processor_account_state::{AccountStateConfig, AccountStateProcessor};
+
+        let (state, store, _directory) = test_state_and_store().await;
+        let alice = Address::new([0x11; 20]);
+        let index = Arc::new(
+            AccountStateProcessor::new(AccountStateConfig {
+                start_block: BlockNumber(10),
+                accounts: vec![alice],
+                history: true,
+                ..AccountStateConfig::default()
+            })
+            .expect("processor"),
+        );
+        let mut parent = BlockHash::ZERO;
+        let mut frames = Vec::new();
+        for number in 10..=12 {
+            let mut changes = AccountChanges::new(alice.into());
+            match number {
+                10 => {
+                    changes.balance_changes = vec![BalanceChange {
+                        block_access_index: BlockAccessIndex(1),
+                        post_balance: U256::from(50),
+                    }];
+                }
+                12 => {
+                    changes.nonce_changes = vec![NonceChange {
+                        block_access_index: BlockAccessIndex(1),
+                        new_nonce: 7,
+                    }];
+                }
+                _ => {}
+            }
+            let mut frame = fixture_frame(number, parent);
+            frame.state_diffs = Material::Complete(
+                StateDiff::from_block_access_list(&alloy_rlp::encode(vec![changes]))
+                    .expect("diffs"),
+            );
+            let delta = index.map(&frame).await.expect("map");
+            store
+                .apply(
+                    index.as_ref(),
+                    leani_primitives::ProcessorCursor {
+                        processor_id: index.descriptor().id.to_string(),
+                        processor_version: index.descriptor().version.to_string(),
+                        chain_id: ChainId(1),
+                        block_number: frame.block.number,
+                        block_hash: frame.block.hash,
+                        finality: Finality::Finalized,
+                        sequence: number,
+                    },
+                    &delta,
+                    &[],
+                )
+                .await
+                .expect("apply");
+            store
+                .store_recent_frame(&frame)
+                .await
+                .expect("recent frame");
+            parent = frame.block.hash;
+            frames.push(frame);
+        }
+        let router = configured_router(state.clone(), false, |config| {
+            config.state.index = Some(index.clone());
+        });
+        let alice_hex = hex_bytes(&alice.0);
+        let answer = |method: &'static str, params: Value| {
+            let router = router.clone();
+            async move {
+                let (_, body) = call(router, rpc_call(method, params)).await;
+                body.expect("response")
+            }
+        };
+        let balance = answer("eth_getBalance", json!([alice_hex, "latest"])).await;
+        assert_eq!(balance["result"], "0x32");
+        // The index's newest block is `latest` only while the head is fresh,
+        // as for a block read; a block named by number answers either way.
+        let aged = configured_router(state, false, |config| {
+            config.state.index = Some(index.clone());
+            config.max_head_age = Some(MAX_LATEST_AGE);
+        });
+        for (block, reason) in [("latest", Some("head_stale")), ("0xb", None)] {
+            let (_, body) = call(
+                aged.clone(),
+                rpc_call("eth_getBalance", json!([alice_hex, block])),
+            )
+            .await;
+            let body = body.expect("response");
+            assert_eq!(
+                body["error"]["data"]["reason"].as_str(),
+                reason,
+                "{block}: {body}"
+            );
+        }
+        let balance = answer("eth_getBalance", json!([alice_hex, "0xb"])).await;
+        assert_eq!(balance["result"], "0x32");
+        let nonce = answer("eth_getTransactionCount", json!([alice_hex])).await;
+        assert_eq!(nonce["result"], "0x7");
+        // Block 10 changed no nonce, and no endpoint proves one.
+        let unknown = answer("eth_getTransactionCount", json!([alice_hex, "0xa"])).await;
+        assert_unavailable(Some(unknown), "state_not_indexed");
+        let before = answer("eth_getBalance", json!([alice_hex, "0x9"])).await;
+        assert_unavailable(Some(before), "state_not_indexed");
+        let stranger = answer("eth_getBalance", json!([hex_bytes(&[0x22; 20]), "latest"])).await;
+        assert_unavailable(Some(stranger), "state_not_indexed");
+
+        let raw = answer("eth_getBlockAccessListRaw", json!(["0xc"])).await;
+        let raw = hex::decode(
+            raw["result"]
+                .as_str()
+                .expect("raw list")
+                .trim_start_matches("0x"),
+        )
+        .expect("hex");
+        assert_eq!(
+            StateDiff::from_block_access_list(&raw).expect("list"),
+            frames[2].state_diffs.as_present().cloned().expect("diffs")
+        );
+        let list = answer("eth_getBlockAccessList", json!(["0xc"])).await;
+        assert_eq!(list["result"][0]["address"], alice_hex);
+        let capabilities = answer("leani_getCapabilities", json!([])).await;
+        assert_eq!(
+            capabilities["result"]["methods"]["eth_getBalance"]["coverage"],
+            "indexed_keys"
+        );
+    }
+
+    #[tokio::test]
+    async fn owner_slots_answer_from_the_index_and_regenerated_lists_are_not_served() {
+        use leani_primitives::{
+            StateDiff,
+            alloy::eip7928::{AccountChanges, BlockAccessIndex, SlotChanges, StorageChange},
+        };
+        use leani_processor_account_state::{
+            AccountStateConfig, AccountStateProcessor, address_word, mapping_slot,
+        };
+
+        let (state, store, _directory) = test_state_and_store().await;
+        let owner = Address::new([0x11; 20]);
+        let token = Address::new([0x33; 20]);
+        let index = Arc::new(
+            AccountStateProcessor::new(AccountStateConfig {
+                start_block: BlockNumber(10),
+                owners: vec![owner],
+                ..AccountStateConfig::default()
+            })
+            .expect("processor"),
+        );
+        let slot = mapping_slot(address_word(owner), [0; 32]);
+        let mut changes = AccountChanges::new(token.into());
+        changes.storage_changes = vec![SlotChanges {
+            slot: U256::from_be_bytes(slot),
+            changes: vec![StorageChange {
+                block_access_index: BlockAccessIndex(1),
+                new_value: U256::from(5),
+            }],
+        }];
+        let preimage = [address_word(owner), [0; 32]].concat();
+        let mut frame = fixture_frame(10, BlockHash::ZERO);
+        frame.state_diffs =
+            Material::Complete(vec![StateDiff::retro_account(changes, &[preimage.into()])]);
+        let delta = index.map(&frame).await.expect("map");
+        store
+            .apply(
+                index.as_ref(),
+                leani_primitives::ProcessorCursor {
+                    processor_id: index.descriptor().id.to_string(),
+                    processor_version: index.descriptor().version.to_string(),
+                    chain_id: ChainId(1),
+                    block_number: frame.block.number,
+                    block_hash: frame.block.hash,
+                    finality: Finality::Finalized,
+                    sequence: 10,
+                },
+                &delta,
+                &[],
+            )
+            .await
+            .expect("apply");
+        store
+            .store_recent_frame(&frame)
+            .await
+            .expect("recent frame");
+        let router = configured_router(state, false, |config| {
+            config.state.index = Some(index.clone());
+        });
+        let answer = |method: &'static str, params: Value| {
+            let router = router.clone();
+            async move {
+                let (_, body) = call(router, rpc_call(method, params)).await;
+                body.expect("response")
+            }
+        };
+        let value = answer(
+            "eth_getStorageAt",
+            json!([hex_bytes(&token.0), hex_bytes(&slot), "latest"]),
+        )
+        .await;
+        assert_eq!(value["result"], format!("0x{:064x}", 5));
+        let elsewhere = answer(
+            "eth_getStorageAt",
+            json!([hex_bytes(&token.0), hex_bytes(&[0x01; 32]), "latest"]),
+        )
+        .await;
+        assert_unavailable(Some(elsewhere), "state_not_indexed");
+        for method in ["eth_getBlockAccessListRaw", "eth_getBlockAccessList"] {
+            let list = answer(method, json!(["0xa"])).await;
+            assert_unavailable(Some(list), "block_access_list_not_retained");
+        }
+    }
+
+    /// A proof endpoint answering from `fixture`, with `balance` forged into
+    /// every account it proves when given.
+    pub(crate) async fn proof_endpoint(
+        fixture: Value,
+        forged_balance: Option<&'static str>,
+    ) -> (leani_source_rpc::RpcClient, tokio::task::JoinHandle<()>) {
+        let fixture = Arc::new(fixture);
+        let router = Router::new().route(
+            "/",
+            post(move |Json(request): Json<Value>| {
+                let fixture = fixture.clone();
+                async move {
+                    let address = request["params"][0]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    let result = match request["method"].as_str() {
+                        Some("eth_getProof") => {
+                            let mut proof = fixture["proofs"][&address].clone();
+                            if let (Some(balance), false) = (forged_balance, proof.is_null()) {
+                                proof["balance"] = json!(balance);
+                            }
+                            proof
+                        }
+                        Some("eth_getCode") => fixture["code"][&address].clone(),
+                        _ => Value::Null,
+                    };
+                    Json(if result.is_null() {
+                        json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "unknown"}})
+                    } else {
+                        json!({"jsonrpc": "2.0", "id": 1, "result": result})
+                    })
+                }
+            }),
+        );
+        let (address, server) = serve(router).await;
+        let client = leani_source_rpc::RpcClient::new(
+            format!("http://{address}/").parse().expect("endpoint URL"),
+            1_000,
+        )
+        .expect("client");
+        (client, server)
+    }
+
+    /// `eth_getProof` passes on a proof once it leads to the block's verified
+    /// state root, each key as the caller spelled it, and refuses one that
+    /// does not.
+    #[tokio::test]
+    async fn eth_get_proof_passes_on_a_checked_proof() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/sepolia_call.json"))
+                .expect("fixture JSON");
+        let header: alloy_rpc_types_eth::Header =
+            serde_json::from_value(fixture["header"].clone()).expect("header");
+        let header = header.inner;
+        let (state, store, _directory) = test_state_and_store().await;
+        let mut frame = rpc_frame_with_header(&header);
+        frame.chain_id = ChainId(11_155_111);
+        store
+            .store_recent_frame(&frame)
+            .await
+            .expect("recent frame");
+        let weth = "0x7b79995e5f793a07bc00c21412e50ecae098e7f9";
+        let request = json!([weth, ["0x0"], format!("{:#x}", header.number)]);
+        let router = |endpoint| {
+            configured_router(state.clone(), false, move |config| {
+                config.chain_id = ChainId(11_155_111);
+                config.state.proofs = vec![endpoint];
+            })
+        };
+        let (honest, _server) = proof_endpoint(fixture.clone(), None).await;
+        let (_, body) = call(router(honest), rpc_call("eth_getProof", request.clone())).await;
+        let body = body.expect("body");
+        let proven = &fixture["proofs"][weth];
+        assert_eq!(
+            body["result"]["accountProof"], proven["accountProof"],
+            "{body}"
+        );
+        let slot = &body["result"]["storageProof"][0];
+        assert_eq!(slot["key"], "0x0");
+        assert_eq!(slot["proof"], proven["storageProof"][0]["proof"]);
+        let (forger, _server) = proof_endpoint(fixture.clone(), Some("0x1")).await;
+        let (_, body) = call(router(forger), rpc_call("eth_getProof", request)).await;
+        assert_unavailable(body, "state_proof_unavailable");
+    }
+
+    /// Peers that answer every key with the nodes they were given, after
+    /// `delay`.
+    #[derive(Debug)]
+    struct SlowPeers {
+        delay: Duration,
+        account: Vec<alloy_primitives::Bytes>,
+        storage: Vec<alloy_primitives::Bytes>,
+    }
+
+    impl StatePeers for SlowPeers {
+        fn account_proof<'a>(
+            &'a self,
+            _: B256,
+            _: B256,
+            _: state::ProofCheck<'a>,
+        ) -> futures::future::BoxFuture<'a, Result<Vec<alloy_primitives::Bytes>, String>> {
+            Box::pin(async {
+                tokio::time::sleep(self.delay).await;
+                Ok(self.account.clone())
+            })
+        }
+
+        fn storage_proof<'a>(
+            &'a self,
+            _: B256,
+            _: B256,
+            _: B256,
+            _: state::ProofCheck<'a>,
+        ) -> futures::future::BoxFuture<'a, Result<Vec<alloy_primitives::Bytes>, String>> {
+            Box::pin(async {
+                tokio::time::sleep(self.delay).await;
+                Ok(self.storage.clone())
+            })
+        }
+
+        fn code(
+            &self,
+            _: B256,
+        ) -> futures::future::BoxFuture<'_, Result<alloy_primitives::Bytes, String>> {
+            Box::pin(async { Err("no code".to_owned()) })
+        }
+    }
+
+    /// Peers that prove one account once `together` requests for it are in
+    /// hand, or a moment passed, and note the most they had in hand at once.
+    #[derive(Debug)]
+    struct BusyPeers {
+        account: Vec<alloy_primitives::Bytes>,
+        together: tokio::sync::Barrier,
+        in_hand: std::sync::atomic::AtomicUsize,
+        most: std::sync::atomic::AtomicUsize,
+    }
+
+    impl BusyPeers {
+        fn proving(proven: &Value, together: usize) -> Arc<Self> {
+            Arc::new(Self {
+                account: serde_json::from_value(proven["accountProof"].clone()).expect("nodes"),
+                together: tokio::sync::Barrier::new(together),
+                in_hand: std::sync::atomic::AtomicUsize::new(0),
+                most: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl StatePeers for BusyPeers {
+        fn account_proof<'a>(
+            &'a self,
+            _: B256,
+            _: B256,
+            _: state::ProofCheck<'a>,
+        ) -> futures::future::BoxFuture<'a, Result<Vec<alloy_primitives::Bytes>, String>> {
+            Box::pin(async {
+                let in_hand = self.in_hand.fetch_add(1, Ordering::SeqCst) + 1;
+                self.most.fetch_max(in_hand, Ordering::SeqCst);
+                // Requests sent at once meet here; one sent alone goes on.
+                let met = self.together.wait();
+                let _ = tokio::time::timeout(Duration::from_millis(300), met).await;
+                self.in_hand.fetch_sub(1, Ordering::SeqCst);
+                Ok(self.account.clone())
+            })
+        }
+
+        fn storage_proof<'a>(
+            &'a self,
+            _: B256,
+            _: B256,
+            _: B256,
+            _: state::ProofCheck<'a>,
+        ) -> futures::future::BoxFuture<'a, Result<Vec<alloy_primitives::Bytes>, String>> {
+            Box::pin(async { Err("no storage".to_owned()) })
+        }
+
+        fn code(
+            &self,
+            _: B256,
+        ) -> futures::future::BoxFuture<'_, Result<alloy_primitives::Bytes, String>> {
+            Box::pin(async { Err("no code".to_owned()) })
+        }
+    }
+
+    /// A tool that asks for many things in one batch waits for all of them:
+    /// lookups of bounded size run at once, not one after another, and
+    /// answer in the batch's order. A batch with any other call runs in
+    /// order: one that depends on those before it, or one whose answer may
+    /// fill the response, of which 50 at once would be held in memory.
+    #[tokio::test]
+    async fn a_batchs_reads_run_at_once_and_answer_in_its_order() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/sepolia_call.json"))
+                .expect("fixture JSON");
+        let header: alloy_rpc_types_eth::Header =
+            serde_json::from_value(fixture["header"].clone()).expect("header");
+        let header = header.inner;
+        let (state, store, _directory) = test_state_and_store().await;
+        let mut frame = rpc_frame_with_header(&header);
+        frame.chain_id = ChainId(11_155_111);
+        store
+            .store_recent_frame(&frame)
+            .await
+            .expect("recent frame");
+        let balance = |id: u64, account: &str| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "eth_getBalance",
+                "params": [account, format!("{:#x}", header.number)]
+            })
+        };
+        let router = |peers: Arc<BusyPeers>| {
+            configured_router(state.clone(), false, move |config| {
+                config.chain_id = ChainId(11_155_111);
+                config.state.peers = Some(peers);
+            })
+        };
+
+        let weth = "0x7b79995e5f793a07bc00c21412e50ecae098e7f9";
+        let peers = BusyPeers::proving(&fixture["proofs"][weth], 4);
+        let batch = (1..=4).map(|id| balance(id, weth)).collect::<Vec<_>>();
+        let answered = call(router(peers.clone()), json!(batch));
+        let (_, body) = tokio::time::timeout(Duration::from_secs(30), answered)
+            .await
+            .expect("the four reads are in hand at once");
+        let answers = body.expect("body");
+        let answers = answers.as_array().expect("batch");
+        for (answer, id) in answers.iter().zip(1..) {
+            assert_eq!(answer["id"], id, "{answer}");
+            assert_eq!(answer["result"], fixture["proofs"][weth]["balance"]);
+        }
+        assert_eq!(answers.len(), 4);
+        assert_eq!(peers.most.load(Ordering::SeqCst), 4);
+
+        let zero = "0x0000000000000000000000000000000000000000";
+        let peers = BusyPeers::proving(&fixture["proofs"][zero], 3);
+        let mut batch = (1..=3).map(|id| balance(id, zero)).collect::<Vec<_>>();
+        batch.push(json!({
+            "jsonrpc": "2.0", "id": 4, "method": "eth_getLogs", "params": [{"blockHash": header.hash_slow()}]
+        }));
+        let (_, body) = call(router(peers.clone()), json!(batch)).await;
+        let answers = body.expect("body");
+        assert_eq!(answers[0]["result"], fixture["proofs"][zero]["balance"]);
+        assert_eq!(answers[3]["id"], 4, "{answers}");
+        assert_eq!(peers.most.load(Ordering::SeqCst), 1);
+    }
+
+    /// Peers have a read to themselves for a head start: answering in time,
+    /// they keep it from the endpoints, which learn every key they are asked;
+    /// silent, they hold it up no longer than that before an endpoint proves it.
+    #[tokio::test]
+    async fn peers_have_a_head_start_before_endpoints_are_asked() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/sepolia_call.json"))
+                .expect("fixture JSON");
+        let header: alloy_rpc_types_eth::Header =
+            serde_json::from_value(fixture["header"].clone()).expect("header");
+        let header = header.inner;
+        let (state, store, _directory) = test_state_and_store().await;
+        let mut frame = rpc_frame_with_header(&header);
+        frame.chain_id = ChainId(11_155_111);
+        store
+            .store_recent_frame(&frame)
+            .await
+            .expect("recent frame");
+        let weth = "0x7b79995e5f793a07bc00c21412e50ecae098e7f9";
+        let proven = &fixture["proofs"][weth];
+        let request = || {
+            rpc_call(
+                "eth_getProof",
+                json!([weth, ["0x0"], format!("{:#x}", header.number)]),
+            )
+        };
+        let router = |endpoint, peers: SlowPeers| {
+            configured_router(state.clone(), false, move |config| {
+                config.chain_id = ChainId(11_155_111);
+                config.state.proofs = vec![endpoint];
+                config.state.peers = Some(Arc::new(peers));
+            })
+        };
+
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = asked.clone();
+        let (address, _counting) = serve(Router::new().route(
+            "/",
+            post(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async { Json(json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "unknown"}})) }
+            }),
+        ))
+        .await;
+        let counting = leani_source_rpc::RpcClient::new(
+            format!("http://{address}/").parse().expect("endpoint URL"),
+            1_000,
+        )
+        .expect("client");
+        let prompt = SlowPeers {
+            delay: Duration::from_millis(20),
+            account: serde_json::from_value(proven["accountProof"].clone()).expect("nodes"),
+            storage: serde_json::from_value(proven["storageProof"][0]["proof"].clone())
+                .expect("nodes"),
+        };
+        let (_, body) = call(router(counting, prompt), request()).await;
+        let body = body.expect("body");
+        assert_eq!(
+            body["result"]["accountProof"], proven["accountProof"],
+            "{body}"
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "no endpoint was asked");
+
+        let (honest, _server) = proof_endpoint(fixture.clone(), None).await;
+        let silent = SlowPeers {
+            delay: Duration::from_secs(3_600),
+            account: Vec::new(),
+            storage: Vec::new(),
+        };
+        let (_, body) = tokio::time::timeout(
+            Duration::from_secs(5),
+            call(router(honest, silent), request()),
+        )
+        .await
+        .expect("answered without waiting for the peers");
+        let body = body.expect("body");
+        assert_eq!(
+            body["result"]["accountProof"], proven["accountProof"],
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn eth_call_and_state_reads_run_on_proven_sepolia_state() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/sepolia_call.json"))
+                .expect("fixture JSON");
+        let header: alloy_rpc_types_eth::Header =
+            serde_json::from_value(fixture["header"].clone()).expect("header");
+        let header = header.inner;
+        assert_eq!(
+            format!("{:#x}", header.hash_slow()),
+            fixture["header"]["hash"].as_str().expect("hash")
+        );
+        let (state, store, _directory) = test_state_and_store().await;
+        let mut frame = rpc_frame_with_header(&header);
+        frame.chain_id = ChainId(11_155_111);
+        store
+            .store_recent_frame(&frame)
+            .await
+            .expect("recent frame");
+        let number = format!("{:#x}", header.number);
+        let call_request = json!([
+            {"to": fixture["call"]["to"], "data": fixture["call"]["data"]},
+            number
+        ]);
+        let weth = fixture["call"]["to"].clone();
+
+        let (honest, _server) = proof_endpoint(fixture.clone(), None).await;
+        let router = configured_router(state.clone(), false, |config| {
+            config.chain_id = ChainId(11_155_111);
+            config.state.proofs = vec![honest];
+            config.state.chain_spec = Some(reth_chainspec::SEPOLIA.clone());
+        });
+        let (_, body) = call(router.clone(), rpc_call("eth_call", call_request.clone())).await;
+        let body = body.expect("body");
+        // What the endpoint's own node answered, "Wrapped Ether" ABI-encoded.
+        assert_eq!(body["result"], fixture["call"]["result"], "{body}");
+        let (_, body) = call(router, rpc_call("eth_getBalance", json!([weth, number]))).await;
+        let body = body.expect("body");
+        assert_eq!(
+            body["result"],
+            fixture["proofs"]["0x7b79995e5f793a07bc00c21412e50ecae098e7f9"]["balance"],
+            "{body}"
+        );
+
+        let (forger, _server) = proof_endpoint(fixture.clone(), Some("0x1")).await;
+        let router = configured_router(state, false, |config| {
+            config.chain_id = ChainId(11_155_111);
+            config.state.proofs = vec![forger];
+            config.state.chain_spec = Some(reth_chainspec::SEPOLIA.clone());
+        });
+        let (_, body) = call(
+            router.clone(),
+            rpc_call("eth_getBalance", json!([weth, number])),
+        )
+        .await;
+        assert_unavailable(body, "state_proof_unavailable");
+        let (_, body) = call(router, rpc_call("eth_call", call_request)).await;
+        assert_unavailable(body, "state_proof_unavailable");
+    }
+
+    /// `eth_simulateV1` runs blocks of calls on proven state, each seeing
+    /// what came before it: a WETH deposit in the first block is the
+    /// sender's WETH balance in the second, whose time the caller set; the
+    /// sender's nonce goes up with each call, logs and blocks are named by
+    /// the simulated block's hash, and the blocks chain by it.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn simulated_blocks_see_the_calls_before_them() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/sepolia_call.json"))
+                .expect("fixture JSON");
+        let header: alloy_rpc_types_eth::Header =
+            serde_json::from_value(fixture["header"].clone()).expect("header");
+        let header = header.inner;
+        let (state, store, _directory) = test_state_and_store().await;
+        let mut frame = rpc_frame_with_header(&header);
+        frame.chain_id = ChainId(11_155_111);
+        store
+            .store_recent_frame(&frame)
+            .await
+            .expect("recent frame");
+        let (endpoint, _server) = proof_endpoint(fixture.clone(), None).await;
+        let router = configured_router(state, false, |config| {
+            config.chain_id = ChainId(11_155_111);
+            config.state.proofs = vec![endpoint];
+            config.state.chain_spec = Some(reth_chainspec::SEPOLIA.clone());
+        });
+        let weth = "0x7b79995e5f793a07bc00c21412e50ecae098e7f9";
+        let sender = "0x8f614cdb61e37b6f18d9705942c93fa86b04d711";
+        assert_eq!(fixture["proofs"][sender]["nonce"], "0x79");
+        let padded = format!("{:0>64}", sender.trim_start_matches("0x"));
+        // WETH9 keeps `balanceOf` in slot 3.
+        let slot = alloy_primitives::keccak256(
+            alloy_primitives::hex::decode(format!("{padded}{:0>64}", "3")).expect("hex"),
+        );
+        let number = format!("{:#x}", header.number);
+        let simulate = |payload: Value| {
+            let router = router.clone();
+            let number = number.clone();
+            async move {
+                call(router, rpc_call("eth_simulateV1", json!([payload, number])))
+                    .await
+                    .1
+                    .expect("body")
+            }
+        };
+        let body = simulate(json!({
+            "blockStateCalls": [
+                {
+                    "stateOverrides": {weth: {"stateDiff": {slot.to_string(): format!("0x{:064x}", 0)}}},
+                    "calls": [{"from": sender, "to": weth, "value": "0x1", "data": "0xd0e30db0"}]
+                },
+                {
+                    "blockOverrides": {"time": format!("{:#x}", header.timestamp + 100)},
+                    "calls": [
+                        {"from": sender, "to": weth, "data": format!("0x70a08231{padded}")},
+                        {"to": weth, "data": fixture["call"]["data"]}
+                    ]
+                }
+            ],
+            "returnFullTransactions": true
+        }))
+        .await;
+        let blocks = body["result"].as_array().expect("blocks");
+        assert_eq!(blocks.len(), 2, "{body}");
+        let (first, second) = (&blocks[0], &blocks[1]);
+        assert_eq!(first["number"], format!("{:#x}", header.number + 1));
+        assert_eq!(second["parentHash"], first["hash"]);
+        assert_eq!(
+            second["timestamp"],
+            format!("{:#x}", header.timestamp + 100)
+        );
+        let deposit = &first["calls"][0];
+        assert_eq!(deposit["status"], "0x1", "{deposit}");
+        let logs = deposit["logs"].as_array().expect("logs");
+        // Under Amsterdam the ether sent is logged too (EIP-7708), before
+        // the contract's own Deposit event.
+        let topic = |log: &Value| log["topics"][0].as_str().unwrap_or_default().to_owned();
+        assert_eq!(
+            logs.iter().map(topic).collect::<Vec<_>>(),
+            [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0xe1fffcc4923d04b559f4d29a8bfc6cda04eb5b0d3c460751c2402c5c5cc9109c",
+            ],
+            "{deposit}"
+        );
+        let log = &logs[1];
+        assert_eq!(log["address"], weth);
+        assert_eq!(log["logIndex"], "0x1");
+        assert_eq!(log["blockHash"], first["hash"]);
+        assert_eq!(log["transactionHash"], first["transactions"][0]["hash"]);
+        assert_eq!(first["transactions"][0]["nonce"], "0x79");
+        assert_eq!(second["transactions"][0]["nonce"], "0x7a");
+        assert_eq!(
+            second["calls"][0]["returnData"],
+            format!("0x{:064x}", 1),
+            "the deposit is the sender's balance: {second}"
+        );
+        assert_eq!(second["calls"][1]["returnData"], fixture["call"]["result"]);
+
+        // With validation, a call is checked as the block would check it, and
+        // pays its fee recipient, which defaults to the base block's, as
+        // Geth's: here one the fixture proves.
+        let checked = |nonce: &str| {
+            json!({
+                "blockStateCalls": [{
+                    "blockOverrides": {"feeRecipient": "0x0000000000000000000000000000000000000000"},
+                    "calls": [{"from": sender, "to": weth, "nonce": nonce, "data": fixture["call"]["data"]}]
+                }],
+                "validation": true
+            })
+        };
+        let behind = simulate(checked("0x1")).await;
+        assert_eq!(
+            behind["error"]["code"], -32_602,
+            "a nonce below the sender's: {behind}"
+        );
+        let valid = simulate(checked("0x79")).await;
+        assert_eq!(valid["result"][0]["calls"][0]["status"], "0x1", "{valid}");
+        let unchecked = simulate(json!({
+            "blockStateCalls": [{"calls": [{"from": sender, "to": weth, "nonce": "0x1", "data": fixture["call"]["data"]}]}]
+        }))
+        .await;
+        assert_eq!(
+            unchecked["result"][0]["calls"][0]["status"], "0x1",
+            "{unchecked}"
+        );
+
+        let refused = simulate(json!({
+            "blockStateCalls": [{"calls": [{"to": weth}]}],
+            "traceTransfers": true
+        }))
+        .await;
+        assert_eq!(refused["error"]["code"], -32_602, "{refused}");
+        let too_many = simulate(json!({
+            "blockStateCalls": vec![json!({"calls": []}); 17]
+        }))
+        .await;
+        assert_eq!(
+            too_many["error"]["data"]["reason"], "simulated_blocks",
+            "{too_many}"
+        );
+
+        // What a call cannot run as asked is refused, as `eth_call` refuses
+        // it, rather than run without its authorizations, with a
+        // precompile's code overridden in vain, or with a precompile moved
+        // nowhere.
+        let identity = "0x0000000000000000000000000000000000000004";
+        for (case, block) in [
+            (
+                "an authorization list",
+                json!({"calls": [{"from": sender, "to": weth, "authorizationList": []}]}),
+            ),
+            (
+                "a precompile's code",
+                json!({"stateOverrides": {identity: {"code": "0x00"}}, "calls": [{"to": identity}]}),
+            ),
+            (
+                "a moved precompile",
+                json!({
+                    "stateOverrides": {identity: {"movePrecompileToAddress": weth}},
+                    "calls": [{"to": weth}]
+                }),
+            ),
+        ] {
+            let refused = simulate(json!({"blockStateCalls": [block]})).await;
+            assert_eq!(refused["error"]["code"], -32_602, "{case}: {refused}");
+        }
+    }
+
+    /// Geth's oracle: the 60th percentile of each recent block's three
+    /// lowest tips, without tips under 2 wei or the fee recipient's own.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn gas_prices_suggest_the_tips_recent_blocks_paid() {
+        use alloy_consensus::SignableTransaction as _;
+        use alloy_eips::eip2718::Encodable2718 as _;
+
+        let (state, store, _directory) = test_state_and_store().await;
+        let tipping = |key: B256, tip: u128| {
+            let transaction = alloy_consensus::TxEip1559 {
+                chain_id: 1,
+                gas_limit: 21_000,
+                max_fee_per_gas: 1_000,
+                max_priority_fee_per_gas: tip,
+                to: alloy_primitives::TxKind::Call(alloy_primitives::Address::ZERO),
+                ..Default::default()
+            };
+            let signature =
+                alloy_consensus::crypto::secp256k1::sign_message(key, transaction.signature_hash())
+                    .expect("sign");
+            alloy_consensus::TxEnvelope::Eip1559(transaction.into_signed(signature))
+        };
+        let recipient_key = B256::repeat_byte(0x09);
+        let recipient = tipping(recipient_key, 0).recover_signer().expect("signer");
+        let others = B256::repeat_byte(0x01);
+        let blocks = [
+            vec![
+                tipping(others, 5),
+                tipping(others, 1),
+                tipping(others, 7),
+                tipping(others, 9),
+                tipping(others, 11),
+            ],
+            vec![tipping(others, 40)],
+            vec![tipping(recipient_key, 60), tipping(others, 50)],
+        ];
+        // A rollup's deposit, which Ethereum's envelope does not decode and
+        // which pays no tip.
+        let deposit = leani_primitives::TransactionEnvelope {
+            hash: TransactionHash::new([0x7e; 32]),
+            transaction_type: 0x7e,
+            index: 0,
+            encoded: Some(vec![0x7e, 0xc0]),
+            from: None,
+            to: None,
+            nonce: None,
+            gas_limit: None,
+            value: None,
+            input: None,
+            max_fee_per_gas: None,
+            max_priority_fee_per_gas: None,
+            max_fee_per_blob_gas: None,
+            blob_versioned_hashes: Vec::new(),
+            size_bytes: None,
+        };
+        let mut parent = BlockHash::ZERO;
+        for (number, transactions) in (1..).zip(blocks) {
+            let header = ConsensusHeader {
+                number,
+                parent_hash: parent.into(),
+                timestamp: 1_700_000_000 + number,
+                gas_limit: 30_000_000,
+                base_fee_per_gas: Some(10),
+                beneficiary: recipient,
+                ..Default::default()
+            };
+            let mut frame = rpc_frame_with_header(&header);
+            frame.transactions = Material::Complete(
+                (number == 2)
+                    .then(|| deposit.clone())
+                    .into_iter()
+                    .chain(transactions.iter().zip(u32::from(number == 2)..).map(
+                        |(transaction, index)| leani_primitives::TransactionEnvelope {
+                            hash: TransactionHash::new(transaction.tx_hash().0),
+                            transaction_type: 2,
+                            index,
+                            encoded: Some(transaction.encoded_2718()),
+                            from: None,
+                            to: Some(Address::ZERO),
+                            nonce: Some(0),
+                            gas_limit: Some(21_000),
+                            value: None,
+                            input: None,
+                            max_fee_per_gas: None,
+                            max_priority_fee_per_gas: None,
+                            max_fee_per_blob_gas: None,
+                            blob_versioned_hashes: Vec::new(),
+                            size_bytes: None,
+                        },
+                    ))
+                    .collect(),
+            );
+            if let Material::Complete(header) = &mut frame.header {
+                header.transaction_count = Some(
+                    u32::try_from(transactions.len() + usize::from(number == 2)).expect("count"),
+                );
+            }
+            frame.receipts = Material::Missing(leani_primitives::MissingReason::NotRequested);
+            store
+                .store_recent_frame(&frame)
+                .await
+                .expect("recent frame");
+            parent = frame.block.hash;
+        }
+        let router = configured_router(state, false, |_| {});
+        // Samples 5, 7, 9, 40, 50: the 60th percentile is 9, plus the head's
+        // base fee of 10 for the gas price. With the 1 wei tip, 11 or the
+        // fee recipient's 60 among them, it would be another.
+        let (_, body) = call(
+            router.clone(),
+            rpc_call("eth_maxPriorityFeePerGas", json!([])),
+        )
+        .await;
+        let body = body.expect("body");
+        assert_eq!(body["result"], "0x9", "{body}");
+        let (_, body) = call(router.clone(), rpc_call("eth_gasPrice", json!([]))).await;
+        assert_eq!(body.expect("body")["result"], "0x13");
+
+        // Blocks without tips count the previous suggestion, as Geth's
+        // oracle does, instead of suggesting none.
+        for number in 4..24 {
+            let mut frame = rpc_frame_with_header(&ConsensusHeader {
+                number,
+                parent_hash: parent.into(),
+                timestamp: 1_700_000_000 + number,
+                gas_limit: 30_000_000,
+                base_fee_per_gas: Some(10),
+                beneficiary: recipient,
+                ..Default::default()
+            });
+            frame.receipts = Material::Missing(leani_primitives::MissingReason::NotRequested);
+            store
+                .store_recent_frame(&frame)
+                .await
+                .expect("recent frame");
+            parent = frame.block.hash;
+        }
+        let (_, body) = call(router, rpc_call("eth_maxPriorityFeePerGas", json!([]))).await;
+        assert_eq!(body.expect("body")["result"], "0x9");
+    }
+
+    /// ENS's Universal Resolver reads its proxy, the registry and the name's
+    /// resolver one after another, as wallets resolve a name at the head:
+    /// each read a proof the one before names.
+    #[tokio::test]
+    async fn eth_call_resolves_an_ens_name_on_proven_mainnet_state() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/mainnet_ens.json"))
+                .expect("fixture JSON");
+        let header: alloy_rpc_types_eth::Header =
+            serde_json::from_value(fixture["header"].clone()).expect("header");
+        let (state, store, _directory) = test_state_and_store().await;
+        store
+            .store_recent_frame(&rpc_frame_with_header(&header.inner))
+            .await
+            .expect("recent frame");
+        let (endpoint, _server) = proof_endpoint(fixture.clone(), None).await;
+        let router = configured_router(state, false, |config| {
+            config.state.proofs = vec![endpoint];
+            config.state.chain_spec = Some(reth_chainspec::MAINNET.clone());
+        });
+        let (_, body) = call(
+            router,
+            rpc_call(
+                "eth_call",
+                json!([
+                    {"to": fixture["call"]["to"], "data": fixture["call"]["data"]},
+                    "latest"
+                ]),
+            ),
+        )
+        .await;
+        let body = body.expect("body");
+        // What the endpoint's own node answered: vitalik.eth's address.
+        assert_eq!(body["result"], fixture["call"]["result"], "{body}");
+    }
+
+    /// A proof needs a block consensus attested, and only block access lists
+    /// carry one to a newer block: until the tip is attested or has its list,
+    /// state at `latest` is the newest attested block's.
+    #[tokio::test]
+    async fn latest_state_is_the_newest_block_a_proof_reaches() {
+        let (fixture, state, _directory, _server) = proven_sepolia_transfer().await;
+        let header: alloy_rpc_types_eth::Header =
+            serde_json::from_value(fixture["header"].clone()).expect("header");
+        let mut tip = rpc_frame_after(&rpc_frame_with_header(&header.inner));
+        tip.chain_id = ChainId(11_155_111);
+        tip.finality = Finality::Unattested;
+        state.0.store.store_recent_frame(&tip).await.expect("tip");
+        let sender = "0x17c5185167401ed00cf5f5b2fc97d9bbfdb7d025";
+        let (_, body) = call(
+            sepolia_router(&state, Vec::new()),
+            rpc_call("eth_getTransactionCount", json!([sender, "latest"])),
+        )
+        .await;
+        let body = body.expect("body");
+        assert_eq!(body["result"], fixture["proofs"][sender]["nonce"], "{body}");
+    }
+
+    /// A node whose head is the block of `sepolia_transfer.json`, with that
+    /// fixture's proof endpoint configured once the router is built.
+    async fn proven_sepolia_transfer() -> (
+        Value,
+        (RpcState, leani_source_rpc::RpcClient),
+        tempfile::TempDir,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/sepolia_transfer.json"))
+                .expect("fixture JSON");
+        let header: alloy_rpc_types_eth::Header =
+            serde_json::from_value(fixture["header"].clone()).expect("header");
+        let (state, store, directory) = test_state_and_store().await;
+        let mut frame = rpc_frame_with_header(&header.inner);
+        frame.chain_id = ChainId(11_155_111);
+        store
+            .store_recent_frame(&frame)
+            .await
+            .expect("recent frame");
+        let (endpoint, server) = proof_endpoint(fixture.clone(), None).await;
+        (fixture, (state, endpoint), directory, server)
+    }
+
+    /// A Sepolia router on `state` with its proof endpoint and `relays`.
+    fn sepolia_router(
+        (state, endpoint): &(RpcState, leani_source_rpc::RpcClient),
+        relays: Vec<leani_source_rpc::RpcClient>,
+    ) -> Router {
+        let endpoint = endpoint.clone();
+        configured_router(state.clone(), false, move |config| {
+            config.chain_id = ChainId(11_155_111);
+            config.state.proofs = vec![endpoint];
+            config.state.chain_spec = Some(reth_chainspec::SEPOLIA.clone());
+            config.transaction_relays = TransactionRelays::new(relays);
+        })
+    }
+
+    /// What a test relay answers.
+    #[derive(Clone, Copy)]
+    enum Relay {
+        Takes,
+        Refuses(&'static str),
+        /// Answers with another transaction's hash.
+        Misnames,
+    }
+
+    /// A relay answering every transaction as `answer` says, and the bodies
+    /// it received.
+    async fn relay(
+        answer: Relay,
+    ) -> (
+        leani_source_rpc::RpcClient,
+        Arc<std::sync::Mutex<Vec<Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = received.clone();
+        let router = Router::new().route(
+            "/",
+            post(move |Json(request): Json<Value>| {
+                let kept = kept.clone();
+                async move {
+                    kept.lock().expect("relay").push(request.clone());
+                    let raw = alloy_primitives::hex::decode(
+                        request["params"][0].as_str().unwrap_or_default(),
+                    )
+                    .unwrap_or_default();
+                    Json(match answer {
+                        Relay::Refuses(message) => json!({
+                            "jsonrpc": "2.0", "id": 1,
+                            "error": {"code": -32000, "message": message}
+                        }),
+                        Relay::Takes => json!({
+                            "jsonrpc": "2.0", "id": 1, "result": alloy_primitives::keccak256(raw)
+                        }),
+                        Relay::Misnames => {
+                            json!({"jsonrpc": "2.0", "id": 1, "result": B256::repeat_byte(0x01)})
+                        }
+                    })
+                }
+            }),
+        );
+        let (address, server) = serve(router).await;
+        let client = leani_source_rpc::RpcClient::new(
+            format!("http://{address}/").parse().expect("relay URL"),
+            1_000,
+        )
+        .expect("client");
+        (client, received, server)
+    }
+
+    /// Execution peers that take a transaction while `connected` is not 0,
+    /// and keep what they took.
+    #[derive(Debug, Default)]
+    struct ScriptedTransactionPeers {
+        connected: std::sync::atomic::AtomicUsize,
+        sent: std::sync::Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl TransactionPeers for ScriptedTransactionPeers {
+        fn send<'a>(&'a self, raw: &'a [u8]) -> futures::future::BoxFuture<'a, usize> {
+            Box::pin(async move {
+                let connected = self.connected.load(Ordering::Relaxed);
+                if connected > 0 {
+                    self.sent.lock().expect("sent").push(raw.to_vec());
+                }
+                connected
+            })
+        }
+
+        fn count(&self) -> usize {
+            self.connected.load(Ordering::Relaxed)
+        }
+    }
+
+    /// A subscription to pending transactions names each transaction the
+    /// node sends, by hash, and refuses to name whole transactions.
+    #[tokio::test]
+    async fn pending_transaction_subscriptions_name_what_the_node_sends() {
+        use alloy_consensus::{SignableTransaction as _, TxLegacy};
+        use alloy_eips::eip2718::Encodable2718 as _;
+
+        let (state, _store, _directory) = test_state_and_store().await;
+        let peers = Arc::new(ScriptedTransactionPeers::default());
+        peers.connected.store(1, Ordering::Relaxed);
+        let router = configured_router(state, true, {
+            let peers = peers.clone();
+            move |config| {
+                config.transaction_relays = TransactionRelays::default().with_peers(peers);
+            }
+        });
+        let (address, _server) = serve(router).await;
+        let mut socket = websocket_connect(address, None).await.expect("connect");
+        let refused = websocket_round_trip(
+            &mut socket,
+            r#"{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newPendingTransactions",true]}"#.to_owned(),
+        )
+        .await;
+        assert_eq!(refused["error"]["code"], -32_602, "{refused}");
+        let subscribed = websocket_round_trip(
+            &mut socket,
+            r#"{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newPendingTransactions"]}"#.to_owned(),
+        )
+        .await;
+        let id = subscribed["result"].clone();
+        assert!(id.is_string(), "{subscribed}");
+        let transaction = TxLegacy {
+            chain_id: Some(1),
+            gas_price: 1_000_000_000,
+            gas_limit: 21_000,
+            to: alloy_primitives::TxKind::Call(Address::ZERO.into()),
+            ..TxLegacy::default()
+        };
+        let signature = alloy_consensus::crypto::secp256k1::sign_message(
+            B256::repeat_byte(0x42),
+            transaction.signature_hash(),
+        )
+        .expect("sign");
+        let signed = alloy_consensus::TxEnvelope::Legacy(transaction.into_signed(signature));
+        let raw = alloy_primitives::hex::encode_prefixed(signed.encoded_2718());
+        socket
+            .send(ClientMessage::Text(
+                json!({"jsonrpc":"2.0","id":3,"method":"eth_sendRawTransaction","params":[raw]})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("send");
+        let mut answered = None;
+        let mut notified = None;
+        while answered.is_none() || notified.is_none() {
+            let message = tokio::time::timeout(Duration::from_secs(5), socket.next())
+                .await
+                .expect("a message in time")
+                .expect("open")
+                .expect("valid");
+            let message: Value =
+                serde_json::from_str(message.to_text().expect("text")).expect("JSON");
+            if message["method"] == "eth_subscription" {
+                assert_eq!(message["params"]["subscription"], id);
+                notified = Some(message["params"]["result"].clone());
+            } else {
+                answered = Some(message["result"].clone());
+            }
+        }
+        let hash = json!(signed.tx_hash().to_string());
+        assert_eq!(answered, Some(hash.clone()));
+        assert_eq!(notified, Some(hash));
+    }
+
+    /// Without a relay, a node sends a signed transaction to its execution
+    /// peers: it counts as pending once peers took it, a nonce below the
+    /// sender's is refused before a peer sees it, and with no peer the
+    /// caller is told to try again. A relay, once configured, takes it alone.
+    #[tokio::test]
+    async fn sent_transactions_go_to_execution_peers_without_a_relay() {
+        use alloy_consensus::{SignableTransaction as _, TxLegacy};
+        use alloy_eips::eip2718::Encodable2718 as _;
+
+        let (fixture, state, _directory, _server) = proven_sepolia_transfer().await;
+        let peers = Arc::new(ScriptedTransactionPeers::default());
+        let router = |relays: Vec<leani_source_rpc::RpcClient>| {
+            let (endpoint, peers) = (state.1.clone(), peers.clone());
+            configured_router(state.0.clone(), false, move |config| {
+                config.chain_id = ChainId(11_155_111);
+                config.state.proofs = vec![endpoint];
+                config.state.chain_spec = Some(reth_chainspec::SEPOLIA.clone());
+                config.transaction_relays = TransactionRelays::new(relays).with_peers(peers);
+            })
+        };
+        // A key the endpoint proves at nonce 0x1c.
+        let key = B256::repeat_byte(0x42);
+        let sender = "0x17c5185167401ed00cf5f5b2fc97d9bbfdb7d025";
+        assert_eq!(fixture["proofs"][sender]["nonce"], "0x1c");
+        let signed = |nonce: u64| {
+            let transaction = TxLegacy {
+                chain_id: Some(11_155_111),
+                nonce,
+                gas_price: 1_000_000_000,
+                gas_limit: 21_000,
+                to: alloy_primitives::TxKind::Call(alloy_primitives::Address::ZERO),
+                ..TxLegacy::default()
+            };
+            let signature =
+                alloy_consensus::crypto::secp256k1::sign_message(key, transaction.signature_hash())
+                    .expect("sign");
+            alloy_consensus::TxEnvelope::Legacy(transaction.into_signed(signature))
+        };
+        let send = |router: Router, transaction: &alloy_consensus::TxEnvelope| {
+            let raw = alloy_primitives::hex::encode_prefixed(transaction.encoded_2718());
+            async move {
+                call(router, rpc_call("eth_sendRawTransaction", json!([raw])))
+                    .await
+                    .1
+                    .expect("body")
+            }
+        };
+        let seen = || peers.sent.lock().expect("sent").clone();
+        let transaction = signed(0x1c);
+
+        let body = send(router(Vec::new()), &transaction).await;
+        assert_eq!(
+            body["error"]["data"]["reason"], "transaction_peers_unavailable",
+            "{body}"
+        );
+        assert_eq!(body["error"]["data"]["retryable"], true, "{body}");
+
+        peers.connected.store(3, Ordering::Relaxed);
+        let body = send(router(Vec::new()), &signed(0x1b)).await;
+        assert_eq!(body["error"]["message"], "nonce too low", "{body}");
+        assert!(seen().is_empty(), "no peer saw the refused transaction");
+
+        let peered = router(Vec::new());
+        let body = send(peered.clone(), &transaction).await;
+        assert_eq!(body["result"], transaction.tx_hash().to_string(), "{body}");
+        assert_eq!(seen(), vec![transaction.encoded_2718()]);
+        let (_, pending) = call(
+            peered,
+            rpc_call("eth_getTransactionCount", json!([sender, "pending"])),
+        )
+        .await;
+        assert_eq!(pending.expect("body")["result"], "0x1d");
+
+        let (taking, taken, _taking_server) = relay(Relay::Takes).await;
+        let next = signed(0x1d);
+        let body = send(router(vec![taking]), &next).await;
+        assert_eq!(body["result"], next.tx_hash().to_string(), "{body}");
+        assert_eq!(taken.lock().expect("relay").len(), 1);
+        assert_eq!(
+            seen().len(),
+            1,
+            "peers see nothing a relay is configured for"
+        );
+
+        // Sent and awaited: no block includes it, so the wait ends with
+        // EIP-7966's timeout naming the transaction.
+        let awaited = signed(0x1e);
+        let raw = alloy_primitives::hex::encode_prefixed(awaited.encoded_2718());
+        let (_, body) = call(
+            router(Vec::new()),
+            rpc_call("eth_sendRawTransactionSync", json!([raw, 50])),
+        )
+        .await;
+        let body = body.expect("body");
+        assert_eq!(body["error"]["code"], 4, "{body}");
+        assert_eq!(
+            body["error"]["data"],
+            awaited.tx_hash().to_string(),
+            "{body}"
+        );
+        assert_eq!(seen().len(), 2);
+    }
+
+    /// A sent transaction goes to the first relay that takes it, reads as
+    /// pending without a receipt, and counts toward the `pending` nonce.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn sent_transactions_reach_a_relay_and_count_as_pending() {
+        use alloy_consensus::{SignableTransaction as _, TxLegacy};
+        use alloy_eips::eip2718::Encodable2718 as _;
+
+        let (fixture, state, _directory, _server) = proven_sepolia_transfer().await;
+        let (refusing, refused, _refusing_server) =
+            relay(Relay::Refuses("transaction underpriced")).await;
+        let (taking, taken, _taking_server) = relay(Relay::Takes).await;
+        let (misnaming, misnamed, _misnaming_server) = relay(Relay::Misnames).await;
+        let both = sepolia_router(&state, vec![refusing.clone(), misnaming.clone(), taking]);
+        let answer = |router: &Router, method: &'static str, params: Value| {
+            let router = router.clone();
+            async move {
+                call(router, rpc_call(method, params))
+                    .await
+                    .1
+                    .expect("body")
+            }
+        };
+        // A key the endpoint proves at nonce 0x1c.
+        let key = B256::repeat_byte(0x42);
+        let sender = "0x17c5185167401ed00cf5f5b2fc97d9bbfdb7d025";
+        assert_eq!(fixture["proofs"][sender]["nonce"], "0x1c");
+        let signed = |nonce: u64, chain_id: Option<u64>| {
+            let transaction = TxLegacy {
+                chain_id,
+                nonce,
+                gas_price: 1_000_000_000,
+                gas_limit: 21_000,
+                to: alloy_primitives::TxKind::Call(alloy_primitives::Address::ZERO),
+                ..TxLegacy::default()
+            };
+            let signature =
+                alloy_consensus::crypto::secp256k1::sign_message(key, transaction.signature_hash())
+                    .expect("sign");
+            alloy_consensus::TxEnvelope::Legacy(transaction.into_signed(signature))
+        };
+        let send = |router: &Router, transaction: &alloy_consensus::TxEnvelope| {
+            answer(
+                router,
+                "eth_sendRawTransaction",
+                json!([alloy_primitives::hex::encode_prefixed(
+                    transaction.encoded_2718()
+                )]),
+            )
+        };
+        let first = signed(0x1c, Some(11_155_111));
+        let body = send(&both, &first).await;
+        assert_eq!(body["result"], first.tx_hash().to_string(), "{body}");
+        // The misnaming relay's answer does not count as taking it.
+        let counts =
+            || [&refused, &misnamed, &taken].map(|relay| relay.lock().expect("relay").len());
+        assert_eq!(counts(), [1, 1, 1]);
+        let pending = answer(&both, "eth_getTransactionCount", json!([sender, "pending"])).await;
+        assert_eq!(pending["result"], "0x1d", "{pending}");
+        let latest = answer(&both, "eth_getTransactionCount", json!([sender, "latest"])).await;
+        assert_eq!(latest["result"], "0x1c", "{latest}");
+        let body = answer(&both, "eth_getTransactionByHash", json!([first.tx_hash()])).await;
+        assert_eq!(
+            (
+                &body["result"]["from"],
+                &body["result"]["nonce"],
+                &body["result"]["blockHash"]
+            ),
+            (&json!(sender), &json!("0x1c"), &Value::Null),
+            "{body}"
+        );
+        let body = answer(&both, "eth_getTransactionReceipt", json!([first.tx_hash()])).await;
+        assert_eq!(body.get("result"), Some(&Value::Null), "{body}");
+        // A nonce past a gap leaves the pending nonce where the gap is.
+        send(&both, &signed(0x1e, Some(11_155_111))).await;
+        let pending = answer(&both, "eth_getTransactionCount", json!([sender, "pending"])).await;
+        assert_eq!(pending["result"], "0x1d", "{pending}");
+
+        let body = send(
+            &sepolia_router(&state, vec![refusing]),
+            &signed(0x1d, Some(11_155_111)),
+        )
+        .await;
+        assert_eq!(
+            body["error"]["message"], "transaction underpriced",
+            "{body}"
+        );
+        for (transaction, refusal) in [
+            (
+                signed(0x1d, None),
+                "only replay-protected (EIP-155) transactions allowed over RPC",
+            ),
+            (signed(0x1d, Some(1)), "invalid chain id for signer"),
+        ] {
+            let body = send(&both, &transaction).await;
+            assert_eq!(body["error"]["message"], refusal, "{body}");
+        }
+        assert_eq!(counts()[2], 2);
+        let body = send(
+            &sepolia_router(&state, vec![misnaming]),
+            &signed(0x1d, Some(11_155_111)),
+        )
+        .await;
+        assert_eq!(
+            body["error"]["data"]["reason"], "transaction_relay_unavailable",
+            "{body}"
+        );
+
+        // A replacement at the same nonce, which the block below leaves out.
+        let replacement = {
+            let transaction = TxLegacy {
+                chain_id: Some(11_155_111),
+                nonce: 0x1c,
+                gas_price: 2_000_000_000,
+                gas_limit: 21_000,
+                to: alloy_primitives::TxKind::Call(alloy_primitives::Address::ZERO),
+                ..TxLegacy::default()
+            };
+            let signature =
+                alloy_consensus::crypto::secp256k1::sign_message(key, transaction.signature_hash())
+                    .expect("sign");
+            alloy_consensus::TxEnvelope::Legacy(transaction.into_signed(signature))
+        };
+        let body = send(&both, &replacement).await;
+        assert_eq!(body["result"], replacement.tx_hash().to_string(), "{body}");
+
+        // Once a block includes it, it reads as mined; its access list moves
+        // the sender's nonce past the replacement, which then reads as gone.
+        let header: alloy_rpc_types_eth::Header =
+            serde_json::from_value(fixture["header"].clone()).expect("header");
+        let mut block = rpc_frame_with_header(&ConsensusHeader {
+            number: header.number + 1,
+            parent_hash: header.hash,
+            timestamp: header.timestamp + 12,
+            state_root: B256::repeat_byte(0x5a),
+            ..Default::default()
+        });
+        block.chain_id = ChainId(11_155_111);
+        block.finality = Finality::Unattested;
+        let mut sent_by = leani_primitives::alloy::eip7928::AccountChanges::new(
+            first.recover_signer().expect("signer"),
+        );
+        sent_by.nonce_changes = vec![leani_primitives::alloy::eip7928::NonceChange::new(
+            leani_primitives::alloy::eip7928::BlockAccessIndex(1),
+            0x1d,
+        )];
+        block.state_diffs = Material::Complete(
+            leani_primitives::StateDiff::from_block_access_list(&alloy_rlp::encode(vec![sent_by]))
+                .expect("diffs"),
+        );
+        block.transactions = Material::Complete(vec![leani_primitives::TransactionEnvelope {
+            hash: TransactionHash::new(first.tx_hash().0),
+            transaction_type: 0,
+            index: 0,
+            encoded: Some(first.encoded_2718()),
+            from: Some(Address::new(first.recover_signer().expect("signer").0.0)),
+            to: Some(Address::ZERO),
+            nonce: Some(0x1c),
+            gas_limit: Some(21_000),
+            value: None,
+            input: None,
+            max_fee_per_gas: None,
+            max_priority_fee_per_gas: None,
+            max_fee_per_blob_gas: None,
+            blob_versioned_hashes: Vec::new(),
+            size_bytes: None,
+        }]);
+        let receipt = ConsensusReceiptEnvelope::Legacy(alloy_consensus::ReceiptWithBloom {
+            receipt: alloy_consensus::Receipt {
+                status: true.into(),
+                cumulative_gas_used: 21_000,
+                logs: Vec::new(),
+            },
+            logs_bloom: alloy_primitives::Bloom::ZERO,
+        });
+        block.receipts = Material::Complete(vec![leani_primitives::ReceiptEnvelope {
+            transaction_hash: TransactionHash::new(first.tx_hash().0),
+            transaction_type: 0,
+            transaction_index: 0,
+            encoded: Some(receipt.encoded_2718()),
+            success: Some(true),
+            gas_used: Some(21_000),
+            effective_gas_price: Some(U256::from(1_000_000_000).into()),
+            blob_gas_used: None,
+            blob_gas_price: None,
+            logs: Vec::new(),
+        }]);
+        if let Material::Complete(header) = &mut block.header {
+            header.transaction_count = Some(1);
+        }
+        state
+            .0
+            .store
+            .store_recent_frame(&block)
+            .await
+            .expect("recent frame");
+        let mined = format!("{:#x}", header.number + 1);
+        let body = answer(&both, "eth_getTransactionReceipt", json!([first.tx_hash()])).await;
+        assert_eq!(body["result"]["blockNumber"], mined, "{body}");
+        let body = answer(&both, "eth_getTransactionByHash", json!([first.tx_hash()])).await;
+        assert_eq!(body["result"]["blockNumber"], mined, "{body}");
+        for method in ["eth_getTransactionByHash", "eth_getTransactionReceipt"] {
+            let body = answer(&both, method, json!([replacement.tx_hash()])).await;
+            assert_eq!(body.get("result"), Some(&Value::Null), "{method}: {body}");
+        }
+    }
+
+    /// A WETH transfer at a Sepolia block, against what the proof
+    /// endpoint's own node, reth, answered for it.
+    #[tokio::test]
+    async fn gas_estimates_access_lists_and_overrides_run_on_proven_state() {
+        let (fixture, state, _directory, _server) = proven_sepolia_transfer().await;
+        let router = sepolia_router(&state, Vec::new());
+        let answer = |method: &'static str, params: Value| {
+            let router = router.clone();
+            async move {
+                call(router, rpc_call(method, params))
+                    .await
+                    .1
+                    .expect("body")
+            }
+        };
+        let (transfer, results) = (&fixture["call"], &fixture["results"]);
+        let body = answer("eth_estimateGas", json!([transfer, "latest"])).await;
+        assert_eq!(body["result"], results["estimate"], "{body}");
+        let mut listed = transfer.clone();
+        listed["accessList"] = results["accessList"]["accessList"].clone();
+        let body = answer("eth_createAccessList", json!([listed, "latest"])).await;
+        assert_eq!(body["result"], results["accessList"], "{body}");
+
+        // Emptying the sender's WETH balance makes its transfer revert.
+        let holder: alloy_primitives::Address =
+            serde_json::from_value(transfer["from"].clone()).expect("sender");
+        let mut key = [0_u8; 64];
+        key[12..32].copy_from_slice(holder.as_slice());
+        key[63] = 3;
+        let empty = json!({
+            transfer["to"].as_str().expect("token"): {
+                "stateDiff": {alloy_primitives::keccak256(key).to_string(): B256::ZERO}
+            }
+        });
+        for method in ["eth_call", "eth_estimateGas"] {
+            let body = answer(method, json!([transfer, "latest", empty])).await;
+            assert_eq!(
+                body["error"], results["overriddenCall"]["error"],
+                "{method}"
+            );
+        }
+        let balance = json!({
+            "to": transfer["to"],
+            "data": format!("0x70a08231{:0>64}", hex::encode(holder)),
+        });
+        let body = answer("eth_call", json!([balance, "latest", empty])).await;
+        assert_eq!(body["result"], results["overriddenCallBalance"], "{body}");
+
+        // The call tracer sees the transfer and its event, or the revert
+        // the override causes.
+        let tracer = json!({"tracer": "callTracer", "tracerConfig": {"withLog": true}});
+        let body = answer("debug_traceCall", json!([transfer, "latest", tracer])).await;
+        let trace = &body["result"];
+        assert_eq!(
+            (
+                &trace["to"],
+                &trace["output"],
+                &trace["logs"][0]["topics"][0]
+            ),
+            (
+                &transfer["to"],
+                &results["call"],
+                &json!(alloy_primitives::keccak256(
+                    "Transfer(address,address,uint256)"
+                ))
+            ),
+            "{body}"
+        );
+        let mut overridden = tracer;
+        overridden["stateOverrides"] = empty;
+        let body = answer("debug_traceCall", json!([transfer, "latest", overridden])).await;
+        assert_eq!(body["result"]["error"], "execution reverted", "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_head_the_endpoint_cannot_prove_follows_its_access_list() {
+        use leani_primitives::{
+            StateDiff,
+            alloy::eip7928::{AccountChanges, BalanceChange, BlockAccessIndex},
+        };
+
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/sepolia_call.json"))
+                .expect("fixture JSON");
+        let header: alloy_rpc_types_eth::Header =
+            serde_json::from_value(fixture["header"].clone()).expect("header");
+        let parent_header = header.inner;
+        let (state, store, _directory) = test_state_and_store().await;
+        let mut parent = rpc_frame_with_header(&parent_header);
+        parent.chain_id = ChainId(11_155_111);
+        // The next block, whose state root no fixture proof leads to.
+        let mut child = rpc_frame_with_header(&ConsensusHeader {
+            number: parent_header.number + 1,
+            parent_hash: parent_header.hash_slow(),
+            timestamp: parent_header.timestamp + 12,
+            state_root: B256::repeat_byte(0x5a),
+            ..Default::default()
+        });
+        child.chain_id = ChainId(11_155_111);
+        child.block.parent_hash = parent.block.hash;
+        // Consensus has not attested the child: its state root backs no proof.
+        child.finality = Finality::Unattested;
+        let weth: alloy_primitives::Address = fixture["call"]["to"]
+            .as_str()
+            .expect("address")
+            .parse()
+            .expect("address");
+        let mut changes = AccountChanges::new(weth);
+        changes.balance_changes = vec![BalanceChange {
+            block_access_index: BlockAccessIndex(1),
+            post_balance: U256::from(12_345),
+        }];
+        child.state_diffs = Material::Complete(
+            StateDiff::from_block_access_list(&alloy_rlp::encode(vec![changes])).expect("diffs"),
+        );
+        for frame in [&parent, &child] {
+            store.store_recent_frame(frame).await.expect("recent frame");
+        }
+        let (endpoint, _server) = proof_endpoint(fixture.clone(), None).await;
+        let router = configured_router(state, false, |config| {
+            config.chain_id = ChainId(11_155_111);
+            config.state.proofs = vec![endpoint];
+        });
+        let child_number = format!("{:#x}", parent_header.number + 1);
+        let (_, body) = call(
+            router.clone(),
+            rpc_call(
+                "eth_getBalance",
+                json!([fixture["call"]["to"], child_number]),
+            ),
+        )
+        .await;
+        assert_eq!(body.expect("body")["result"], "0x3039");
+        // The parent's own value stays the proven one.
+        let (_, body) = call(
+            router,
+            rpc_call(
+                "eth_getBalance",
+                json!([
+                    fixture["call"]["to"],
+                    format!("{:#x}", parent_header.number)
+                ]),
+            ),
+        )
+        .await;
+        assert_eq!(
+            body.expect("body")["result"],
+            fixture["proofs"]["0x7b79995e5f793a07bc00c21412e50ecae098e7f9"]["balance"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_backfilled_index_answers_without_retained_blocks() {
+        use leani_primitives::{
+            StateDiff,
+            alloy::eip7928::{AccountChanges, BalanceChange, BlockAccessIndex},
+        };
+        use leani_processor_account_state::{AccountStateConfig, AccountStateProcessor};
+
+        let (state, store, _directory) = test_state_and_store().await;
+        let alice = Address::new([0x11; 20]);
+        let index = Arc::new(
+            AccountStateProcessor::new(AccountStateConfig {
+                start_block: BlockNumber(10),
+                accounts: vec![alice],
+                ..AccountStateConfig::default()
+            })
+            .expect("processor"),
+        );
+        let mut changes = AccountChanges::new(alice.into());
+        changes.balance_changes = vec![BalanceChange {
+            block_access_index: BlockAccessIndex(1),
+            post_balance: U256::from(9),
+        }];
+        let mut frame = fixture_frame(10, BlockHash::ZERO);
+        frame.state_diffs = Material::Complete(
+            StateDiff::from_block_access_list(&alloy_rlp::encode(vec![changes])).expect("diffs"),
+        );
+        // Backfill commits finalized blocks and retains none of them.
+        let delta = index.map(&frame).await.expect("map");
+        store
+            .apply(
+                index.as_ref(),
+                leani_primitives::ProcessorCursor {
+                    processor_id: index.descriptor().id.to_string(),
+                    processor_version: index.descriptor().version.to_string(),
+                    chain_id: ChainId(1),
+                    block_number: frame.block.number,
+                    block_hash: frame.block.hash,
+                    finality: Finality::Finalized,
+                    sequence: 10,
+                },
+                &delta,
+                &[],
+            )
+            .await
+            .expect("apply");
+        let router = configured_router(state, false, |config| {
+            config.state.index = Some(index.clone());
+        });
+        let (_, body) = call(
+            router.clone(),
+            rpc_call("eth_getBalance", json!([hex_bytes(&alice.0), "0xa"])),
+        )
+        .await;
+        assert_eq!(body.expect("body")["result"], "0x9");
+        let (_, body) = call(
+            router.clone(),
+            rpc_call("eth_getBalance", json!([hex_bytes(&alice.0), "latest"])),
+        )
+        .await;
+        assert_eq!(body.expect("body")["result"], "0x9");
+        // Without a fork schedule `eth_call` cannot run a block.
+        let (_, body) = call(router, rpc_call("leani_getCapabilities", json!([]))).await;
+        let methods = &body.expect("body")["result"]["methods"];
+        assert_eq!(methods["eth_getBalance"]["supported"], true);
+        assert_eq!(methods["eth_call"]["supported"], false);
+    }
+
+    #[tokio::test]
+    async fn an_archive_without_a_chain_spec_advertises_no_traces_or_range_calls() {
+        use leani_retro_bal::{CorpusWriter, RetroBlock};
+
+        let (state, _store, directory) = test_state_and_store().await;
+        let corpus = directory.path().join("corpus");
+        let mut writer =
+            CorpusWriter::open(&corpus, "mainnet", 1, &BTreeSet::new(), &BTreeSet::new(), 0)
+                .expect("writer");
+        writer
+            .push(&RetroBlock {
+                number: 0,
+                hash: BlockHash::ZERO,
+                parent_hash: BlockHash::ZERO,
+                timestamp: 0,
+                state_root: BlockHash::ZERO,
+                diffs: Vec::new(),
+            })
+            .expect("push");
+        writer.flush().expect("flush");
+        let archive = Arc::new(leani_archive::Archive::open(&corpus).expect("archive"));
+        let router = configured_router(state, false, move |config| {
+            config.state.archive = Some(archive.into());
+            config.otterscan = true;
+        });
+        let (_, body) = call(router, rpc_call("leani_getCapabilities", json!([]))).await;
+        let methods = &body.expect("body")["result"]["methods"];
+        for method in [
+            "debug_traceTransaction",
+            "debug_traceBlockByNumber",
+            "trace_transaction",
+            "trace_block",
+            "ots_traceTransaction",
+            "ots_getInternalOperations",
+            "leani_callRange",
+        ] {
+            assert_eq!(methods[method]["supported"], false, "{method}");
+            assert_eq!(
+                methods[method]["reason"], "evm_state_unavailable",
+                "{method}"
+            );
+        }
+        assert_eq!(methods["leani_archiveStatus"]["supported"], true);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn fork_endpoint_pins_block_number_and_floating_tags() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use leani_primitives::{
+            StateDiff,
+            alloy::eip7928::{
+                AccountChanges, BalanceChange, BlockAccessIndex, NonceChange, SlotChanges,
+                StorageChange,
+            },
+        };
+        use leani_retro_bal::{CorpusWriter, RetroBlock};
+        use tower::ServiceExt;
+
+        let (state, _store, directory) = test_state_and_store().await;
+        let alice = Address::new([0xAA; 20]);
+        let corpus = directory.path().join("corpus");
+        let mut writer =
+            CorpusWriter::open(&corpus, "mainnet", 1, &BTreeSet::new(), &BTreeSet::new(), 0)
+                .expect("writer");
+        for (height, balance) in [(0_u64, 0_u64), (1_u64, 9_u64), (2_u64, 42_u64)] {
+            let diffs = if height == 0 {
+                Vec::new()
+            } else {
+                let mut changes = AccountChanges::new(alice.into());
+                changes.balance_changes = vec![BalanceChange {
+                    block_access_index: BlockAccessIndex(1),
+                    post_balance: U256::from(balance),
+                }];
+                if height == 1 {
+                    changes.nonce_changes = vec![NonceChange {
+                        block_access_index: BlockAccessIndex(1),
+                        new_nonce: 3,
+                    }];
+                    changes.storage_changes = vec![
+                        SlotChanges {
+                            slot: U256::from(1_u64),
+                            changes: vec![StorageChange {
+                                block_access_index: BlockAccessIndex(1),
+                                new_value: U256::from(0x11_u64),
+                            }],
+                        },
+                        SlotChanges {
+                            slot: U256::from(2_u64),
+                            changes: vec![StorageChange {
+                                block_access_index: BlockAccessIndex(1),
+                                new_value: U256::from(0x22_u64),
+                            }],
+                        },
+                    ];
+                }
+                StateDiff::from_block_access_list(&alloy_rlp::encode(vec![changes])).expect("diffs")
+            };
+            let parent_hash = if height == 0 {
+                BlockHash::ZERO
+            } else {
+                BlockHash([u8::try_from(height - 1).unwrap(); 32])
+            };
+            writer
+                .push(&RetroBlock {
+                    number: height,
+                    hash: BlockHash([u8::try_from(height).unwrap(); 32]),
+                    parent_hash,
+                    timestamp: 1_700_000_000 + height * 12,
+                    state_root: BlockHash::ZERO,
+                    diffs,
+                })
+                .expect("push");
+        }
+        writer.flush().expect("flush");
+        let archive = Arc::new(leani_archive::Archive::open(&corpus).expect("archive"));
+        let router = configured_router(state, false, move |config| {
+            config.state.archive = Some(archive.into());
+        });
+
+        let send = |router: Router, req: Request<Body>| async move {
+            let resp = router.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 16_384)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+        };
+
+        let (status, get_body) = send(
+            router.clone(),
+            Request::builder()
+                .uri("/fork/1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(get_body["forkBlock"], 1);
+        assert_eq!(get_body["forkBlockHex"], "0x1");
+
+        let (bad_status, _) = send(
+            router.clone(),
+            Request::builder()
+                .method("POST")
+                .uri("/fork/notablock")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&rpc_call("eth_blockNumber", json!([]))).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(bad_status, StatusCode::BAD_REQUEST);
+
+        let batch = json!([
+            rpc_call("eth_blockNumber", json!([])),
+            rpc_call("eth_getBalance", json!([hex_bytes(&alice.0), "latest"])),
+            rpc_call("eth_getBalance", json!([hex_bytes(&alice.0), "0x2"])),
+            rpc_call("eth_getAccountInfo", json!([hex_bytes(&alice.0)])),
+            rpc_call(
+                "eth_getStorageAt",
+                json!([hex_bytes(&alice.0), "0x1", "latest"])
+            ),
+            rpc_call(
+                "eth_getStorageAt",
+                json!([hex_bytes(&alice.0), "0x2", "latest"])
+            ),
+            rpc_call(
+                "eth_getStorageAt",
+                json!([hex_bytes(&alice.0), "0x3", "latest"])
+            ),
+            rpc_call(
+                "eth_getBalance",
+                json!([hex_bytes(&alice.0), {"blockNumber": "latest"}])
+            ),
+            rpc_call("eth_blockNumber", json!(["latest"])),
+            rpc_call("eth_sendRawTransaction", json!(["0x"])),
+            rpc_call("eth_sendRawTransactionSync", json!(["0x"])),
+            rpc_call("eth_newBlockFilter", json!([])),
+            rpc_call("leani_getCapabilities", json!([])),
+        ]);
+        let (post_status, answers) = send(
+            router,
+            Request::builder()
+                .method("POST")
+                .uri("/fork/1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&batch).unwrap()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(post_status, StatusCode::OK);
+        assert_eq!(answers[0]["result"], "0x1", "{answers}");
+        assert_eq!(answers[1]["result"], "0x9", "{answers}");
+        assert_eq!(answers[2]["result"], "0x2a", "{answers}");
+        assert_eq!(
+            answers[3]["result"],
+            json!({"balance": "0x9", "nonce": "0x3", "code": "0x"}),
+            "{answers}"
+        );
+        assert_eq!(
+            answers[4]["result"],
+            format!("{:#066x}", 0x11_u64),
+            "{answers}"
+        );
+        assert_eq!(
+            answers[5]["result"],
+            format!("{:#066x}", 0x22_u64),
+            "{answers}"
+        );
+        assert_eq!(
+            answers[6]["result"],
+            format!("{:#066x}", 0_u64),
+            "{answers}"
+        );
+        assert_eq!(answers[7]["result"], "0x9", "{answers}");
+        assert_eq!(answers[8]["error"]["code"], INVALID_PARAMS);
+        for index in [9, 10, 11] {
+            assert_eq!(
+                answers[index]["error"]["code"], METHOD_NOT_FOUND,
+                "{answers}"
+            );
+        }
+        assert_eq!(
+            answers[12]["result"]["methods"]["eth_newBlockFilter"]["supported"],
+            false
+        );
     }
 }

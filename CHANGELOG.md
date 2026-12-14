@@ -24,6 +24,72 @@ record, and documented RPC contracts.
   endpoints the same way, and a backfill's P2P history verifies finality from
   them when peers fail the probe: Sepolia's peers serve no light-client data
   since its Gloas fork.
+- JSON-RPC answers polling filters: `eth_newFilter`, `eth_newBlockFilter`,
+  `eth_newPendingTransactionFilter` (the transactions this node sent),
+  `eth_getFilterChanges`, `eth_getFilterLogs` and `eth_uninstallFilter`. A
+  filter lasts five minutes without a poll and does not name logs a reorg
+  removed again.
+- Experimental: archive mode answers the methods the Otterscan explorer
+  asks of a node when enabled with `--otterscan` (`rpc.otterscan = true`), at
+  API level 8: `ots_getApiLevel`, `ots_hasCode`,
+  `ots_getBlockDetails`, `ots_getBlockDetailsByHash`,
+  `ots_getBlockTransactions`, `ots_getTransactionError`,
+  `ots_traceTransaction`, `ots_getInternalOperations`,
+  `ots_getTransactionBySenderAndNonce`, `ots_getContractCreator`,
+  `ots_searchTransactionsBefore`, `ots_searchTransactionsAfter` and
+  `erigon_getHeaderByNumber`. An address's page lists the transactions it
+  sent and those that changed its balance, code or a slot attributed to it,
+  such as a token balance, up to the archive's last block, filtering out
+  routine `coinbase` gas priority-fee credits while keeping direct transfers
+  and MEV bribes. A call that changed nothing of a contract's own account is
+  not listed for the contract, where Erigon lists every call to it.
+- Experimental: the Etherscan-compatible account HTTP API (`GET /api` and
+  `GET /v2/api`) and Otterscan RPC methods are opt-in and disabled by default;
+  enable them with `--account-api` (`rpc.account_api = true`) and
+  `--otterscan` (`rpc.otterscan = true`).
+- JSON-RPC answers `eth_getAccountInfo` (`balance`, `nonce`, and `code` in one
+  call) for Alloy/Foundry/Anvil clients, caches finalized archived
+  `blockHash -> blockNumber` mappings, accounts, storage words, and
+  second-touch `whole_storage` contract loads in memory, and pins fees
+  (`eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory`) and
+  header/receipt/trace/BAL methods under `/fork/{block}`.
+- Performance: `Archive::activity_window`, `first_code_block`, and
+  `first_nonce_above` use the address index and period summaries instead of
+  full-history binary searches; Otterscan search and block transaction pages
+  decode only the touched transaction and receipt indices, coalesce/cache
+  recent call traces, and short-circuit `ots_getInternalOperations` and
+  `ots_getTransactionError` when the receipt already determines the answer.
+  `provable_head` and `retained_block` reuse `ProvenCache`'s in-memory header
+  cache alongside a 16-reader SQLite pool default to eliminate pool contention
+  under concurrent `"latest"` bursts.
+- JSON-RPC and the Etherscan-style API note each call at debug level
+  (`--log-filter info,leani_rpc=debug`): its method or action, how long it
+  took and why it was refused, without its parameters or result. A JSON-RPC
+  call whose caller closed the connection before the answer is noted as
+  given up on.
+- JSON-RPC answers `eth_sendRawTransactionSync` (EIP-7966), which waits for
+  the transaction's receipt, 20 seconds unless the caller names a time of
+  at most 60.
+- JSON-RPC answers `eth_blobBaseFee` and what a wallet asks while it
+  connects: `eth_accounts` (none), `net_listening`, `net_peerCount` and
+  `web3_sha3`. Each log `eth_getLogs`, a filter or a subscription names
+  carries its block's `blockTimestamp`.
+- JSON-RPC answers `eth_simulateV1` on the state `eth_call` reads: up to 16
+  blocks and 64 calls, each call seeing what the calls and blocks before it
+  changed, with block and state overrides, `validation` and
+  `returnFullTransactions`. A simulated block names its base block's state
+  root, and `traceTransfers` is refused. Results past the response size limit
+  end it with `response_size_limit_exceeded`.
+- JSON-RPC answers `eth_getRawTransactionByHash`,
+  `eth_getRawTransactionByBlockNumberAndIndex`,
+  `eth_getRawTransactionByBlockHashAndIndex`, `eth_getHeaderByNumber` and
+  `eth_getHeaderByHash`.
+- `eth_subscribe("newPendingTransactions")` names the hash of each
+  transaction the node sends.
+- A node that proves state from execution peers (`rpc.state_from_peers`)
+  also discovers peers through its chain's tree of `snap` peers, such as
+  `snap.mainnet.ethdisco.net`, which built-in Ethereum chains name as
+  `snap_dns_tree`.
 - An archive release can publish its locator of transaction and block hashes
   (`leani archive release`, `publish` and `verify --locator`, the corpus's own
   `locator` by default when publishing), and a node reading a remote archive
@@ -43,6 +109,10 @@ record, and documented RPC contracts.
   (EIP-8189) as well as `snap/1`, whichever is newer of what a peer speaks.
   Both are offered on sessions only: the node's record names neither, so
   DNS lists of snap servers never list it.
+- Without `rpc.transaction_relays`, `eth_sendRawTransaction` sends a signed
+  transaction to the node's execution peers, after checking that its nonce
+  is not below the sender's. A peer acknowledges nothing, so only a block
+  shows that the chain took it; configured relays stay the only route.
 - Experimental: an era file whose blocks commit to their access lists comes
   with a reads file (`*.erarbr`, the manifest entry's `reads`): what the
   lists hold beyond the changes the era keeps, the slots each block read
@@ -52,6 +122,19 @@ record, and documented RPC contracts.
   an era against the headers alone, each rebuilt list against the hash its
   header commits to, so no peer needs to keep the lists. A reads file adds
   about 16 % to a Sepolia era.
+- Experimental: `leani_archiveStatus` names the blocks a node's archive
+  answers, its corpus's first block and head and its tail past them, and
+  how many finalized blocks lie beyond; each release refresh warns while
+  the release the node reads is more than three days old.
+- Experimental: archive mode exposes `leani_getContractDiffs` for per-contract
+  historical state diffs, extends `leani_callRange` with mutation-driven
+  (`onTouch` / `slot`), explicit block-list (`blocks`), and `stateOverrides`
+  modes, and adds `leani archive export-diffs` and `leani archive
+  simulate-range` for batch Zstd-compressed Parquet and NDJSON output.
+- JSON-RPC serves `/fork/{block}` (`GET` and `POST`), answering
+  `eth_blockNumber` with the pinned block height and rewriting floating block
+  tags (`latest`, `safe`, `finalized`, `pending`) to that block across single
+  and batch requests while leaving explicit block heights untouched.
 - A node with no processors follows the chain for JSON-RPC alone: its live
   lane keeps whole blocks, with transactions, receipts and withdrawals, so
   `eth_getBlockByNumber` and `eth_getTransactionReceipt` answer at the head.
@@ -101,6 +184,29 @@ record, and documented RPC contracts.
   eraE source read to open a file is kept there too, so a block of an era
   the node opened before, in this run or an earlier one, costs no opening
   again.
+- Experimental: a call on a remote archive, and `leani_callRange` on any
+  archive, loads the keys it reads in rounds instead of one read after
+  another. A round runs the call on what it has loaded, a default standing in
+  for each key it lacks, zeros for a slot and a contract that answers every
+  call with zeros, and loads the first keys the run lacked at once, accounts,
+  slots and block hashes side by side: 64 keys at first and four times the
+  round before's once a run reads again what that round left unloaded. A call
+  that walks a list a contract keeps as links, each value naming the next
+  slot, has a run read the links itself once three rounds in a row lacked one
+  slot of that contract each, and the contract's whole storage is read at once
+  when it is small; so is the storage of a contract a run lacks 32 slots or
+  more of, as a quote over a pool's ticks does, when its units take 32 KiB a
+  lacked slot at most. A contract a call only runs is loaded by its code
+  alone, and its balance and nonce once a run reads them. A call asked before
+  loads what it read then before its first round, at whatever block it is
+  asked. Archived calls take their block's header alone, reads of the same
+  range at the same moment share one request, and an archive read stops once
+  its request is gone or past its deadline. On fresh nodes reading the
+  published Mainnet archive, the median first call of 56 calls that wallets
+  and dashboards send takes 0.5 s, 4 ms asked again and 6 ms 500 blocks later;
+  a lending market's read of 272 contract calls takes 13.7 s (11.0 to 22.0 s),
+  0.25 s asked again and 0.41 s 500 blocks later. The archive mode guide gives
+  each rule.
 - Experimental: a node whose configuration names `[archive.remote]`, as one
   that runs processors or a backfill on a published archive does, keeps the
   index bundles the server lists in its data directory, as `leani archive
@@ -119,6 +225,47 @@ record, and documented RPC contracts.
   250 to 370 first calls a second over 64 connections, bound by the network,
   and 2,750 to 3,000 a second asked a second time over 32 connections; on a 1
   Gbit/s line, 3,350 first calls a second over 256 connections.
+- JSON-RPC answers `eth_feeHistory` for up to 1,024 blocks and 100 reward
+  percentiles, as Geth caps them: it asks for its blocks 32 at once, reads
+  headers alone when no percentiles are asked, computes the next block's blob
+  base fee with the blob parameters in force at that block, refuses a range a
+  reorg changed during the read with `recent_reorg_during_read`, and gives up
+  at the 60-second deadline of state reads. 1,024 blocks with two reward
+  percentiles take 10 s at an archived block and 15 s at the newest, on a
+  fresh node.
+- Experimental: `rpc.state_from_peers`, which a node with an `[archive]` has
+  unless its configuration sets it to `false`, asks execution P2P peers that
+  serve `snap/1` for the state of recent blocks: the trie nodes on each key's
+  path, and code by its hash. A read goes to the peer expected to answer
+  soonest, by how long its answers took lately and the requests it has in
+  hand, and to the next peer too once it has waited 300 ms; proof endpoints
+  are asked only for a read no peer answers within half a second, and the
+  first answer that leads to a verified state root counts. A call loads what
+  it reads in rounds, 64 accounts, storage proofs or pieces of code at a time,
+  up to 24,000 accounts and slots in 4,096 rounds, and fetches the contract a
+  proxy hands its calls to along with the proxy, for EIP-1967, ZeppelinOS and
+  EIP-1822 proxies, EIP-1167 clones and EIP-7702 delegations. One that walks a
+  list in a small contract, once three rounds in a row lacked one slot of that
+  contract and nothing else, has a peer send the contract's storage as one
+  `snap/1` range, when the proof of one of its slots shows some 5,000 slots at
+  most, and takes it only when it hashes to the storage root the account's
+  proof named. The node keeps what it proved: a slot's value by the storage
+  root it was proven under, so a slot of an account whose storage did not
+  change needs no proof at a later block; the accounts and slots a call read,
+  a million over all calls and on disk in the archive's cache, so a call asked
+  again, as a wallet asks at every block, proves them in one round; and
+  contract code, in that cache within `max_disk`. From Amsterdam on, a read at
+  a later block brings the accounts proven at an earlier one to it with the
+  blocks' access lists. `eth_getProof` answers at retained attested blocks,
+  from peers or endpoints, and at `latest` proves the newest attested block. A
+  balance scan over 460 tokens takes 1.6 s on a first call and 0.4 s at a
+  later block.
+- Experimental: range queries on the archive. `leani_getStorageHistory` lists
+  one slot's changes over a range from the corpus, or its value after each
+  sampled block; `leani_callRange` answers `eth_call` at each sampled block of
+  a range, in up to four jobs at once, each reading a key's changes over its
+  blocks once for steps up to an era. A range the archive does not hold whole
+  is refused with `outside_archive`, naming the first and last block it holds.
 - Experimental: reducers read the archive's state after any block through
   `ReducerTransaction::chain_state` when the node has `[archive]`, in `serve`
   and in standalone backfills, which open the archive on a reducer's first
@@ -189,6 +336,16 @@ record, and documented RPC contracts.
   the archive instead of from that block's header. A sampling interval that
   would make one frame hold more block hashes than the frame budget fails with
   a budget error.
+- Experimental: an Etherscan-compatible account API on the archive, at
+  `GET /api` and `GET /v2/api` of the JSON-RPC listener of a node with
+  `[archive]`, for tools that find an address's transactions through
+  Etherscan, such as rotki: `txlist`,
+  `txlistinternal` from call traces, `tokentx`, `tokennfttx`,
+  `token1155tx`, `txsBeaconWithdrawal`, `balance` and `getblocknobytime`,
+  for the transactions the archive's activity of the address names. It
+  answers a `Host` that is an IP address, `localhost` or a name in
+  `rpc.allowed_hosts`, and any other name with HTTP 421, as the native API
+  does with `api.allowed_hosts`.
 - `api.allowed_origins` and `rpc.allowed_origins` take browser extension
   origins, such as `chrome-extension://<id>`, which extension wallets call
   from, and `<scheme>://*`, such as `moz-extension://*`, for every extension
@@ -196,6 +353,55 @@ record, and documented RPC contracts.
   it on every response, so a page of that origin reads the answers without a
   proxy in between. `leani archive serve` takes such origins as
   `--allow-origin`.
+- Experimental: JSON-RPC for wallets. `eth_estimateGas`,
+  `eth_createAccessList` and `debug_traceCall` run wherever `eth_call` does,
+  on indexed, archived or proven state, so at the head too; estimates try
+  21,000 gas for a plain transfer first and stay within what the sender can
+  pay at the call's fee cap, as Geth's do. `eth_call`, `eth_estimateGas` and
+  `eth_createAccessList` take Geth's state override as third parameter, and
+  `debug_traceCall` takes it as `stateOverrides`. `eth_maxPriorityFeePerGas`
+  and `eth_gasPrice` suggest fees as Geth's oracle does, from the tips of the
+  last 20 blocks. `eth_sendRawTransaction` hands a signed transaction to the
+  first of `rpc.transaction_relays` that takes it; until its sender's latest
+  nonce passes it, `eth_getTransactionByHash` answers it as pending,
+  `eth_getTransactionReceipt` with `null`, and `eth_getTransactionCount` at
+  `pending` counts it. State reads and calls take the `pending` tag as
+  `latest`. A call whose caller cannot pay the value it sends fails with
+  `execution halted: OutOfFunds`, as Geth and reth do.
+- Experimental: archive mode: an `[archive]` table serves `eth_getBalance`,
+  `eth_getTransactionCount`, `eth_getCode`, `eth_getStorageAt` and `eth_call`
+  at every block a retro-BAL corpus holds, from the key's last change at or
+  before the block in the corpus, its periods and a base, plus
+  `eth_estimateGas`, `eth_createAccessList`, `debug_traceTransaction`,
+  `debug_traceBlockByNumber` and `debug_traceCall` (`callTracer`,
+  `prestateTracer` with `diffMode`, the struct logger), `trace_transaction`
+  and `trace_block`, and `leani_getAddressActivity`. A transaction is traced
+  on the state right before it, without executing the block's earlier
+  transactions. Optional period files cross 32 or 128 eras with one lookup, a
+  base holds the state after an era in the corpus's format, a hash locator
+  answers transactions and blocks by hash, and a corpus with its periods can
+  be read from a web server by byte range through a release a trusted signer
+  signed, files above 256 MiB from pieces of 256 MiB that a CDN caches,
+  keeping any of their files on local disk and their indexes in a bundle. An
+  address index, kept in up to three segments split as the locator is, lists
+  the eras that hold each address, which an address's activity then reads
+  instead of every era's filter. `leani archive generate` builds period files,
+  bases, address and key indexes, locators and index bundles, `leani archive
+  verify` checks every file before it is published, and `leani archive sign`
+  signs the release. Each file is named by its root and the bundle by its
+  hash, so a CDN may cache them for good; a base carries its last header and
+  block hashes from eraE (`--erae-endpoint`) and is listed only once its
+  recomputed state root matches that header. A corpus records where an account
+  that holds nothing starts or stops existing, which Mainnet's state held
+  until block 14,049,881, so a base of any block matches its header and
+  archived calls, estimates and traces run from genesis, where such accounts
+  change a call's gas. `leani archive proofs` counts the zkVMs whose Ethproofs
+  proofs of a corpus's blocks verify, with verifiers of the operator's choice,
+  for the block hashes the corpus holds; `/metrics` counts the corpus records
+  reads take. A node that only serves an archive needs no processors; its
+  `/v1/status` then names no `processor`. A call or an estimate that an
+  archive read fails reports the reason the other archive reads give:
+  `state_read_timeout`, `block_not_archived` or `archive_read_failed`.
 - Experimental: from Amsterdam, P2P sources supply `StateDiffs`: each block's EIP-7928
   block access list, fetched over eth/71 and accepted only when it hashes to
   the verified header's `block_access_list_hash`, one diff per account
@@ -281,6 +487,15 @@ record, and documented RPC contracts.
   those slots. Regenerated diffs name keys through their preimages; for
   peers' access lists, which carry none, it guesses the owners' keys and
   keeps every later write to a slot it holds.
+- Experimental: JSON-RPC answers `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode`,
+  `eth_getStorageAt`, and `eth_call` from an `account-state` index, then from
+  untrusted `rpc.proof_endpoints` whose `eth_getProof` answers must lead to a
+  verified state root; proven accounts follow later blocks through their
+  access lists, and without them `latest` is the newest attested block.
+  `eth_call` runs evm2 on that state. `eth_getBlockAccessList`
+  and `eth_getBlockAccessListRaw` serve retained lists that a header commits
+  to. Such a node reports the `leani-state-v1` profile, and
+  `/v1/capabilities` marks `eth_call` supported.
 - `leani erae export --out <folder>` writes eraE files for complete, finalized
   post-merge eras from execution P2P and adds each to the folder's
   `checksums_sha256.txt`, so the folder serves blocks after the public
@@ -341,6 +556,12 @@ record, and documented RPC contracts.
 - Concurrent processor calls share cold account, storage and block hash
   lookups at the same immutable height in an archive release. A reducer
   finishing on an older release leaves the current release's cache intact.
+- Concurrent `eth_getStorageAt` reads of one finalized slot share their
+  archive lookup. Larger reads depend on the number of distinct slots
+  requested from the contract at that block. A small plan that did
+  not fit can grow as more slots are requested, up to 1 MiB of units.
+  Decoded maps share a capacity limit. If the base alone exceeds the
+  read budget, the archive skips planning later files.
 - Native processors can use `ChainCalls::preload_batch` to predict up
   to 256 calls before reduction and `ChainCalls::call_batch` to overlap
   archive reads for up to 16 independent calls after one block. The
@@ -360,6 +581,8 @@ record, and documented RPC contracts.
   large. This reduces repeated state reads in dense stretches.
 - Historical processors that read chain state also end a batch at 256 KiB
   of mapped payload so a burst of results can reach subscribers sooner.
+- Range calls choose between point reads and key histories from each
+  worker's sample density. Sparse storage samples skip intervening eras.
 - Backfills write ordered delivery records in groups and reuse the
   measured JSON event sizes when building subscription batches.
 - Historical jobs that read chain state start with smaller commit batches
@@ -406,6 +629,17 @@ record, and documented RPC contracts.
   first block, where it sent about nine requests one after another. A
   mirror that answers no range named by its end is asked for the size
   first, as before.
+- A JSON-RPC batch over HTTP of lookups of bounded size (a transaction, a
+  receipt, a block without its transactions, an account's balance, nonce,
+  code or slot, a call) runs up to 50 of them at once and answers in the
+  batch's order, where it ran them one after another: a tool that fetches
+  25 transactions in one batch from a remote archive waited for their sum.
+  A batch with any other call still runs in order.
+- On a node that follows its chain, a read at `latest` (a block, state, a
+  fee, an open log range) is refused as retryable with `head_stale` once
+  the newest block is more than two minutes old, and `eth_syncing` reports
+  the node behind, so a wallet never takes a head that stopped for the
+  chain's. `eth_blockNumber` and reads by number or hash answer as before.
 - Consensus P2P finality asks peers for finality every minute instead of
   every 12 seconds, a poll for a slot's head takes at most 1.4 seconds, and
   failed polls reconnect only once no connected peer is left or three failed
@@ -462,6 +696,14 @@ record, and documented RPC contracts.
 
 ### Fixed
 
+- `eth_simulateV1` skips the unrelated account reads that preceded a
+  simulation on a remote archive, even for an empty block.
+- Archive state read failures keep file paths and origin diagnostics out of
+  RPC responses and processor errors, including traces, simulations and
+  pinning status. Debug logs identify the file when available. Hash checks
+  observe the state read deadline and parallel simulations honor the
+  caller's cancellation. A state read that times out during a range call
+  reports `state_read_timeout`, as it does for a single call.
 - The workspace keeps the Wasm interpreter in one codegen unit even
   when the rest of the node uses several. On Apple Silicon, splitting
   the interpreter with `lto = "off"` could abort the node while loading
@@ -492,6 +734,11 @@ record, and documented RPC contracts.
   index rules out every change to the account.
 - A single history delivery larger than the node's entire history budget
   fails with its size and limit instead of waiting indefinitely for pruning.
+- Concurrent `eth_getFilterChanges` calls on the same filter no longer
+  read the same cursor and deliver a block twice. Polls return the logs or
+  pending hashes that fit, even partway through a block. Dense log
+  filters scale later reads to the number of blocks that fit. Transactions
+  recorded after the snapshot remain available for the next poll.
 - A smaller maximum encoded batch size on a history subscription or
   stream also lowers the default target when it would exceed the maximum.
 - History subscriptions check available consumer work before reduction.
@@ -509,6 +756,8 @@ record, and documented RPC contracts.
   writer and the processor available for live blocks and other jobs.
 - History commits include deferred live blocks in sparse range checks
   and clear the deferred record for each block hash they apply.
+- `simulate_call_range` includes the lowest and highest heights of each
+  worker's input when callers supply blocks out of order.
 - The archive record cache rotates before a decoded unit would exceed
   its share of the configured byte budget.
 - Inspecting a completed subscription gives its worker time to save the
@@ -548,11 +797,22 @@ record, and documented RPC contracts.
   A server answering with the right length at the wrong offset can no
   longer populate the cache with another range's bytes. The returned
   interval must also fit any file size the server reports.
+- Contract diff reads bound the changes kept from each era by the page
+  size. Range calls that watch an account track distinct changed blocks
+  even when many storage slots change in the same block.
+- Polling filters page through long log ranges, respect `safe` and
+  `finalized` bounds, and include block hashes from archive releases.
+  An oversized reply no longer consumes the changes it cannot return.
 - Repeating an archived storage read can use the cached word without
   fetching the contract's entire storage.
 - A reducer using chain state refuses to commit when the state provider
   reports a different hash for the block it is reducing. A conflict
   aborts the whole historical batch before subscribers see any changes.
+- Pinned HTTP reads keep omitted log bounds, nested block tags, archive
+  ranges and the blob base fee at the requested height. The fork endpoint
+  refuses transaction submission and live polling filters.
+- `eth_getLogs` and state reads by block hash can use an archive locator
+  without a separate header source. The corpus must confirm the full hash.
 - The archive logs reader streams through a bounded queue and enforces the
   frame count, individual frame size and resident memory budgets. Cancelling
   a read stops decoding the rest of the chunk.
@@ -602,6 +862,9 @@ record, and documented RPC contracts.
   one it holds from the same checkpoint, such as a later slot naming a lower
   block or another hash for the same block, so a restart never bootstraps
   from a contradicting anchor.
+- `eth_getBlockByNumber` and `eth_getBlockByHash` answer a block with
+  uncles, naming the uncles an eraE source's body of the block holds,
+  checked against the block's header; they refused every such block.
 - A backfill's P2P fallback anchors on chains past Gloas: execution peers
   number the block a light-client header names by hash alone, as they do for a
   running node. It stopped with "no execution peers are configured to number

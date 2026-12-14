@@ -6793,14 +6793,14 @@ async fn serve(path: &Path, registry: &ProcessorRegistry) -> Result<Exit> {
     );
     let rpc = leani_rpc::http_router_with_progress(
         store.clone(),
-        rpc_progress.clone(),
+        Some(rpc_progress.clone()),
         blob_schedule.clone(),
         rpc_config.clone(),
         committed_events.clone(),
     );
     let rpc_websocket = leani_rpc::websocket_router_with_progress(
         store.clone(),
-        rpc_progress,
+        Some(rpc_progress),
         blob_schedule,
         rpc_config,
         committed_events.clone(),
