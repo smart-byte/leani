@@ -182,6 +182,38 @@ pub trait Processor: Send + Sync {
 `map` is deterministic and may execute in parallel. It converts requested
 source material into a compact, versioned delta.
 
+Native processors that declare `reads_chain_state()` can implement
+`preload_chain_state(frame, state)` for reads they can predict from the
+frame. For example, a swap processor can take the recipient from the log
+and call `ChainCalls::preload` for its token balance. The historical mapper
+can run this step in parallel on a remote archive after mapping and before
+acquiring the store writer. Local archives and live reductions skip it.
+
+Preloads may be skipped, repeated, cancelled or completed out of order.
+The supplied view refuses reads above the frame's height. The mapper
+takes only frames ready now, up to eight per preload slot and 64 in
+total. Each eligible frame contributes four reads per log present in
+the frame, with a minimum of 32 and a maximum of 1,024. The group can
+spend at most 4,096 reads. In groups of at least eight, a frame that
+contributed fewer than 256 reads can borrow up to that total from the
+group. Unused allowances cause no archive requests.
+
+If a small frame leads to a wide set of independent reads, a native
+processor can call `state.hint_preload_reads(total)` before issuing them.
+The estimate includes reads already made on that frame. It can raise
+the allowance within the same caps. `ChainCalls` supplies estimates
+for batches and for wide sets of keys discovered during execution.
+
+The pipeline allows up to eight concurrent preloads within its mapper
+concurrency and 32 simultaneous reads per preload slot across jobs.
+A whole group shares a five-second deadline and releases its frames
+in block order. Its reads can finish while the writer commits an earlier
+batch. Dropping the stream cancels outstanding preloads.
+
+Never use a preload to mutate processor state or supply an output. Run
+the call again in `reduce`, using the transaction's chain state. The
+archive reuses verified data, and the reducer checks the block it commits.
+
 `finality_variant_checksums` defaults to the exact delta checksum. A processor
 whose mapped payload embeds included/finalized state must override it by
 decoding the validated delta and returning only the checksums produced by
@@ -192,7 +224,30 @@ other payload difference as equivalent.
 `reduce` applies that delta through the core-owned transaction. Processors can
 read and mutate namespaced collections/indexes and emit domain changes, but
 cannot access SQLite directly. The core captures preimages and commits state,
-coverage, cursor, undo, and changes atomically.
+coverage, cursor, undo, and changes atomically. On a node with an archive, the
+transaction's `chain_state()` also reads Ethereum state after any block the
+archive holds up to the block being reduced. Without an archive it returns
+`None`. A reduction keeps one archive release from its first request for a
+chain state through its block hash check, even during a refresh.
+An unfinalized reduction checks for a conflicting fork before fetching
+account, code or storage data and again before commit. If the provider
+lacks the current height, the check compares the parent when known.
+A conflict at either check returns `ProcessorError::Unavailable`.
+A read above the block being reduced fails with
+`ProcessorError::Input`.
+
+A reducer that returns `ProcessorError::Unavailable` says that what it reads
+is not there now and may be later, as a chain state read does for a proof
+nobody gave yet. The core then tries the block again instead of failing the
+processor: a live lane pauses at the block (`processor_input_unavailable`)
+and replays it after growing waits while the other processors go on, and a
+backfill tries the batch again for a bounded time before the job fails. A
+block-local processor configured with `on_unavailable_input = "skip"` and
+block-versioned delivery has the block set aside and filled later instead,
+so its reducer may run for a block after it ran for later ones. Any
+other error fails the block as before, so a reducer hands a state read's
+error on unchanged and returns `Unavailable` itself only for input that a
+later try can find.
 
 The core derives each change's undo from its key's mutation, so emitted
 changes must describe each key's net mutation in the block: at most one change

@@ -23,11 +23,17 @@ Every checked profile is a complete configuration that `leani doctor` validates.
 | `job-result` | One bounded result and delivery contract for a finite job | Reports and batch outcomes |
 | `full` | Complete configured output collection | Small, intentionally permanent application datasets |
 
+Archive mode is not a lifecycle profile. A node with an `[archive]` table
+answers historical state reads, `eth_call` and traces from a retro-BAL corpus,
+and needs no processors. It is experimental; see
+[archive mode](/docs/guides/archive-mode/).
+
 The `windowed` profile keeps one entity per decoded event, without
 `key_fields`. That keeps its `evm-events` processor block-local: on-demand
 backfills and materialization jobs accept its ranges in any order, and its
 finalized coverage compacts. Keyed output makes the processor ordered, which
-refuses materialization jobs and keeps one coverage row per applied block.
+refuses materialization jobs and keeps one coverage row per block its live
+lane applies.
 
 Copy the closest file from `config/modes` to `./leani.toml`, change its `data_dir`, processor
 identity, start block, source credentials, and budgets, then run:

@@ -69,8 +69,8 @@ its operator requests them as `POST /admin/v1/materialization-jobs`.
 3. **Request the kept ranges.** `liveGapBackfill(range, request)` from
    `@smart-byte/leani-sdk/backfill` builds the `fill_missing` subscription
    with the idempotency key `live-gap:{consumer}:{fromBlock}-{toBlock}`.
-   Creating it again for the same range returns the same subscription; a hole
-   that history has partly filled meanwhile is a new range, so remember what
+   Creating it again for the same range returns the same subscription until
+   deletion. A partly filled hole is a new range, so remember what
    you already requested. Drop a range once its subscription exists. When a
    request fails, keep the range and try again later: a failing request must
    never hold the live lane back.

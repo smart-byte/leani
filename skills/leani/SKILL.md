@@ -24,7 +24,9 @@ keeps only the result the question needs. Work in this order:
 
 1. **Use a built-in processor if one fits.** They cover block summaries,
    decoded contract events (`evm-events`), ERC-20 balances, transactions
-   between one address pair, Uniswap pools, blobs, and rollup transactions.
+   between one address pair, Uniswap pools, blobs, rollup transactions, and,
+   from Amsterdam on, exact account and storage state (`account-state`),
+   which also answers `eth_getBalance`, `eth_getStorageAt`, and `eth_call`.
    [references/processors.md](references/processors.md)
    (`leani guide processors`) lists them and their configuration.
 2. **Otherwise write a custom processor.** That is the normal path, not a
@@ -49,9 +51,13 @@ keeps only the result the question needs. Work in this order:
 3. **Backfill the range, serve, and query.** Check coverage before you report
    a number.
 
-Leani keeps no EVM state, so it refuses `eth_call`, `eth_getBalance`,
-`eth_getCode`, `eth_getStorageAt`, `eth_estimateGas`, and traces. Use an
-execution provider for those. Derived balances and prices are processor
+By default Leani keeps no EVM state, so it refuses `eth_call`,
+`eth_getBalance`, `eth_getCode`, `eth_getStorageAt`, `eth_estimateGas`, and
+traces unless a processor above, a proof endpoint, or archive mode answers
+them. Archive mode (experimental) answers historical state reads, `eth_call`,
+and traces from a published archive: see
+[archive mode](https://leani.dev/docs/guides/archive-mode/). Use an execution
+provider for the rest. Derived balances and prices are processor
 outputs with a documented scope, not a replacement for arbitrary state.
 
 ## Rules for running the CLI

@@ -46,6 +46,39 @@ only through the `leani` host ABI. Within its limits it can still spend CPU,
 memory, and storage, publish wrong output under its own instance, and stall
 that instance's lane by failing.
 
+## Archive mode
+
+With an `[archive]` table, a node answers history state from a corpus that the
+publisher built, not from its own execution. What it trusts depends on where
+the corpus comes from; see [archive mode](/docs/guides/archive-mode/).
+
+- A node with `[archive.remote]` trusts the release signers it is configured
+  with, `threshold` of them, and no others. `leani archive serve` reads
+  `https://archive.leani.dev/v1/` for Mainnet and Sepolia only, and trusts that
+  archive's built-in signer addresses unless `--signer` names others; any other
+  chain or archive needs `--remote` and `--signer`. The built-in address is listed in
+  [serve a remote archive](/docs/guides/archive-mode/#serve-a-remote-archive-with-one-command).
+- A signed release binds the corpus, periods and logs manifests to the
+  signers' signatures, and each record a node reads is checked against the root
+  its manifest lists. A server, cache or network can therefore withhold data or
+  hold a node at an old release, which is reported after 30 days, but it cannot
+  alter a record without the check failing.
+- Before Amsterdam the publisher is trusted for the content of state diffs.
+  No header commits to an access list, so no node can check those changes
+  against the chain: the signature shows who published them, not that they are
+  right. From Amsterdam on, the replay that writes the corpus checks each
+  block's access list hash against its header.
+- With `rpc.state_from_peers`, which is on when `[archive]` is set unless it is
+  set to `false`, recent state comes from execution P2P peers, with proofs
+  checked against the verified state root. The peers learn the hashed addresses
+  and slots asked about.
+- `rpc.proof_endpoints` and `rpc.transaction_relays` are endpoints the operator
+  chooses, and each sees the requests sent to it: a proof request reveals the
+  addresses and slots it asks about, and a relay sees each signed transaction
+  before any block includes it. A proof endpoint can withhold state but not
+  forge it. Without a relay, `eth_sendRawTransaction` sends each transaction to
+  public execution peers.
+
 ## Controls
 
 - strict TOML with unknown-field rejection and localhost defaults;
@@ -90,7 +123,9 @@ that instance's lane by failing.
   configurable;
 - browser isolation for loopback listeners: the native API answers a `Host`
   that is an IP address, `localhost`, or a name in `api.allowed_hosts` (421
-  otherwise), so a page that points its own name at 127.0.0.1 is refused;
+  otherwise), so a page that points its own name at 127.0.0.1 is refused,
+  and so does the Etherscan-style API on the JSON-RPC listener with
+  `rpc.allowed_hosts`;
   both listeners refuse a browser `Origin` that is neither loopback nor
   allowed (403), on streams and WebSocket upgrades too; the native API also
   refuses a GET or HEAD that another site's page sends without an `Origin`
@@ -125,7 +160,7 @@ that instance's lane by failing.
   read or a stream batch, and on live streams by block boundaries; the
   generic consumer routes refuse consumers of split live streams, whose
   sessions fence renewal and acknowledgement;
-- no CORS layer; administrative routes share the native API listener and its
+- the native API sets no CORS headers; administrative routes share the native API listener and its
   bearer authentication, so binding it beyond localhost exposes those routes
   as well;
 - Wasm processors: the node refuses any import outside the `leani` ABI, runs

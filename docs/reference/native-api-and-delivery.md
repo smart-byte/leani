@@ -218,8 +218,10 @@ ranges. If another overlapping job covers one of those blocks first, the
 subscription still republishes that verified block into its independent stream;
 shared processor coverage cannot silently satisfy another subscription's
 delivery obligation. Completed, failed, and cancelled jobs are terminal and are
-never retried implicitly; re-submitting a request with the same idempotency key
-returns the terminal job's status.
+never retried implicitly. Until deletion, submitting the same request with
+the same idempotency key returns the terminal job's status. Deletion frees
+the key. Creating the subscription again starts a fresh history stream with
+its own sequences and cursors, even if the subscription ID is reused.
 
 A failed subscription is retried explicitly with `POST
 /admin/v1/backfill-subscriptions/{id}/retry`, for example after a transient
@@ -318,7 +320,12 @@ export interface ProcessorCoverage {
 ```
 
 `paused` and `failed` report the processor's live lane; `/v1/network/status`
-gives its `pauseReason` and first unapplied block (`liveGap`). Otherwise
+gives its `pauseReason` and first unapplied block (`liveGap`), with
+`sinceUnixMs`, when the lane stopped applying, and `waitsFor`, what a lane
+whose input is unavailable waits for, in words. `deferredBlocks`, present
+for a processor with `on_unavailable_input = "skip"` that set blocks aside,
+gives how many (`blocks`), the lowest (`oldestBlock`), since when
+(`oldestSinceUnixMs`) and what it waits for (`oldestWaitsFor`). Otherwise
 `starting` means nothing is applied yet and `backfilling` that the processor's
 range has gaps. `catching_up` means it has none but the processor has not
 reached the chain's finalized head (`chainFinalizedHead`), or the node is not
@@ -953,7 +960,10 @@ describes optional typed read wrappers. Applications should persist or select
 the processor instance and use `basePath`; aliases are conveniences and may be
 absent when several instances use the same extension.
 
-`ethereumRpc` names only `eth_call`, which the node never serves. The
+`ethereumRpc` names only `eth_call`: `supported` with a `coverage` when
+JSON-RPC answers state reads, `indexed_or_proven_state` from an
+`account-state` processor, `rpc.proof_endpoints` or peers and `archived`
+from an `[archive]` alone, else unsupported with a `reason`. The
 JSON-RPC method `leani_getCapabilities` reports the support and coverage of
 each RPC method on the RPC listener itself, so an Ethereum-library integration
 can inspect the endpoint without knowing the aggregate API port.

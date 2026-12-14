@@ -75,7 +75,9 @@ leani processor run --template event-decoder \
 instance into a throwaway data directory: it uses the configuration's sources,
 trust, and finality, ignores its processors, and never touches its data
 directory. Give it a module file instead of `--template` to run your own, and
-`--param key=value` to set single parameters.
+`--param key=value` to set single parameters. `--processor <id>` runs a
+registered processor the same way, such as a built-in one, with the
+parameters as its settings.
 
 ## Write a processor
 
@@ -401,7 +403,7 @@ Rust SDK's; TypeScript spells them in camel case.
 | `calldata` | a transaction's `input` |
 | `senders` | a transaction's `from` |
 | `blob_fields` | a type-3 transaction's `max_fee_per_blob_gas` and `blob_versioned_hashes`, and its receipt's `blob_gas_used` |
-| `receipt_outcome` | a receipt's `success`, `gas_used`, and `effective_gas_price` |
+| `receipt_outcome` | a receipt's `success`, `gas_used`, and `effective_gas_price`; `success` is empty before Byzantium, whose receipts hold a state root instead |
 | `receipts` | a receipt's `logs`, with `receipt_outcome` |
 | `logs` | the block's `logs`; a log's `transaction_hash` also needs `logs_with_transaction_hash` |
 | `withdrawals` | the block's `withdrawals` |
@@ -427,6 +429,26 @@ live lane waits for their history.
 state namespaces hold any bytes and are never exposed. Reads see the block's
 own earlier writes. The node captures undo and commits state, coverage,
 cursor, and changes atomically.
+
+**Chain state.** On a node with an [archive](/docs/guides/archive-mode/),
+`reduce` reads the chain's state after any block the node holds it for, up to
+the block being reduced:
+`chain_account` (balance, nonce, and code hash), `chain_storage` (one slot),
+`chain_code`, and `chain_block_hash`, which is `None` for a block the state
+does not hold. A read above the block being reduced fails the reduce with an
+input error, whichever of these calls makes it. A module declares that it
+reads chain state by importing the
+call, which its build does once the code uses one of these methods; a node
+without an archive refuses to load such a module, and so does an ad-hoc run,
+instead of failing its blocks. A read the node cannot answer, such as of a
+block past its archive's last in a standalone backfill, fails the block, as
+it fails a native reducer; one it cannot answer yet makes the node
+[try the block again](/docs/guides/contract-calls/#when-state-is-not-there-yet). A `block_local` processor may read chain state too: the block alone
+decides it. Each read is a lookup of its own, which over a remote archive
+waits on the network, so read the keys a block needs, not a contract's whole
+storage. `examples/wasm-processors/chain-reads` reads an account, its code,
+and chosen slots after every block, in Rust and TypeScript. A module cannot
+run a contract call; a [native processor](/docs/guides/contract-calls/) can.
 
 **Changes.** Publish with `emit_upsert`/`emit_delete`, or `upsert`/`remove` to
 write and publish together. A block publishes at most one change per key; the
@@ -457,6 +479,7 @@ Defaults, overridable per instance in `[processors.settings.limits]`:
 | `value_bytes` | 8 MiB | a delta, entity, state value, change payload, or hash input is larger |
 | `changes` | 100,000 | one block emits more changes |
 | `host_calls` | 1,000,000 | one block's reduce makes more state accesses and emits |
+| `chain_reads` | 4,096 | one block's reduce reads chain state more often |
 
 Fixed for every module: names of collections, namespaces, indexes, and change
 kinds up to 128 bytes; keys up to 64 KiB; at most 10,000 entries per scan;
@@ -464,6 +487,20 @@ kinds up to 128 bytes; keys up to 64 KiB; at most 10,000 entries per scan;
 per call; and a function table of at most 10,000 elements.
 
 ## Performance
+
+Build the node with the workspace release profile. On Apple Silicon a
+host built with `lto = "off"` and multiple codegen units for `wasmi` can
+overflow its stack even when loading a valid module. The workspace keeps
+`wasmi` in one codegen unit. If another workspace embeds the node, put
+the same setting in its root `Cargo.toml`.
+
+```toml
+[profile.release.package.wasmi]
+codegen-units = 1
+```
+
+This setting applies to the host. A guest module can use its own build
+profile. Increasing guest fuel or memory cannot fix a host stack overflow.
 
 Measured in release on an Apple Silicon laptop with the same ERC-20 decoding
 done by the native `evm-events` processor and by the `erc20-transfers`

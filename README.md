@@ -56,9 +56,12 @@ A node replaces three services you would otherwise rent:
 
 - **A metered RPC.** JSON-RPC from your own node: blocks, transactions,
   receipts, logs, and reorg-correct subscriptions. Point viem at
-  `http://127.0.0.1:18545`. Leani keeps no EVM state, so `eth_call`, balances,
-  and traces fail explicitly; keep a provider for those. See the
-  [method matrix](docs/reference/ethereum-json-rpc.md).
+  `http://127.0.0.1:18545`. By default a node keeps no EVM state, so `eth_call`,
+  balances, and traces fail explicitly unless the `account-state` processor or
+  a proof endpoint answers them; keep a provider for the rest. Archive mode
+  (experimental) answers historical state reads, `eth_call`, and traces from a
+  published archive: see the [archive mode guide](https://leani.dev/docs/guides/archive-mode/).
+  See the [method matrix](docs/reference/ethereum-json-rpc.md).
 - **A hosted indexer.** [Processors](https://leani.dev/docs/reference/processors/)
   keep only your app's data: built-in ones for blocks, blobs, token balances,
   events, and Uniswap pools, or

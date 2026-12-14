@@ -1,0 +1,829 @@
+---
+title: Serve archive JSON-RPC from a corpus
+description: Answer state reads, eth_call, gas estimates, access lists and traces at any block from a retro-BAL corpus, its periods and bases, locally or from a web server.
+section: guides
+order: 21
+audience:
+  - operator
+status: preview
+---
+
+**Experimental.** Archive mode's commands and answers may change before
+1.0. The corpus `leani archive generate corpus` writes and the files the
+other `leani archive generate` steps build follow
+[version 1 of their format](/docs/reference/retro-bal-format/). Files of
+that format are published at `https://archive.leani.dev/v1/` for Ethereum
+Mainnet and Sepolia, so version 1 is frozen: a change its readers would
+misread takes a new version, in which archives are written again.
+
+An archive node answers what any account held at any block. Leani answers
+the same questions from these file sets instead of an archive database:
+
+- a **retro-BAL corpus** that `leani archive generate corpus` writes: every change of every
+  balance, nonce, code and storage slot, one file per era of 8,192 blocks,
+  indexed by key (see [the corpus format](/docs/reference/retro-bal-format/));
+- **period files, bases, an address index and key indexes** that `leani archive generate`
+  builds from the corpus: a period holds each key's last change over 32 era files, a
+  base the state after an era as one file, the address index which eras hold each
+  address, and a key index which eras of a run of 32 change each key;
+- **eraE files** for headers, transactions and receipts, which the node
+  already reads as a history source.
+
+`leani archive generate` makes them all in one run, each step going on from
+what an earlier run left: the corpus through the newest finalized block, its
+periods, a base after each era holding January 1, a logs corpus, a hash
+locator, the address index, the key indexes and an index bundle, laid out in one directory as
+`leani archive publish` reads it. It says what each step will do and asks
+before it starts; `--yes` does not ask. A run that stops, or is stopped,
+goes on where it was when started again: each file appears whole or not at
+all, and a locator addition cut short is finished or dropped whole. Each
+step is also a command of its own, `leani archive generate periods` and so
+on, described below.
+
+```sh
+leani archive generate --dir /srv/leani/archive --state /srv/leani/state
+```
+
+With `--follow` it keeps the archive at the chain's newest finalized block:
+it runs every step again each `--every`, 10 minutes by default, first
+writing the eraE files of the eras finalized since into the mirror folder
+`--erae-endpoint` names, as `leani erae export` does, from execution P2P
+checked against the verified finality of `--config`. Logs, the locator and a
+base's head come from those files, so the folder starts as a copy of the
+public mirror, which the follow continues. A run that fails is tried again
+on the next. Run it as a service and publish what it writes with
+`leani archive publish`:
+
+```ini
+[Unit]
+Description=leani archive
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/leani --config /srv/leani/follow.toml archive generate \
+  --dir /srv/leani/archive --state /srv/leani/state \
+  --erae-endpoint file:///srv/leani/erae/ --follow --yes
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+```
+
+A read at block N takes the key's last change at or before N, checking files
+newest first: era files, then whole periods, then a base, which ends the
+walk. A file whose key filter rules the key out costs one 4 KiB filter chunk
+and nothing more. Without a base the read walks back to block 0, whose
+changes are the genesis allocation.
+
+## What it serves
+
+With an `[archive]` table, JSON-RPC answers these methods at every block up
+to the corpus's last:
+
+| Method | From the archive |
+|---|---|
+| `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode`, `eth_getStorageAt` | The key's value after the block |
+| `eth_getAccountInfo` | Balance, nonce and code in one answer |
+| `eth_call` | evm2 on the state after the block, every rule of the block's fork |
+| `eth_estimateGas` | The least gas the call succeeds with, searched as Geth does |
+| `eth_createAccessList` | The accounts and slots the call touches, as Geth's access list tracer records them |
+| `debug_traceTransaction`, `debug_traceBlockByNumber`, `debug_traceCall` | `callTracer` (with `withLog`, `onlyTopCall`), `prestateTracer` (with `diffMode`) and, without a named tracer, the struct logger |
+| `trace_transaction`, `trace_block` | Parity's flat call traces |
+| `ots_*`, `erigon_getHeaderByNumber` | With `--otterscan`, [Otterscan](https://otterscan.io) API level 8 includes block details, calls, internal transfers, a contract's creator and an address's transactions |
+| `leani_getAddressActivity` | Every change of an address's balance, nonce, code and attributed slots, such as token balances |
+| `leani_getContractDiffs` | A contract's balance, nonce, code and storage changes with an optional slot filter |
+| `leani_getStorageHistory` | Every change of one slot over a range, or its value at each step |
+| `leani_callRange` | Call results at a fixed interval, at explicit blocks or when a watched account or slot changes |
+| `eth_getTransactionByHash`, `eth_getTransactionReceipt`, `eth_getBlockByHash` | Through a hash locator, for the blocks it covers |
+
+A transaction runs on the state right before it: the corpus records state
+per block access index, the position within a block, so tracing the 200th
+transaction of a block does not execute the 199 before it. Headers,
+transactions and receipts come from the node's history sources, so a call or
+trace at a block needs a source that holds it, such as an eraE mirror. A
+block the archive holds counts only under the hash the archive's own files
+give it: a source that sends another, from another branch or with bytes a
+mirror changed, has failed, and the next source is asked.
+
+`eth_getProof` answers only at blocks the node keeps, from peers or
+`rpc.proof_endpoints`: the files hold no Merkle trie. Calls, estimates,
+traces and state reads cover every block: the corpus records where an
+account that holds nothing starts or stops existing, which changes a call's
+gas before Spurious Dragon (block 2,675,000).
+
+## Serve a remote archive with one command
+
+`leani archive serve` runs a node on an archive a web server publishes (see
+[Read a corpus from a web server](#read-a-corpus-from-a-web-server)), with
+no configuration file:
+
+```sh
+leani archive serve
+```
+
+Without `--remote` it reads the chain's archive on
+`https://archive.leani.dev/v1/` and trusts the releases its publisher signed,
+`0xD8170Fe83DA7B3a1b93e2D2A551160B70bC06576`, unless `--signer` names the
+addresses to trust instead. That archive exists for Mainnet (`ethereum-mainnet`)
+and Sepolia (`ethereum-sepolia`) only. Any other chain needs `--remote` and
+`--signer`, and a chain without an EVM chain specification is refused:
+
+```sh
+leani archive serve --remote https://data.example.org/archive/ --signer <publisher's address>
+```
+
+It answers JSON-RPC on `127.0.0.1:8545` and follows Mainnet past the
+archive's last block. Use `--account-api` for the Etherscan-style `/api`
+and `--otterscan` for explorer RPC methods. Both are off by default.
+For [pinned reads](/docs/reference/ethereum-json-rpc/#pinned-http-reads),
+append `/fork/` and a block number to the HTTP endpoint.
+Its data directory, `./data` unless
+`--data-dir` names another, holds the node's store, up to 20 GiB of fetched
+ranges and blocks (`--max-disk`), and the server's index bundle: the node downloads
+the bundle the signed release's corpus manifest lists and keeps it, and
+downloads it again once a release lists another. With `--no-index` the
+node skips the bundle and cold reads fetch individual file indexes over the
+network. Headers, transactions and receipts come from the
+archive's own eraE mirror, its `erae/` folder, unless `--erae-endpoint` names
+another, then from the chain's public mirror and Xatu for the blocks they
+hold, and, while the node follows the chain, from its execution peers for
+blocks up to two eras below the newest finalized one. `--port` moves the listener,
+and `--ws-port` (18546) and `--api-port` (18080) the websocket and leani's own
+API, so a second node runs beside another on one machine.
+`--threshold` sets how many of several signers must have signed a release.
+
+A browser calls the node only from an origin it allows. A page served on
+this machine, such as an explorer on `http://localhost:5100`, always may. An
+extension wallet or a hosted application needs its origin named with
+`--allow-origin`, such as `--allow-origin chrome-extension://<the wallet's id>`,
+once for each. Firefox gives an extension another id in each installation:
+`--allow-origin 'moz-extension://*'` allows every extension of the browser.
+
+When a wallet or tool gets no answer, `--log-filter info,leani_rpc=debug`
+notes every call it makes: its method, how long it took and why it was
+refused, without its parameters. A call the client stopped waiting for is
+noted as given up on, with the time it had taken.
+
+For an `archive_read_failed` response, that filter also records the file
+name when the corpus identifies one. Add
+`leani::process::archive::chain_state=debug` to the filter for the same
+information on processor reads. Check the named file against the release
+the node is reading and check that the node can access the file. If
+`leani_archiveStatus` reports a pinning error, the node log records the
+cause before the next attempt. Keep the log private.
+
+It follows Mainnet with new blocks from execution P2P peers, finality from
+the beacon chain's light client, and `latest` the newest block it verified.
+On the first start it asks two checkpoint providers for the checkpoint the
+light client starts from, shows it and asks to trust it, unless `--yes`, and
+keeps it in the data directory. State after the archive's last block is
+proven: execution P2P peers that serve `snap/1` or `snap/2` are asked first,
+and each `eth_getProof` endpoint `--proof-endpoint` names, none by default,
+only for a read no peer answers within half a second. An answer counts only when its
+proof leads to the block's verified state root, and the first that checks
+out counts. A call that walks a list a contract keeps as links, each value
+naming the next slot, lacks one slot a round: after three such rounds the
+node asks a peer for the contract's whole storage, when the proof of one of
+its slots shows some 5,000 slots at most, and takes the answer only when it
+hashes to the storage root the account's proof named. Peers learn the hashed addresses and slots asked about, and an
+endpoint every address and slot it proves, so name your own for private
+reads. Peers keep the state of about the last 128 blocks. For the blocks
+between the archive's last and those, the node keeps a tail built from the
+block access lists execution peers send, up to the newest finalized block.
+Blocks before a chain's Amsterdam fork carry no such lists, so there these
+blocks have no state. `--relay` names
+where `eth_sendRawTransaction` sends signed transactions; without it the
+node sends each one to its public execution peers. To keep a transaction out
+of the public mempool, name a private relay. With `--no-live`, `latest`
+is the archive's last block. The node skips live peers, the light client
+and proof endpoints. Remote archive and history reads still use the
+network.
+
+```sh
+leani archive serve
+cast call 0xb27308f9F90D607463bb33eA1BeBb41C27CE5AB6 \
+  "quoteExactInputSingle(address,address,uint24,uint256,uint160)(uint256)" \
+  0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48 \
+  500 1000000000000000000 0
+```
+
+For anything else, such as a hash locator or files on local disk, write a
+configuration for `leani serve`.
+
+## Configure it
+
+```toml
+[archive]
+corpus = "/srv/leani/corpus"
+# Optional: period files and bases, and a hash locator, see below.
+periods = "/srv/leani/periods"
+locator = "/srv/leani/locator"
+
+[[sources.history]]
+id = "erae"
+kind = "era_e"
+priority = 5
+trust = "trusted_dataset"
+endpoint = "file:///srv/erae/"
+```
+
+The corpus must keep every account (a replay without `--owner` or
+`--contract`), and its manifest must name the node's chain. The archive
+keeps every era file and its sidecar open, up to 4,096 files (Mainnet has
+about 3,200 eras): the node raises its open file limit to 8,192 when its
+hard limit allows. Filter chunks, decoded index pages, parsed units and
+code share a 512 MB cache. Without a followed
+chain, `eth_blockNumber` and `latest` name the corpus's last block.
+
+A node that only serves an archive needs no processors: leave out
+`[[processors]]` and, without live following, set `[sources.live]` to
+`kind = "disabled"`.
+
+To run processors alongside the archive, use `leani serve` with
+`[[processors]]` and the history sources their inputs need. With both
+live following and finality disabled, a fresh store can accept on-demand
+jobs and [history subscriptions](/docs/guides/backfill-while-following-live/#run-a-history-subscription-in-one-call).
+If the store has no recorded finalized head, each job takes the last block
+in the configured corpus as its upper bound. This includes requests with
+`toBlock: "finalized"`. It excludes the tail and leaves the node's
+consensus finality record and RPC finality tags unchanged. A node following
+the chain waits for verified finality.
+
+Native processors can [call contracts](/docs/guides/contract-calls/#call-any-contract-on-an-archive-node)
+on the archive, for example to [join swap logs with the pool's closing state](/docs/guides/contract-calls/#pair-swaps-with-the-pools-state).
+
+## Make reads faster
+
+For a remote archive, estimate the download for a frequently read pool
+before reserving disk space. This command samples the remote indexes.
+
+```sh
+leani archive pin-estimate --pin-contract 0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640 --pin-window 30d
+```
+
+Pass the same flags to `leani archive serve` to warm the disk cache and
+keep those ranges across releases. The default window is `full`. Use
+`--pin-preset` for a group of contracts or `--no-pin-logs` to fetch logs
+on demand. Check `pinned` in `leani_archiveStatus`, including
+`budgetExceeded`. The estimate is approximate and reads outside the
+cached data still need the remote archive.
+
+A read costs one key filter lookup per file between its starting point and
+the block, and an index page and unit only in the files that changed the key
+or whose filter mistakes it for one that did, about 1 in 100.
+
+**Period files** each hold the last change of every key over 32 consecutive
+eras, about 36 days, so a read crosses a period with one lookup. A period
+file takes about a third of its eras' bytes. A run of every step also
+compacts a period of each 128 eras, which a read takes in place of the four
+it spans, and keeps a range's era files until that period is listed. **A base** holds the state after
+an era: with one, a read never walks past it, and it can live on a web server
+like the rest. A key that changes thousands of times in an era, such as a
+block builder's balance, keeps its changes in fragments of about 16 KiB, so a
+read at one block takes one fragment instead of the key's whole era.
+
+```sh
+leani archive generate periods --corpus /srv/leani/corpus --out /srv/leani/periods --jobs 4
+leani archive generate base --corpus /srv/leani/corpus --out /srv/leani/periods --to-era 2946 --erae-endpoint file:///srv/erae/
+```
+
+Both list what they write in the directory's `periods.json`; `periods` names
+that directory. Run `periods` again as the corpus grows: it compacts only the
+periods it has not listed, and `--from-era` leaves out older ones. A base
+builds on the newest checked base the directory lists before it and the
+periods after that one, or on the periods from genesis when it lists no base,
+reading only the eras after them; it holds the same state either way, and
+reads every era file from genesis only when neither is listed. It carries
+the header of its last block, read from the eraE mirror, and the hashes of
+the 256 blocks before it, so a replay can start from it.
+
+`base` lists a base only once its state root, recomputed from its keys,
+matches the header of its last block, which proves that every account and
+slot in it is Mainnet's, the accounts that existed with nothing in them
+until block 14,049,881 included. A base that does not match is removed, and
+one listed before it stays.
+
+**A key index** lists, for a run of 32 eras, which of them change each key.
+A period does not help a read that starts inside its eras, since it holds
+each key as of their last block: such a read asked the key filter of every
+era back to the period's start, up to 31 lookups. With the run's key index
+it asks the index once and opens the eras it names.
+
+```sh
+leani archive generate keys --corpus /srv/leani/corpus --out /srv/leani/periods --jobs 8
+```
+
+It lists one index per complete run in `periods.json`, and one of the whole
+eras after the last complete run, which it replaces each time an era more is
+whole, so reads at the chain's head gain as well: run it again as the corpus
+grows. A node whose release names an index that is gone, as after a newer
+release replaced it, reads those eras by their filters until it reads the
+newer release. On Mainnet an index of 32 eras of 2026 is 630 to 790 MB and
+takes about half a minute with 8 jobs; the indexes of every run through era
+3239 are 38 GB and took 31 minutes. A cold read of a key at a block of
+2026 then asks 6.6 records, 36 KiB, instead of 21.1 filter chunks, 85 KiB;
+in the newest 32 eras, where the periods back to the year's base are the
+most, 10.6 instead of 23.9. With the periods of 128 eras as well, 9.7 GB
+each for 2026, those reads ask 4.4 and 4.6 records, 28 KiB.
+
+## Find transactions by hash
+
+`locator` names a directory that maps transaction and block hashes to their
+block and position, 16 bytes per hash: about 46 GB for all of Mainnet. Leani
+looks up a hash there and checks it against the block it fetches, so a stale
+or foreign locator can only miss, never answer with another transaction.
+`leani archive generate locator` adds the hashes of a block range from an
+eraE mirror:
+
+```sh
+leani archive generate locator --out /srv/leani/locator --from-block 0 --to-block 24518655 --erae-endpoint file:///srv/erae/
+```
+
+The locator is split by era into at most three segments of 256 buckets
+each: the whole years before the newest era's, the whole periods of 32 eras
+of its year, and its own period. An era added rewrites the last segment
+only, a closed period the second and a closed year the first, so a release
+that adds an era publishes the buckets of the newest period again, not the
+whole locator. `leani archive publish` releases the corpus's own `locator`
+directory unless `--locator` names another, each bucket named by its digest,
+and a node reading the archive with no `[archive] locator` of its own reads
+the release's: one range read per segment, three at most, finds a hash. The
+node checks each range against chunk hashes the release commits to, read
+beside it, so bytes a server changed fail the lookup instead of hiding a
+transaction.
+
+## Ask over ranges
+
+A value over time needs one call per block from an archive node.
+`leani_getStorageHistory` reads one slot's changes from the corpus instead,
+which keeps each key's changes together per era. USDC's total supply, slot
+11, from block 13,000,000:
+
+```json
+{"method": "leani_getStorageHistory",
+ "params": ["0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "0x0b", "0xc65d40", "latest"]}
+```
+
+The answer holds the slot's value before `fromBlock` as `before` and each
+change after it as `{blockNumber, index, value}`, at most 10,000 of whole
+blocks; `nextBlock` names the block to ask from next. With a fifth
+parameter `{"step": 7200}` (a number or a quantity such as `"0x1c20"`), it
+holds the slot's value after every 7,200th block instead, about one a day,
+at most 10,000 of them. A single sample or steps longer than one era
+(8,192 blocks) use point reads. For shorter steps the node reads the first
+value and subsequent changes, falling back to point reads if the slot
+changes too often.
+
+`leani_callRange(call, fromBlock, toBlock, step)` answers `eth_call` at
+`fromBlock`, `fromBlock + step` and so on up to `toBlock`, each under its
+own block's header, as `[{blockNumber, result}]`, or with `error` for a
+block whose call fails. The node accepts up to 10,000 samples within the
+60 seconds a state read may take. It divides long selections among up to
+four workers. Each worker considers the average distance between its
+samples, including irregular selections. At most one era apart on average,
+the samples can share a key's history in memory. A single sample, larger
+gaps or a key with too many changes use point reads.
+
+The fourth argument also accepts an object with one selector.
+
+- `{"step": 7200}` samples every 7,200 blocks.
+- `{"blocks": ["0xc65d40", "0xc65d42"]}` selects explicit heights within
+  the range. Results are ordered by height and duplicates are removed.
+- `{"onTouch": true}` selects blocks with changes to the call target.
+  Supply a 20-byte address in place of `true` to watch another account.
+  Add `slot` with a 32-byte hex key to watch one storage word.
+
+An optional fifth argument to `leani_callRange` applies the same
+`eth_call` state overrides to each selected block. The changes do not
+carry over to the next call.
+
+For the changes themselves, use
+`leani_getContractDiffs(address, fromBlock, toBlock)`. A fourth argument
+`{"slot": "0x…"}` filters by a 32-byte storage key. Each page contains
+up to 10,000 entries in `diffs`, grouped by whole block. Resume at
+`nextBlock` until it is null.
+
+## Index addresses
+
+`leani_getAddressActivity` reads an address's changes from the era files
+whose address filter holds it, which means a 4 KiB filter chunk from every
+era file first: 3,223 reads on Mainnet, the bulk of the cost of an address
+with little history, and over the network one request each. An address
+index lists the eras that hold each address instead:
+
+```sh
+leani archive generate addresses --corpus /srv/leani/corpus --out /srv/leani/periods --jobs 8
+```
+
+It covers the corpus's whole eras from its first on and is listed in the
+directory's `periods.json`, so `periods` names it, and a node reading a
+corpus from a web server reads it with the periods. It is kept in up to
+three segments, the years before the head's, the periods of its year and
+the eras of its period, so an era more writes the last one alone instead of
+the whole index, and a read asks each segment. Eras after the index
+are still read by their filters; run the command again to cover them. On
+Mainnet through era 3222 it took 41 minutes and 0.8 GB of memory with 8 jobs
+and is 6.1 GB, for 2.0 billion pairs of an address and an era.
+
+## Read a corpus from a web server
+
+A corpus can live on any web server that answers HTTP range requests,
+instead of a local directory:
+
+```toml
+[archive]
+remote = { url = "https://data.example.org/corpus/", signers = ["<publisher's address>"] }
+```
+
+The server's `release.json` names one generation of the archive: its chain,
+its last block and that block's hash, and the size and digest of its corpus,
+periods and logs manifests, each published under a name that ends with its
+digest. It must come with `release.json.sig`, a line per signer: its address
+and its EIP-191 personal-message signature of the release's bytes. A line
+counts only when it is that signer's signature, and `threshold` of `signers`,
+one unless the table names more, must have a line that counts. A node checks
+every manifest against the release before it reads any, and keeps the newest
+release it read, by chain and by the signers it trusts, in its data
+directory: a server or mirror cannot hand back an older generation, nor two
+of one sequence, and a release that names periods or logs the server does
+not have fails to open rather than leaving them out. The node checks that
+the log and period files agree with the state corpus wherever they list
+the same ending height. A refresh also checks the previous finalized head
+against any file or base listed at that height.
+If the hashes disagree, the node keeps its current release. Every record the
+archive reads is then checked against the root its manifest lists, so a
+mirror can withhold data but not forge it. A release older than 30 days is
+reported, since a server can freeze a node at an old generation by
+publishing nothing newer. A read checks the key filters of the next 32 files
+it may cross at once, a 4 KiB chunk each.
+
+`leani archive publish` publishes a corpus with its periods and logs corpus,
+which `--periods` and `--logs` name unless they sit in the corpus's own
+`periods/` and `logs/`, where its server keeps them. It checks the key and
+the corpus's anchor first, then verifies every file and releases nothing when
+one fails. It
+checks every file the manifests list as a node would read it, and more: each
+file's size and root, every record against its hash, each file's roots
+recomputed from what it holds, and that each file is of its listing's kind
+and chain and follows the block before it. A record that hashes right can
+still lead a read astray, so it also checks that each index routes every key
+to the unit holding it, rebuilds each sidecar's filters and owner records
+from its file's keys, compacts each period's eras again, recomputes each
+base's state root against its last header and its window against the
+corpus, and rebuilds the address index and each key index from its eras, each in scratch space
+next to the periods that it removes. Then it opens every period and base as a
+node does, so it refuses one compacted from other eras than the corpus's and
+a base its listing does not name checked. It reads every record a node can reach
+from a file's root, and a period's or the address index's eras again, so it
+catches a file spoiled on disk or in a copy, or built wrong, before any node
+does; a sidecar's rebuild holds an entry per key, as its build did.
+
+Then it writes `release.json` over the corpus's whole eras up to its anchor,
+the block a replay ended at with a hash it checked, copies each manifest next
+to itself under the name its digest gives it, and signs the release with the
+key file, which holds the 32-byte key in hex and is readable by its owner
+alone. Last, it lays out in `--out`, another directory than those, every file
+the release names but the release and its signature, where the server keeps
+it; it links whole files and copies the pieces of larger ones, so `--out`
+needs room for every file above the piece size:
+
+```sh
+leani archive publish --corpus /srv/leani/corpus --periods /srv/leani/periods \
+  --key-file ./publisher.key --out /srv/upload
+```
+
+The steps also run one at a time, as `leani archive verify`, `release` and
+`sign`. Co-signers sign the same `release.json` with their own keys, and
+each keeps the others' lines:
+
+```sh
+leani archive sign --key-file ./cosigner.key /srv/pub/release.json
+```
+
+A server takes the files in `--out` first, and keeps the files of the
+release before, so a node reading it finds them while the next one goes up;
+`release.json` and `release.json.sig` go up last, once enough signers have
+signed. Once they are up, `--against` compares every file the server sends
+with the local copy, a file above its listing's piece size piece by piece,
+then reads the release and its head block as a node does, trusting the local
+release's signers:
+
+```sh
+leani archive verify --corpus /srv/pub --periods /srv/pub/periods --logs /srv/pub/logs \
+  --against https://data.example.org/archive/
+```
+
+The server stores each file above 256 MiB as pieces of exactly 256 MiB, the
+last one shorter, named `<file>.0000`, `<file>.0001` and on, and a node
+reads such a file from its pieces: a CDN caches files only up to a size,
+Cloudflare 512 MB on most plans, and sends every request for a larger file
+to its origin. A manifest that names another `piece_bytes` stores its files
+in pieces of that size instead. The manifests list the whole files, and
+`publish` lays out each file above the piece size as its pieces.
+
+Every file a server publishes is named by its root, and the index bundle by
+its hash, so a file of other bytes never takes a name a CDN or a node has
+cached: a server may cache them for good. The bundle stays whole: a node
+downloads it once per listing.
+
+A node can keep any part of the archive on its own disk and read only the
+rest over the network: with `remote`, `corpus` and `periods` name directories
+holding some of the server's files, for example the periods of the last year
+and a base. Files found there are read from disk and checked against the
+release's manifests like the others.
+
+```toml
+[archive]
+remote = { url = "https://data.example.org/archive/", signers = ["<publisher's address>"] }
+corpus = "/srv/leani/some-eras"
+periods = "/srv/leani/some-periods"
+index = "/srv/leani/index"
+```
+
+`index` names a directory of index bundles, which `leani archive generate index`
+writes from a corpus and its periods, one per 32 eras: every file's footer, index tops and filter chunk
+hashes, about 68 KB per 2026 era with its sidecar. With it a cold read skips
+the round trips that open each file. `leani archive generate index` writes the bundles
+next to the corpus's manifest, named by their hashes, and lists them there by
+name, size and hash; a server publishes them under those names. The bundle
+needs no signature of its own, since a read checks its bytes against each
+file's root. Without `index`, a node keeps the bundles its server lists
+itself, in `archive/index` in its data directory: it downloads them when it
+first starts and again once a release lists others, as `leani archive serve`
+does. `index = false` in `remote` does without them.
+
+`[archive.local]` keeps what reads fetched from the server on disk, in
+`archive/` in the node's data directory, so a restart or a later query reads
+it from there; past `max_disk` the least recently used ranges go first. Each
+range is checked against its file's root when read, as one from the network
+is, and one that fails is fetched again. A file of at most 64 MiB, as an
+era's filters are, that the node fetched a megabyte of in ranges is fetched
+whole in the background, one file at a time, and read from that copy after:
+a node that reads many keys of the same eras then reads their filters from
+disk. Whole files take at most half of `max_disk`. What the node's eraE
+source read to open a file is kept there too, so a block of an era the node
+opened before costs no opening again. So are the contract code peers sent
+for calls at recent blocks, by its hash, and the accounts and slots each
+such call read, so a call after a restart asks for no code the node had and
+proves what it read before at once:
+
+```toml
+[archive]
+remote = { url = "https://data.example.org/archive/", signers = ["<publisher's address>"] }
+
+[archive.local]
+max_disk = "20GiB"
+```
+
+A node reading a remote archive tries each range request up to three times
+and keeps 256 in flight, more while more bring more answers: when requests
+wait at the limit, the node puts a limit half as high again in force by
+turns with it for a second or two, keeps it if a tenth more answers came
+each time, and goes on up to 1,024; a limit that brings no more than a lower
+one falls back the same way, to no fewer than 256. A line or a server that
+is full so stays at 256. To a server that speaks HTTP/2 it opens one
+connection for every 16 requests in flight, since one connection carries
+only so much; to any other it speaks HTTP/1.1, a connection a request. Its
+calls, and `leani_callRange` on any
+archive, load the keys they read in rounds: a round runs the call on what it
+has loaded, a default standing in for each key it lacks, and loads the first
+keys the run lacked at once, so a call over a remote archive waits on a few
+rounds of reads instead of one read after another. The default for a
+contract is one that answers every call with zeros, so a caller that checks
+an answer before it calls the next contract finds both in one run. A run reads a key the
+node holds in memory itself, and a round loads its accounts, slots and block
+hashes side by side: 64 keys at first, since what a run reads after a key
+it lacks may rest on that key's default and be nothing the call reads, and
+four times the round before's once a run reads again what that round left
+unloaded, as a call whose keys do not depend on each other does. Reads of
+the same range at the same moment share one request, and the header of a
+block of the corpus is fetched once. Once three rounds in a row
+lacked one slot of the same contract each, as a call that walks a list a
+contract keeps as links does, a run reads the next keys it lacks itself,
+eight at first and four times as many each round the chain goes on. Rounds
+that lacked one key of another kind are no chain: a call through a proxy
+lacks its account, the slot that names its target and that account in
+turn. The first slot a run reads itself has the node read that contract's
+whole storage, from every file since the base at once, when it is small:
+the links after it are read from memory. So does a contract that three
+rounds in a row lacked slots of, when those rounds lacked eight slots at
+most and nothing else, as a call that walks two lists side by side; a
+contract such rounds only passed, as one price feed among those a call asks
+in turn, is read slot by slot. A storage whose slots lie more than four pages of one level
+of a file's key index apart, or in more than 1 MiB of its units, is read
+slot by slot, and the base says so before another file is opened. A run
+that lacks 32 slots or more of one contract, as a quote over a pool's ticks
+does, has the contract read whole when its units over all files take 32 KiB
+a lacked slot at most: each slot read alone is a walk over those files. A
+round loads an account that has code by its code alone, since most calls
+only run the contracts they touch: a run tells which balances and nonces it
+reads, those of the account `BALANCE` names and of the running one where it
+reads its own balance, sends value, creates a contract or destroys itself,
+and the next round loads the two of a contract held by its code. An account
+without code, the sender, and one whose balance a run read before the node
+held it are read whole, balance, nonce and code side by side, and so is
+every account before a gas search, an access list, a trace or a simulation
+runs. A call asked
+before loads the accounts and slots it read then before its first round, at
+whatever block it is asked, and a contract it read whole, whole again. A call on local corpus files runs once and reads each key when it
+gets there.
+
+### Publish to an S3-compatible bucket
+
+`leani archive generate` can publish the archive to an S3-compatible bucket,
+such as Cloudflare R2, after each run of its steps, instead of leaving the
+files for `leani archive publish`:
+
+```sh
+leani --config /srv/leani/follow.toml archive generate \
+  --dir /srv/leani/archive --state /srv/leani/state \
+  --erae-endpoint file:///srv/leani/erae/ --follow --yes \
+  --publish-to https://<endpoint>/<bucket>/<prefix>/ --key-file ./publisher.key
+```
+
+`--publish-to` takes a path-style URL: the endpoint, then the bucket, then an
+optional prefix. An `http://` URL is accepted only for a loopback host. The
+access key comes from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, which
+must be set when the command starts, and `--region` (`auto` by default) is
+the region its requests are signed for. `--key-file` holds the key that signs
+each release, and `--publish-to` cannot be combined with `--to-block`. Without
+`--follow`, a run publishes its files once and uploads no eraE files.
+
+A run publishes only after every step succeeds. It first checks the files the
+bucket does not hold yet, and uploads nothing when one fails. It then writes
+and signs `release.json` if the release changed, uploads the eraE files the
+bucket's `erae/` folder lacks when following, uploads the other files the
+bucket lacks, and uploads `release.json` and its signature last. Data files
+are named by their root or digest and stored with `Cache-Control: public,
+max-age=31536000, immutable`. `release.json`, its signature and the eraE
+catalog are stored with `Cache-Control: public, max-age=60`.
+
+A publish is refused when the bucket holds a different release of the same
+or a greater sequence, before any release file goes up. An identical release
+is accepted. An address or key index that a release replaces stays in the
+bucket through the next publish, so a node still on the previous release can
+read it, and the publish after removes it. The file `.uploaded` in the archive
+directory records the bucket on its first line and then each name uploaded,
+so later runs send only what is missing. A directory that uploaded to another
+bucket is refused.
+
+While a `generate` runs on an archive, `leani archive release`, `sign`,
+`publish` and `generate locator` on the same directory wait up to half a
+second for its lock, then fail with `another archive generate runs` and the
+directory.
+
+## Answer `eth_getLogs` from a logs corpus
+
+Without one, `eth_getLogs` reads every block's receipts, about 125 KB a
+block over the network. A logs corpus keeps each contract's logs per era,
+grouped by their first topic, so the logs of a contract's event over a range
+take a few reads per era. `leani archive generate logs` writes one from eraE over the
+blocks of a state corpus, refusing a block whose hash is not the corpus's,
+from genesis on: receipts before Byzantium carry a state root instead of a
+status, and are checked in that form.
+
+```sh
+leani archive generate logs --corpus /srv/pub --out /srv/leani/logs --from-era 3200 --to-era 3223
+```
+
+```toml
+[archive]
+logs = "/srv/leani/logs"
+```
+
+A node with `remote` reads the logs corpus the server's release names, in
+`logs/`; its `logs` then names a directory holding copies of its files. The
+corpus answers queries that name their contracts over the blocks it covers,
+up to 10,000 blocks a query; others go to the history sources as before, up
+to 1,024 blocks. Like the state corpus, it is a
+trusted dataset: whoever built it vouches for it.
+
+On a running node, a history job such as `uniswap-observations` can also
+use this index. The processor must accept filtered logs, name the emitting
+contracts and require no other material. All configured history sources
+must use `trusted_dataset`. The job takes a snapshot of the logs manifest
+only when its era boundaries and last block hashes agree with the state
+corpus across the entire request. Jobs that require retained input keep
+that restriction. Keep a general history source for uncovered ranges and
+for processors that need headers, transactions or receipts.
+
+## Check blocks against zkVM proofs
+
+[Ethproofs](https://ethproofs.org) collects zkVM proofs that Mainnet blocks
+executed validly: of every block since late 2025, several zkVMs each.
+`leani archive proofs` counts, for each block of a range in the corpus, the
+zkVMs with a proof that their verifier accepts for the block hash the corpus
+holds:
+
+```sh
+leani archive proofs --corpus /srv/leani/corpus --from-block 26000000 --to-block 26000009 \
+  --verifier zisk=/srv/leani/verifiers/zisk --verifier openvm2=/srv/leani/verifiers/openvm --min-zkvms 2
+```
+
+leani ships no verifier. One runs as `VERIFIER PROOF_FILE VK_FILE` and prints
+`{"valid":true,"block_hash":"0x..."}` with the block hash the proof's public
+values commit to, or `{"valid":false}`; it decides which verifying keys and
+guest programs it trusts, since Ethproofs serves the keys its teams upload.
+Proofs of a zkVM without a verifier are listed, not counted, and the command
+fails for a block with fewer than `--min-zkvms` zkVMs counted.
+
+## Watch what reads take
+
+With `[archive]`, `/metrics` counts the corpus records reads took from disk
+or the network, by kind, cache hits left out:
+`leani_archive_record_reads_total{record="key_page"}` and
+`leani_archive_record_read_bytes_total{record="key_filter"}`, for the
+`footer`, `headers`, `key_top`, `key_page`, `key_unit`, `owner_top`,
+`owner_page`, `owner_unit`, `address_filter`, `address_filter_hashes`,
+`key_filter` and `key_filter_hashes` records, an address index's
+`address_index_top`, `address_index_page`, `address_index_unit` and
+`address_index_footer`, and a key index's `key_index_top`, `key_index_page`
+and `key_index_unit`.
+
+## Answer Etherscan's account API
+
+Tools that find an address's transactions through Etherscan, such as rotki,
+can ask the node's JSON-RPC listener instead when enabled with
+`--account-api` (`rpc.account_api = true`): on a node with an archive,
+`GET /api` and `GET /v2/api` answer in Etherscan's format, and `chainid`,
+when given, must be the node's.
+
+| `module` | `action` | Answer |
+|---|---|---|
+| `account` | `txlist` | The transactions the address sent, received or created |
+| `account` | `txlistinternal` | The calls within transactions that moved ether to or from it, or created it, from each transaction's call trace |
+| `account` | `tokentx`, `tokennfttx`, `token1155tx` | ERC-20, ERC-721 and ERC-1155 transfer events to or from it, optionally of one `contractaddress` |
+| `account` | `txsBeaconWithdrawal` | Withdrawals to it |
+| `account` | `balance` | Its balance in wei at `tag`, or `latest` |
+| `block` | `getblocknobytime` | The last block at or before `timestamp`, or with `closest=after` the first at or after it |
+
+Lists take `startblock`, `endblock`, `page`, `offset` and `sort` as Etherscan
+does, up to 10,000 entries per page and offset, oldest first; `sort=desc`
+lists from the newest block down, so its first page reads the newest blocks
+only. `txlistinternal` with a
+`txhash` lists the calls of that one transaction that moved ether. The
+address's activity in the archive names the transactions to list: those
+that changed its balance, nonce or code, or a slot the corpus attributes to
+it, such as its token balances. A transaction that changed none of these,
+such as a failed or zero-value transfer to an account, is not listed, nor is
+a transfer event that changed no such balance, as fake airdrops emit, nor
+one of a token that keys balances by an address packed with other values,
+as Solady's ERC-721 does. An
+internal call that failed, or whose caller did, moved no ether and is left
+out. Token entries leave `tokenName`, `tokenSymbol` and `tokenDecimal`
+empty. The latest block of these lists
+is the archive's last, which `getblocknobytime` names for any later time; a
+range that names a later block the node knows fails rather than answering
+for blocks the archive does not hold.
+Blocks come from the node's history sources, so a list reads each block it
+names once. An answer that would take more than 25 seconds or
+`rpc.max_response_bytes` gets Etherscan's `Query Timeout` message, which
+makes rotki ask for a smaller range. Requests that a browser marks as coming
+from another site's page are refused, and so is a `Host` that is a name
+other than `localhost`, with HTTP 421: a page that points its own name at
+127.0.0.1 still sends that name. An IP address passes, and a node with a
+configuration file lists the names its clients use, such as a compose
+service name, in `rpc.allowed_hosts`.
+
+rotki needs no Etherscan for its archive-node features: pointed at the
+node's JSON-RPC, it finds an archive (it reads an early balance at block
+87,042) and takes receipts, calls and historical balances from it. It finds
+an address's transactions only through Etherscan, Blockscout or Routescan,
+at addresses it does not let users change, so it needs a change to ask this
+API.
+
+## Measured
+
+On a MacBook with the corpus, its periods and bases and the eraE mirror on
+one external SSD. The corpus takes 430 GB: 3,224 era files of 389 GB and
+their sidecars of 41.5 GB.
+
+- 1,000 random reads of balances, nonces, code and slots that changed in 2026,
+  at random blocks of 2026, from the corpus, 2026's periods and the base of
+  the state at its start: all equal to a public archive node. A first pass in
+  a new process took 3.5 ms at the median and 68 ms at the 99th percentile, a
+  second pass 0.8 ms and 11 ms.
+- 2026's eight period files: 21.6 GB with their sidecars, from 67.4 GB of era
+  files (32 %), 2 to 3 minutes each with one job, which held 4.6 GB of memory.
+  All 100 periods take 142 GB, a third of their eras.
+- The base of the state at the start of 2026: 66.8 GB for 2.0 billion keys,
+  built from the corpus in 2 hours 7 minutes, including the 37-minute check
+  of its state root, which used 16 GB of scratch. The build held up to 9.2 GB
+  resident; its memory footprint peaked at 11 GB, while 12.4 GB of contract
+  code waited in a file next to the base.
+- An index bundle of every era file, period and their sidecars: 189 MB,
+  written in 5 seconds.
+- 23 calls a wallet makes, from `leani archive serve` on a fresh data
+  directory, with the archive and eraE served from that SSD over a simulated
+  CDN link: 20 ms per round trip, two more for each new connection's TCP and
+  TLS handshakes, and 100 Mbit/s. Balances, nonces, code, token balances by
+  `eth_call`, a gas estimate, blocks, receipts, logs and an address's
+  activity, all equal to a node reading the files from disk. The first start
+  took 16 seconds, almost all of it the 189 MB index bundle. Cold the calls
+  took 5.1 seconds and 1,600 requests, warm 0.7 seconds, and after a restart,
+  which keeps the fetched ranges on disk, 1.4 seconds; a token balance took
+  0.4 to 1.1 seconds cold.
+- `debug_traceBlockByNumber` with `callTracer` and `withLog`: identical to
+  Geth's output for all transactions of blocks 12,000,000 (263) and
+  16,000,000 (211); `trace_transaction` and prestate `diffMode` matched for 40
+  transactions of block 19,670,000.

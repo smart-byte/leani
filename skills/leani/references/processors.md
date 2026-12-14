@@ -30,6 +30,7 @@ else.
 | `block-summary` | One summary per block: counts, gas, base fee, blobs. `leani init blocks` configures it. |
 | `evm-events` | Decoding logs of chosen contracts and events into queryable entities. The general tool for "extract these events". |
 | `erc20-balances` | Transfer ledger and current balances for a watchlist of token and holder addresses. |
+| `account-state` | Exact ETH balances, nonces, code, contract storage, and every ERC-20 holder's balance from verified block access lists, from Amsterdam on; JSON-RPC state reads and `eth_call` answer from it. |
 | `transaction-stats` | Transaction counts and submitted value between one address pair. |
 | `uniswap-observations` | Append-only Uniswap V2/V3 pool observations. `leani init uniswap-v3 ETH/USDC` configures it. |
 | `uniswap-latest` | Latest state per Uniswap pool, with typed query routes. |
