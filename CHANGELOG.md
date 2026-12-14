@@ -93,6 +93,55 @@ record, and documented RPC contracts.
   (`eip7928.account-changes.v1`). On chains that schedule Amsterdam the node
   advertises eth/70 and eth/71, and P2P history backfills lists as far back
   as peers keep them. `leani source probe p2p` fetches them too.
+- Experimental: `leani archive generate corpus` re-executes Ethereum Mainnet
+  from genesis on a flat state of sorted, compressed runs, reading blocks from
+  the eraE mirror and, past its last block, over execution P2P proven back
+  from the newest finalized block (the default `--to-block`), checking every
+  block's gas, receipts root (from Byzantium), logs bloom, requests hash and,
+  from Amsterdam, access list hash against its header, and writes each block's
+  regenerated access list to a corpus of `*.erarb` files
+  (`leani.retro-bal.erarb.v1`): one `leani.retro-bal.account.v1` diff per
+  written account, with the KECCAK256 preimages that attribute its storage
+  slots, and block 0 as the genesis allocation. Each era's file groups its
+  changes by key in zstd units of about 16 KiB, a busy key's changes in
+  fragments cut between blocks, with an index by key and block, so a reader
+  takes one address's changes for the era, or one key's at a block, without
+  decoding the rest; most storage slots are stored as the hash input that
+  names them. A sidecar next to each file holds the index by the address slots
+  are attributed to and split-block address and key filters, hashed per 4 KiB
+  chunk, which let a reader skip an era that did not change a key with one
+  small read. Every index entry holds the blake3 hash of the record it locates
+  and the manifest the hash of each file's footer and a content root over what
+  it holds, so a reader checks exactly the records it reads. `--base` starts a
+  new state from a base instead of genesis, and the corpus after it. `--owner`
+  keeps only what concerns the listed addresses: their own changes, storage
+  included, and the slots attributed to them, which it keeps in later blocks
+  with their preimages. `--contract` keeps a contract's own changes only;
+  every kept slot carries the preimages that name its mapping keys. `--stats`
+  writes a CSV line per executed block with what its whole access list held,
+  reads included, and how its transactions group by the keys they write. The
+  replay runs on the available cores (`--threads`): some recover senders, one
+  thread executes each block in order, and the others execute the transactions
+  of the next blocks ahead of their turn, each on what the transactions before
+  it are expected to write. A result is kept where everything its execution
+  read still holds, so the outcome is the same on any number of threads;
+  another thread checks each block against its header and writes the corpus
+  and the statistics. Several block windows download at once, from the mirror
+  and over P2P, and a mirror that drops a request is asked again for up to an
+  hour. Progress lines show where the time goes: waiting for blocks, execution
+  with its state lookups, its waits for a transaction executing ahead and the
+  transactions it executed in order, how often transactions executed ahead,
+  then the checks, filtering, and writing the corpus, the statistics and the
+  state. `--repack` merges the state's runs into one copy of each key when the
+  run ends. A `retro_bal` history source serves a corpus as `StateDiffs`,
+  filtered to the owners and contracts of a corpus that keeps only them, and
+  reads only the keys of the addresses a request names from a corpus that
+  keeps every account, or only the slots it names: an `account-state` that
+  keeps only `slots` asks for those alone. So `account-state` indexes balances
+  and storage from genesis on and refuses a corpus that lacks an account it
+  names. From Amsterdam on it writes no preimages, as a block's access list
+  carries none: an era after the fork is the same file, by root, whether a
+  replay or the network's lists wrote it.
 - An `account-state` backfill asks its sources for only the blocks that
   change a key it keeps. A `retro_bal` corpus sends those, its range's first
   and last block, and on each frame the hashes of the blocks it left out, so

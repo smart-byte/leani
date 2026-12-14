@@ -2962,6 +2962,7 @@ dependencies = [
  "aurora-engine-modexp",
  "auto_impl",
  "bitflags",
+ "blst",
  "c-kzg",
  "derive-where",
  "evm2-macros",
@@ -5144,6 +5145,29 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "leani-state-replay"
+version = "0.2.0-rc.3"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eip7928",
+ "alloy-primitives",
+ "alloy-rlp",
+ "alloy-rpc-types-eth",
+ "evm2",
+ "leani-primitives",
+ "reth-chainspec",
+ "reth-ethereum-consensus",
+ "reth-ethereum-primitives",
+ "reth-evm",
+ "reth-evm-ethereum",
+ "reth-primitives-traits",
+ "serde_json",
+ "snap",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

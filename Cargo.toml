@@ -28,6 +28,7 @@ members = [
   "crates/retro-bal",
   "crates/source-rpc",
   "crates/source-xatu",
+  "crates/state-replay",
   "crates/store-history",
   "crates/store-artifacts",
   "crates/store-sqlite",
@@ -73,6 +74,7 @@ blake3 = "1.8"
 bytes = "1.11"
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 clap = { version = "4.5", features = ["derive", "env"] }
+evm2 = { version = "1.0.0", default-features = false, features = ["std", "block"] }
 discv5 = { version = "0.12.0", features = ["libp2p"] }
 enr = "0.14.0"
 futures = "0.3"
@@ -118,6 +120,8 @@ reth-discv5 = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-dns-discovery = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-era = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-ethereum-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-evm = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-evm-ethereum = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-eth-wire = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-network = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-network-p2p = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }

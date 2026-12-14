@@ -1,0 +1,36 @@
+[package]
+name = "leani-state-replay"
+description = "Re-executes Ethereum history on a flat state to regenerate block access lists"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[dependencies]
+alloy-consensus.workspace = true
+alloy-eip7928.workspace = true
+alloy-primitives.workspace = true
+# The native precompiles Reth's own builds use, which the pure Rust ones match:
+# libsecp256k1 for ECRECOVER, c-kzg and blst for KZG and BLS.
+evm2 = { workspace = true, features = ["secp256k1", "c-kzg", "blst", "portable"] }
+alloy-rlp.workspace = true
+leani-primitives = { path = "../primitives" }
+reth-chainspec.workspace = true
+reth-ethereum-consensus.workspace = true
+reth-ethereum-primitives.workspace = true
+reth-evm.workspace = true
+reth-evm-ethereum.workspace = true
+reth-primitives-traits.workspace = true
+snap.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+alloy-rpc-types-eth.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
