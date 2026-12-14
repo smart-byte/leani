@@ -197,6 +197,7 @@ async fn lane(
         filters,
         minimum_finality: Finality::Finalized,
         verification_policy: VerificationPolicy::CompleteCryptographic,
+        sparse: false,
     };
     Ok(AnchorLane {
         anchor,

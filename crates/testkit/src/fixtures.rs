@@ -41,6 +41,7 @@ pub fn fixture_frame(number: u64, parent_hash: BlockHash) -> BlockFrame {
         state_diffs: Material::Missing(MissingReason::Unsupported),
         provenance: Vec::new(),
         verification: VerificationReport::default(),
+        skipped: Vec::new(),
     }
 }
 
@@ -96,7 +97,7 @@ mod tests {
 
     #[test]
     fn fixture_frames_have_one_hash_per_block_number() {
-        // Audit probe (Processor-10): every block from 255 on shared the
+        // Every block from 255 on shared the
         // hash `[0xff; 32]`.
         assert_ne!(
             fixture_frame(255, BlockHash::ZERO).block.hash,

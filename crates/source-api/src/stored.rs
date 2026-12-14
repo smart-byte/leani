@@ -85,6 +85,7 @@ mod tests {
             state_diffs: Material::Missing(MissingReason::NotRequested),
             provenance: Vec::new(),
             verification: VerificationReport::default(),
+            skipped: Vec::new(),
         }
     }
 

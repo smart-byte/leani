@@ -76,6 +76,13 @@ pub struct DataRequest {
     pub filters: FilterSet,
     pub minimum_finality: Finality,
     pub verification_policy: VerificationPolicy,
+    /// Whether the source may leave out blocks that carry no material in the
+    /// request's scope. It still sends the range's first and last block, and
+    /// each frame lists the blocks left out before it in
+    /// [`leani_primitives::BlockFrame::skipped`]. Defaulted for jobs stored
+    /// before this field existed.
+    #[serde(default)]
+    pub sparse: bool,
 }
 
 impl DataRequest {
@@ -550,6 +557,19 @@ pub trait HistorySource: Send + Sync {
         Ok(None)
     }
 
+    /// The uncle headers of block `number` as the RLP list its header's
+    /// ommers hash commits to, read within `budget`, when this source reads
+    /// bodies that hold them. `None` means it does not hold the block's body.
+    /// The caller checks the list against the header it trusts.
+    async fn ommers(
+        &self,
+        _chain_id: ChainId,
+        _number: BlockNumber,
+        _budget: SourceBudget,
+    ) -> Result<Option<Vec<u8>>, SourceError> {
+        Ok(None)
+    }
+
     /// Resolve one canonical transaction hash when this source has a
     /// compatible locator. `None` means the hash is not covered by this source.
     async fn transaction_by_hash(
@@ -750,6 +770,7 @@ mod tests {
             filters,
             minimum_finality: Finality::Finalized,
             verification_policy: VerificationPolicy::TrustedDataset,
+            sparse: false,
         };
         assert_eq!(
             request.filter_scope(),

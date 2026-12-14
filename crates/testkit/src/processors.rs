@@ -4,18 +4,95 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use leani_primitives::{
-    BlockFrame, BlockHash, Capability, CapabilitySet, FilterScope, Finality, ProcessorCursor,
+    Address, BlockFrame, BlockHash, BlockNumber, Capability, CapabilitySet, FilterScope, Finality,
+    ProcessorCursor,
 };
 use leani_processor_api::{
-    ChangeOperation, DataRequirement, DeliveryOrdering, DomainChange, DomainChanges, EncodedDelta,
-    LifecyclePolicies, OutputPolicyMode, Processor, ProcessorDescriptor, ProcessorError,
-    ProcessorId, ProcessorInstanceId, ProcessorSchemas, PublicationPolicy, ReducerTransaction,
-    ReductionMode, RetentionPolicy, StartPoint,
+    ChainAccount, ChainState, ChangeOperation, DataRequirement, DeliveryOrdering, DomainChange,
+    DomainChanges, EncodedDelta, LifecyclePolicies, OutputPolicyMode, Processor,
+    ProcessorDescriptor, ProcessorError, ProcessorId, ProcessorInstanceId, ProcessorSchemas,
+    PublicationPolicy, ReducerTransaction, ReductionMode, RetentionPolicy, StartPoint,
 };
 use semver::Version;
 
 /// Largest prefix-scan page the store accepts.
 const MAX_SCAN_LIMIT: usize = 10_000;
+
+/// Chain state held in memory for tests of reducers that read it: the same
+/// code and slots after every block, empty balances and nonces, and block
+/// hashes made of the block number's low byte. It records the block of each
+/// account, slot and code read.
+#[derive(Debug, Default)]
+pub struct MemoryChainState {
+    /// Opt in to historical preloads. By default only reducer reads are recorded.
+    pub preload: bool,
+    pub code: BTreeMap<Address, Vec<u8>>,
+    pub storage: BTreeMap<(Address, [u8; 32]), [u8; 32]>,
+    blocks: std::sync::Mutex<Vec<BlockNumber>>,
+}
+
+impl MemoryChainState {
+    /// The blocks reads asked for state after, in order.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a read panicked while recording its block.
+    #[must_use]
+    pub fn blocks_read(&self) -> Vec<BlockNumber> {
+        self.blocks.lock().expect("blocks read").clone()
+    }
+
+    fn read_at(&self, block: BlockNumber) {
+        self.blocks.lock().expect("blocks read").push(block);
+    }
+}
+
+#[async_trait]
+impl ChainState for MemoryChainState {
+    fn wants_preload(&self, _block: BlockNumber) -> bool {
+        self.preload
+    }
+
+    async fn account(
+        &self,
+        address: Address,
+        block: BlockNumber,
+    ) -> Result<ChainAccount, ProcessorError> {
+        self.read_at(block);
+        Ok(ChainAccount {
+            code_hash: self
+                .code
+                .get(&address)
+                .map_or(alloy_primitives::KECCAK256_EMPTY.0, |code| {
+                    alloy_primitives::keccak256(code).0
+                }),
+            ..ChainAccount::default()
+        })
+    }
+
+    async fn storage(
+        &self,
+        address: Address,
+        slot: [u8; 32],
+        block: BlockNumber,
+    ) -> Result<[u8; 32], ProcessorError> {
+        self.read_at(block);
+        Ok(self
+            .storage
+            .get(&(address, slot))
+            .copied()
+            .unwrap_or_default())
+    }
+
+    async fn code(&self, address: Address, block: BlockNumber) -> Result<Vec<u8>, ProcessorError> {
+        self.read_at(block);
+        Ok(self.code.get(&address).cloned().unwrap_or_default())
+    }
+
+    async fn block_hash(&self, number: BlockNumber) -> Result<Option<BlockHash>, ProcessorError> {
+        Ok(Some(BlockHash::new([number.0.to_be_bytes()[7]; 32])))
+    }
+}
 
 /// In-memory reducer transaction for processor tests.
 ///
@@ -28,9 +105,17 @@ pub struct MemoryReducer {
     entities: BTreeMap<(String, Vec<u8>), Vec<u8>>,
     indexes: BTreeSet<(String, Vec<u8>, Vec<u8>)>,
     emitted: Vec<DomainChange>,
+    chain_state: Option<std::sync::Arc<dyn ChainState>>,
 }
 
 impl MemoryReducer {
+    /// A reducer whose transaction reads `chain_state`.
+    #[must_use]
+    pub fn with_chain_state(mut self, chain_state: std::sync::Arc<dyn ChainState>) -> Self {
+        self.chain_state = Some(chain_state);
+        self
+    }
+
     #[must_use]
     pub fn entity(&self, collection: &str, key: &[u8]) -> Option<&[u8]> {
         self.entities
@@ -41,6 +126,13 @@ impl MemoryReducer {
     #[must_use]
     pub fn emitted(&self) -> &[DomainChange] {
         &self.emitted
+    }
+
+    /// Drop every output entity and index but keep processor state, as output
+    /// `none` or a pruned output window leave a processor.
+    pub fn drop_output(&mut self) {
+        self.entities.clear();
+        self.indexes.clear();
     }
 }
 
@@ -68,6 +160,10 @@ fn scan(
 
 #[async_trait]
 impl ReducerTransaction for MemoryReducer {
+    fn chain_state(&self) -> Option<std::sync::Arc<dyn ChainState>> {
+        self.chain_state.clone()
+    }
+
     async fn state_get(
         &mut self,
         namespace: &str,
@@ -472,6 +568,7 @@ fn descriptor(id: &str, capabilities: CapabilitySet, mode: ReductionMode) -> Pro
             allow_filtered: false,
             filter: FilterScope::default(),
             minimum_finality: Finality::Unattested,
+            sparse: false,
         }],
         mode,
         delivery_ordering: if mode == ReductionMode::BlockLocal {
@@ -593,7 +690,7 @@ mod tests {
 
     #[tokio::test]
     async fn memory_reducer_keeps_state_and_output_apart_like_the_store() {
-        // Audit probe (Processor-10): state and entities shared one map, so a
+        // State and entities shared one map, so a
         // reducer that read state it had only written as output passed.
         let mut reducer = MemoryReducer::default();
         reducer
@@ -638,7 +735,7 @@ mod tests {
 
     #[tokio::test]
     async fn memory_reducer_enforces_the_store_scan_limits() {
-        // Audit probe (Processor-10): the store rejects 0 and more than
+        // The store rejects 0 and more than
         // 10,000 rows, the memory reducer accepted any limit.
         let mut reducer = MemoryReducer::default();
         for limit in [0, 10_001] {

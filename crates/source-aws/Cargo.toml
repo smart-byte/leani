@@ -12,7 +12,7 @@ publish = false
 alloy-consensus.workspace = true
 alloy-primitives.workspace = true
 alloy-rlp.workspace = true
-alloy-trie = "0.9.8"
+alloy-trie.workspace = true
 arrow-array.workspace = true
 arrow-schema.workspace = true
 async-trait.workspace = true
@@ -24,7 +24,7 @@ leani-source-api = { path = "../source-api" }
 object_store.workspace = true
 parquet.workspace = true
 postcard.workspace = true
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

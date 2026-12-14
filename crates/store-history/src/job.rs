@@ -443,9 +443,11 @@ fn validate_execution_transactions(
             .expect("canonical transaction presence was checked above");
         let decoded = TxEnvelope::decode_2718_exact(encoded)
             .map_err(|_| "execution-RPC canonical transaction is invalid")?;
+        // Blocks before Homestead hold high-`s` signatures, which EIP-2
+        // refuses only from Homestead on.
         if *decoded.tx_hash() != B256::from(*transaction.hash.as_array())
             || decoded
-                .recover_signer()
+                .recover_signer_unchecked()
                 .map_err(|_| "execution-RPC transaction signer recovery failed")?
                 != alloy_primitives::Address::from(
                     transaction
@@ -1298,6 +1300,68 @@ mod tests {
         }
     }
 
+    /// A transaction of a block before Homestead may carry a high-`s`
+    /// signature, which EIP-2 refuses only from Homestead on: its sender is
+    /// checked as the chain recovered it.
+    #[test]
+    fn a_high_s_signature_before_homestead_checks_against_its_sender() {
+        use alloy_consensus::{Signed, TxLegacy};
+        use alloy_eips::eip2718::Encodable2718 as _;
+
+        let signed =
+            |signature| TxEnvelope::Legacy(Signed::new_unhashed(TxLegacy::default(), signature));
+        let low = alloy_primitives::Signature::test_signature();
+        let sender = signed(low).recover_signer().expect("signer");
+        let order = U256::from_str_radix(
+            "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",
+            16,
+        )
+        .expect("the curve's order");
+        let high = signed(alloy_primitives::Signature::new(
+            low.r(),
+            order - low.s(),
+            !low.v(),
+        ));
+        assert!(high.recover_signer().is_err(), "EIP-2 refuses it");
+        let hash = leani_primitives::TransactionHash::new(high.tx_hash().0);
+        let transaction = TransactionEnvelope {
+            hash,
+            transaction_type: 0,
+            index: 0,
+            encoded: Some(high.encoded_2718()),
+            from: Some(leani_primitives::Address::new(sender.0.0)),
+            to: None,
+            nonce: Some(0),
+            gas_limit: None,
+            value: None,
+            input: None,
+            max_fee_per_gas: None,
+            max_priority_fee_per_gas: None,
+            max_fee_per_blob_gas: None,
+            blob_versioned_hashes: Vec::new(),
+            size_bytes: None,
+        };
+        let receipt = ReceiptEnvelope {
+            transaction_hash: hash,
+            transaction_type: 0,
+            transaction_index: 0,
+            encoded: Some(
+                ConsensusReceiptEnvelope::Legacy(alloy_consensus::ReceiptWithBloom::default())
+                    .encoded_2718(),
+            ),
+            success: None,
+            gas_used: Some(21_000),
+            effective_gas_price: Some(Quantity::new(U256::from(1).to_be_bytes())),
+            blob_gas_used: None,
+            blob_gas_price: None,
+            logs: Vec::new(),
+        };
+        assert_eq!(
+            validate_execution_transactions(&[transaction], &[receipt]),
+            Ok(())
+        );
+    }
+
     #[test]
     fn raw_material_identity_includes_optional_log_fields() {
         let complete = RawHistoryMaterialProfile::default();
@@ -1425,7 +1489,7 @@ mod tests {
 
     #[tokio::test]
     async fn window_retention_and_log_indexes_are_refused_with_their_replacement() {
-        // Audit: window retention passed this validation and the node then
+        // Window retention passed this validation and the node then
         // refused every such job, and log indexes were "not implemented".
         let directory = tempdir().expect("temporary directory");
         let store = HistoryStore::open(config(directory.path()))

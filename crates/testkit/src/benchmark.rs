@@ -815,6 +815,7 @@ fn generated_frame(kind: SyntheticCorpusKind, seed: u64, number: BlockNumber) ->
         state_diffs: Material::Missing(MissingReason::Unsupported),
         provenance: Vec::new(),
         verification: VerificationReport::default(),
+        skipped: Vec::new(),
     }
 }
 
@@ -973,6 +974,7 @@ mod tests {
             filters: FilterSet::default(),
             minimum_finality: Finality::Finalized,
             verification_policy: VerificationPolicy::CompleteCryptographic,
+            sparse: false,
         }
     }
 
@@ -1027,7 +1029,7 @@ mod tests {
 
     #[test]
     fn generated_uniswap_swaps_have_the_v3_log_layout() {
-        // Audit probe (Processor-10): synthetic `Swap` logs carried only
+        // Synthetic `Swap` logs carried only
         // topic zero, unlike the three topics a V3 pool emits.
         let (source, _) = GeneratedHistorySource::new(SyntheticCorpusKind::UniswapLike, 16, 7, 16)
             .expect("uniswap corpus");

@@ -274,6 +274,7 @@ mod tests {
             state_diffs: Material::Missing(MissingReason::Unsupported),
             provenance: Vec::new(),
             verification: VerificationReport::default(),
+            skipped: Vec::new(),
         }
     }
 

@@ -1600,6 +1600,7 @@ mod tests {
             filters: leani_source_api::FilterSet::default(),
             minimum_finality: leani_primitives::Finality::Unattested,
             verification_policy: leani_source_api::VerificationPolicy::CompleteCryptographic,
+            sparse: false,
         }
     }
 
@@ -2336,6 +2337,7 @@ mod tests {
             filters: leani_source_api::FilterSet::default(),
             minimum_finality: leani_primitives::Finality::Finalized,
             verification_policy: leani_source_api::VerificationPolicy::CompleteCryptographic,
+            sparse: false,
         };
         let budget = leani_source_api::SourceBudget {
             max_input_bytes: 1 << 30,

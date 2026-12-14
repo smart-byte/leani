@@ -867,6 +867,7 @@ mod tests {
             },
             minimum_finality: Finality::Finalized,
             verification_policy: VerificationPolicy::TrustedDataset,
+            sparse: false,
         }
     }
 
@@ -1259,7 +1260,7 @@ mod tests {
 
     #[test]
     fn xatu_history_is_mainnet_only() {
-        // Audit History-3: every frame is stamped as chain 1, whatever the
+        // Every frame is stamped as chain 1, whatever the
         // catalog network.
         assert!(matches!(
             XatuHistoryConfig::public("sepolia"),

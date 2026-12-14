@@ -6,8 +6,65 @@ record, and documented RPC contracts.
 
 ## [Unreleased]
 
+### Added
+
+- Experimental: a reducer whose chain state read cannot be answered now is
+  tried again instead of failing its processor. Such a read, of a proof no
+  peer gave within a few seconds, a block not attested or covered by no
+  release yet, or an archive read that failed on the network, returns the new
+  `ProcessorError::Unavailable`. A live lane then pauses at the block with
+  `processor_input_unavailable` while the other processors go on, and replays
+  it by itself after 2, 4, 8, 16 and 32 seconds, then once a minute, and at
+  once after a reorg or an attestation; the blocks behind it apply in order
+  after it. A backfill tries the batch again for two minutes before the job
+  fails. A read of peers' proofs gives up after three seconds and one of a
+  remote archive after 30. `/v1/network/status` reports since when a paused or
+  failed lane stopped applying, as `liveGap.sinceUnixMs`.
+- Experimental: `on_unavailable_input = "skip"` on a processor has its live
+  lane set a block aside whose reducer's input is unavailable, apply the
+  blocks after it, and fill the block by itself once its input is there, where
+  the default, `wait`, holds the later blocks behind it. A reorg takes the
+  blocks it replaced off the list, a lane sets at most 1,024 blocks aside
+  before it waits, and the node refuses to start an ordered processor, or one
+  whose changes are delivered in canonical order, with the setting.
+  `/v1/network/status` reports the blocks set aside under `deferredBlocks` and
+  what a waiting lane waits for as `liveGap.waitsFor`, which for a block older
+  than the 128 blocks peers keep state for is the next archive release. The
+  store moves to schema 35, which adds the list of blocks set aside and that
+  text: an existing store migrates in place on its first start and needs no
+  re-index, and an older binary refuses the migrated store. A processor that
+  set a block aside does not advance its finalized level past that block until
+  the block is applied, blocks set aside are applied after the policy is
+  changed back to `"wait"`, and `leani doctor` and the processor admin
+  endpoint reject `"skip"` on a processor that cannot skip, as the node does
+  at startup.
+- A backfill from a trusted dataset reads only the sampled blocks for a
+  processor that requires headers alone and declares its requirement sparse
+  and sampled every 256 blocks or more (`FilterScope::sampling`), on a node
+  whose `[archive]` holds the range: the hash of each block between comes from
+  the archive instead of from that block's header. A sampling interval that
+  would make one frame hold more block hashes than the frame budget fails with
+  a budget error.
+
 ### Changed
 
+- Historical materializations and subscriptions stop reducing a batch
+  when the next block would exceed the remaining delivery budget. They
+  retry the prefix that fit and use observed delivery bytes to size the
+  next batch.
+- Block-local history subscriptions can commit full queryable output in
+  batches when filling gaps. Each row keeps its own block metadata.
+- Finalized processors with `output.mode = "none"` skip database reads
+  for discarded writes. Their own writes remain visible during reduction.
+- Historical jobs use observed change counts and encoded sizes to fit
+  their next batch, and retry a known fitting prefix when a batch is too
+  large. This reduces repeated state reads in dense stretches.
+- Historical processors that read chain state also end a batch at 256 KiB
+  of mapped payload so a burst of results can reach subscribers sooner.
+- Backfills write ordered delivery records in groups and reuse the
+  measured JSON event sizes when building subscription batches.
+- Historical jobs that read chain state start with smaller commit batches
+  and adjust their size as the time spent holding the writer changes.
 - The build toolchain moves to Rust 1.100.0. Rebuilding the bundled Wasm
   processors changes their BLAKE3 hashes. When replacing an installed module,
   update its configured hash pin and rebuild its processor instance.
@@ -22,11 +79,111 @@ record, and documented RPC contracts.
   is pending, and the release reuses them. The coordinator waits for the
   security scans that creating the release tags starts, instead of failing
   while they still run.
-- Execution P2P and eraE history build on Reth 2.11.0. The handshake keeps
-  advertising eth/66 to eth/69, which Reth 2.11 would extend to eth/71.
+- Execution P2P and eraE history use Reth 2.12.1. Calls and archive replay
+  use evm2 1.0.0. The execution handshake advertises eth/70 and eth/71
+  only on chains whose fork schedule includes Amsterdam.
+- A history backfill runs a processor's map once per block instead of once
+  per finality level, three times; it maps a block's other finalities only
+  when the block was already applied with a different delta. A 1,024-block
+  backfill made 1,024 map calls instead of 3,072.
+- **Breaking.** Block frame schema 3 adds `slots` and a `sampling` period
+  to the filter scope. Each frame lists the hashes of blocks its source
+  omitted before it. On first start the node upgrades SQLite to schema 35
+  and re-encodes recent frames during migration 34. A raw history store
+  (`[raw_history]`) cannot be upgraded: the node refuses its catalog until
+  `data_dir/raw-history` is moved aside, and then rebuilds raw history from
+  its sources. Processor descriptors carry the new fields, so recovery
+  checkpoints and portable savepoints taken before no longer restore.
+- **Breaking for Rust integrations.** Sources and processors must declare
+  whether they accept sparse history. Store callers must update
+  `StoreConfig`, batch literals and exhaustive matches on `StoreError`.
+  See the [Rust migration guide](docs/contributing/processor-extension-contract.md#migrate-rust-integrations)
+  for field defaults, coverage lookups and delivery cursors.
+- Backfills write far less to disk: the store looks up coverage by block hash
+  only above finality, and history commits finalized, so a backfill no longer
+  writes a random store page for every block. A 300,000-block `evm-events`
+  backfill that matched no logs wrote 0.36 GB instead of 6.1 GB and ran 23%
+  faster; a `block-summary` backfill, whose output is keyed by block hash,
+  wrote 19.5 GB instead of 24.7 GB. On its first start the node replaces the
+  store's two hash indexes with one over unfinalized coverage: 3 s for 1.7
+  million covered blocks, 76 s for a processor that covers all 26 million
+  Mainnet blocks; nothing is re-indexed.
+- A finalized history commit checks and records its blocks with a few
+  statements per commit instead of about seven per block, and takes up to
+  1,024 blocks by default instead of 128, as many as a job holds
+  uncommitted. A 4,096-block backfill ran 121 such statements instead of
+  28,679, and an `evm-events` backfill of two 2025 eras from local eraE
+  files took 5.7 s instead of 10.6 s.
+- A finalized history commit records its blocks as one compact interval that
+  lists their hashes, 32 bytes a block, instead of two rows per block, about
+  210 bytes with their indexes, for ordered and keyed processors too. Coverage
+  compaction keeps the hashes of the blocks it compacts as well, so every
+  finalized block still answers its hash for live catch-up, gap checks and
+  recompute. It adds one table to the store on the first start; nothing is
+  re-indexed.
 
 ### Fixed
 
+- Recreating a deleted backfill subscription starts a fresh history stream.
+  An old cursor could otherwise identify a different event when the same
+  idempotency key was reused. Existing streams keep their IDs. Rust callers
+  should read `stream_id` from `create_backfill_delivery_stream` instead of
+  using the removed `backfill_delivery_stream_id` helper.
+- A reduction keeps its archive release through the final block hash
+  check. Reads past the archive head that wait for the node to start
+  its proof reader now return a retryable error at the read deadline.
+- When a reducer's state provider holds a different unfinalized block,
+  only that processor waits for matching input, even when its first read
+  asks for an ancestor's hash. If the provider lacks the reduced block,
+  the store compares known parent hashes. A mismatch pauses a live lane
+  or rejects the batch for finalized history.
+- A single history delivery larger than the node's entire history budget
+  fails with its size and limit instead of waiting indefinitely for pruning.
+- A smaller maximum encoded batch size on a history subscription or
+  stream also lowers the default target when it would exceed the maximum.
+- History subscriptions check available consumer work before reduction.
+  A batch that would cross the work limit first commits the blocks
+  that fit, even when the limit action fails or resets the consumer.
+  Subsequent batches account for the delivery bytes already used.
+  A full window can pause the job without repeating archive reads.
+- A paused backfill now observes acknowledgements and pruning that
+  happen while it releases its buffered frames.
+- A backfill can keep its mapped work through one short retry. It
+  releases its source slots on longer waits.
+  Blocks before a failed read can commit before the retry, except
+  when the entire batch is already stored as an external artifact.
+  Recovery checks retry only the missing archive read, leaving the
+  writer and the processor available for live blocks and other jobs.
+- History commits include deferred live blocks in sparse range checks
+  and clear the deferred record for each block hash they apply.
+- Parallel history mapping can finish when the mapped-byte budget only
+  fits one delta and a later block finishes mapping first.
+- A job flushing a batch or waiting for mapped bytes releases its map
+  slots for other jobs. A flush also releases any partial byte reservation.
+  The node bounds mapped results awaiting admission across all jobs.
+  Concurrent jobs share the archive preload slots
+  and wait within the same preload deadline when all slots are busy.
+- Delivery streams wake when a backfill fails or is cancelled, even
+  when it has no more records. A delivery committed during a page read
+  can be sent without waiting for a heartbeat.
+- A paused history subscription wakes delivery maintenance even when
+  the live stream is still running. Eligible acknowledged records can
+  be pruned before their normal replay age.
+- A backfill with a smaller work-ahead allowance than a history
+  transaction can now commit a prefix and resume after acknowledgement.
+  Acknowledged records only count against storage limits, even while
+  the node retains them for replay.
+- Backfills can publish several progress boundaries in a single history
+  transaction to honor the subscription's event, block and uncompressed
+  JSON byte limits. A block that cannot fit fails before committing
+  unreachable progress.
+- A backfill stream that reaches a progress unit too large for its
+  delivery limits now lets the consumer acknowledge earlier batches before
+  reporting the error. Reconnecting with tighter bounds no longer traps
+  the consumer in a replay loop.
+- A reducer using chain state refuses to commit when the state provider
+  reports a different hash for the block it is reducing. A conflict
+  aborts the whole historical batch before subscribers see any changes.
 - A rerun of a failed release keeps each candidate its earlier attempt started
   to publish. It took the newest successful preparation run, so a candidate
   rebuilt in between, whose archives never match byte for byte, stopped every
@@ -39,6 +196,11 @@ record, and documented RPC contracts.
   dispatched on its own could replace a published image. A tag that holds
   another image now stops it before the first push, and a retry keeps the
   tags that already hold the release's images.
+
+### Security
+
+- Updated url to 2.5.9 for RUSTSEC-2026-0592 and parquet with arrow to
+  60.2.0 for RUSTSEC-2026-0595.
 
 ## [0.2.0-rc.3] - 2026-11-18
 

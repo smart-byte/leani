@@ -341,6 +341,7 @@ async fn detour(history: &RethP2pHistorySource, number: u64) -> Vec<u64> {
         filters: FilterSet::default(),
         minimum_finality: Finality::Finalized,
         verification_policy: VerificationPolicy::CompleteCryptographic,
+        sparse: false,
     };
     let budget = SourceBudget {
         max_input_bytes: 1_000_000,

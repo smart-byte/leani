@@ -70,6 +70,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             filters: FilterSet::default(),
             minimum_finality: Finality::Finalized,
             verification_policy: VerificationPolicy::TrustedDataset,
+            sparse: false,
         })
         .await?;
     let mut results = stream::iter(plan.chunks)

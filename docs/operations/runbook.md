@@ -631,6 +631,34 @@ API keys in userinfo, query strings, and paths. Request errors add the API
 path, such as `eth/v1/beacon/genesis`. Endpoints that would show alike carry
 their index, such as `finality.endpoints[1]`.
 
+## Upgrade from block frame schema 2
+
+The node now stores block frames with schema 3. Upgrading a node with
+SQLite schema 31 and raw-history catalog 6 affects those stores differently.
+
+1. Stop all writers. Keep the old binary and configuration and take a
+   [backup](#backup-restore-and-compact) before opening the data directory
+   with the new binary. Snapshot the complete directory if it includes
+   processor artifacts or retained raw history. Old processor recovery
+   checkpoints and portable savepoints cannot restore the new descriptors.
+2. Rehearse on an isolated copy. If you enabled `[raw_history]`, confirm
+   the original sources can still supply the ranges you need. Move the
+   copy's `data_dir/raw-history` directory aside and allow space to
+   reacquire the data. The node refuses the old catalog and creates
+   catalog 7 in a fresh directory. This cache is separate from the
+   `[archive]` corpus and from processor results.
+3. Start the new binary on the copy. SQLite migrates in place to schema
+   35, replaces the coverage index and re-encodes retained recent frames.
+   Allow time and free disk for the migration. Existing processor results
+   need no re-index for this schema upgrade.
+4. Check `/v1/status`, processor coverage and the state and logs of a
+   known historical block. On an archive-only node without processors,
+   `processors` is empty and `processor` is absent. Check consumers can
+   resume before repeating the upgrade on the active directory.
+
+For rollback, restore the pre-upgrade snapshot with its matching binary
+and configuration. Older binaries refuse the upgraded database.
+
 ## Backup, restore, and compact
 
 Stop the node and any embedded subscription or standalone backfill using this

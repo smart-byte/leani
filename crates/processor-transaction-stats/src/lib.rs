@@ -97,6 +97,7 @@ impl TransactionStatsProcessor {
                     ..FilterScope::default()
                 },
                 minimum_finality: Finality::Unattested,
+                sparse: false,
             }],
             mode: ReductionMode::OrderedState,
             delivery_ordering: DeliveryOrdering::Canonical,
@@ -424,6 +425,7 @@ mod tests {
             state_diffs: Material::Missing(leani_primitives::MissingReason::NotRequested),
             provenance: Vec::new(),
             verification: VerificationReport::default(),
+            skipped: Vec::new(),
         }
     }
 
@@ -549,6 +551,7 @@ mod tests {
             state_diffs: Material::Missing(MissingReason::NotRequested),
             provenance: Vec::new(),
             verification: VerificationReport::default(),
+            skipped: Vec::new(),
         }
     }
 

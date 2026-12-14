@@ -1757,6 +1757,7 @@ fn normalize_generic_frames(
             state_diffs: Material::Missing(MissingReason::Unsupported),
             provenance: inputs.provenance.to_vec(),
             verification: VerificationReport::default(),
+            skipped: Vec::new(),
         });
     }
     hole.map_or(Ok(frames), Err)
@@ -2397,6 +2398,7 @@ fn normalize_frames(inputs: NormalizationInputs<'_>) -> Result<Vec<BlockFrame>, 
             state_diffs: Material::Missing(MissingReason::Unsupported),
             provenance: provenance.to_vec(),
             verification: VerificationReport::default(),
+            skipped: Vec::new(),
         });
     }
     if let Some(hole) = hole {
@@ -3194,7 +3196,7 @@ mod tests {
         .await
         .expect("projection");
         assert_eq!(metrics.rows_selected, 4);
-        // Audit History-1: object_store fetched up to ten ranges at once.
+        // Object_store fetched up to ten ranges at once.
         assert_eq!(
             store.peak_in_flight.load(Ordering::SeqCst),
             1,
@@ -3354,7 +3356,7 @@ mod tests {
             },
         )
         .await;
-        // Audit History-4: the footer of one version decoded the pages of
+        // The footer of one version decoded the pages of
         // another.
         let Err(error) = result else {
             panic!(
@@ -3446,7 +3448,7 @@ mod tests {
             )])
             .expect("batch")
         };
-        // Audit History-2: 32 characters of text were taken for a raw hash.
+        // 32 characters of text were taken for a raw hash.
         assert!(required_hash(&text("0123456789abcdef0123456789abcdef"), "value", 0).is_err());
         assert_eq!(
             required_hash(&text(&format!("0x{}", "ab".repeat(32))), "value", 0).expect("hex hash"),
@@ -3764,7 +3766,7 @@ mod tests {
             selected_indices(&project_block_42(&complete, &recipient(0x99)).expect("no match"))
                 .is_empty()
         );
-        // Report 2026-10-13 §1: the published object lacked a matching row,
+        // The published object lacked a matching row,
         // and the block passed as one whose other rows did not match.
         let missing_match = complete.slice(0, 2);
         for filters in [recipient(0x33), recipient(0x99), FilterSet::default()] {
@@ -4282,6 +4284,7 @@ mod tests {
             allow_filtered: true,
             filter: FilterScope::default(),
             minimum_finality: Finality::Finalized,
+            sparse: false,
         };
         assert_eq!(requirement(claimed).validate_frame(frame), Ok(()));
         assert!(
@@ -4490,7 +4493,7 @@ mod tests {
             block_42_log_frames(&block_42_log_rows(&[0, 1, 2]), &filters, 1).expect("every log");
             block_42_log_frames(&block_42_log_rows(&[]), &filters, 1)
                 .expect("a block without logs");
-            // Report 2026-10-13 §1: an omitted log row passed unnoticed.
+            // An omitted log row passed unnoticed.
             for gap in [&[0, 2][..], &[1, 2]] {
                 assert!(
                     matches!(
@@ -4872,7 +4875,7 @@ mod tests {
 
     #[test]
     fn a_blob_without_its_execution_row_is_an_incomplete_range() {
-        // Report 2026-10-13 §1: Xatu lacked the execution rows
+        // Xatu lacked the execution rows
         // of 24,695,859–24,695,890. Calling that corrupt failed the job on
         // Xatu instead of trying the next source.
         let withdrawals = dencun_slot_withdrawals(dencun_withdrawals(16));
@@ -5410,6 +5413,7 @@ mod tests {
                 ..FilterScope::default()
             },
             minimum_finality: Finality::Finalized,
+            sparse: false,
         };
         let blobs = [
             Capability::Header,

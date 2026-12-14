@@ -220,6 +220,7 @@ pub(crate) fn sequenced_frame(
             transactions_root: not_in_feed("transactions root"),
             ..VerificationReport::default()
         },
+        skipped: Vec::new(),
     })
 }
 

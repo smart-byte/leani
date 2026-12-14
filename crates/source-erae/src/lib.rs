@@ -413,6 +413,7 @@ impl EraeSource {
             filters: FilterSet::default(),
             minimum_finality: Finality::Finalized,
             verification_policy: VerificationPolicy::TrustedDataset,
+            sparse: false,
         };
         let plan = self.plan(&request).await?;
         let mut frames = Vec::new();
@@ -2163,6 +2164,7 @@ mod tests {
             filters: FilterSet::default(),
             minimum_finality: Finality::Finalized,
             verification_policy: VerificationPolicy::TrustedDataset,
+            sparse: false,
         }
     }
 

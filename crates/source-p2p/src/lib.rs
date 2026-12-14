@@ -11474,6 +11474,7 @@ fn normalize_sparse_log_block(
             dataset_checksum: VerificationCheck::NOT_CHECKED,
             consensus_anchor: None,
         },
+        skipped: Vec::new(),
     })
 }
 
@@ -11548,6 +11549,7 @@ fn normalize_verified_headers(
                 dataset_checksum: VerificationCheck::NOT_CHECKED,
                 consensus_anchor: None,
             },
+            skipped: Vec::new(),
         };
         push_normalized_frame(&mut output, frame, &mut total_bytes, budget)?;
     }
@@ -11633,6 +11635,7 @@ fn normalize_verified_bodies(
                 dataset_checksum: VerificationCheck::NOT_CHECKED,
                 consensus_anchor: None,
             },
+            skipped: Vec::new(),
         };
         push_normalized_frame(&mut output, frame, &mut total_bytes, budget)?;
     }
@@ -12219,6 +12222,7 @@ fn normalize_block(
             ),
         }],
         verification,
+        skipped: Vec::new(),
     })
 }
 
@@ -12482,6 +12486,7 @@ mod tests {
             filters: leani_source_api::FilterSet::default(),
             minimum_finality: Finality::Attested,
             verification_policy: leani_source_api::VerificationPolicy::CompleteCryptographic,
+            sparse: false,
         };
         assert!(header_only_request(&request));
         let frames = normalize_verified_headers(
@@ -12527,6 +12532,7 @@ mod tests {
             filters: leani_source_api::FilterSet::default(),
             minimum_finality: Finality::Attested,
             verification_policy: leani_source_api::VerificationPolicy::CompleteCryptographic,
+            sparse: false,
         };
         assert!(header_and_body_only_request(&request));
         let frames = normalize_verified_bodies(
@@ -12819,6 +12825,7 @@ mod tests {
             },
             minimum_finality: Finality::Finalized,
             verification_policy: leani_source_api::VerificationPolicy::CompleteCryptographic,
+            sparse: false,
         };
         let frames = normalize_verified_for_request(
             ChainId(1),
@@ -12887,6 +12894,7 @@ mod tests {
             },
             minimum_finality: Finality::Finalized,
             verification_policy: leani_source_api::VerificationPolicy::CompleteCryptographic,
+            sparse: false,
         };
         assert!(sparse_log_scope(&request).is_some());
         // An on-demand `eth_getLogs` scope carries its block range, which
@@ -12979,6 +12987,7 @@ mod tests {
             },
             minimum_finality: Finality::Finalized,
             verification_policy: leani_source_api::VerificationPolicy::CompleteCryptographic,
+            sparse: false,
         };
         let receipts: Vec<Receipt> = vec![
             EthereumReceipt {
@@ -14581,6 +14590,7 @@ mod tests {
             filters: FilterSet::default(),
             minimum_finality: Finality::Finalized,
             verification_policy: VerificationPolicy::CompleteCryptographic,
+            sparse: false,
         };
         let plan = source.plan(&request).await.expect("plan");
         plan.validate().expect("valid plan");
@@ -14685,6 +14695,7 @@ mod tests {
             filters: leani_source_api::FilterSet::default(),
             minimum_finality: Finality::Attested,
             verification_policy: leani_source_api::VerificationPolicy::CompleteCryptographic,
+            sparse: false,
         }
     }
 

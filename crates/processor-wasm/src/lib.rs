@@ -433,6 +433,7 @@ fn requirement(
         allow_filtered: true,
         filter,
         minimum_finality: Finality::Unattested,
+        sparse: false,
     }
 }
 

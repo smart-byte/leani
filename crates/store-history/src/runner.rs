@@ -514,6 +514,7 @@ impl RawHistoryRunner {
             filters: job.spec.material.filters.clone(),
             minimum_finality: Finality::Finalized,
             verification_policy: verification_policy(job.spec.verification),
+            sparse: false,
         };
         let mut reasons = Vec::new();
         let mut retry = None;
@@ -962,6 +963,7 @@ mod tests {
             filters: FilterSet::default(),
             minimum_finality: Finality::Finalized,
             verification_policy: VerificationPolicy::CompleteCryptographic,
+            sparse: false,
         };
         let retained_plan = retained.plan(&request).await.expect("retained plan");
         assert_eq!(retained_plan.chunks.len(), 2);

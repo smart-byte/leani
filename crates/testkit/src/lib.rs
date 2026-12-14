@@ -16,7 +16,7 @@ pub use leani_source_api::{
     ConformanceError, CrossSourceReport, FrameDifference, FrameFingerprint,
     compare_frame_sequences, frame_fingerprint,
 };
-pub use processors::{BlockLocalCounter, MemoryReducer, OrderedLedgerProcessor};
+pub use processors::{BlockLocalCounter, MemoryChainState, MemoryReducer, OrderedLedgerProcessor};
 pub use sources::{
     FinalityStep, HistoryStep, LiveStep, ScriptedChunk, ScriptedFinalitySource,
     ScriptedHistorySource, ScriptedLiveSource,

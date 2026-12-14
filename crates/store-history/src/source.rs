@@ -925,6 +925,7 @@ mod tests {
             filters: leani_source_api::FilterSet::default(),
             minimum_finality: leani_primitives::Finality::Finalized,
             verification_policy: VerificationPolicy::TrustedDataset,
+            sparse: false,
         }
     }
 
@@ -1298,7 +1299,7 @@ mod tests {
 
     #[test]
     fn transient_store_failures_stay_retryable() {
-        // Audit History-6: every store failure but an unknown segment read as
+        // Every store failure but an unknown segment read as
         // corrupt material, which no retry or failover recovers.
         for error in [
             HistoryStoreError::Io(std::io::Error::other("disk busy")),

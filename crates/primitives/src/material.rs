@@ -30,6 +30,51 @@ pub struct FilterScope {
     /// Defaulted for the same JSON inputs as [`Self::senders`].
     #[serde(default)]
     pub recipients: Vec<Address>,
+    /// Storage slots, as contract and slot, that state diffs are cut down
+    /// to: a diff then carries only these slots of its account. Defaulted
+    /// for the same JSON inputs as [`Self::senders`].
+    #[serde(default)]
+    pub slots: Vec<(Address, [u8; 32])>,
+    /// Sampled material holds state as of the last block of each period, or
+    /// of any other block its source sends, each key at its last value since
+    /// the previous block sent, instead of each block's own changes. A
+    /// header is its block's own, so sampled headers are those of the blocks
+    /// sent alone. Every block's own material (`None`) also covers a sampled
+    /// filter. Defaulted for the same JSON inputs as [`Self::senders`].
+    #[serde(default)]
+    pub sampling: Option<Sampling>,
+}
+
+/// The periods sampled material is taken at: their last blocks.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sampling {
+    /// Every `n` blocks: the blocks whose number plus one is a multiple of `n`.
+    Blocks(u64),
+    /// The last block of each UTC day, by block timestamp.
+    Daily,
+    /// The last block of each week, weeks starting on Monday 00:00 UTC.
+    Weekly,
+}
+
+impl Sampling {
+    /// Whether block `number`, made at `timestamp`, is the last of its
+    /// period, given the next block's timestamp. Without the next block, a
+    /// day or a week is not known to have ended.
+    #[must_use]
+    pub fn ends_period(self, number: u64, timestamp: u64, next_timestamp: Option<u64>) -> bool {
+        const DAY: u64 = 86_400;
+        // Day 0, 1970-01-01, was a Thursday: three days more put each Monday
+        // at a multiple of seven.
+        let week = |timestamp: u64| (timestamp / DAY + 3) / 7;
+        match self {
+            Self::Blocks(blocks) => {
+                blocks != 0 && number.checked_add(1).is_some_and(|next| next % blocks == 0)
+            }
+            Self::Daily => next_timestamp.is_some_and(|next| next / DAY != timestamp / DAY),
+            Self::Weekly => next_timestamp.is_some_and(|next| week(next) != week(timestamp)),
+        }
+    }
 }
 
 impl FilterScope {
@@ -80,6 +125,10 @@ impl FilterScope {
             && list_covers(&self.transaction_types, &filter.transaction_types)
             && list_covers(&self.senders, &filter.senders)
             && list_covers(&self.recipients, &filter.recipients)
+            && list_covers(&self.slots, &filter.slots)
+            && self
+                .sampling
+                .is_none_or(|sampling| filter.sampling == Some(sampling))
     }
 
     /// Whether `block` lies in [`Self::block_range`]. Nothing in a block
@@ -251,6 +300,10 @@ pub enum MaterialKind {
 
 /// Material state with no ambiguous `Option<T>`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "boxing the scope would allocate for every filtered material of every frame"
+)]
 pub enum Material<T> {
     Complete(T),
     Filtered {
@@ -354,6 +407,8 @@ mod tests {
             transaction_types: vec![2, 3],
             senders: vec![address(4)],
             recipients: vec![address(5)],
+            slots: vec![(address(1), [6; 32])],
+            sampling: Some(Sampling::Daily),
         }
     }
 
@@ -381,7 +436,48 @@ mod tests {
         let mut scope = narrow();
         scope.recipients.clear();
         widened.push(scope);
+        let mut scope = narrow();
+        scope.slots.clear();
+        widened.push(scope);
+        let mut scope = narrow();
+        scope.sampling = None;
+        widened.push(scope);
         widened
+    }
+
+    #[test]
+    fn sampling_periods_end_at_their_last_block() {
+        assert!(Sampling::Blocks(100).ends_period(99, 0, None));
+        assert!(!Sampling::Blocks(100).ends_period(100, 0, None));
+        assert!(Sampling::Daily.ends_period(7, 86_399, Some(86_400)));
+        assert!(!Sampling::Daily.ends_period(7, 86_398, Some(86_399)));
+        assert!(!Sampling::Daily.ends_period(7, 86_399, None));
+        // The last second of Sunday 1970-01-04 ends a week, that of Thursday
+        // 1970-01-01 does not.
+        assert!(Sampling::Weekly.ends_period(7, 4 * 86_400 - 1, Some(4 * 86_400)));
+        assert!(!Sampling::Weekly.ends_period(7, 86_400 - 1, Some(86_400)));
+    }
+
+    #[test]
+    fn sampled_material_covers_only_its_own_sampling() {
+        let sampled = |sampling| FilterScope {
+            sampling: Some(sampling),
+            ..FilterScope::default()
+        };
+        let periods = [
+            Sampling::Blocks(100),
+            Sampling::Blocks(1_000),
+            Sampling::Daily,
+            Sampling::Weekly,
+        ];
+        for material in periods {
+            for filter in periods {
+                assert_eq!(
+                    sampled(material).covers(&sampled(filter)),
+                    material == filter
+                );
+            }
+        }
     }
 
     #[test]

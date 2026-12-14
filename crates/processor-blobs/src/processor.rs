@@ -103,6 +103,7 @@ impl BlobsProcessor {
                     ..FilterScope::default()
                 },
                 minimum_finality: Finality::Unattested,
+                sparse: false,
             }],
             mode: ReductionMode::BlockLocal,
             delivery_ordering: DeliveryOrdering::BlockVersionedIdempotent,
@@ -606,6 +607,7 @@ pub(crate) mod tests {
             state_diffs: Material::Missing(leani_primitives::MissingReason::Unsupported),
             provenance: Vec::new(),
             verification: VerificationReport::default(),
+            skipped: Vec::new(),
         }
     }
 
@@ -740,7 +742,7 @@ pub(crate) mod tests {
 
     #[test]
     fn eip7918_reports_the_protocol_blob_fee_and_the_reserve_separately() {
-        // Audit probe (H22): once EIP-7918 applied, the blob fee was
+        // Once EIP-7918 applied, the blob fee was
         // max(protocol fee, reserve price). Zero excess blob gas at a 0.1 gwei
         // execution base fee reported and burned 6,250,000 wei per blob gas,
         // the reserve, instead of the protocol's 1 wei.
@@ -767,7 +769,7 @@ pub(crate) mod tests {
 
     #[test]
     fn fork_parameters_follow_the_block_timestamp() {
-        // Audit probe (Processor-4): parameters were selected by block number,
+        // Parameters were selected by block number,
         // but forks activate by timestamp. Each block number below lies on the
         // other side of its fork's activation block, so only the timestamp
         // selects the expected fork.

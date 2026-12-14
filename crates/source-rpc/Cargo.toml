@@ -27,10 +27,10 @@ alloy-eips.workspace = true
 alloy-primitives = { workspace = true, features = ["k256"] }
 alloy-rlp.workspace = true
 alloy-rpc-types-eth.workspace = true
-alloy-trie = "0.9.8"
+alloy-trie.workspace = true
 base64 = "0.23"
 flate2.workspace = true
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { workspace = true, features = ["json"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true

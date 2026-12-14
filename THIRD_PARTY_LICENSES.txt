@@ -1144,7 +1144,6 @@ Apache License 2.0 (Apache-2.0)
 ==============================================================================
 delay_map 0.4.1 — https://github.com/agemanning/delay_map
 discv5 0.12.0 — https://github.com/sigp/discv5
-parity-scale-codec 3.7.5 — https://github.com/paritytech/parity-scale-codec
 
                                  Apache License
                            Version 2.0, January 2004
@@ -8324,6 +8323,40 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 ==============================================================================
 MIT License (MIT)
 ==============================================================================
+triomphe 0.1.17 — https://github.com/Manishearth/triomphe
+
+MIT License
+
+Copyright (c) 2019 Manish Goregaokar
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+==============================================================================
+MIT License (MIT)
+==============================================================================
 strum 0.27.2 — https://github.com/Peternator7/strum
 strum_macros 0.27.2 — https://github.com/Peternator7/strum
 
@@ -8902,6 +8935,7 @@ SOFTWARE.
 MIT License (MIT)
 ==============================================================================
 archery 1.2.2 — https://github.com/orium/archery
+rpds 1.2.1 — https://github.com/orium/rpds
 
 MIT License
 
@@ -9015,51 +9049,48 @@ SOFTWARE.
 ==============================================================================
 MIT License (MIT)
 ==============================================================================
-evm2 0.1.0 — https://github.com/danipopes/evm2
-evm2-macros 0.1.0 — https://github.com/danipopes/evm2
-reth-codecs-derive 0.8.2 — https://github.com/paradigmxyz/reth-core
-reth-codecs 0.8.2 — https://github.com/paradigmxyz/reth-core
-reth-primitives-traits 0.8.2 — https://github.com/paradigmxyz/reth-core
-reth-chain-state 2.11.0 — https://github.com/paradigmxyz/reth
-reth-chainspec 2.11.0 — https://github.com/paradigmxyz/reth
-reth-consensus-common 2.11.0 — https://github.com/paradigmxyz/reth
-reth-consensus 2.11.0 — https://github.com/paradigmxyz/reth
-reth-db-models 2.11.0 — https://github.com/paradigmxyz/reth
-reth-discv4 2.11.0 — https://github.com/paradigmxyz/reth
-reth-discv5 2.11.0 — https://github.com/paradigmxyz/reth
-reth-dns-discovery 2.11.0 — https://github.com/paradigmxyz/reth
-reth-ecies 2.11.0 — https://github.com/paradigmxyz/reth
-reth-era 2.11.0 — https://github.com/paradigmxyz/reth
-reth-eth-wire-types 2.11.0 — https://github.com/paradigmxyz/reth
-reth-eth-wire 2.11.0 — https://github.com/paradigmxyz/reth
-reth-ethereum-consensus 2.11.0 — https://github.com/paradigmxyz/reth
-reth-ethereum-forks 2.11.0 — https://github.com/paradigmxyz/reth
-reth-ethereum-primitives 2.11.0 — https://github.com/paradigmxyz/reth
-reth-evm-ethereum 2.11.0 — https://github.com/paradigmxyz/reth
-reth-evm 2.11.0 — https://github.com/paradigmxyz/reth
-reth-execution-errors 2.11.0 — https://github.com/paradigmxyz/reth
-reth-execution-types 2.11.0 — https://github.com/paradigmxyz/reth
-reth-fs-util 2.11.0 — https://github.com/paradigmxyz/reth
-reth-lru 2.11.0 — https://github.com/paradigmxyz/reth
-reth-metrics 2.11.0 — https://github.com/paradigmxyz/reth
-reth-net-banlist 2.11.0 — https://github.com/paradigmxyz/reth
-reth-net-nat 2.11.0 — https://github.com/paradigmxyz/reth
-reth-network-api 2.11.0 — https://github.com/paradigmxyz/reth
-reth-network-p2p 2.11.0 — https://github.com/paradigmxyz/reth
-reth-network-peers 2.11.0 — https://github.com/paradigmxyz/reth
-reth-network-types 2.11.0 — https://github.com/paradigmxyz/reth
-reth-network 2.11.0 — https://github.com/paradigmxyz/reth
-reth-prune-types 2.11.0 — https://github.com/paradigmxyz/reth
-reth-stages-types 2.11.0 — https://github.com/paradigmxyz/reth
-reth-static-file-types 2.11.0 — https://github.com/paradigmxyz/reth
-reth-storage-api 2.11.0 — https://github.com/paradigmxyz/reth
-reth-storage-errors 2.11.0 — https://github.com/paradigmxyz/reth
-reth-tasks 2.11.0 — https://github.com/paradigmxyz/reth
-reth-tokio-util 2.11.0 — https://github.com/paradigmxyz/reth
-reth-transaction-pool 2.11.0 — https://github.com/paradigmxyz/reth
-reth-trie-common 2.11.0 — https://github.com/paradigmxyz/reth
-reth-trie-sparse 2.11.0 — https://github.com/paradigmxyz/reth
-reth-trie 2.11.0 — https://github.com/paradigmxyz/reth
+reth-chain-state 2.12.1 — https://github.com/paradigmxyz/reth
+reth-chainspec 2.12.1 — https://github.com/paradigmxyz/reth
+reth-concurrency-macros 2.12.1 — https://github.com/paradigmxyz/reth
+reth-concurrency 2.12.1 — https://github.com/paradigmxyz/reth
+reth-consensus-common 2.12.1 — https://github.com/paradigmxyz/reth
+reth-consensus 2.12.1 — https://github.com/paradigmxyz/reth
+reth-db-models 2.12.1 — https://github.com/paradigmxyz/reth
+reth-discv4 2.12.1 — https://github.com/paradigmxyz/reth
+reth-discv5 2.12.1 — https://github.com/paradigmxyz/reth
+reth-dns-discovery 2.12.1 — https://github.com/paradigmxyz/reth
+reth-ecies 2.12.1 — https://github.com/paradigmxyz/reth
+reth-era 2.12.1 — https://github.com/paradigmxyz/reth
+reth-eth-wire-types 2.12.1 — https://github.com/paradigmxyz/reth
+reth-eth-wire 2.12.1 — https://github.com/paradigmxyz/reth
+reth-ethereum-consensus 2.12.1 — https://github.com/paradigmxyz/reth
+reth-ethereum-forks 2.12.1 — https://github.com/paradigmxyz/reth
+reth-ethereum-primitives 2.12.1 — https://github.com/paradigmxyz/reth
+reth-evm-ethereum 2.12.1 — https://github.com/paradigmxyz/reth
+reth-evm 2.12.1 — https://github.com/paradigmxyz/reth
+reth-execution-errors 2.12.1 — https://github.com/paradigmxyz/reth
+reth-execution-types 2.12.1 — https://github.com/paradigmxyz/reth
+reth-fs-util 2.12.1 — https://github.com/paradigmxyz/reth
+reth-lru 2.12.1 — https://github.com/paradigmxyz/reth
+reth-metrics 2.12.1 — https://github.com/paradigmxyz/reth
+reth-net-banlist 2.12.1 — https://github.com/paradigmxyz/reth
+reth-net-nat 2.12.1 — https://github.com/paradigmxyz/reth
+reth-network-api 2.12.1 — https://github.com/paradigmxyz/reth
+reth-network-p2p 2.12.1 — https://github.com/paradigmxyz/reth
+reth-network-peers 2.12.1 — https://github.com/paradigmxyz/reth
+reth-network-types 2.12.1 — https://github.com/paradigmxyz/reth
+reth-network 2.12.1 — https://github.com/paradigmxyz/reth
+reth-prune-types 2.12.1 — https://github.com/paradigmxyz/reth
+reth-stages-types 2.12.1 — https://github.com/paradigmxyz/reth
+reth-static-file-types 2.12.1 — https://github.com/paradigmxyz/reth
+reth-storage-api 2.12.1 — https://github.com/paradigmxyz/reth
+reth-storage-errors 2.12.1 — https://github.com/paradigmxyz/reth
+reth-tasks 2.12.1 — https://github.com/paradigmxyz/reth
+reth-tokio-util 2.12.1 — https://github.com/paradigmxyz/reth
+reth-transaction-pool 2.12.1 — https://github.com/paradigmxyz/reth
+reth-trie-common 2.12.1 — https://github.com/paradigmxyz/reth
+reth-trie-sparse 2.12.1 — https://github.com/paradigmxyz/reth
+reth-trie 2.12.1 — https://github.com/paradigmxyz/reth
 leani-api 0.2.0-rc.3 — https://github.com/smart-byte/leani
 leani-chain 0.2.0-rc.3 — https://github.com/smart-byte/leani
 leani-finality-beacon-api 0.2.0-rc.3 — https://github.com/smart-byte/leani
@@ -9087,35 +9118,35 @@ leani-source-xatu 0.2.0-rc.3 — https://github.com/smart-byte/leani
 leani-store-artifacts 0.2.0-rc.3 — https://github.com/smart-byte/leani
 leani-store-history 0.2.0-rc.3 — https://github.com/smart-byte/leani
 leani-store-sqlite 0.2.0-rc.3 — https://github.com/smart-byte/leani
-alloy-consensus-any 2.7.0 — https://github.com/alloy-rs/alloy
-alloy-consensus 2.7.0 — https://github.com/alloy-rs/alloy
+alloy-consensus-any 2.8.0 — https://github.com/alloy-rs/alloy
+alloy-consensus 2.8.0 — https://github.com/alloy-rs/alloy
 alloy-core 1.6.1 — https://github.com/alloy-rs/core
 alloy-dyn-abi 1.7.3 — https://github.com/alloy-rs/core
 alloy-eip2124 0.2.0 — https://github.com/alloy-rs/eips
-alloy-eip2930 0.2.3 — https://github.com/alloy-rs/eips
+alloy-eip2930 0.2.4 — https://github.com/alloy-rs/eips
 alloy-eip7702 0.6.3 — https://github.com/alloy-rs/eips
 alloy-eip7928 0.4.13 — https://github.com/alloy-rs/eips
 alloy-eip8141 0.2.0 — https://github.com/alloy-rs/eips
-alloy-eips 2.7.0 — https://github.com/alloy-rs/alloy
-alloy-genesis 2.5.0 — https://github.com/alloy-rs/alloy
-alloy-hardforks 0.4.11 — https://github.com/alloy-rs/hardforks
+alloy-eips 2.8.0 — https://github.com/alloy-rs/alloy
+alloy-genesis 2.8.0 — https://github.com/alloy-rs/alloy
+alloy-hardforks 0.4.12 — https://github.com/alloy-rs/hardforks
 alloy-json-abi 1.7.3 — https://github.com/alloy-rs/core
-alloy-network-primitives 2.7.0 — https://github.com/alloy-rs/alloy
+alloy-network-primitives 2.8.0 — https://github.com/alloy-rs/alloy
 alloy-primitives 1.7.3 — https://github.com/alloy-rs/core
 alloy-rlp-derive 0.3.17 — https://github.com/alloy-rs/rlp
 alloy-rlp 0.3.17 — https://github.com/alloy-rs/rlp
-alloy-rpc-types-admin 2.5.0 — https://github.com/alloy-rs/alloy
-alloy-rpc-types-beacon 2.5.0 — https://github.com/alloy-rs/alloy
-alloy-rpc-types-engine 2.5.0 — https://github.com/alloy-rs/alloy
-alloy-rpc-types-eth 2.7.0 — https://github.com/alloy-rs/alloy
+alloy-rpc-types-admin 2.8.0 — https://github.com/alloy-rs/alloy
+alloy-rpc-types-beacon 2.8.0 — https://github.com/alloy-rs/alloy
+alloy-rpc-types-engine 2.8.0 — https://github.com/alloy-rs/alloy
+alloy-rpc-types-eth 2.8.0 — https://github.com/alloy-rs/alloy
 alloy-rpc-types 2.4.1 — https://github.com/alloy-rs/alloy
-alloy-serde 2.7.0 — https://github.com/alloy-rs/alloy
+alloy-serde 2.8.0 — https://github.com/alloy-rs/alloy
 alloy-sol-macro-expander 1.7.3 — https://github.com/alloy-rs/core
 alloy-sol-macro-input 1.7.3 — https://github.com/alloy-rs/core
 alloy-sol-macro 1.7.3 — https://github.com/alloy-rs/core
 alloy-sol-type-parser 1.7.3 — https://github.com/alloy-rs/core
 alloy-sol-types 1.7.3 — https://github.com/alloy-rs/core
-alloy-tx-macros 2.7.0 — https://github.com/alloy-rs/alloy
+alloy-tx-macros 2.8.0 — https://github.com/alloy-rs/alloy
 alloy 2.4.1 — https://github.com/alloy-rs/alloy
 aquamarine 0.6.0 — https://github.com/mersinvald/aquamarine
 base256emoji 1.0.2 — https://github.com/Jorropo/base256emoji/
@@ -9124,11 +9155,12 @@ brotli-decompressor 6.0.1 — https://github.com/dropbox/rust-brotli-decompresso
 chrono 0.4.45 — https://github.com/chronotope/chrono
 concat-kdf 0.1.0 — https://github.com/RustCrypto/KDFs/
 const-str 0.4.3 — https://github.com/Nugine/const-str
+evm2-macros 1.0.0 — https://github.com/alloy-rs/evm2
+evm2 1.0.0 — https://github.com/alloy-rs/evm2
 fixed-map-derive 0.9.5 — https://github.com/udoprog/fixed-map
 futures-bounded 0.3.1 — https://github.com/thomaseizinger/rust-futures-bounded
 gloo-timers 0.2.6 — https://github.com/rustwasm/gloo/tree/master/crates/timers
 if-watch 3.2.2 — https://github.com/libp2p/if-watch
-impl-trait-for-tuples 0.2.3 — https://github.com/bkchr/impl-trait-for-tuples
 include_dir 0.7.4 — https://github.com/Michael-F-Bryan/include_dir
 include_dir_macros 0.7.4 — https://github.com/Michael-F-Bryan/include_dir
 jni-macros 0.22.4 — https://github.com/jni-rs/jni-rs
@@ -9159,6 +9191,9 @@ op-alloy-rpc-types-engine 2.0.0 — https://github.com/ethereum-optimism/optimis
 prost-codec 0.4.0 — https://github.com/libp2p/rust-libp2p
 r-efi 5.3.0 — https://github.com/r-efi/r-efi
 r-efi 6.0.0 — https://github.com/r-efi/r-efi
+reth-codecs-derive 0.9.0 — https://github.com/paradigmxyz/reth-core
+reth-codecs 0.9.0 — https://github.com/paradigmxyz/reth-core
+reth-primitives-traits 0.9.0 — https://github.com/paradigmxyz/reth-core
 rtnetlink 0.20.0 — https://github.com/rust-netlink/rtnetlink
 ruint-macro 1.2.1 — https://github.com/recmo/uint
 ruint 1.21.1 — https://github.com/alloy-rs/ruint
@@ -9494,6 +9529,7 @@ pin-project-internal 1.1.13 — https://github.com/taiki-e/pin-project
 pin-project-lite 0.2.19 — https://github.com/taiki-e/pin-project-lite
 pin-project 1.1.13 — https://github.com/taiki-e/pin-project
 polling 3.11.0 — https://github.com/smol-rs/polling
+portable-atomic-util 0.2.8 — https://github.com/taiki-e/portable-atomic-util
 portable-atomic 1.14.0 — https://github.com/taiki-e/portable-atomic
 proc-macro2 1.0.107 — https://github.com/dtolnay/proc-macro2
 quote 1.0.47 — https://github.com/dtolnay/quote
@@ -9896,6 +9932,8 @@ MIT License (MIT)
 ==============================================================================
 aho-corasick 1.1.4 — https://github.com/BurntSushi/aho-corasick
 byteorder 1.5.0 — https://github.com/BurntSushi/byteorder
+jiff-core 0.1.8 — https://github.com/BurntSushi/jiff
+jiff 0.2.46 — https://github.com/BurntSushi/jiff
 memchr 2.8.3 — https://github.com/BurntSushi/memchr
 walkdir 2.5.0 — https://github.com/BurntSushi/walkdir
 
@@ -10294,65 +10332,6 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
-
-
-==============================================================================
-MIT License (MIT)
-==============================================================================
-byte-slice-cast 1.2.3 — https://github.com/sdroege/bytes-num-slice-cast
-
-The MIT License (MIT)
-
-Copyright (c) 2017 Sebastian Dröge <sebastian@centricular.com>.
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-
-
-
-==============================================================================
-MIT License (MIT)
-==============================================================================
-humantime-serde 1.1.1 — https://github.com/jean-airoldie/humantime-serde
-
-The MIT License (MIT)
-
-Copyright (c) 2017 The serde-humantime Developers
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
 
 
 ==============================================================================
@@ -11187,54 +11166,6 @@ freely, subject to the following restrictions:
 
 3. This notice may not be removed or altered from any source distribution.
 
-
-==============================================================================
-zlib License (Zlib)
-==============================================================================
-const_format 0.2.36 — https://github.com/rodrimati1992/const_format_crates/
-const_format_proc_macros 0.2.34 — https://github.com/rodrimati1992/const_format_crates/
-
-Copyright (c) 2020 Matias Rodriguez.
-
-This software is provided 'as-is', without any express or implied
-warranty. In no event will the authors be held liable for any damages
-arising from the use of this software.
-
-Permission is granted to anyone to use this software for any purpose,
-including commercial applications, and to alter it and redistribute it
-freely, subject to the following restrictions:
-
-1. The origin of this software must not be misrepresented; you must not
-   claim that you wrote the original software. If you use this software
-   in a product, an acknowledgment in the product documentation would be
-   appreciated but is not required.
-2. Altered source versions must be plainly marked as such, and must not be
-   misrepresented as being the original software.
-3. This notice may not be removed or altered from any source distribution.
-
-==============================================================================
-zlib License (Zlib)
-==============================================================================
-konst 0.2.20 — https://github.com/rodrimati1992/konst/
-konst_macro_rules 0.2.19 — https://github.com/rodrimati1992/konst/
-
-Copyright (c) 2021 Matias Rodriguez.
-
-This software is provided 'as-is', without any express or implied
-warranty. In no event will the authors be held liable for any damages
-arising from the use of this software.
-
-Permission is granted to anyone to use this software for any purpose,
-including commercial applications, and to alter it and redistribute it
-freely, subject to the following restrictions:
-
-1. The origin of this software must not be misrepresented; you must not
-   claim that you wrote the original software. If you use this software
-   in a product, an acknowledgment in the product documentation would be
-   appreciated but is not required.
-2. Altered source versions must be plainly marked as such, and must not be
-   misrepresented as being the original software.
-3. This notice may not be removed or altered from any source distribution.
 
 ==============================================================================
 zlib License (Zlib)

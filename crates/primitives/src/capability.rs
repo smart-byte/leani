@@ -37,7 +37,9 @@ pub enum Capability {
     /// blob gas used of every type-3 receipt.
     BlobFields = 13,
     /// Status, gas used, and effective gas price of every receipt, one receipt
-    /// per transaction when both are present.
+    /// per transaction when both are present. A receipt from before EIP-658
+    /// (Byzantium) holds the state root after its transaction instead of a
+    /// status, so its `success` is `None`.
     ReceiptOutcome = 14,
     /// The execution block's RLP size and transaction count: whoever measures
     /// the block holds its body.

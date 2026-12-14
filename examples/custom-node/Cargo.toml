@@ -15,7 +15,6 @@ blake3.workspace = true
 leani = { path = "../../crates/node" }
 leani-primitives = { path = "../../crates/primitives" }
 leani-processor-api = { path = "../../crates/processor-api" }
-postcard.workspace = true
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true

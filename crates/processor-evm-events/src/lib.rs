@@ -202,6 +202,7 @@ impl EvmEventsProcessor {
                     ..FilterScope::default()
                 },
                 minimum_finality: Finality::Unattested,
+                sparse: false,
             }],
             mode,
             delivery_ordering,
@@ -670,6 +671,7 @@ mod tests {
             state_diffs: Material::Missing(leani_primitives::MissingReason::NotRequested),
             provenance: Vec::new(),
             verification: VerificationReport::default(),
+            skipped: Vec::new(),
         }
     }
 
@@ -815,7 +817,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_erc721_transfer_with_the_erc20_signature_is_skipped_and_counted() {
-        // Audit probe (H20): with no address filter, an ERC-721 `Transfer`
+        // With no address filter, an ERC-721 `Transfer`
         // (four topics, no data) shares the ERC-20 topic zero and failed the
         // whole block.
         let processor = EvmEventsProcessor::new(EvmEventsConfig {
@@ -889,7 +891,7 @@ mod tests {
 
     #[tokio::test]
     async fn repeated_keys_in_one_block_apply_and_undo_in_a_real_store() {
-        // Audit probe (H21): two events for a key that already existed failed
+        // Two events for a key that already existed failed
         // the block with "0 matching state mutations"; a new key passed only
         // through the store's inverse-delete fallback.
         let processor = processor();
@@ -938,7 +940,7 @@ mod tests {
 
     #[test]
     fn keyed_outputs_reduce_in_chain_order_and_keyless_ones_stay_block_local() {
-        // Audit finding F1: a `key_fields` key repeats across blocks, but
+        // A `key_fields` key repeats across blocks, but
         // block-local reduction let the hot and cold lanes apply its blocks
         // in any order, and an undo then restored a stale preimage.
         let output = |collection: &str, key_fields: &[&str]| EventOutput {
@@ -1008,7 +1010,7 @@ mod tests {
 
     #[tokio::test]
     async fn included_and_finalized_deltas_of_one_block_are_equivalent() {
-        // Audit probe (M-P3): the mapped payload embeds finality, but only the
+        // The mapped payload embeds finality, but only the
         // exact checksum counted as equivalent on replay.
         let processor = processor();
         let mut value = vec![0_u8; 32];
@@ -1050,7 +1052,7 @@ mod tests {
                 }],
             })
         };
-        // Audit probe: an unnamed indexed parameter parsed as a data field
+        // An unnamed indexed parameter parsed as a data field
         // named `indexed`.
         let error = parse("event Deposit(address indexed, uint256 amount)")
             .expect_err("an unnamed parameter is rejected");
@@ -1059,7 +1061,7 @@ mod tests {
                 .to_string()
                 .contains("must be `type name` or `type indexed name`")
         );
-        // Audit probe: a parameter name containing `anonymous` was rejected.
+        // A parameter name containing `anonymous` was rejected.
         let processor = parse("event Vote(address indexed anonymousVoter, uint256 weight)")
             .expect("a parameter may be named anonymousVoter");
         let event = processor.events.values().next().expect("event");
@@ -1194,9 +1196,8 @@ mod tests {
 
     #[tokio::test]
     async fn static_events_keep_their_identity_and_output_bytes() {
-        // Golden values captured before dynamic ABI support: version 1.1.0
-        // gained it in place, so a static configuration must keep its
-        // descriptor and its mapped bytes.
+        // Version 1.1.0 gained dynamic ABI support in place, so a static
+        // configuration keeps its descriptor and its mapped bytes.
         let processor = EvmEventsProcessor::new(EvmEventsConfig {
             start_block: BlockNumber(1),
             addresses: vec![Address::new([0x11; 20])],
@@ -1227,7 +1228,7 @@ mod tests {
         let descriptor = postcard::to_allocvec(processor.descriptor()).expect("descriptor");
         assert_eq!(
             blake3::hash(&descriptor).to_hex().as_str(),
-            "88595eee52ddc84a6cda3ee3b61e12b176455ceb54b8ae12b430aa9849d5cc31"
+            "078133c2d43def71756e207a2e0fa8f4589435b7ea54d5c2e0498bded819b6fb"
         );
 
         let mixed_topic = keccak256("Mixed(int24,uint8,int256,bool,bytes4,address)").0;

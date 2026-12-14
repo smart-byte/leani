@@ -10,7 +10,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, Mutex as StdMutex,
+        Arc, Mutex as StdMutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -23,11 +23,11 @@ use leani_primitives::{
     DurableKind, Finality, Material, OpaqueCursor, ProcessorCursor, TransactionHash,
 };
 use leani_processor_api::{
-    ArtifactPolicyMode, ChangeOperation, CheckpointPolicyMode, DataRequirement,
+    ArtifactPolicyMode, ChainState, ChangeOperation, CheckpointPolicyMode, DataRequirement,
     DeliveryLimitAction, DeliveryOrdering, DeliveryPolicyMode, DomainChange, EncodedDelta,
     LifecyclePolicies, MAXIMUM_CONSUMER_LEASE_TTL, OutputPolicyMode, Processor,
-    ProcessorDescriptor, ProcessorError, PublicationPolicy, ReducerTransaction, ReductionMode,
-    StartPoint, UndoPolicyMode,
+    ProcessorDescriptor, ProcessorError, PublicationPolicy, ReducedBlockChainState,
+    ReducerTransaction, ReductionMode, StartPoint, UnavailableChainRead, UndoPolicyMode,
 };
 use leani_store_artifacts::{
     ArtifactBatchReceipt, ArtifactBatchSink, ArtifactCompression, ArtifactSegmentLimits,
@@ -35,7 +35,8 @@ use leani_store_artifacts::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{
-    Acquire, ConnectOptions, Connection, Row, Sqlite, SqliteConnection, SqlitePool, Transaction,
+    Acquire, ConnectOptions, Connection, QueryBuilder, Row, Sqlite, SqliteConnection, SqlitePool,
+    Transaction,
     sqlite::{
         SqliteAutoVacuum, SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow,
         SqliteSynchronous,
@@ -45,6 +46,7 @@ use thiserror::Error;
 use tokio::sync::{Mutex, Notify};
 
 mod frame_v1;
+mod frame_v2;
 
 const SCHEMA_V1: &str = include_str!("../migrations/0001_core.sql");
 const SCHEMA_V2: &str = include_str!("../migrations/0002_change_context.sql");
@@ -77,10 +79,14 @@ const SCHEMA_V28: &str = include_str!("../migrations/0028_settled_level.sql");
 const SCHEMA_V29: &str = include_str!("../migrations/0029_header_fee_recipients.sql");
 const SCHEMA_V30: &str = include_str!("../migrations/0030_confirmed_level.sql");
 const SCHEMA_V31: &str = include_str!("../migrations/0031_consumer_lag.sql");
+const SCHEMA_V32: &str = include_str!("../migrations/0032_unfinalized_coverage_by_hash.sql");
+const SCHEMA_V33: &str = include_str!("../migrations/0033_finalized_block_hashes.sql");
+const SCHEMA_V34: &str = include_str!("../migrations/0034_block_frame_v3.sql");
+const SCHEMA_V35: &str = include_str!("../migrations/0035_deferred_live_blocks.sql");
 /// Current on-disk `SQLite` schema version written by this crate.
-pub const CURRENT_SCHEMA_VERSION: u32 = 31;
+pub const CURRENT_SCHEMA_VERSION: u32 = 35;
 /// Each schema above 1 with the migration that reaches it, in order.
-const MIGRATIONS: [(u32, &str); 30] = [
+const MIGRATIONS: [(u32, &str); 34] = [
     (2, SCHEMA_V2),
     (3, SCHEMA_V3),
     (4, SCHEMA_V4),
@@ -111,12 +117,18 @@ const MIGRATIONS: [(u32, &str); 30] = [
     (29, SCHEMA_V29),
     (30, SCHEMA_V30),
     (31, SCHEMA_V31),
+    (32, SCHEMA_V32),
+    (33, SCHEMA_V33),
+    (34, SCHEMA_V34),
+    (35, SCHEMA_V35),
 ];
 /// Schema that added the node secret, which its migration generates.
 const NODE_SECRET_SCHEMA_VERSION: u32 = 23;
 /// Schema whose recent frames carry each header's fee recipient, which its
 /// migration reads from the header RLP.
 const HEADER_FEE_RECIPIENT_SCHEMA_VERSION: u32 = 29;
+/// The schema whose recent frames use block frame schema 3.
+const BLOCK_FRAME_V3_SCHEMA_VERSION: u32 = 34;
 /// Name of the one [`NodeSecret`] row in `node_secrets`.
 const NODE_SECRET_NAME: &str = "node";
 /// Key-derivation context of consumer credential hashes.
@@ -199,6 +211,12 @@ pub struct StoreConfig {
     /// before it upgrades an older schema, a store that holds one of them
     /// under an identity registration would refuse.
     pub processors: Vec<ProcessorDescriptor>,
+    /// The chain state reducers read through their transactions, such as a
+    /// node's archive; none by default.
+    pub chain_state: Option<Arc<dyn ChainState>>,
+    /// Optional transport encoding size for history subscriptions. A store
+    /// without a transport still enforces the event and block limits.
+    pub history_event_size: Option<HistoryEventSize>,
 }
 
 /// Optional lower tier for immutable finalized processor artifacts.
@@ -286,14 +304,23 @@ impl StoreConfig {
         Self {
             path: path.into(),
             durability: Durability::Full,
-            reader_connections: 4,
+            reader_connections: 16,
             busy_timeout: Duration::from_secs(5),
             storage_budget: StoreStorageBudget::default(),
             delivery_budget: DeliveryStorageBudget::default(),
             artifact_budget: ArtifactStorageBudget::default(),
             artifact_segments: None,
             processors: Vec::new(),
+            chain_state: None,
+            history_event_size: None,
         }
+    }
+
+    /// Let reducers read `chain_state` through their transactions.
+    #[must_use]
+    pub fn with_chain_state(mut self, chain_state: Arc<dyn ChainState>) -> Self {
+        self.chain_state = Some(chain_state);
+        self
     }
 
     #[must_use]
@@ -343,6 +370,31 @@ pub struct ChangeRecord {
     pub direction: ChangeDirection,
     pub change: DomainChange,
     pub emitted_at_unix_ms: u64,
+}
+
+/// A processor's [`Processor::change_json`] for the duration of a render.
+pub type ChangeRenderer<'a> =
+    dyn Fn(&DomainChange) -> Result<Option<serde_json::Value>, ProcessorError> + 'a;
+
+/// Encoded bytes of a domain event before array framing or compression.
+/// Called in publication order before committing history. May be called
+/// again if inserting a progress boundary changes a cursor. An error
+/// aborts the transaction.
+pub type HistoryEventSize = fn(
+    &ProcessorDescriptor,
+    [u8; 16],
+    &str,
+    ChangeRecord,
+    &ChangeRenderer<'_>,
+) -> Result<u64, StoreError>;
+
+/// Bytes occupied by the uncompressed array of encoded events, including
+/// brackets and separators. Overflow saturates at the largest size.
+#[must_use]
+pub fn encoded_change_array_bytes(encoded_change_bytes: u64, events: usize) -> u64 {
+    encoded_change_bytes
+        .saturating_add(u64::try_from(events.saturating_sub(1)).unwrap_or(u64::MAX))
+        .saturating_add(2)
 }
 
 /// Durable provenance for one publication record.
@@ -603,8 +655,30 @@ pub struct LiveLaneGap {
     pub first_unapplied: BlockRef,
     pub required_delivery_bytes: u64,
     pub reason: String,
+    /// What the lane waits for, in words, where the runtime said so.
+    pub detail: Option<String>,
     pub created_at_unix_ms: u64,
     pub updated_at_unix_ms: u64,
+}
+
+/// A block a live lane set aside because what its reducer reads was not
+/// available, with the mapped delta that applies once it is.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeferredLiveBlock {
+    pub delta: EncodedDelta,
+    /// What the block waits for, in words.
+    pub reason: String,
+    pub deferred_at_unix_ms: u64,
+}
+
+/// The blocks a live lane set aside: how many, and the lowest of them.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeferredLiveBlocks {
+    pub blocks: u64,
+    pub oldest_block: BlockNumber,
+    /// What the lowest block waits for, in words.
+    pub oldest_reason: String,
+    pub oldest_deferred_at_unix_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -679,6 +753,27 @@ pub enum HistoricalBatchMode {
     RepublishVerifiedCompact,
 }
 
+impl HistoricalBatchMode {
+    /// Whether this subscription can commit finalized history in groups.
+    /// A window may remove rows between reductions. Ordered or deferred
+    /// retained publications need the single-block path as well.
+    #[must_use]
+    pub fn supports_subscription(self, descriptor: &ProcessorDescriptor) -> bool {
+        let local = descriptor.mode == ReductionMode::BlockLocal;
+        match descriptor.lifecycle.output.mode {
+            OutputPolicyMode::None => self == Self::Apply || local,
+            OutputPolicyMode::Full => {
+                self == Self::Apply
+                    && local
+                    && descriptor.delivery_ordering == DeliveryOrdering::BlockVersionedIdempotent
+                    && descriptor.lifecycle.delivery.mode != DeliveryPolicyMode::None
+                    && descriptor.publication.first_level() <= Finality::Finalized
+            }
+            OutputPolicyMode::Latest | OutputPolicyMode::Window => false,
+        }
+    }
+}
+
 /// Owner of compact artifact bytes for one historical materialization commit.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum HistoricalArtifactTarget {
@@ -694,6 +789,11 @@ pub struct HistoricalBatchItem {
     pub delta: EncodedDelta,
     pub finality: Finality,
     pub publish_changes: bool,
+    /// Hashes of the blocks right before the delta's that the source left
+    /// out, oldest first ([`leani_primitives::BlockFrame::skipped`]). A batch
+    /// with any commits only as a compact interval, whose hash list keeps
+    /// them.
+    pub skipped: Vec<BlockHash>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -702,9 +802,105 @@ pub struct HistoricalCommitLimits {
     pub maximum_encoded_bytes: u64,
 }
 
+struct CommitSize {
+    limits: HistoricalCommitLimits,
+    blocks: usize,
+    changes: usize,
+    encoded: u64,
+}
+
+impl CommitSize {
+    fn encoded(value: &impl Serialize) -> Result<u64, StoreError> {
+        let bytes = postcard::experimental::serialized_size(value)
+            .map_err(|error| StoreError::Encoding(error.to_string()))?;
+        u64::try_from(bytes).map_err(|_| StoreError::Numeric("historical encoded change bytes"))
+    }
+
+    fn new(limits: HistoricalCommitLimits, blocks: usize) -> Result<Self, StoreError> {
+        // Postcard writes the outer sequence length followed by each
+        // block's change list, including empty lists.
+        Ok(Self {
+            limits,
+            blocks: 0,
+            changes: 0,
+            encoded: Self::encoded(&blocks)?,
+        })
+    }
+
+    fn include(&mut self, changes: &[DomainChange]) -> Result<(), StoreError> {
+        self.changes += changes.len();
+        self.encoded = self
+            .encoded
+            .checked_add(Self::encoded(&changes)?)
+            .ok_or(StoreError::Numeric("historical encoded change bytes"))?;
+        if self.changes > self.limits.maximum_changes
+            || self.encoded > self.limits.maximum_encoded_bytes
+        {
+            return Err(StoreError::HistoricalBatchLimit {
+                fitting_blocks: self.blocks,
+                observed_changes: self.changes,
+                maximum_changes: self.limits.maximum_changes,
+                observed_encoded_bytes: self.encoded,
+                maximum_encoded_bytes: self.limits.maximum_encoded_bytes,
+            });
+        }
+        self.blocks += 1;
+        Ok(())
+    }
+
+    fn check_delivery(
+        &self,
+        bytes: u64,
+        room: u64,
+        fitting_blocks: usize,
+    ) -> Result<(), StoreError> {
+        if bytes > room {
+            return Err(StoreError::HistoricalBatchLimit {
+                fitting_blocks,
+                observed_changes: self.changes,
+                maximum_changes: self.limits.maximum_changes,
+                observed_encoded_bytes: bytes,
+                maximum_encoded_bytes: room,
+            });
+        }
+        Ok(())
+    }
+
+    fn suggested_blocks(&self) -> usize {
+        let blocks = self.blocks as u128;
+        let by_count = (self.limits.maximum_changes as u128 * blocks)
+            .checked_div(self.changes as u128)
+            .unwrap_or(u128::MAX);
+        let by_bytes =
+            u128::from(self.limits.maximum_encoded_bytes) * blocks / u128::from(self.encoded);
+        let fit = usize::try_from(by_count.min(by_bytes)).unwrap_or(usize::MAX);
+        // Leave room for variation in larger batches, while small exact
+        // limits can still use every block.
+        if fit < 8 { fit.max(1) } else { fit - fit / 4 }
+    }
+
+    fn suggested_with_delivery(&self, room: u64, bytes: u64) -> usize {
+        // A full window needs an acknowledgement or pruning before the
+        // next commit. Use the size that fit until we can measure that space.
+        let next_room = match room.saturating_sub(bytes) {
+            0 => room,
+            remaining => remaining,
+        };
+        let by_delivery = self.blocks as u128 * u128::from(next_room) / u128::from(bytes.max(1));
+        self.suggested_blocks()
+            .min(usize::try_from(by_delivery).unwrap_or(usize::MAX).max(1))
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HistoricalBatchOutcome {
     pub processed_blocks: u64,
+    /// Estimated blocks for the next commit at this batch's output density.
+    /// The store rechecks both limits for every attempted commit.
+    pub suggested_blocks: usize,
+    /// Blocks left under a subscription's work-ahead limit at commit,
+    /// before later acknowledgements. Other streams return `None`.
+    pub remaining_work_blocks: Option<u64>,
     pub published_changes: u64,
     /// Measured logical output/delivery bytes committed by this transaction.
     /// Runtime fairness uses this together with source bytes rather than block
@@ -1918,6 +2114,7 @@ struct StoreInner {
     pool: SqlitePool,
     writer: WriterArbiter,
     delivery_capacity_changed: Notify,
+    delivery_room_released: Notify,
     delivery_changes_available: Notify,
     path: PathBuf,
     epoch: [u8; 16],
@@ -1927,6 +2124,8 @@ struct StoreInner {
     artifact_budget: ArtifactStorageBudget,
     artifact_segments: Option<ArtifactSegmentStorage>,
     artifact_compaction: Mutex<()>,
+    chain_state: Option<Arc<dyn ChainState>>,
+    history_event_size: Option<HistoryEventSize>,
     /// Running hot/cold handoffs whose compaction hold was already logged.
     logged_handoff_holds: StdMutex<BTreeSet<String>>,
     /// Full statistics scans run since open; see
@@ -2118,9 +2317,7 @@ async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     if version < NODE_SECRET_SCHEMA_VERSION {
         install_node_secret(&mut transaction).await?;
     }
-    if version < HEADER_FEE_RECIPIENT_SCHEMA_VERSION {
-        reencode_recent_frames(&mut transaction).await?;
-    }
+    upgrade_recent_frames(&mut transaction, version).await?;
     transaction.commit().await?;
     if version <= 2 {
         rebuild_recent_transaction_locators(pool).await?;
@@ -2318,10 +2515,59 @@ impl NodeSecret {
     }
 }
 
-/// Re-encode recent frames of frame schema 1 in the current schema. A page
-/// at a time, so a large recent window is never held in memory at once.
+/// Re-encode in the current frame schema the recent frames a store at
+/// `version` keeps.
+async fn upgrade_recent_frames(
+    transaction: &mut Transaction<'_, Sqlite>,
+    version: u32,
+) -> Result<(), StoreError> {
+    if version < HEADER_FEE_RECIPIENT_SCHEMA_VERSION {
+        reencode_recent_frames(transaction, upgrade_frame_v1).await?;
+    }
+    if version < BLOCK_FRAME_V3_SCHEMA_VERSION {
+        reencode_recent_frames(transaction, upgrade_frame_v2).await?;
+    }
+    Ok(())
+}
+
+/// A recent frame of frame schema 1, with its header's fee recipient.
+fn upgrade_frame_v1(block_number: i64, encoded: &[u8]) -> Result<Option<BlockFrame>, StoreError> {
+    leani_primitives::durable::decode::<frame_v1::BlockFrameV1>(DurableKind::BlockFrame, 1, encoded)
+        .map_err(|error| StoreError::Encoding(error.to_string()))?
+        .upgrade()
+        .map(Some)
+        .ok_or_else(|| {
+            StoreError::Invariant(format!(
+                "recent frame {block_number} keeps a header without its RLP, so the upgrade \
+                 cannot read the header's fee recipient"
+            ))
+        })
+}
+
+/// A recent frame of frame schema 2, or `None` for one in the current schema,
+/// as the upgrade from frame schema 1 writes them.
+fn upgrade_frame_v2(_: i64, encoded: &[u8]) -> Result<Option<BlockFrame>, StoreError> {
+    match leani_primitives::durable::decode::<frame_v2::BlockFrameV2>(
+        DurableKind::BlockFrame,
+        2,
+        encoded,
+    ) {
+        Ok(frame) => Ok(Some(frame.upgrade())),
+        Err(leani_primitives::DurableError::SchemaVersion { actual, .. })
+            if actual == leani_primitives::BLOCK_FRAME_SCHEMA_VERSION =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(StoreError::Encoding(error.to_string())),
+    }
+}
+
+/// Re-encode in the current schema each recent frame `upgrade` reads, given
+/// its block number and encoding; `None` leaves a frame as it is. A page at a
+/// time, so a large recent window is never held in memory at once.
 async fn reencode_recent_frames(
     transaction: &mut Transaction<'_, Sqlite>,
+    upgrade: impl Fn(i64, &[u8]) -> Result<Option<BlockFrame>, StoreError>,
 ) -> Result<(), StoreError> {
     const PAGE: i64 = 256;
     let mut after = (-1_i64, -1_i64, Vec::new());
@@ -2343,19 +2589,9 @@ async fn reencode_recent_frames(
         };
         after = (last.0, last.1, last.2.clone());
         for (chain_id, block_number, block_hash, encoded) in rows {
-            let frame = leani_primitives::durable::decode::<frame_v1::BlockFrameV1>(
-                DurableKind::BlockFrame,
-                1,
-                &encoded,
-            )
-            .map_err(|error| StoreError::Encoding(error.to_string()))?
-            .upgrade()
-            .ok_or_else(|| {
-                StoreError::Invariant(format!(
-                    "recent frame {block_number} keeps a header without its RLP, so the \
-                     upgrade cannot read the header's fee recipient"
-                ))
-            })?;
+            let Some(frame) = upgrade(block_number, &encoded)? else {
+                continue;
+            };
             let encoded = leani_primitives::durable::encode(
                 DurableKind::BlockFrame,
                 leani_primitives::BLOCK_FRAME_SCHEMA_VERSION,
@@ -2646,6 +2882,7 @@ impl SqliteStore {
                 pool,
                 writer: WriterArbiter::new(),
                 delivery_capacity_changed: Notify::new(),
+                delivery_room_released: Notify::new(),
                 delivery_changes_available: Notify::new(),
                 path: config.path,
                 epoch,
@@ -2655,6 +2892,8 @@ impl SqliteStore {
                 artifact_budget,
                 artifact_segments,
                 artifact_compaction: Mutex::new(()),
+                chain_state: config.chain_state,
+                history_event_size: config.history_event_size,
                 logged_handoff_holds: StdMutex::new(BTreeSet::new()),
                 statistics_scans: AtomicU64::new(0),
                 coverage_removals: AtomicU64::new(0),
@@ -2909,8 +3148,7 @@ impl SqliteStore {
             .bind(instance)
             .execute(&mut *transaction)
             .await?;
-        // ponytail: released as unattested, which the next attested marker
-        // covers; per-block levels if a consumer needs them here.
+        // Released as unattested, which the next attested marker covers.
         let released = release_parked
             && release_deferred_changes(
                 &mut transaction,
@@ -2941,8 +3179,9 @@ impl SqliteStore {
 
     /// Create or verify the immutable delivery stream for one backfill.
     ///
-    /// Reusing the same subscription identity is idempotent. A backfill stream
-    /// can only be created for a split, block-local processor.
+    /// Reusing the same subscription identity returns the existing stream
+    /// until deletion. Creating it again after deletion starts a fresh stream.
+    /// Only split, block-local processors can own backfill streams.
     ///
     /// # Errors
     ///
@@ -2969,25 +3208,32 @@ impl SqliteStore {
             ));
         }
         let instance = self.register_processor(descriptor).await?;
-        let stream_id = backfill_delivery_stream_id(descriptor, subscription_id);
         let now = now_i64()?;
         let _guard = self.inner.writer.lock_history().await;
+        // Deletion frees the subscription key. A new run can assign the same
+        // sequence to a different event, so it needs a fresh cursor namespace.
         sqlx::query(
             "INSERT INTO delivery_streams(
                 stream_id, instance, stream_kind, subscription_id,
                 created_at_unix_ms
-             ) VALUES (?, ?, 'backfill', ?, ?)
-             ON CONFLICT(stream_id) DO NOTHING",
+             ) VALUES (?1 || ':backfill:' || lower(hex(randomblob(12))), ?1, 'backfill', ?2, ?3)
+             ON CONFLICT(instance, stream_kind, subscription_id) DO NOTHING",
         )
-        .bind(&stream_id)
         .bind(&instance)
         .bind(subscription_id)
         .bind(now)
         .execute(&self.inner.pool)
         .await?;
-        self.delivery_stream(&stream_id)
-            .await?
-            .ok_or_else(|| StoreError::Invariant("created delivery stream disappeared".to_owned()))
+        let row = sqlx::query(
+            "SELECT stream_id, instance, stream_kind, subscription_id, created_at_unix_ms
+             FROM delivery_streams
+             WHERE instance = ? AND stream_kind = 'backfill' AND subscription_id = ?",
+        )
+        .bind(&instance)
+        .bind(subscription_id)
+        .fetch_one(&self.inner.pool)
+        .await?;
+        decode_delivery_stream(&row)
     }
 
     /// Inspect one immutable delivery stream by its opaque stable ID.
@@ -3008,19 +3254,7 @@ impl SqliteStore {
         .bind(stream_id)
         .fetch_optional(&self.inner.pool)
         .await?;
-        row.map(|row| {
-            Ok(DeliveryStream {
-                stream_id: row.try_get("stream_id")?,
-                processor_instance: row.try_get("instance")?,
-                kind: DeliveryStreamKind::parse(row.try_get("stream_kind")?)?,
-                subscription_id: row.try_get("subscription_id")?,
-                created_at_unix_ms: i64_u64(
-                    row.try_get("created_at_unix_ms")?,
-                    "delivery stream creation time",
-                )?,
-            })
-        })
-        .transpose()
+        row.as_ref().map(decode_delivery_stream).transpose()
     }
 
     /// List every delivery stream owned by one processor instance.
@@ -3047,20 +3281,7 @@ impl SqliteStore {
         .bind(processor_instance(descriptor))
         .fetch_all(&self.inner.pool)
         .await?;
-        rows.into_iter()
-            .map(|row| {
-                Ok(DeliveryStream {
-                    stream_id: row.try_get("stream_id")?,
-                    processor_instance: row.try_get("instance")?,
-                    kind: DeliveryStreamKind::parse(row.try_get("stream_kind")?)?,
-                    subscription_id: row.try_get("subscription_id")?,
-                    created_at_unix_ms: i64_u64(
-                        row.try_get("created_at_unix_ms")?,
-                        "delivery stream creation time",
-                    )?,
-                })
-            })
-            .collect()
+        rows.iter().map(decode_delivery_stream).collect()
     }
 
     /// Append the unique terminal boundary for one split history stream.
@@ -3120,21 +3341,15 @@ impl SqliteStore {
                         .saturating_mul(16),
                 )
                 .ok_or(StoreError::Numeric("backfill completion bytes"))?;
-            let zero_progress_bytes = if processed == 0 { 32 } else { 0 };
+            let zero_progress_bytes = if processed == 0 { PROGRESS_BYTES } else { 0 };
             let incoming_bytes = u64::try_from(subscription_id.len())
                 .map_err(|_| StoreError::Numeric("backfill completion bytes"))?
                 .checked_add(completion_payload_bytes)
                 .and_then(|bytes| bytes.checked_add(zero_progress_bytes))
                 .ok_or(StoreError::Numeric("backfill completion bytes"))?;
-            enforce_delivery_capacity(
-                &self.inner,
-                descriptor,
-                &instance,
-                stream_id,
-                incoming_bytes,
-                0,
-            )
-            .await?;
+            let admission =
+                delivery_admission(&self.inner, descriptor, &instance, stream_id, 0).await?;
+            enforce_delivery_capacity(&admission, incoming_bytes).await?;
         }
         let mut transaction = self.inner.pool.begin().await?;
         let sequence = append_backfill_completion_transaction(
@@ -3370,15 +3585,7 @@ impl SqliteStore {
                 )
                 .await?;
             }
-            sqlx::query(
-                "DELETE FROM pending_deltas
-                 WHERE instance = ? AND block_number = ? AND block_hash = ?",
-            )
-            .bind(&instance)
-            .bind(u64_i64(cursor.block_number.0, "block_number")?)
-            .bind(cursor.block_hash.0.as_slice())
-            .execute(&mut *transaction)
-            .await?;
+            forget_held_block(&mut transaction, &instance, delta.block).await?;
             if artifact_encoded.is_some() {
                 enforce_artifact_storage_capacity(&mut transaction, self.inner.artifact_budget)
                     .await?;
@@ -3405,13 +3612,20 @@ impl SqliteStore {
             }
         }
 
-        let mut overlay = ReducerOverlay::new(self.inner.pool.clone(), instance.clone());
-        let returned = processor.reduce(&mut overlay, &cursor, delta).await?;
-        if returned.changes != overlay.changes {
-            return Err(StoreError::Invariant(
-                "processor returned changes that differ from emitted changes".to_owned(),
-            ));
-        }
+        let admission = if delivery_enabled {
+            Some(delivery_admission(&self.inner, descriptor, &instance, stream_id, 1).await?)
+        } else {
+            None
+        };
+        let mut overlay = ReducerOverlay::new(
+            self.inner.pool.clone(),
+            instance.clone(),
+            self.inner.chain_state.clone(),
+        );
+        overlay
+            .reduce(processor, &cursor, delta)
+            .await
+            .map_err(|error| error.in_batch(0, &overlay))?;
         let batch = overlay.into_batch();
         // Instances whose consumers start above this block's level park its
         // changes until a promotion to that level releases them. Their bytes
@@ -3443,35 +3657,18 @@ impl SqliteStore {
         } else {
             admitted_changes
         };
-        let publish_progress =
-            delivery_enabled && delivery_stream_is_backfill(&self.inner.pool, stream_id).await?;
+        let publish_progress = admission
+            .as_ref()
+            .is_some_and(|limits| limits.incoming_work_blocks > 0);
         let mut incoming_change_bytes =
-            admitted_changes.iter().try_fold(0_u64, |total, change| {
-                let bytes = change
-                    .key
-                    .len()
-                    .checked_add(change.payload.len())
-                    .and_then(|value| u64::try_from(value).ok())
-                    .ok_or(StoreError::Numeric("incoming delivery change bytes"))?;
-                total
-                    .checked_add(bytes)
-                    .ok_or(StoreError::Numeric("incoming delivery change bytes"))
-            })?;
+            delivery_bytes(admitted_changes.iter(), "incoming delivery change bytes")?;
         if publish_progress {
             incoming_change_bytes = incoming_change_bytes
-                .checked_add(32)
+                .checked_add(PROGRESS_BYTES)
                 .ok_or(StoreError::Numeric("incoming progress boundary bytes"))?;
         }
-        if delivery_enabled {
-            enforce_delivery_capacity(
-                &self.inner,
-                descriptor,
-                &instance,
-                stream_id,
-                incoming_change_bytes,
-                u64::from(publish_progress),
-            )
-            .await?;
+        if let Some(admission) = admission {
+            enforce_delivery_capacity(&admission, incoming_change_bytes).await?;
         }
         // Finalized blocks are never undone, so only reversible ones journal
         // an undo record, with their output metadata and window-pruned rows.
@@ -3529,7 +3726,15 @@ impl SqliteStore {
         }
         let encoded_cursor = OpaqueCursor::encode(CursorKind::Processor, &cursor)?;
         let delivery_origin = if publish_progress {
-            backfill_delivery_origin(&self.inner.pool, stream_id).await?
+            let delivery = backfill_delivery(&self.inner, stream_id).await?;
+            delivery.block_size(
+                processor,
+                delta,
+                level,
+                published_changes,
+                delivery.sequence,
+            )?;
+            delivery.origin
         } else if origin_override == Some(DeliveryOriginKind::LiveRecovery) {
             DeliveryOrigin::live_recovery(&instance)
         } else {
@@ -3626,15 +3831,7 @@ impl SqliteStore {
         if !publish_progress {
             extend_shared_coverage_owner(&mut transaction, &instance, cursor.block_number).await?;
         }
-        sqlx::query(
-            "DELETE FROM pending_deltas
-             WHERE instance = ? AND block_number = ? AND block_hash = ?",
-        )
-        .bind(&instance)
-        .bind(u64_i64(cursor.block_number.0, "block_number")?)
-        .bind(cursor.block_hash.0.as_slice())
-        .execute(&mut *transaction)
-        .await?;
+        forget_held_block(&mut transaction, &instance, delta.block).await?;
         if advances_cursor {
             upsert_cursor(
                 &mut transaction,
@@ -3762,7 +3959,8 @@ impl SqliteStore {
     }
 
     /// Commit a bounded finalized history microbatch and its scheduler
-    /// checkpoint in one `SQLite` transaction.
+    /// checkpoint in one `SQLite` transaction. Progress boundaries within
+    /// the commit respect the subscription's event and block limits.
     ///
     /// # Errors
     ///
@@ -3782,23 +3980,20 @@ impl SqliteStore {
         complete_subscription: bool,
         limits: HistoricalCommitLimits,
     ) -> Result<HistoricalBatchOutcome, StoreError> {
-        if items.is_empty() {
+        let Some(final_item) = items.last() else {
             return Err(StoreError::InvalidConfig(
                 "historical microbatch must contain at least one block".to_owned(),
             ));
-        }
+        };
         if limits.maximum_changes == 0 || limits.maximum_encoded_bytes == 0 {
             return Err(StoreError::InvalidConfig(
                 "historical commit limits must be greater than zero".to_owned(),
             ));
         }
         let descriptor = processor.descriptor();
-        if !matches!(descriptor.lifecycle.output.mode, OutputPolicyMode::None)
-            || (mode != HistoricalBatchMode::Apply && descriptor.mode != ReductionMode::BlockLocal)
-        {
+        if !mode.supports_subscription(descriptor) {
             return Err(StoreError::InvalidConfig(
-                "historical microbatching requires output-none; recompute additionally requires a block-local processor"
-                    .to_owned(),
+                "processor output or publication requires single-block history delivery".to_owned(),
             ));
         }
         let instance = self.register_processor(descriptor).await?;
@@ -3877,52 +4072,24 @@ impl SqliteStore {
 
         let _guard = self.inner.writer.lock_history().await;
         let writer_started = Instant::now();
+        // Blocks whose delta the live lane holds, which the batch replaces.
+        let mut held_blocks = Vec::new();
         if mode == HistoricalBatchMode::Apply {
+            let presence = HistoricalBatchPresence::load(
+                &self.inner.pool,
+                &instance,
+                first_block,
+                items[items.len() - 1].delta.block.number,
+            )
+            .await?;
             for item in items {
                 // A different checksum need not be a conflict: a processor can
                 // record finality in its delta, so a block applied live as
                 // attested differs from its finalized history. Only the
                 // per-block path, which has the processor's finality variants,
                 // can tell, so any applied block falls back to it.
-                if applied_checksum(
-                    &self.inner.pool,
-                    &instance,
-                    item.delta.block.number,
-                    item.delta.block.hash,
-                )
-                .await?
-                .is_some()
-                {
-                    return Err(StoreError::HistoricalBatchRequiresFallback);
-                }
-                let covered_hash: Option<Vec<u8>> = sqlx::query_scalar(
-                    "SELECT block_hash FROM processor_coverage
-                     WHERE instance = ? AND block_number = ?",
-                )
-                .bind(&instance)
-                .bind(u64_i64(item.delta.block.number.0, "block_number")?)
-                .fetch_optional(&self.inner.pool)
-                .await?;
-                if let Some(covered_hash) = covered_hash {
-                    let covered_hash = decode_hash(covered_hash)?;
-                    if covered_hash != item.delta.block.hash {
-                        return Err(StoreError::CanonicalConflict {
-                            block: item.delta.block.number,
-                            stored: covered_hash,
-                            incoming: item.delta.block.hash,
-                        });
-                    }
-                    return Err(StoreError::HistoricalBatchRequiresFallback);
-                }
-                if compacted_coverage_contains(
-                    &self.inner.pool,
-                    &instance,
-                    item.delta.block.number,
-                    item.delta.block.hash,
-                )
-                .await?
-                {
-                    return Err(StoreError::HistoricalBatchRequiresFallback);
+                if presence.check(item)?.is_some() {
+                    held_blocks.push(item.delta.block);
                 }
             }
         } else {
@@ -3958,92 +4125,81 @@ impl SqliteStore {
             }
         }
 
+        let processed_blocks = u64::try_from(items.len())
+            .map_err(|_| StoreError::Numeric("historical microbatch blocks"))?;
+        let admission = delivery_admission(
+            &self.inner,
+            descriptor,
+            &instance,
+            stream_id,
+            processed_blocks,
+        )
+        .await?;
         let prior_cursor = self.processor_cursor_by_instance(&instance).await?;
         let first_sequence = prior_cursor
             .as_ref()
             .map_or(1, |cursor| cursor.sequence.saturating_add(1));
         let mut block_changes = Vec::with_capacity(items.len());
-        let mut cumulative_mutations = Vec::new();
-        if mode == HistoricalBatchMode::Apply {
-            let mut overlay = ReducerOverlay::new(self.inner.pool.clone(), instance.clone());
-            for (index, item) in items.iter().enumerate() {
-                let cursor = historical_batch_cursor(
-                    descriptor,
-                    item,
-                    first_sequence.saturating_add(u64::try_from(index).unwrap_or(u64::MAX)),
-                );
-                let change_start = overlay.changes.len();
-                let returned = processor.reduce(&mut overlay, &cursor, &item.delta).await?;
-                if returned.changes.as_slice() != &overlay.changes[change_start..] {
-                    return Err(StoreError::Invariant(
-                        "processor returned changes that differ from emitted changes".to_owned(),
-                    ));
-                }
-                block_changes.push(if item.publish_changes {
-                    returned.changes
-                } else {
-                    Vec::new()
-                });
-                // Output-none instances deliberately do not make entity/index
-                // writes from one isolated block visible to the next block.
-                overlay.entities.clear();
-                overlay.indexes.clear();
-            }
-            cumulative_mutations = overlay.into_batch().mutations;
-        } else {
-            for (index, item) in items.iter().enumerate() {
-                let cursor = historical_batch_cursor(
-                    descriptor,
-                    item,
-                    first_sequence.saturating_add(u64::try_from(index).unwrap_or(u64::MAX)),
-                );
-                let mut overlay = ReducerOverlay::new(self.inner.pool.clone(), instance.clone());
-                let returned = processor.reduce(&mut overlay, &cursor, &item.delta).await?;
-                if returned.changes != overlay.changes {
-                    return Err(StoreError::Invariant(
-                        "processor returned changes that differ from emitted changes".to_owned(),
-                    ));
-                }
-                block_changes.push(if item.publish_changes {
-                    returned.changes
-                } else {
-                    Vec::new()
-                });
-            }
-        }
-
-        let mut incoming_change_bytes =
-            block_changes
-                .iter()
-                .flatten()
-                .try_fold(32_u64, |total, change| {
-                    let bytes = change
-                        .key
-                        .len()
-                        .checked_add(change.payload.len())
-                        .and_then(|value| u64::try_from(value).ok())
-                        .ok_or(StoreError::Numeric("historical microbatch change bytes"))?;
-                    total
-                        .checked_add(bytes)
-                        .ok_or(StoreError::Numeric("historical microbatch change bytes"))
-                })?;
-        let published_change_count = block_changes.iter().map(Vec::len).sum::<usize>();
-        let encoded_change_bytes = u64::try_from(
-            postcard::to_allocvec(&block_changes)
-                .map_err(|error| StoreError::Encoding(error.to_string()))?
-                .len(),
-        )
-        .map_err(|_| StoreError::Numeric("historical encoded change bytes"))?;
-        if published_change_count > limits.maximum_changes
-            || encoded_change_bytes > limits.maximum_encoded_bytes
-        {
-            return Err(StoreError::HistoricalBatchLimit {
-                observed_changes: published_change_count,
-                maximum_changes: limits.maximum_changes,
-                observed_encoded_bytes: encoded_change_bytes,
-                maximum_encoded_bytes: limits.maximum_encoded_bytes,
+        let mut size = CommitSize::new(limits, items.len())?;
+        let retained = retains_processor_output(descriptor);
+        let mut mutations = Vec::new();
+        let mut output_bytes = 0_u64;
+        // A retained subscription can fill a hole below the live cursor.
+        // Those rows do not advance its sequence, just as on single applies.
+        let below_cursor = prior_cursor
+            .as_ref()
+            .filter(|_| retained)
+            .map_or(0, |prior| {
+                items.partition_point(|item| item.delta.block.number < prior.block_number)
             });
+        let sequence = |index: usize| {
+            first_sequence.saturating_add(
+                u64::try_from(index.saturating_sub(below_cursor)).unwrap_or(u64::MAX),
+            )
+        };
+        let mut delivery = backfill_delivery(&self.inner, stream_id).await?;
+        let mut pages = DeliveryProgress::default();
+        let room = admission.room();
+        let new_overlay = || {
+            ReducerOverlay::new(
+                self.inner.pool.clone(),
+                instance.clone(),
+                self.inner.chain_state.clone(),
+            )
+        };
+        let mut overlay = new_overlay();
+        for (index, item) in items.iter().enumerate() {
+            if mode != HistoricalBatchMode::Apply && index > 0 {
+                overlay = new_overlay();
+            }
+            let cursor = historical_batch_cursor(descriptor, item, sequence(index));
+            let changes = overlay
+                .reduce(processor, &cursor, &item.delta)
+                .await
+                .map_err(|error| error.in_batch(index, &overlay))?;
+            overlay.changes.clear();
+            let published = if item.publish_changes {
+                changes
+            } else {
+                Vec::new()
+            };
+            size.include(&published)?;
+            pages.include(&mut delivery, processor, items, index, &published)?;
+            if items.len() > 1 {
+                size.check_delivery(pages.stored, room, index)?;
+            }
+            block_changes.push(published);
+            if mode == HistoricalBatchMode::Apply && retained {
+                let writes = overlay.take_batch().mutations;
+                output_bytes = add_retained_block_bytes(output_bytes, &writes)?;
+                mutations.push((item.delta.block, writes));
+            }
         }
+        if mode == HistoricalBatchMode::Apply && !retained {
+            mutations.push((final_item.delta.block, overlay.into_batch().mutations));
+        }
+        let progress = pages.boundaries;
+        let mut incoming_change_bytes = pages.stored;
         if let Some((subscription_id, _)) = &completion {
             let preexisting_ranges: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM backfill_subscription_preexisting_ranges
@@ -4064,37 +4220,25 @@ impl SqliteStore {
                 )
                 .ok_or(StoreError::Numeric("historical microbatch change bytes"))?;
         }
-        let processed_blocks = u64::try_from(items.len())
-            .map_err(|_| StoreError::Numeric("historical microbatch blocks"))?;
-        enforce_delivery_capacity(
-            &self.inner,
-            descriptor,
-            &instance,
-            stream_id,
-            incoming_change_bytes,
-            processed_blocks,
-        )
-        .await?;
-        if artifact_bytes > 0 {
-            enforce_physical_store_capacity(
-                &self.inner,
-                incoming_change_bytes.saturating_add(artifact_bytes),
-            )
-            .await?;
+        if items.len() > 1 {
+            size.check_delivery(incoming_change_bytes, room, items.len() - 1)?;
+        }
+        let remaining_work_blocks =
+            enforce_delivery_capacity(&admission, incoming_change_bytes).await?;
+        let suggested_blocks = size.suggested_with_delivery(room, incoming_change_bytes);
+        let committed_output_bytes = incoming_change_bytes
+            .saturating_add(artifact_bytes)
+            .saturating_add(output_bytes);
+        if artifact_bytes > 0 || retained {
+            enforce_physical_store_capacity(&self.inner, committed_output_bytes).await?;
         }
 
-        let final_item = items.last().ok_or_else(|| {
-            StoreError::InvalidConfig("historical microbatch must not be empty".to_owned())
-        })?;
-        let final_cursor = historical_batch_cursor(
-            descriptor,
-            final_item,
-            first_sequence.saturating_add(processed_blocks.saturating_sub(1)),
-        );
+        let final_cursor =
+            historical_batch_cursor(descriptor, final_item, sequence(items.len() - 1));
         let advances_cursor = prior_cursor
             .as_ref()
             .is_none_or(|prior| final_cursor.block_number >= prior.block_number);
-        let delivery_origin = backfill_delivery_origin(&self.inner.pool, stream_id).await?;
+        let delivery_origin = delivery.origin;
         let mut transaction = self.inner.pool.begin().await?;
         let bulk_artifact_accounting = !artifact_encodings.is_empty()
             && descriptor.lifecycle.artifacts.mode == ArtifactPolicyMode::Full;
@@ -4103,107 +4247,83 @@ impl SqliteStore {
             begin_bulk_artifact_accounting(&mut transaction, &instance).await?;
         }
         if mode == HistoricalBatchMode::Apply {
-            apply_mutations(
-                &mut transaction,
-                &instance,
-                &cumulative_mutations,
-                false,
-                false,
-                final_item.delta.block,
-                Finality::Finalized,
-            )
-            .await?;
-        }
-        let mut first = None;
-        let mut last = None;
-        let mut published_changes = 0_u64;
-        for (index, (item, changes)) in items.iter().zip(&block_changes).enumerate() {
-            if mode == HistoricalBatchMode::Apply {
-                if let Some(encoded) = artifact_encodings.get(index) {
-                    if insert_processor_artifact(
-                        &mut transaction,
-                        &instance,
-                        descriptor,
-                        &item.delta,
-                        encoded,
-                        now_i64()?,
-                    )
-                    .await?
-                    {
-                        artifact_totals_delta.added_artifacts =
-                            artifact_totals_delta.added_artifacts.saturating_add(1);
-                        artifact_totals_delta.added_bytes = artifact_totals_delta
-                            .added_bytes
-                            .saturating_add(u64::try_from(encoded.len()).unwrap_or(u64::MAX));
-                    }
-                    if insert_artifact_owner(
-                        &mut transaction,
-                        &instance,
-                        item.delta.block.number,
-                        ArtifactOwnerKind::ProcessorInstance,
-                        &instance,
-                        now_i64()?,
-                    )
-                    .await?
-                    {
-                        artifact_totals_delta.added_owners =
-                            artifact_totals_delta.added_owners.saturating_add(1);
-                    }
-                }
-                sqlx::query(
-                    "INSERT INTO applied_blocks(
-                        instance, block_number, block_hash, delta_checksum, applied_at_unix_ms
-                     ) VALUES (?, ?, ?, ?, ?)",
+            for (block, writes) in &mutations {
+                apply_mutations(
+                    &mut transaction,
+                    &instance,
+                    writes,
+                    false,
+                    retained,
+                    *block,
+                    Finality::Finalized,
                 )
-                .bind(&instance)
-                .bind(u64_i64(item.delta.block.number.0, "block_number")?)
-                .bind(item.delta.block.hash.0.as_slice())
-                .bind(item.delta.checksum.0.as_slice())
-                .bind(now_i64()?)
-                .execute(&mut *transaction)
-                .await?;
-                sqlx::query(
-                    "INSERT INTO processor_coverage(
-                        instance, block_number, block_hash, parent_hash, finality
-                     ) VALUES (?, ?, ?, ?, ?)",
-                )
-                .bind(&instance)
-                .bind(u64_i64(item.delta.block.number.0, "block_number")?)
-                .bind(item.delta.block.hash.0.as_slice())
-                .bind(item.delta.block.parent_hash.0.as_slice())
-                .bind(finality_i64(Finality::Finalized))
-                .execute(&mut *transaction)
-                .await?;
-                sqlx::query(
-                    "DELETE FROM pending_deltas
-                     WHERE instance = ? AND block_number = ? AND block_hash = ?",
-                )
-                .bind(&instance)
-                .bind(u64_i64(item.delta.block.number.0, "block_number")?)
-                .bind(item.delta.block.hash.0.as_slice())
-                .execute(&mut *transaction)
                 .await?;
             }
-            let (block_first, block_last) = append_changes(
-                &mut transaction,
-                &instance,
-                stream_id,
-                &delivery_origin,
-                chain_id,
-                item.delta.block,
-                Finality::Finalized,
-                ChangeDirection::Apply,
-                changes,
-                sink_ids,
-            )
-            .await?;
-            first = first.or(block_first);
-            last = block_last.or(last);
-            published_changes = published_changes.saturating_add(
-                u64::try_from(changes.len())
-                    .map_err(|_| StoreError::Numeric("published historical changes"))?,
-            );
+            insert_finalized_batch_rows(&mut transaction, &instance, items).await?;
+            for block in &held_blocks {
+                forget_held_block(&mut transaction, &instance, *block).await?;
+            }
         }
+        let published_changes = u64::try_from(size.changes)
+            .map_err(|_| StoreError::Numeric("published historical changes"))?;
+        let mut groups = Vec::with_capacity(items.len() + progress.len());
+        let mut boundaries = progress.iter().peekable();
+        for (index, (item, changes)) in items.iter().zip(&block_changes).enumerate() {
+            if mode == HistoricalBatchMode::Apply
+                && let Some(encoded) = artifact_encodings.get(index)
+            {
+                if insert_processor_artifact(
+                    &mut transaction,
+                    &instance,
+                    descriptor,
+                    &item.delta,
+                    encoded,
+                    now_i64()?,
+                )
+                .await?
+                {
+                    artifact_totals_delta.added_artifacts =
+                        artifact_totals_delta.added_artifacts.saturating_add(1);
+                    artifact_totals_delta.added_bytes = artifact_totals_delta
+                        .added_bytes
+                        .saturating_add(u64::try_from(encoded.len()).unwrap_or(u64::MAX));
+                }
+                if insert_artifact_owner(
+                    &mut transaction,
+                    &instance,
+                    item.delta.block.number,
+                    ArtifactOwnerKind::ProcessorInstance,
+                    &instance,
+                    now_i64()?,
+                )
+                .await?
+                {
+                    artifact_totals_delta.added_owners =
+                        artifact_totals_delta.added_owners.saturating_add(1);
+                }
+            }
+            if !changes.is_empty() {
+                groups.push(ChangeGroup::new(&item.delta.block, changes, sink_ids)?);
+            }
+            if let Some((_, progress)) = boundaries.next_if(|(end, _)| *end == index) {
+                groups.push(ChangeGroup::new(
+                    &item.delta.block,
+                    std::slice::from_ref(progress),
+                    &[],
+                )?);
+            }
+        }
+        let (first, last) = append_change_groups(
+            &mut transaction,
+            &instance,
+            stream_id,
+            &delivery_origin,
+            chain_id,
+            Finality::Finalized,
+            ChangeDirection::Apply,
+            &groups,
+        )
+        .await?;
         if mode == HistoricalBatchMode::Apply && !artifact_encodings.is_empty() {
             prune_processor_artifact_window(
                 &mut transaction,
@@ -4217,23 +4337,20 @@ impl SqliteStore {
             let encoded = OpaqueCursor::encode(CursorKind::Processor, &final_cursor)?;
             upsert_cursor(&mut transaction, &instance, &final_cursor, encoded.expose()).await?;
         }
-        let progress =
-            backfill_progress_change(first_block, final_item.delta.block.number, processed_blocks);
-        let (progress_first, progress_last) = append_changes(
-            &mut transaction,
-            &instance,
-            stream_id,
-            &delivery_origin,
-            chain_id,
-            final_item.delta.block,
-            Finality::Finalized,
-            ChangeDirection::Apply,
-            &[progress],
-            &[],
-        )
-        .await?;
-        first = first.or(progress_first);
-        last = progress_last.or(last);
+        if retained && descriptor.lifecycle.checkpoint.mode == CheckpointPolicyMode::Automatic {
+            let committed = prior_cursor
+                .as_ref()
+                .filter(|_| !advances_cursor)
+                .unwrap_or(&final_cursor);
+            create_recovery_checkpoint(
+                &mut transaction,
+                descriptor,
+                &instance,
+                committed,
+                descriptor.lifecycle.checkpoint.keep,
+            )
+            .await?;
+        }
         record_backfill_progress(
             &mut transaction,
             stream_id,
@@ -4285,8 +4402,10 @@ impl SqliteStore {
         self.inner.delivery_changes_available.notify_waiters();
         Ok(HistoricalBatchOutcome {
             processed_blocks,
+            suggested_blocks,
+            remaining_work_blocks,
             published_changes,
-            committed_output_bytes: incoming_change_bytes.saturating_add(artifact_bytes),
+            committed_output_bytes,
             first_change_sequence: first,
             last_change_sequence: last,
             writer_hold_micros: duration_micros(writer_started.elapsed()),
@@ -4307,9 +4426,12 @@ impl SqliteStore {
     ///
     /// Returns [`StoreError::HistoricalBatchRequiresFallback`] for a block
     /// that is not finalized, already covered, or held with another delta, or
-    /// for windowed output a reducer read or rewrote unchanged, and an error
-    /// for incompatible processor policy, invalid ordering, an oversized
-    /// batch, delivery capacity, reducer failure, or a failed transaction.
+    /// for windowed output a reducer read or rewrote unchanged. A batch that
+    /// skips blocks gets [`StoreError::InvalidConfig`] instead, as it does when
+    /// it overlaps blocks the store holds or cannot commit as a compact
+    /// interval. Returns an error for incompatible processor policy, invalid
+    /// ordering, an oversized batch, delivery capacity, reducer failure, or a
+    /// failed transaction.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub async fn commit_historical_materialization_microbatch<P: Processor + ?Sized>(
         &self,
@@ -4349,30 +4471,55 @@ impl SqliteStore {
         if delivery_enabled {
             self.validate_delivery_stream(&instance, &stream_id).await?;
         }
-        let first_block = items[0].delta.block.number;
+        let skipped_blocks = |item: &HistoricalBatchItem| u64::try_from(item.skipped.len());
+        let first_block = skipped_blocks(&items[0])
+            .ok()
+            .and_then(|skipped| items[0].delta.block.number.0.checked_sub(skipped))
+            .map(BlockNumber)
+            .ok_or_else(|| {
+                StoreError::InvalidConfig("a batch skips blocks before block 0".to_owned())
+            })?;
         let chain_id = items[0].delta.chain_id;
         let mut expected_number = first_block.0;
         let mut expected_parent = None;
         for item in items {
             item.delta.validate(descriptor)?;
+            // A skipped block's own parent is not listed, so only the delta's
+            // link to the last of them is checked.
+            let parent = item.skipped.last().copied().or(expected_parent);
             if item.delta.chain_id != chain_id
-                || item.delta.block.number.0 != expected_number
-                || expected_parent.is_some_and(|parent| item.delta.block.parent_hash != parent)
+                || skipped_blocks(item)
+                    .ok()
+                    .and_then(|skipped| expected_number.checked_add(skipped))
+                    != Some(item.delta.block.number.0)
+                || parent.is_some_and(|parent| item.delta.block.parent_hash != parent)
             {
                 return Err(StoreError::InvalidConfig(
                     "historical materialization microbatch must be contiguous and single-chain"
                         .to_owned(),
                 ));
             }
-            expected_number = expected_number.saturating_add(1);
+            expected_number = item.delta.block.number.0.saturating_add(1);
             expected_parent = Some(item.delta.block.hash);
         }
+        let sparse = items.iter().any(|item| !item.skipped.is_empty());
+        // The per-block path has no frames for the blocks a sparse batch
+        // skipped, so such a batch is refused instead.
+        let fallback = || {
+            if sparse {
+                StoreError::InvalidConfig(
+                    "a batch that skips blocks commits only as a compact interval".to_owned(),
+                )
+            } else {
+                StoreError::HistoricalBatchRequiresFallback
+            }
+        };
         // The batch journals no undo, so a reversible block commits alone.
         if items
             .iter()
             .any(|item| item.finality != Finality::Finalized)
         {
-            return Err(StoreError::HistoricalBatchRequiresFallback);
+            return Err(fallback());
         }
         let artifact_encodings = if artifact_target == HistoricalArtifactTarget::ExternalCommitted
             || matches!(
@@ -4400,63 +4547,26 @@ impl SqliteStore {
 
         let _guard = self.inner.writer.lock_history().await;
         let writer_started = Instant::now();
+        let last_number = items[items.len() - 1].delta.block.number;
+        let presence =
+            HistoricalBatchPresence::load(&self.inner.pool, &instance, first_block, last_number)
+                .await?;
+        if sparse && !presence.is_empty() {
+            return Err(StoreError::InvalidConfig(
+                "a batch that skips blocks overlaps blocks the store already holds".to_owned(),
+            ));
+        }
+        // Blocks whose delta the live lane holds unchanged, which the batch
+        // takes over.
+        let mut held_blocks = Vec::new();
         for item in items {
             // As in `commit_historical_microbatch`: the per-block path decides
             // whether a different checksum is a finality variant or a conflict.
-            if applied_checksum(
-                &self.inner.pool,
-                &instance,
-                item.delta.block.number,
-                item.delta.block.hash,
-            )
-            .await?
-            .is_some()
-            {
-                return Err(StoreError::HistoricalBatchRequiresFallback);
-            }
-            let covered_hash: Option<Vec<u8>> = sqlx::query_scalar(
-                "SELECT block_hash FROM processor_coverage
-                 WHERE instance = ? AND block_number = ?",
-            )
-            .bind(&instance)
-            .bind(u64_i64(item.delta.block.number.0, "block_number")?)
-            .fetch_optional(&self.inner.pool)
-            .await?;
-            if let Some(covered_hash) = covered_hash {
-                let covered_hash = decode_hash(covered_hash)?;
-                if covered_hash != item.delta.block.hash {
-                    return Err(StoreError::CanonicalConflict {
-                        block: item.delta.block.number,
-                        stored: covered_hash,
-                        incoming: item.delta.block.hash,
-                    });
+            if let Some(held) = presence.check(item)? {
+                if held != item.delta.encode_durable()?.as_slice() {
+                    return Err(StoreError::HistoricalBatchRequiresFallback);
                 }
-                return Err(StoreError::HistoricalBatchRequiresFallback);
-            }
-            if compacted_coverage_contains(
-                &self.inner.pool,
-                &instance,
-                item.delta.block.number,
-                item.delta.block.hash,
-            )
-            .await?
-            {
-                return Err(StoreError::HistoricalBatchRequiresFallback);
-            }
-            // Likewise for a delta the live lane holds for this block.
-            let held: Option<Vec<u8>> = sqlx::query_scalar(
-                "SELECT encoded_delta FROM pending_deltas
-                 WHERE instance = ? AND block_number = ? AND block_hash = ?",
-            )
-            .bind(&instance)
-            .bind(u64_i64(item.delta.block.number.0, "block_number")?)
-            .bind(item.delta.block.hash.0.as_slice())
-            .fetch_optional(&self.inner.pool)
-            .await?;
-            if let Some(held) = held
-                && held != item.delta.encode_durable()?
-            {
-                return Err(StoreError::HistoricalBatchRequiresFallback);
+                held_blocks.push(item.delta.block);
             }
         }
 
@@ -4464,138 +4574,73 @@ impl SqliteStore {
         let first_sequence = prior_cursor
             .as_ref()
             .map_or(1, |cursor| cursor.sequence.saturating_add(1));
-        let mut overlay = ReducerOverlay::new(self.inner.pool.clone(), instance.clone());
+        let mut overlay = ReducerOverlay::new(
+            self.inner.pool.clone(),
+            instance.clone(),
+            self.inner.chain_state.clone(),
+        );
         let mut block_batches = Vec::with_capacity(items.len());
+        let mut size = CommitSize::new(limits, items.len())?;
+        let admission = if delivery_enabled {
+            Some(delivery_admission(&self.inner, descriptor, &instance, &stream_id, 0).await?)
+        } else {
+            None
+        };
+        let room = admission.as_ref().map(DeliveryAdmission::room);
+        let mut published_bytes = 0_u64;
         for (index, item) in items.iter().enumerate() {
             let cursor = historical_batch_cursor(
                 descriptor,
                 item,
                 first_sequence.saturating_add(u64::try_from(index).unwrap_or(u64::MAX)),
             );
-            let change_start = overlay.changes.len();
-            let returned = processor.reduce(&mut overlay, &cursor, &item.delta).await?;
-            if returned.changes.as_slice() != &overlay.changes[change_start..] {
-                return Err(StoreError::Invariant(
-                    "processor returned changes that differ from emitted changes".to_owned(),
-                ));
+            overlay
+                .reduce(processor, &cursor, &item.delta)
+                .await
+                .map_err(|error| error.in_batch(index, &overlay))?;
+            // A window prunes output between blocks. A batch that
+            // depends on those removals must fall back to single commits.
+            if descriptor.lifecycle.output.mode == OutputPolicyMode::Window
+                && overlay.window_dependent
+            {
+                return Err(fallback());
             }
-            block_batches.push(overlay.take_batch());
-            // Output-none writes stay invisible to the next block, as in
-            // single-block applies.
-            if !retains_processor_output(descriptor) {
-                overlay.entities.clear();
-                overlay.indexes.clear();
+            let batch = overlay.take_batch();
+            size.include(&batch.changes)?;
+            if let Some(room) = room
+                && item.publish_changes
+            {
+                let field = "historical published change bytes";
+                published_bytes = published_bytes
+                    .checked_add(delivery_bytes(batch.changes.iter(), field)?)
+                    .ok_or(StoreError::Numeric(field))?;
+                // Pruning may need a newer block to commit before the
+                // processor can resume. Try the fitting prefix first.
+                if items.len() > 1 {
+                    size.check_delivery(published_bytes, room, index)?;
+                }
             }
-        }
-        // A window prunes output after each block, which the batch does only
-        // once every block has reduced.
-        if descriptor.lifecycle.output.mode == OutputPolicyMode::Window && overlay.window_dependent
-        {
-            return Err(StoreError::HistoricalBatchRequiresFallback);
-        }
-        let observed_changes = block_batches
-            .iter()
-            .map(|batch| batch.changes.len())
-            .sum::<usize>();
-        let observed_encoded_bytes = u64::try_from(
-            postcard::to_allocvec(
-                &block_batches
-                    .iter()
-                    .map(|batch| &batch.changes)
-                    .collect::<Vec<_>>(),
-            )
-            .map_err(|error| StoreError::Encoding(error.to_string()))?
-            .len(),
-        )
-        .map_err(|_| StoreError::Numeric("historical encoded change bytes"))?;
-        if observed_changes > limits.maximum_changes
-            || observed_encoded_bytes > limits.maximum_encoded_bytes
-        {
-            return Err(StoreError::HistoricalBatchLimit {
-                observed_changes,
-                maximum_changes: limits.maximum_changes,
-                observed_encoded_bytes,
-                maximum_encoded_bytes: limits.maximum_encoded_bytes,
-            });
+            block_batches.push(batch);
         }
         // History arrives finalized, so each block's changes publish with it.
         let published = items
             .iter()
             .zip(&block_batches)
-            .map(|(item, batch)| {
-                if delivery_enabled && item.publish_changes {
-                    batch.changes.as_slice()
-                } else {
-                    &[]
-                }
+            .filter(|(item, batch)| {
+                delivery_enabled && item.publish_changes && !batch.changes.is_empty()
             })
-            .collect::<Vec<_>>();
-        let published_bytes = published
-            .iter()
-            .flat_map(|changes| changes.iter())
-            .try_fold(0_u64, |total, change| {
-                change
-                    .key
-                    .len()
-                    .checked_add(change.payload.len())
-                    .and_then(|bytes| u64::try_from(bytes).ok())
-                    .and_then(|bytes| total.checked_add(bytes))
-                    .ok_or(StoreError::Numeric("historical published change bytes"))
-            })?;
-        if delivery_enabled {
-            // A batch the stream or the node's delivery budget has no room for
-            // splits instead of pausing the processor: its first blocks may
-            // still fit, and pruning, which keeps the newest block, may need
-            // them committed before the processor can resume.
-            if items.len() > 1 {
-                let stream_room = descriptor
-                    .lifecycle
-                    .delivery
-                    .max_bytes
-                    .saturating_sub(stream_delivery_bytes(&self.inner.pool, &stream_id).await?);
-                let node_room = node_delivery_budget_failure(
-                    &self.inner,
-                    &node_delivery_bytes(&self.inner).await?,
-                    published_bytes,
-                    0,
-                )?
-                .map_or(u64::MAX, |(_, limit, projected)| {
-                    limit.saturating_sub(projected.saturating_sub(published_bytes))
-                });
-                let room = stream_room.min(node_room);
-                if published_bytes > room {
-                    return Err(StoreError::HistoricalBatchLimit {
-                        observed_changes,
-                        maximum_changes: limits.maximum_changes,
-                        observed_encoded_bytes: published_bytes,
-                        maximum_encoded_bytes: room,
-                    });
-                }
-            }
-            enforce_delivery_capacity(
-                &self.inner,
-                descriptor,
-                &instance,
-                &stream_id,
-                published_bytes,
-                0,
-            )
-            .await?;
+            .map(|(item, batch)| ChangeGroup::new(&item.delta.block, &batch.changes, sink_ids))
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(admission) = admission {
+            enforce_delivery_capacity(&admission, published_bytes).await?;
         }
 
         // Finalized blocks journal no undo, so only retained output and
         // published changes count.
         let output_bytes = if retains_processor_output(descriptor) {
-            block_batches
-                .iter()
-                .try_fold(0_u64, |total, batch| -> Result<u64, StoreError> {
-                    let retained = estimated_retained_mutation_bytes(&batch.mutations, true)?;
-                    total
-                        .checked_add(retained.saturating_add(256))
-                        .ok_or(StoreError::Numeric(
-                            "materialization physical admission bytes",
-                        ))
-                })?
+            block_batches.iter().try_fold(0_u64, |total, batch| {
+                add_retained_block_bytes(total, &batch.mutations)
+            })?
         } else {
             0
         };
@@ -4606,18 +4651,58 @@ impl SqliteStore {
             enforce_physical_store_capacity(&self.inner, committed_output_bytes).await?;
         }
 
-        let holds_for_finality = descriptor.publication.first_level() > Finality::Unattested
-            && descriptor.delivery_ordering == DeliveryOrdering::Canonical;
-        let delivery_origin = DeliveryOrigin::live(&instance);
-        let mut released_held = false;
-        let mut first = None;
-        let mut last = None;
+        let compact = self
+            .compacts_finalized_batch(
+                &instance,
+                BlockRange::new(first_block, last_number)
+                    .map_err(|error| StoreError::Invariant(error.to_string()))?,
+            )
+            .await?;
+        if sparse && !compact {
+            return Err(StoreError::InvalidConfig(
+                "a batch that skips blocks commits only as a compact interval".to_owned(),
+            ));
+        }
+        let start_parent = if items[0].skipped.is_empty() {
+            items[0].delta.block.parent_hash
+        } else {
+            let before = first_block
+                .0
+                .checked_sub(1)
+                .map(BlockNumber)
+                .ok_or_else(|| {
+                    StoreError::InvalidConfig("a batch skips blocks before block 0".to_owned())
+                })?;
+            self.coverage_hash(descriptor, before)
+                .await?
+                .ok_or_else(|| {
+                    StoreError::InvalidConfig(
+                        "a batch that starts with skipped blocks follows no covered block"
+                            .to_owned(),
+                    )
+                })?
+        };
         let mut transaction = self.inner.pool.begin().await?;
         let bulk_artifact_accounting = !artifact_encodings.is_empty()
             && descriptor.lifecycle.artifacts.mode == ArtifactPolicyMode::Full;
         let mut artifact_totals_delta = ArtifactTotalsDelta::default();
         if bulk_artifact_accounting {
             begin_bulk_artifact_accounting(&mut transaction, &instance).await?;
+        }
+        if compact {
+            insert_compact_batch(
+                &mut transaction,
+                &instance,
+                items,
+                first_block,
+                start_parent,
+            )
+            .await?;
+        } else {
+            insert_finalized_batch_rows(&mut transaction, &instance, items).await?;
+        }
+        for block in &held_blocks {
+            forget_held_block(&mut transaction, &instance, *block).await?;
         }
         let mut committed_cursor = prior_cursor.clone();
         for (index, (item, batch)) in items.iter().zip(&block_batches).enumerate() {
@@ -4668,70 +4753,6 @@ impl SqliteStore {
                         artifact_totals_delta.added_owners.saturating_add(1);
                 }
             }
-            sqlx::query(
-                "INSERT INTO applied_blocks(
-                    instance, block_number, block_hash, delta_checksum, applied_at_unix_ms
-                 ) VALUES (?, ?, ?, ?, ?)",
-            )
-            .bind(&instance)
-            .bind(u64_i64(item.delta.block.number.0, "block_number")?)
-            .bind(item.delta.block.hash.0.as_slice())
-            .bind(item.delta.checksum.0.as_slice())
-            .bind(now_i64()?)
-            .execute(&mut *transaction)
-            .await?;
-            sqlx::query(
-                "INSERT INTO processor_coverage(
-                    instance, block_number, block_hash, parent_hash, finality
-                 ) VALUES (?, ?, ?, ?, ?)",
-            )
-            .bind(&instance)
-            .bind(u64_i64(item.delta.block.number.0, "block_number")?)
-            .bind(item.delta.block.hash.0.as_slice())
-            .bind(item.delta.block.parent_hash.0.as_slice())
-            .bind(finality_i64(Finality::Finalized))
-            .execute(&mut *transaction)
-            .await?;
-            sqlx::query(
-                "DELETE FROM pending_deltas
-                 WHERE instance = ? AND block_number = ? AND block_hash = ?",
-            )
-            .bind(&instance)
-            .bind(u64_i64(item.delta.block.number.0, "block_number")?)
-            .bind(item.delta.block.hash.0.as_slice())
-            .execute(&mut *transaction)
-            .await?;
-            if delivery_enabled {
-                // Changes held below this block for finality publish first,
-                // as before a single block's.
-                if holds_for_finality
-                    && item.publish_changes
-                    && let Some(below) = item.delta.block.number.0.checked_sub(1)
-                {
-                    released_held |= release_deferred_changes(
-                        &mut transaction,
-                        &instance,
-                        BlockNumber(below),
-                        Finality::Finalized,
-                    )
-                    .await?;
-                }
-                let (block_first, block_last) = append_changes(
-                    &mut transaction,
-                    &instance,
-                    &stream_id,
-                    &delivery_origin,
-                    chain_id,
-                    item.delta.block,
-                    Finality::Finalized,
-                    ChangeDirection::Apply,
-                    published[index],
-                    sink_ids,
-                )
-                .await?;
-                first = first.or(block_first);
-                last = block_last.or(last);
-            }
             if committed_cursor
                 .as_ref()
                 .is_none_or(|prior| cursor.block_number >= prior.block_number)
@@ -4750,6 +4771,35 @@ impl SqliteStore {
                 .await?;
             }
         }
+        // A held change belongs to an applied block. The presence check
+        // excludes those throughout the batch, including skipped blocks.
+        let released_held = if delivery_enabled
+            && descriptor.publication.first_level() > Finality::Unattested
+            && descriptor.delivery_ordering == DeliveryOrdering::Canonical
+            && items.iter().any(|item| item.publish_changes)
+            && let Some(below) = first_block.0.checked_sub(1)
+        {
+            release_deferred_changes(
+                &mut transaction,
+                &instance,
+                BlockNumber(below),
+                Finality::Finalized,
+            )
+            .await?
+        } else {
+            false
+        };
+        let (first, last) = append_change_groups(
+            &mut transaction,
+            &instance,
+            &stream_id,
+            &DeliveryOrigin::live(&instance),
+            chain_id,
+            Finality::Finalized,
+            ChangeDirection::Apply,
+            &published,
+        )
+        .await?;
         let last_block = items
             .last()
             .ok_or_else(|| StoreError::Invariant("materialization batch became empty".to_owned()))?
@@ -4821,10 +4871,13 @@ impl SqliteStore {
         Ok(HistoricalBatchOutcome {
             processed_blocks: u64::try_from(items.len())
                 .map_err(|_| StoreError::Numeric("historical microbatch blocks"))?,
-            published_changes: u64::try_from(
-                published.iter().map(|changes| changes.len()).sum::<usize>(),
-            )
-            .map_err(|_| StoreError::Numeric("published historical changes"))?,
+            suggested_blocks: room.filter(|_| published_bytes > 0).map_or_else(
+                || size.suggested_blocks(),
+                |room| size.suggested_with_delivery(room, published_bytes),
+            ),
+            remaining_work_blocks: None,
+            published_changes: u64::try_from(ChangeGroup::count(&published))
+                .map_err(|_| StoreError::Numeric("published historical changes"))?,
             committed_output_bytes,
             first_change_sequence: first,
             last_change_sequence: last,
@@ -4922,7 +4975,11 @@ impl SqliteStore {
         .bind(u64_i64(cursor.block_number.0, "block_number")?)
         .fetch_optional(&self.inner.pool)
         .await?;
-        match covered_hash.map(decode_hash).transpose()? {
+        let covered_hash = match covered_hash {
+            Some(hash) => Some(decode_hash(hash)?),
+            None => listed_block_hash(&self.inner.pool, &instance, cursor.block_number).await?,
+        };
+        match covered_hash {
             Some(hash) if hash == cursor.block_hash => {}
             Some(hash) => {
                 return Err(StoreError::CanonicalConflict {
@@ -4939,48 +4996,43 @@ impl SqliteStore {
             }
         }
 
-        let mut overlay = ReducerOverlay::new(self.inner.pool.clone(), instance.clone());
-        let returned = processor.reduce(&mut overlay, &cursor, delta).await?;
-        if returned.changes != overlay.changes {
-            return Err(StoreError::Invariant(
-                "processor returned changes that differ from emitted changes".to_owned(),
-            ));
-        }
+        let admission =
+            delivery_admission(&self.inner, processor.descriptor(), &instance, stream_id, 1)
+                .await?;
+        let mut overlay = ReducerOverlay::new(
+            self.inner.pool.clone(),
+            instance.clone(),
+            self.inner.chain_state.clone(),
+        );
+        overlay
+            .reduce(processor, &cursor, delta)
+            .await
+            .map_err(|error| error.in_batch(0, &overlay))?;
         let batch = overlay.into_batch();
         let published_changes = if publish_changes {
             batch.changes.as_slice()
         } else {
             &[]
         };
-        let publish_progress = delivery_stream_is_backfill(&self.inner.pool, stream_id).await?;
+        let publish_progress = admission.incoming_work_blocks > 0;
         let mut incoming_change_bytes =
-            published_changes.iter().try_fold(0_u64, |total, change| {
-                let bytes = change
-                    .key
-                    .len()
-                    .checked_add(change.payload.len())
-                    .and_then(|value| u64::try_from(value).ok())
-                    .ok_or(StoreError::Numeric("replayed delivery change bytes"))?;
-                total
-                    .checked_add(bytes)
-                    .ok_or(StoreError::Numeric("replayed delivery change bytes"))
-            })?;
+            delivery_bytes(published_changes.iter(), "replayed delivery change bytes")?;
         if publish_progress {
             incoming_change_bytes = incoming_change_bytes
-                .checked_add(32)
+                .checked_add(PROGRESS_BYTES)
                 .ok_or(StoreError::Numeric("replayed progress boundary bytes"))?;
         }
-        enforce_delivery_capacity(
-            &self.inner,
-            processor.descriptor(),
-            &instance,
-            stream_id,
-            incoming_change_bytes,
-            u64::from(publish_progress),
-        )
-        .await?;
+        enforce_delivery_capacity(&admission, incoming_change_bytes).await?;
         let delivery_origin = if publish_progress {
-            backfill_delivery_origin(&self.inner.pool, stream_id).await?
+            let delivery = backfill_delivery(&self.inner, stream_id).await?;
+            delivery.block_size(
+                processor,
+                delta,
+                cursor.finality,
+                published_changes,
+                delivery.sequence,
+            )?;
+            delivery.origin
         } else {
             DeliveryOrigin {
                 kind: DeliveryOriginKind::Recompute,
@@ -6059,37 +6111,32 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Resolve one processor-covered canonical hash to its block number.
+    /// The block number of `hash` among the processor's coverage that
+    /// finality has not reached, or `None` when none of those blocks has it.
+    /// Finalized coverage answers by number only, through
+    /// [`Self::coverage_hash`].
     ///
     /// # Errors
     ///
     /// Returns an error for corrupt numeric data or a failed read.
-    pub async fn coverage_block_by_hash(
+    pub async fn unfinalized_coverage_by_hash(
         &self,
         descriptor: &ProcessorDescriptor,
         hash: BlockHash,
     ) -> Result<Option<BlockNumber>, StoreError> {
-        let value: Option<i64> = sqlx::query_scalar(EXACT_COVERAGE_BY_HASH)
-            .bind(processor_instance(descriptor))
-            .bind(hash.0.as_slice())
-            .fetch_optional(&self.inner.pool)
-            .await?;
-        if let Some(value) = value {
-            return i64_u64(value, "coverage block number")
-                .map(BlockNumber)
-                .map(Some);
-        }
-        let value: Option<i64> = sqlx::query_scalar(COMPACT_COVERAGE_BY_HASH)
+        let value: Option<i64> = sqlx::query_scalar(UNFINALIZED_COVERAGE_BY_HASH)
             .bind(processor_instance(descriptor))
             .bind(hash.0.as_slice())
             .fetch_optional(&self.inner.pool)
             .await?;
         value
-            .map(|value| i64_u64(value, "compact coverage block number").map(BlockNumber))
+            .map(|value| i64_u64(value, "coverage block number").map(BlockNumber))
             .transpose()
     }
 
-    /// Return the exact covered hash at one processor block number.
+    /// Return the covered hash at one processor block number: its exact
+    /// row's, or the one its compact interval lists. A compact interval
+    /// written without a hash list answers only at its segment ends.
     ///
     /// # Errors
     ///
@@ -6111,6 +6158,15 @@ impl SqliteStore {
         if let Some(value) = value {
             return decode_hash(value).map(Some);
         }
+        if let Some(hash) = listed_block_hash(
+            &self.inner.pool,
+            &processor_instance(descriptor),
+            block_number,
+        )
+        .await?
+        {
+            return Ok(Some(hash));
+        }
         let value: Option<Vec<u8>> = sqlx::query_scalar(
             "SELECT end_hash FROM finalized_coverage_segments
              WHERE instance = ? AND segment_end = ?",
@@ -6122,7 +6178,9 @@ impl SqliteStore {
         value.map(decode_hash).transpose()
     }
 
-    /// Return the stored parent anchor for one exactly covered block.
+    /// Return the parent anchor coverage records for one block: its exact
+    /// row's, the listed block before it, or its compact segment's start
+    /// parent.
     ///
     /// Legacy rows created before schema 10 have no parent anchor and return
     /// `None`; newly committed coverage always records it.
@@ -6147,6 +6205,24 @@ impl SqliteStore {
         .flatten();
         if let Some(value) = value {
             return decode_hash(value).map(Some);
+        }
+        // Inside a hash list the parent is the block before, listed too.
+        if let Some(previous) = block_number.0.checked_sub(1)
+            && listed_block_hash(
+                &self.inner.pool,
+                &processor_instance(descriptor),
+                block_number,
+            )
+            .await?
+            .is_some()
+            && let Some(parent) = listed_block_hash(
+                &self.inner.pool,
+                &processor_instance(descriptor),
+                BlockNumber(previous),
+            )
+            .await?
+        {
+            return Ok(Some(parent));
         }
         let value: Option<Vec<u8>> = sqlx::query_scalar(
             "SELECT start_parent_hash FROM finalized_coverage_segments
@@ -8955,6 +9031,60 @@ impl SqliteStore {
             .collect()
     }
 
+    /// Whether history may leave out blocks of `range` for `descriptor`'s
+    /// instance ([`HistoricalBatchItem::skipped`]): its finalized batches
+    /// there commit as compact intervals, and the store holds nothing yet for
+    /// any of its blocks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot be read.
+    pub async fn accepts_sparse_history(
+        &self,
+        descriptor: &ProcessorDescriptor,
+        range: BlockRange,
+    ) -> Result<bool, StoreError> {
+        let instance = processor_instance(descriptor);
+        Ok(self.compacts_finalized_batch(&instance, range).await?
+            && HistoricalBatchPresence::load(
+                &self.inner.pool,
+                &instance,
+                range.start(),
+                range.end(),
+            )
+            .await?
+            .is_empty())
+    }
+
+    /// Whether a finalized batch over `range` may record its blocks as one
+    /// compact interval, by the rules finalized coverage compaction follows:
+    /// no subscription of the instance still owns creation-time work, no
+    /// running hot/cold handoff overlaps the batch, and the archive audit
+    /// does not hold its blocks exact.
+    async fn compacts_finalized_batch(
+        &self,
+        instance: &str,
+        range: BlockRange,
+    ) -> Result<bool, StoreError> {
+        if subscriptions_own_creation_work(&self.inner.pool, instance).await? {
+            return Ok(false);
+        }
+        let handoffs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM hot_cold_handoffs
+             WHERE processor_instance = ? AND state = 'running'
+               AND overlap_from <= ? AND overlap_to >= ?",
+        )
+        .bind(instance)
+        .bind(u64_i64(range.end().0, "batch end")?)
+        .bind(u64_i64(range.start().0, "batch start")?)
+        .fetch_one(&self.inner.pool)
+        .await?;
+        if handoffs != 0 {
+            return Ok(false);
+        }
+        Ok(self.archive_audit_bound(instance, range.end()).await? >= range.end())
+    }
+
     /// Count exact finalized coverage that is eligible for interval compaction.
     ///
     /// Maintenance workers use this to avoid producing tiny intervals while a
@@ -9117,15 +9247,7 @@ impl SqliteStore {
             .map_err(|_| StoreError::Numeric("coverage compaction block limit"))?;
         let instance = processor_instance(descriptor);
         let _guard = self.inner.writer.lock_history().await;
-        let active_subscriptions: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM backfill_subscriptions
-             WHERE instance = ?
-               AND state IN ('waiting_for_consumer', 'queued', 'running', 'backpressured')",
-        )
-        .bind(&instance)
-        .fetch_one(&self.inner.pool)
-        .await?;
-        if active_subscriptions != 0 {
+        if subscriptions_own_creation_work(&self.inner.pool, &instance).await? {
             return Ok(FinalizedCoverageCompaction::default());
         }
         self.log_handoff_compaction_holds(&instance, through)
@@ -9209,10 +9331,6 @@ impl SqliteStore {
             .map_err(|_| StoreError::Numeric("coverage segment size"))?
             .max(1);
         let mut segments = Vec::new();
-        let mut interval_hasher = blake3::Hasher::new();
-        interval_hasher.update(&1_u16.to_be_bytes());
-        interval_hasher.update(&first.0.0.to_be_bytes());
-        interval_hasher.update(&last.0.0.to_be_bytes());
         for chunk in exact.chunks(chunk_size) {
             let start = chunk.first().copied().ok_or_else(|| {
                 StoreError::Invariant("coverage compaction produced an empty segment".to_owned())
@@ -9220,44 +9338,19 @@ impl SqliteStore {
             let end = chunk.last().copied().ok_or_else(|| {
                 StoreError::Invariant("coverage compaction produced an empty segment".to_owned())
             })?;
-            let digest = compact_segment_digest(start.0, end.0, start.2, end.1);
-            interval_hasher.update(digest.0.as_slice());
-            segments.push((start.0, end.0, start.2, end.1, digest));
+            segments.push((start.0, end.0, start.2, end.1));
         }
-        let interval_digest = BlockHash::new(*interval_hasher.finalize().as_bytes());
 
         let mut transaction = self.inner.pool.begin().await?;
-        sqlx::query(
-            "INSERT INTO finalized_coverage_intervals(
-                instance, start_block, end_block, segment_size,
-                encoding_version, metadata_digest, created_at_unix_ms
-             ) VALUES (?, ?, ?, ?, 1, ?, ?)",
+        insert_compact_interval(
+            &mut transaction,
+            &instance,
+            (first.0, last.0),
+            segment_size,
+            &segments,
+            exact.iter().map(|(_, hash, _)| *hash),
         )
-        .bind(&instance)
-        .bind(u64_i64(first.0.0, "compact interval start")?)
-        .bind(u64_i64(last.0.0, "compact interval end")?)
-        .bind(u64_i64(segment_size, "coverage segment size")?)
-        .bind(interval_digest.0.as_slice())
-        .bind(now_i64()?)
-        .execute(&mut *transaction)
         .await?;
-        for (start, end, parent, hash, digest) in &segments {
-            sqlx::query(
-                "INSERT INTO finalized_coverage_segments(
-                    instance, interval_start, segment_start, segment_end,
-                    start_parent_hash, end_hash, metadata_digest
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&instance)
-            .bind(u64_i64(first.0.0, "compact interval start")?)
-            .bind(u64_i64(start.0, "compact segment start")?)
-            .bind(u64_i64(end.0, "compact segment end")?)
-            .bind(parent.0.as_slice())
-            .bind(hash.0.as_slice())
-            .bind(digest.0.as_slice())
-            .execute(&mut *transaction)
-            .await?;
-        }
         let exact_coverage_deleted = sqlx::query(
             "DELETE FROM processor_coverage
              WHERE instance = ? AND block_number BETWEEN ? AND ? AND finality = ?",
@@ -10708,7 +10801,20 @@ impl SqliteStore {
         .bind(state.as_str())
         .execute(&self.inner.pool)
         .await?;
-        Ok(result.rows_affected() != 0)
+        let changed = result.rows_affected() != 0;
+        if changed && state == BackfillSubscriptionState::Backpressured {
+            self.inner.delivery_capacity_changed.notify_waiters();
+        }
+        if changed
+            && matches!(
+                state,
+                BackfillSubscriptionState::Failed | BackfillSubscriptionState::Cancelled
+            )
+        {
+            // These terminal states can arrive without a delivery record.
+            self.inner.delivery_changes_available.notify_waiters();
+        }
+        Ok(changed)
     }
 
     /// Re-queue a failed backfill subscription and its job for another run.
@@ -13483,7 +13589,7 @@ impl SqliteStore {
             .consumer_in_stream(descriptor, stream_id, consumer_id)
             .await?
             .ok_or_else(|| StoreError::Invariant("acknowledged consumer disappeared".to_owned()))?;
-        self.inner.delivery_capacity_changed.notify_waiters();
+        self.notify_delivery_room();
         Ok(consumer)
     }
 
@@ -13688,20 +13794,29 @@ impl SqliteStore {
     ) -> Result<ChangePruneOutcome, StoreError> {
         self.validate_delivery_stream(&processor_instance(descriptor), stream_id)
             .await?;
-        let terminal_backfill: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*)
-             FROM backfill_subscriptions
-             WHERE history_stream_id = ?
-               AND state IN ('draining', 'complete_reclaimable', 'cancelled', 'failed')",
-        )
-        .bind(stream_id)
-        .fetch_one(&self.inner.pool)
-        .await?;
-        let stream_kind: String =
-            sqlx::query_scalar("SELECT stream_kind FROM delivery_streams WHERE stream_id = ?")
-                .bind(stream_id)
-                .fetch_one(&self.inner.pool)
-                .await?;
+        let (stream_kind, stream_bytes, subscription): (String, i64, Option<String>) =
+            sqlx::query_as(
+                "SELECT d.stream_kind, d.live_bytes, b.state
+                 FROM delivery_streams d
+                 LEFT JOIN backfill_subscriptions b ON b.history_stream_id = d.stream_id
+                 WHERE d.stream_id = ?",
+            )
+            .bind(stream_id)
+            .fetch_one(&self.inner.pool)
+            .await?;
+        let subscription = subscription
+            .as_deref()
+            .map(BackfillSubscriptionState::parse)
+            .transpose()?;
+        let terminal_backfill = matches!(
+            subscription,
+            Some(
+                BackfillSubscriptionState::Draining
+                    | BackfillSubscriptionState::CompleteReclaimable
+                    | BackfillSubscriptionState::Cancelled
+                    | BackfillSubscriptionState::Failed
+            )
+        );
         let stream_kind = DeliveryStreamKind::parse(&stream_kind)?;
         let policy = &descriptor.lifecycle.delivery;
         let pruning = policy.pruning;
@@ -13727,12 +13842,10 @@ impl SqliteStore {
                 .bind(&instance)
                 .fetch_one(&self.inner.pool)
                 .await?;
-        let stream_bytes: i64 =
-            sqlx::query_scalar("SELECT live_bytes FROM delivery_streams WHERE stream_id = ?")
-                .bind(stream_id)
-                .fetch_one(&self.inner.pool)
-                .await?;
+        // A history stream can fill while the processor's live stream
+        // continues running. Waiting for the replay age can stall the job.
         let storage_pressure = i64_u64(stream_bytes, "delivery stream bytes")? > policy.max_bytes
+            || subscription == Some(BackfillSubscriptionState::Backpressured)
             || ProcessorRunState::parse(&run_state)? == ProcessorRunState::Paused;
         let candidate: Option<i64> = if storage_pressure {
             sqlx::query_scalar(DELIVERY_PRESSURE_PRUNE_CANDIDATE)
@@ -13768,7 +13881,7 @@ impl SqliteStore {
             .fetch_one(&self.inner.pool)
             .await?;
         let eligible_changes = i64_u64(eligible_changes, "eligible delivery changes")?;
-        if terminal_backfill == 0
+        if !terminal_backfill
             && !storage_pressure
             && eligible_changes < pruning.minimum_batch_changes
         {
@@ -13961,7 +14074,7 @@ impl SqliteStore {
         // Waking for a no-op let two paused processors at their limit wake
         // each other's maintenance in a loop.
         if result.rows_affected() > 0 || resumed {
-            self.inner.delivery_capacity_changed.notify_waiters();
+            self.notify_delivery_room();
         }
         Ok(ChangePruneOutcome {
             requested_before,
@@ -14232,8 +14345,8 @@ impl SqliteStore {
     ) -> Result<ProcessorStoreStats, StoreError> {
         let instance = processor_instance(descriptor);
         let mut cache = self.inner.statistics_cache.lock().await;
-        // ponytail: entries of removed instances stay until restart; the
-        // configured set is small.
+        // Entries of removed instances stay until restart: the configured
+        // set is small.
         if let Some(cached) = cache.processors.get_mut(&instance) {
             let (stats, refresh) = cached.read(Instant::now());
             if refresh {
@@ -14473,6 +14586,211 @@ impl SqliteStore {
         })
     }
 
+    /// Say in words what the lane paused at its gap waits for; nothing
+    /// changes for a lane without a gap.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a failed write.
+    pub async fn set_live_lane_gap_detail(
+        &self,
+        descriptor: &ProcessorDescriptor,
+        detail: &str,
+    ) -> Result<(), StoreError> {
+        let _guard = self.inner.writer.lock().await;
+        sqlx::query("UPDATE live_lane_gaps SET detail = ? WHERE instance = ?")
+            .bind(detail)
+            .bind(processor_instance(descriptor))
+            .execute(&self.inner.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Set `delta`'s block aside for a live lane whose reducer's input is
+    /// not available now, for `reason`, with the delta that applies once it
+    /// is: an apply of the block removes it. The block's pending delta goes,
+    /// since the list keeps it. `false`, with nothing recorded, when the
+    /// lane has `most` blocks set aside already. A block set aside before
+    /// keeps its time and takes the new reason.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid delta or a failed transaction.
+    pub async fn defer_live_block(
+        &self,
+        descriptor: &ProcessorDescriptor,
+        delta: &EncodedDelta,
+        reason: &str,
+        most: u64,
+    ) -> Result<bool, StoreError> {
+        delta.validate(descriptor)?;
+        let instance = self.register_processor(descriptor).await?;
+        let encoded = delta.encode_durable()?;
+        let (number, hash) = (
+            u64_i64(delta.block.number.0, "deferred block number")?,
+            delta.block.hash.0.as_slice(),
+        );
+        let _guard = self.inner.writer.lock().await;
+        let mut transaction = self.inner.pool.begin().await?;
+        let (held, others): (bool, i64) = sqlx::query_as(
+            "SELECT IFNULL(MAX(block_number = ?2 AND block_hash = ?3), 0),
+                    IFNULL(SUM(NOT (block_number = ?2 AND block_hash = ?3)), 0)
+             FROM live_lane_deferred_blocks WHERE instance = ?1",
+        )
+        .bind(&instance)
+        .bind(number)
+        .bind(hash)
+        .fetch_one(&mut *transaction)
+        .await?;
+        if !held && i64_u64(others, "deferred block count")? >= most {
+            transaction.rollback().await?;
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO live_lane_deferred_blocks(
+                instance, block_number, block_hash, encoded_delta, reason, deferred_at_unix_ms
+             ) VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(instance, block_number, block_hash) DO UPDATE SET
+               reason = excluded.reason",
+        )
+        .bind(&instance)
+        .bind(number)
+        .bind(hash)
+        .bind(&encoded)
+        .bind(reason)
+        .bind(now_i64()?)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            "DELETE FROM pending_deltas
+             WHERE instance = ? AND block_number = ? AND block_hash = ?",
+        )
+        .bind(&instance)
+        .bind(number)
+        .bind(hash)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(true)
+    }
+
+    /// The blocks a live lane set aside, at most `limit` of them, lowest
+    /// first or with `newest_first` highest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a corrupt stored delta or a failed read.
+    pub async fn deferred_live_blocks(
+        &self,
+        descriptor: &ProcessorDescriptor,
+        newest_first: bool,
+        limit: u32,
+    ) -> Result<Vec<DeferredLiveBlock>, StoreError> {
+        let rows: Vec<(Vec<u8>, String, i64)> = sqlx::query_as(if newest_first {
+            "SELECT encoded_delta, reason, deferred_at_unix_ms
+             FROM live_lane_deferred_blocks WHERE instance = ?
+             ORDER BY block_number DESC, block_hash LIMIT ?"
+        } else {
+            "SELECT encoded_delta, reason, deferred_at_unix_ms
+             FROM live_lane_deferred_blocks WHERE instance = ?
+             ORDER BY block_number, block_hash LIMIT ?"
+        })
+        .bind(processor_instance(descriptor))
+        .bind(i64::from(limit))
+        .fetch_all(&self.inner.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(encoded, reason, deferred_at)| {
+                Ok(DeferredLiveBlock {
+                    delta: EncodedDelta::decode_durable(descriptor, &encoded)?,
+                    reason,
+                    deferred_at_unix_ms: i64_u64(deferred_at, "deferred block time")?,
+                })
+            })
+            .collect()
+    }
+
+    /// How many blocks a live lane set aside and the lowest of them; `None`
+    /// when it set none aside.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for corrupt stored values or a failed read.
+    pub async fn deferred_live_block_stats(
+        &self,
+        descriptor: &ProcessorDescriptor,
+    ) -> Result<Option<DeferredLiveBlocks>, StoreError> {
+        let instance = processor_instance(descriptor);
+        let oldest: Option<(i64, String, i64)> = sqlx::query_as(
+            "SELECT block_number, reason, deferred_at_unix_ms
+             FROM live_lane_deferred_blocks WHERE instance = ?
+             ORDER BY block_number, block_hash LIMIT 1",
+        )
+        .bind(&instance)
+        .fetch_optional(&self.inner.pool)
+        .await?;
+        let Some((block, reason, deferred_at)) = oldest else {
+            return Ok(None);
+        };
+        let blocks: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM live_lane_deferred_blocks WHERE instance = ?")
+                .bind(&instance)
+                .fetch_one(&self.inner.pool)
+                .await?;
+        Ok(Some(DeferredLiveBlocks {
+            blocks: i64_u64(blocks, "deferred block count")?,
+            oldest_block: BlockNumber(i64_u64(block, "deferred block number")?),
+            oldest_reason: reason,
+            oldest_deferred_at_unix_ms: i64_u64(deferred_at, "deferred block time")?,
+        }))
+    }
+
+    /// How many block numbers of `range` a live lane set a block aside at.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid numeric input or a failed read.
+    pub async fn deferred_live_blocks_in(
+        &self,
+        descriptor: &ProcessorDescriptor,
+        range: BlockRange,
+    ) -> Result<u64, StoreError> {
+        let blocks: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT block_number) FROM live_lane_deferred_blocks
+             WHERE instance = ? AND block_number BETWEEN ? AND ?",
+        )
+        .bind(processor_instance(descriptor))
+        .bind(u64_i64(range.start().0, "block_number")?)
+        .bind(u64_i64(range.end().0, "block_number")?)
+        .fetch_one(&self.inner.pool)
+        .await?;
+        i64_u64(blocks, "deferred block count")
+    }
+
+    /// Forget a block a live lane set aside, as one a reorg replaced;
+    /// whether the lane had set it aside.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid numeric input or a database failure.
+    pub async fn drop_deferred_live_block(
+        &self,
+        descriptor: &ProcessorDescriptor,
+        block: BlockRef,
+    ) -> Result<bool, StoreError> {
+        let _guard = self.inner.writer.lock().await;
+        let result = sqlx::query(
+            "DELETE FROM live_lane_deferred_blocks
+             WHERE instance = ? AND block_number = ? AND block_hash = ?",
+        )
+        .bind(processor_instance(descriptor))
+        .bind(u64_i64(block.number.0, "block_number")?)
+        .bind(block.hash.0.as_slice())
+        .execute(&self.inner.pool)
+        .await?;
+        Ok(result.rows_affected() != 0)
+    }
+
     /// Inspect the durable first-unapplied marker for one isolated live lane.
     ///
     /// # Errors
@@ -14486,7 +14804,7 @@ impl SqliteStore {
         let row = sqlx::query(
             "SELECT first_unapplied_block, first_unapplied_hash,
                     first_unapplied_parent_hash, first_unapplied_timestamp,
-                    required_delivery_bytes, reason,
+                    required_delivery_bytes, reason, detail,
                     created_at_unix_ms, updated_at_unix_ms
              FROM live_lane_gaps WHERE instance = ?",
         )
@@ -14513,6 +14831,7 @@ impl SqliteStore {
                     "required live delivery bytes",
                 )?,
                 reason: row.try_get("reason")?,
+                detail: row.try_get("detail")?,
                 created_at_unix_ms: i64_u64(
                     row.try_get("created_at_unix_ms")?,
                     "live gap creation time",
@@ -14914,7 +15233,7 @@ impl SqliteStore {
                 descriptor.instance
             )));
         }
-        self.inner.delivery_capacity_changed.notify_waiters();
+        self.notify_delivery_room();
         Ok(gap)
     }
 
@@ -15220,6 +15539,13 @@ impl SqliteStore {
         self.inner.epoch
     }
 
+    /// The chain state reducers read through their transactions; `None`
+    /// for a store opened without one.
+    #[must_use]
+    pub fn chain_state(&self) -> Option<Arc<dyn ChainState>> {
+        self.inner.chain_state.clone()
+    }
+
     /// Authenticate `message` with a key derived from this store's secret
     /// for `context`, a hardcoded string unique to one purpose, so a tag made
     /// for one purpose never verifies for another. The secret is random per
@@ -15230,8 +15556,20 @@ impl SqliteStore {
         blake3::keyed_hash(&self.inner.secret.derived_key(context), message)
     }
 
-    /// Wait until acknowledgement or pruning may have released delivery
-    /// capacity. Callers must always re-check admission after waking.
+    fn notify_delivery_room(&self) {
+        self.inner.delivery_room_released.notify_waiters();
+        self.inner.delivery_capacity_changed.notify_waiters();
+    }
+
+    /// Create before trying to publish. Acknowledgement, pruning or a
+    /// reset may free space before this future is first polled. A pause
+    /// alone never wakes it. Recheck admission after waking.
+    pub fn wait_for_delivery_room(&self) -> tokio::sync::futures::Notified<'_> {
+        self.inner.delivery_room_released.notified()
+    }
+
+    /// Wait for a pause requesting maintenance or a possible release of
+    /// delivery capacity. Callers re-check the relevant state after waking.
     ///
     /// The returned future observes every change made after this call, even
     /// before it is first polled, so callers that check state and then wait
@@ -15240,8 +15578,8 @@ impl SqliteStore {
         self.inner.delivery_capacity_changed.notified()
     }
 
-    /// Wait until a committed delivery transaction may have advanced a
-    /// stream. Callers always re-read their scoped cursor after waking.
+    /// Wait until a delivery may have advanced or a subscription failed
+    /// or was cancelled. Callers re-read their scoped cursor after waking.
     ///
     /// The returned future observes every change made after this call, even
     /// before it is first polled, so callers that check state and then wait
@@ -15453,26 +15791,78 @@ struct OverlayValue<T> {
 pub struct ReducerOverlay {
     pool: SqlitePool,
     instance: String,
+    chain_state: Option<Arc<dyn ChainState>>,
+    reduced_block: Option<(BlockRef, Finality)>,
+    chain_view: OnceLock<Arc<ReducedBlockChainState>>,
     state: BTreeMap<StateKey, OverlayValue<Option<Vec<u8>>>>,
     entities: BTreeMap<EntityKey, OverlayValue<Option<Vec<u8>>>>,
     indexes: BTreeMap<IndexKey, OverlayValue<bool>>,
     changes: Vec<DomainChange>,
+    /// Finalized, unretained output has no before image or undo. Its
+    /// entity writes remain readable until this reduce returns.
+    transient_output: bool,
     /// Whether a reducer read output or rewrote an entity or index entry
     /// unchanged, which output pruned between blocks would change.
     window_dependent: bool,
 }
 
 impl ReducerOverlay {
-    fn new(pool: SqlitePool, instance: String) -> Self {
+    fn new(pool: SqlitePool, instance: String, chain_state: Option<Arc<dyn ChainState>>) -> Self {
         Self {
             pool,
             instance,
+            chain_state,
+            reduced_block: None,
+            chain_view: OnceLock::new(),
             state: BTreeMap::new(),
             entities: BTreeMap::new(),
             indexes: BTreeMap::new(),
             changes: Vec::new(),
+            transient_output: false,
             window_dependent: false,
         }
+    }
+
+    async fn reduce<P: Processor + ?Sized>(
+        &mut self,
+        processor: &P,
+        cursor: &ProcessorCursor,
+        delta: &EncodedDelta,
+    ) -> Result<Vec<DomainChange>, StoreError> {
+        let start = self.changes.len();
+        self.reduced_block = Some((delta.block, cursor.finality));
+        self.transient_output = cursor.finality == Finality::Finalized
+            && !retains_processor_output(processor.descriptor());
+        let returned = processor.reduce(self, cursor, delta).await?;
+        if self.transient_output {
+            self.entities.clear();
+        }
+        if returned.changes.as_slice() != &self.changes[start..] {
+            return Err(StoreError::Invariant(
+                "processor returned changes that differ from emitted changes".to_owned(),
+            ));
+        }
+        // A raw state read names only a height. The archive and the
+        // mapped frame can come from independent sources.
+        if let Some(chain) = self.chain_view.get()
+            && let (block, Some(stored)) =
+                chain.block_hash_or_parent(delta.block.parent_hash).await?
+        {
+            let incoming = if block == cursor.block_number {
+                cursor.block_hash
+            } else {
+                delta.block.parent_hash
+            };
+            if stored != incoming {
+                return Err(StoreError::CanonicalConflict {
+                    block,
+                    stored,
+                    incoming,
+                });
+            }
+        }
+        self.chain_view.take();
+        Ok(returned.changes)
     }
 
     async fn load_state(&mut self, namespace: &str, key: &[u8]) -> Result<(), ProcessorError> {
@@ -15528,6 +15918,33 @@ impl ReducerOverlay {
                 after: value,
             },
         );
+        Ok(())
+    }
+
+    async fn write_entity(
+        &mut self,
+        collection: &str,
+        key: Vec<u8>,
+        value: Option<Vec<u8>>,
+    ) -> Result<(), ProcessorError> {
+        let key = EntityKey {
+            collection: collection.to_owned(),
+            key,
+        };
+        if self.transient_output {
+            self.entities.insert(
+                key,
+                OverlayValue {
+                    before: None,
+                    after: value,
+                },
+            );
+        } else {
+            self.load_entity(collection, &key.key).await?;
+            let entity = self.entities.get_mut(&key).expect("loaded entity exists");
+            self.window_dependent |= value.is_some() && entity.after == value;
+            entity.after = value;
+        }
         Ok(())
     }
 
@@ -15727,6 +16144,22 @@ impl ReducerOverlay {
 
 #[async_trait]
 impl ReducerTransaction for ReducerOverlay {
+    fn chain_state(&self) -> Option<Arc<dyn ChainState>> {
+        let chain = self.chain_state.as_ref()?;
+        let (block, finality) = self.reduced_block?;
+        Some(
+            self.chain_view
+                .get_or_init(|| {
+                    let mut view = ReducedBlockChainState::new(chain.clone(), block.number);
+                    if finality < Finality::Finalized {
+                        view = view.with_live_hash(block.hash, block.parent_hash);
+                    }
+                    Arc::new(view)
+                })
+                .clone(),
+        )
+    }
+
     async fn state_get(
         &mut self,
         namespace: &str,
@@ -15828,29 +16261,11 @@ impl ReducerTransaction for ReducerOverlay {
         key: Vec<u8>,
         value: Vec<u8>,
     ) -> Result<(), ProcessorError> {
-        self.load_entity(collection, &key).await?;
-        let entity = self
-            .entities
-            .get_mut(&EntityKey {
-                collection: collection.to_owned(),
-                key,
-            })
-            .expect("loaded entity exists");
-        self.window_dependent |= entity.after.as_ref() == Some(&value);
-        entity.after = Some(value);
-        Ok(())
+        self.write_entity(collection, key, Some(value)).await
     }
 
     async fn delete(&mut self, collection: &str, key: &[u8]) -> Result<(), ProcessorError> {
-        self.load_entity(collection, key).await?;
-        self.entities
-            .get_mut(&EntityKey {
-                collection: collection.to_owned(),
-                key: key.to_vec(),
-            })
-            .expect("loaded entity exists")
-            .after = None;
-        Ok(())
+        self.write_entity(collection, key.to_vec(), None).await
     }
 
     async fn index_put(
@@ -15859,6 +16274,9 @@ impl ReducerTransaction for ReducerOverlay {
         index_key: Vec<u8>,
         entity_key: Vec<u8>,
     ) -> Result<(), ProcessorError> {
+        if self.transient_output {
+            return Ok(());
+        }
         self.load_index(index, &index_key, &entity_key).await?;
         let entry = self
             .indexes
@@ -15879,6 +16297,9 @@ impl ReducerTransaction for ReducerOverlay {
         index_key: &[u8],
         entity_key: &[u8],
     ) -> Result<(), ProcessorError> {
+        if self.transient_output {
+            return Ok(());
+        }
         self.load_index(index, index_key, entity_key).await?;
         self.indexes
             .get_mut(&IndexKey {
@@ -16686,111 +17107,360 @@ async fn append_changes(
     changes: &[DomainChange],
     sink_ids: &[String],
 ) -> Result<(Option<u64>, Option<u64>), StoreError> {
-    let mut first = None;
-    let mut last = None;
-    let mut appended_bytes = 0_u64;
+    append_change_groups(
+        transaction,
+        instance,
+        stream_id,
+        origin,
+        chain_id,
+        finality,
+        direction,
+        &[ChangeGroup::new(&block, changes, sink_ids)?],
+    )
+    .await
+}
+
+struct ChangeGroup<'a> {
+    block: &'a BlockRef,
+    number: i64,
+    timestamp: i64,
+    changes: &'a [DomainChange],
+    sink_ids: &'a [String],
+}
+
+fn delivery_bytes<'a>(
+    mut changes: impl Iterator<Item = &'a DomainChange>,
+    field: &'static str,
+) -> Result<u64, StoreError> {
+    changes.try_fold(0_u64, |total, change| {
+        change
+            .key
+            .len()
+            .checked_add(change.payload.len())
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .and_then(|bytes| total.checked_add(bytes))
+            .ok_or(StoreError::Numeric(field))
+    })
+}
+
+impl<'a> ChangeGroup<'a> {
+    fn count(groups: &[Self]) -> usize {
+        groups.iter().map(|group| group.changes.len()).sum()
+    }
+
+    fn rows(groups: &'a [Self]) -> impl Iterator<Item = (&'a Self, &'a DomainChange)> + Send {
+        groups
+            .iter()
+            .flat_map(|group| group.changes.iter().map(move |change| (group, change)))
+    }
+
+    fn new(
+        block: &'a BlockRef,
+        changes: &'a [DomainChange],
+        sink_ids: &'a [String],
+    ) -> Result<Self, StoreError> {
+        Ok(Self {
+            block,
+            number: u64_i64(block.number.0, "block_number")?,
+            timestamp: u64_i64(block.timestamp, "block_timestamp")?,
+            changes,
+            sink_ids,
+        })
+    }
+}
+
+/// Append in delivery order, including any progress barriers. Each group
+/// has its own sinks because progress records stay in the consumer stream.
+#[allow(clippy::too_many_arguments)]
+async fn append_change_groups(
+    transaction: &mut Transaction<'_, Sqlite>,
+    instance: &str,
+    stream_id: &str,
+    origin: &DeliveryOrigin,
+    chain_id: ChainId,
+    finality: Finality,
+    direction: ChangeDirection,
+    groups: &[ChangeGroup<'_>],
+) -> Result<(Option<u64>, Option<u64>), StoreError> {
+    // At most 4,608 bound parameters. Use powers of two to bound the number
+    // of statement shapes in the connection's prepared statement cache.
+    const ROWS: usize = 256;
+    let mut remaining = ChangeGroup::count(groups);
+    if remaining == 0 {
+        return Ok((None, None));
+    }
+    let bytes = delivery_bytes(
+        groups.iter().flat_map(|group| group.changes),
+        "appended delivery change bytes",
+    )?;
+    let bytes = u64_i64(bytes, "appended delivery change bytes")?;
+    let count = i64::try_from(remaining).map_err(|_| StoreError::Numeric("appended changes"))?;
+    let chain_id = u64_i64(chain_id.0, "chain_id")?;
+    let revision = u64_i64(origin.publication_revision, "publication revision")?;
     let now = now_i64()?;
-    let mut next_sequence: i64 =
+    let first: i64 =
         sqlx::query_scalar("SELECT next_sequence FROM delivery_streams WHERE stream_id = ?")
             .bind(stream_id)
             .fetch_one(&mut **transaction)
             .await?;
-    for change in changes {
-        let change_bytes = change
-            .key
-            .len()
-            .checked_add(change.payload.len())
-            .and_then(|value| u64::try_from(value).ok())
-            .ok_or(StoreError::Numeric("appended delivery change bytes"))?;
-        appended_bytes = appended_bytes
-            .checked_add(change_bytes)
-            .ok_or(StoreError::Numeric("appended delivery change bytes"))?;
-        let result = sqlx::query(
-            "INSERT INTO change_log(
-                chain_id, instance, stream_id, stream_sequence,
-                origin_kind, origin_id, publication_revision,
-                block_number, block_hash, parent_hash,
-                block_timestamp, finality, direction, kind, entity_key,
-                operation, payload, created_at_unix_ms
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(u64_i64(chain_id.0, "chain_id")?)
-        .bind(instance)
-        .bind(stream_id)
-        .bind(next_sequence)
-        .bind(origin.kind.as_str())
-        .bind(&origin.id)
-        .bind(u64_i64(
-            origin.publication_revision,
-            "publication revision",
-        )?)
-        .bind(u64_i64(block.number.0, "block_number")?)
-        .bind(block.hash.0.as_slice())
-        .bind(block.parent_hash.0.as_slice())
-        .bind(u64_i64(block.timestamp, "block_timestamp")?)
-        .bind(finality_i64(finality))
-        .bind(direction.as_str())
-        .bind(&change.kind)
-        .bind(&change.key)
-        .bind(operation_i64(change.operation))
-        .bind(&change.payload)
-        .bind(now)
-        .execute(&mut **transaction)
-        .await?;
-        let physical_sequence = result.last_insert_rowid();
-        let sequence = i64_u64(next_sequence, "stream change sequence")?;
-        next_sequence = next_sequence
-            .checked_add(1)
-            .ok_or(StoreError::Numeric("next stream change sequence"))?;
-        first.get_or_insert(sequence);
-        last = Some(sequence);
-        for sink_id in sink_ids {
-            sqlx::query("INSERT INTO sink_outbox(sink_id, change_sequence) VALUES (?, ?)")
-                .bind(sink_id)
-                .bind(physical_sequence)
-                .execute(&mut **transaction)
-                .await?;
-        }
+    let next = first
+        .checked_add(count)
+        .ok_or(StoreError::Numeric("next stream change sequence"))?;
+    let mut changes = ChangeGroup::rows(groups).zip(first..next);
+    let mut insert = QueryBuilder::<Sqlite>::new(
+        "INSERT INTO change_log(
+            chain_id, instance, stream_id, stream_sequence,
+            origin_kind, origin_id, publication_revision,
+            block_number, block_hash, parent_hash,
+            block_timestamp, finality, direction, kind, entity_key,
+            operation, payload, created_at_unix_ms
+         ) ",
+    );
+    while remaining > 0 {
+        let size = 1 << remaining.min(ROWS).ilog2();
+        insert.push_values(
+            changes.by_ref().take(size),
+            |mut row, ((group, change), sequence)| {
+                row.push_bind(chain_id)
+                    .push_bind(instance)
+                    .push_bind(stream_id)
+                    .push_bind(sequence)
+                    .push_bind(origin.kind.as_str())
+                    .push_bind(&origin.id)
+                    .push_bind(revision)
+                    .push_bind(group.number)
+                    .push_bind(group.block.hash.0.as_slice())
+                    .push_bind(group.block.parent_hash.0.as_slice())
+                    .push_bind(group.timestamp)
+                    .push_bind(finality_i64(finality))
+                    .push_bind(direction.as_str())
+                    .push_bind(&change.kind)
+                    .push_bind(&change.key)
+                    .push_bind(operation_i64(change.operation))
+                    .push_bind(&change.payload)
+                    .push_bind(now);
+            },
+        );
+        insert.build().execute(&mut **transaction).await?;
+        insert.reset();
+        remaining -= size;
     }
-    if let Some(first) = first {
-        sqlx::query(
-            "UPDATE delivery_streams
-             SET next_sequence = ?, live_bytes = live_bytes + ?
-             WHERE stream_id = ?",
-        )
-        .bind(next_sequence)
-        .bind(u64_i64(appended_bytes, "appended delivery change bytes")?)
+    append_sink_ranges(transaction, stream_id, first, groups).await?;
+    sqlx::query(
+        "UPDATE delivery_streams
+         SET next_sequence = ?, live_bytes = live_bytes + ?
+         WHERE stream_id = ?",
+    )
+    .bind(next)
+    .bind(bytes)
+    .bind(stream_id)
+    .execute(&mut **transaction)
+    .await?;
+    sqlx::query(APPENDED_LAG)
+        .bind(count)
+        .bind(bytes)
+        .bind(first)
+        .bind(next)
         .bind(stream_id)
         .execute(&mut **transaction)
         .await?;
-        sqlx::query(APPENDED_LAG)
-            .bind(
-                i64::try_from(changes.len())
-                    .map_err(|_| StoreError::Numeric("appended changes"))?,
-            )
-            .bind(u64_i64(appended_bytes, "appended delivery change bytes")?)
-            .bind(u64_i64(block.number.0, "block_number")?)
-            .bind(u64_i64(first, "stream change sequence")?)
-            .bind(stream_id)
-            .execute(&mut **transaction)
-            .await?;
-    }
-    Ok((first, last))
+    Ok((
+        Some(i64_u64(first, "stream change sequence")?),
+        Some(i64_u64(next - 1, "stream change sequence")?),
+    ))
 }
 
-async fn backfill_delivery_origin(
-    pool: &SqlitePool,
+async fn append_sink_ranges(
+    transaction: &mut Transaction<'_, Sqlite>,
     stream_id: &str,
-) -> Result<DeliveryOrigin, StoreError> {
+    mut first: i64,
+    groups: &[ChangeGroup<'_>],
+) -> Result<(), StoreError> {
+    // A sink refers to physical IDs, which need not match stream sequences.
+    for slice in groups.chunk_by(|a, b| a.sink_ids == b.sink_ids) {
+        let count = ChangeGroup::count(slice);
+        let next =
+            first + i64::try_from(count).map_err(|_| StoreError::Numeric("appended changes"))?;
+        for sink_id in slice[0].sink_ids {
+            sqlx::query(
+                "INSERT INTO sink_outbox(sink_id, change_sequence)
+                 SELECT ?, sequence FROM change_log
+                 WHERE stream_id = ? AND stream_sequence >= ? AND stream_sequence < ?",
+            )
+            .bind(sink_id)
+            .bind(stream_id)
+            .bind(first)
+            .bind(next)
+            .execute(&mut **transaction)
+            .await?;
+        }
+        first = next;
+    }
+    Ok(())
+}
+
+struct BackfillDelivery<'a> {
+    origin: DeliveryOrigin,
+    stream_id: &'a str,
+    store: &'a StoreInner,
+    sequence: u64,
+    maximum_events: usize,
+    maximum_processed_blocks: u64,
+    maximum_encoded_bytes: u64,
+}
+
+impl BackfillDelivery<'_> {
+    fn block_size<P: Processor + ?Sized>(
+        &self,
+        processor: &P,
+        delta: &EncodedDelta,
+        finality: Finality,
+        changes: &[DomainChange],
+        sequence: u64,
+    ) -> Result<(usize, u64), StoreError> {
+        let block = delta.block.number;
+        let mut events = 0;
+        let mut bytes = 0_u64;
+        for (index, change) in changes.iter().enumerate() {
+            if change.kind.starts_with("system.") {
+                continue;
+            }
+            events += 1;
+            if events > self.maximum_events {
+                return Err(StoreError::InvalidConfig(format!(
+                    "block {block} exceeds the subscription maximum of {} events per batch",
+                    self.maximum_events
+                )));
+            }
+            if let Some(size) = self.store.history_event_size {
+                let record = ChangeRecord {
+                    delivery_encoding_version: DELIVERY_ENCODING_VERSION,
+                    cursor: ChangeCursor {
+                        chain_id: delta.chain_id,
+                        processor_id: processor.descriptor().id.to_string(),
+                        sequence: sequence.saturating_add(u64::try_from(index).unwrap_or(u64::MAX)),
+                    },
+                    origin: self.origin.clone(),
+                    block: delta.block,
+                    finality,
+                    direction: ChangeDirection::Apply,
+                    change: change.clone(),
+                    emitted_at_unix_ms: now_milliseconds()?,
+                };
+                bytes = bytes.saturating_add(size(
+                    processor.descriptor(),
+                    self.store.epoch,
+                    self.stream_id,
+                    record,
+                    &|change| processor.change_json(change),
+                )?);
+            }
+        }
+        if encoded_change_array_bytes(bytes, events) > self.maximum_encoded_bytes {
+            return Err(StoreError::InvalidConfig(format!(
+                "block {block} exceeds the subscription maximum of {} encoded bytes per batch",
+                self.maximum_encoded_bytes
+            )));
+        }
+        Ok((events, bytes))
+    }
+}
+
+#[derive(Default)]
+struct DeliveryProgress {
+    boundaries: Vec<(usize, DomainChange)>,
+    start: usize,
+    events: usize,
+    encoded: u64,
+    stored: u64,
+}
+
+impl DeliveryProgress {
+    fn close(&mut self, items: &[HistoricalBatchItem], end: usize) {
+        self.boundaries.push((
+            end - 1,
+            backfill_progress_change(
+                items[self.start].delta.block.number,
+                items[end - 1].delta.block.number,
+                (end - self.start) as u64,
+            ),
+        ));
+        self.start = end;
+        self.events = 0;
+        self.encoded = 0;
+    }
+
+    fn include<P: Processor + ?Sized>(
+        &mut self,
+        delivery: &mut BackfillDelivery<'_>,
+        processor: &P,
+        items: &[HistoricalBatchItem],
+        index: usize,
+        changes: &[DomainChange],
+    ) -> Result<(), StoreError> {
+        let measure = |at| {
+            delivery.block_size(
+                processor,
+                &items[index].delta,
+                Finality::Finalized,
+                changes,
+                at,
+            )
+        };
+        let mut sequence = delivery.sequence;
+        let (mut count, mut bytes) = measure(sequence)?;
+        if index > self.start
+            && ((index - self.start) as u64 >= delivery.maximum_processed_blocks
+                || self.events.saturating_add(count) > delivery.maximum_events
+                || encoded_change_array_bytes(
+                    self.encoded.saturating_add(bytes),
+                    self.events.saturating_add(count),
+                ) > delivery.maximum_encoded_bytes)
+        {
+            self.close(items, index);
+            // A progress marker consumes a sequence, which can change
+            // the encoded length of each subsequent event's cursor.
+            sequence = sequence.saturating_add(1);
+            (count, bytes) = measure(sequence)?;
+        }
+        self.events += count;
+        self.encoded = self.encoded.saturating_add(bytes);
+        delivery.sequence =
+            sequence.saturating_add(u64::try_from(changes.len()).unwrap_or(u64::MAX));
+        // Reserve each page's progress marker when the page begins.
+        let marker = if index == self.start {
+            PROGRESS_BYTES
+        } else {
+            0
+        };
+        let added = delivery_bytes(changes.iter(), "historical microbatch change bytes")?;
+        self.stored = self
+            .stored
+            .checked_add(added)
+            .and_then(|total| total.checked_add(marker))
+            .ok_or(StoreError::Numeric("historical microbatch change bytes"))?;
+        if index + 1 == items.len() {
+            self.close(items, items.len());
+        }
+        Ok(())
+    }
+}
+
+async fn backfill_delivery<'a>(
+    store: &'a StoreInner,
+    stream_id: &'a str,
+) -> Result<BackfillDelivery<'a>, StoreError> {
     let row = sqlx::query(
-        "SELECT subscription_id, mode, publication_revision
-         FROM backfill_subscriptions WHERE history_stream_id = ?",
+        "SELECT s.subscription_id, s.mode, s.publication_revision, d.next_sequence,
+                s.delivery_maximum_events, s.delivery_maximum_processed_blocks, s.delivery_maximum_encoded_bytes
+         FROM backfill_subscriptions s JOIN delivery_streams d ON d.stream_id = s.history_stream_id
+         WHERE s.history_stream_id = ?",
     )
     .bind(stream_id)
-    .fetch_one(pool)
+    .fetch_one(&store.pool)
     .await?;
     let mode = BackfillSubscriptionMode::parse(row.try_get("mode")?)?;
-    Ok(DeliveryOrigin {
+    let origin = DeliveryOrigin {
         kind: match mode {
             BackfillSubscriptionMode::FillMissing => DeliveryOriginKind::HistoricalBackfill,
             BackfillSubscriptionMode::Recompute => DeliveryOriginKind::Recompute,
@@ -16800,7 +17470,36 @@ async fn backfill_delivery_origin(
             row.try_get("publication_revision")?,
             "publication revision",
         )?,
-    })
+    };
+    let delivery = BackfillDelivery {
+        origin,
+        stream_id,
+        store,
+        sequence: i64_u64(row.try_get("next_sequence")?, "next stream sequence")?,
+        maximum_encoded_bytes: if store.history_event_size.is_some() {
+            i64_u64(
+                row.try_get("delivery_maximum_encoded_bytes")?,
+                "delivery maximum encoded bytes",
+            )?
+        } else {
+            u64::MAX
+        },
+        maximum_events: usize::try_from(i64_u64(
+            row.try_get("delivery_maximum_events")?,
+            "delivery maximum events",
+        )?)
+        .unwrap_or(usize::MAX),
+        maximum_processed_blocks: i64_u64(
+            row.try_get("delivery_maximum_processed_blocks")?,
+            "delivery maximum processed blocks",
+        )?,
+    };
+    if delivery.maximum_events == 0 || delivery.maximum_processed_blocks == 0 {
+        return Err(StoreError::Invariant(
+            "a backfill has a zero delivery limit".to_owned(),
+        ));
+    }
+    Ok(delivery)
 }
 
 async fn record_backfill_progress(
@@ -17851,18 +18550,21 @@ const DELIVERY_AGE_PRUNE_CANDIDATE: &str = "SELECT MAX(stream_sequence) FROM cha
 /// its limit, so that change would keep it paused.
 const DELIVERY_PRESSURE_PRUNE_CANDIDATE: &str = "SELECT MAX(stream_sequence) FROM change_log
      WHERE stream_id = ? AND +block_number <= ?";
-/// Add a block's appended changes to the lag of each consumer of stream
-/// `?5`: their count `?1` and bytes `?2`, and block `?3` unless a change of
-/// it before `?4`, the first appended, is still unacknowledged there.
+/// Add the changes and bytes in [?3, ?4) to each consumer's lag. An
+/// earlier unacknowledged change of the same block already counts it.
 const APPENDED_LAG: &str = "UPDATE durable_consumers
      SET lag_changes = lag_changes + ?1,
          lag_bytes = lag_bytes + ?2,
-         lag_blocks = lag_blocks + NOT EXISTS (
-             SELECT 1 FROM change_log
-             WHERE change_log.stream_id = durable_consumers.stream_id
-               AND change_log.block_number = ?3
-               AND change_log.stream_sequence > durable_consumers.acknowledged_sequence
-               AND change_log.stream_sequence < ?4)
+         lag_blocks = lag_blocks + (
+             SELECT COUNT(*) FROM (
+                 SELECT DISTINCT +block_number AS block_number FROM change_log
+                 WHERE stream_id = ?5 AND stream_sequence >= ?3 AND stream_sequence < ?4
+             ) AS added
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM change_log AS prior
+                 WHERE prior.stream_id = ?5 AND prior.block_number = added.block_number
+                   AND prior.stream_sequence > durable_consumers.acknowledged_sequence
+                   AND prior.stream_sequence < ?3))
      WHERE stream_id = ?5";
 /// The lag that acknowledging a stream's changes after `?2` through `?3`
 /// takes off a consumer: their count and bytes, and the blocks left with no
@@ -17978,14 +18680,12 @@ const EXACT_COVERAGE_HEAD: &str =
 const COMPACT_COVERAGE_HEAD: &str = "SELECT segment_end, end_hash FROM finalized_coverage_segments
      WHERE instance = ?
      ORDER BY segment_end DESC LIMIT 1";
-/// Exact coverage block with one hash.
-const EXACT_COVERAGE_BY_HASH: &str = "SELECT block_number FROM processor_coverage
-     WHERE instance = ? AND block_hash = ?
+/// Unfinalized coverage block with one hash; 3 is the stored Finalized
+/// finality. Without the hint the planner walks the instance's primary key.
+const UNFINALIZED_COVERAGE_BY_HASH: &str = "SELECT block_number
+     FROM processor_coverage INDEXED BY processor_coverage_unfinalized_by_hash
+     WHERE instance = ? AND block_hash = ? AND finality < 3
      LIMIT 1";
-/// Highest compact proof segment ending in one hash.
-const COMPACT_COVERAGE_BY_HASH: &str = "SELECT segment_end FROM finalized_coverage_segments
-     WHERE instance = ? AND end_hash = ?
-     ORDER BY segment_end DESC LIMIT 1";
 
 // Retained output in block order, one search of `output_entity_meta_by_block`
 // each: block timestamps rise with block numbers, so a collection's first and
@@ -18080,6 +18780,33 @@ async fn highest_coverage_cursor(
     .transpose()
 }
 
+/// An applied block is no longer one its live lane set aside.
+async fn forget_held_block(
+    transaction: &mut Transaction<'_, Sqlite>,
+    instance: &str,
+    block: BlockRef,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "DELETE FROM pending_deltas
+         WHERE instance = ? AND block_number = ? AND block_hash = ?",
+    )
+    .bind(instance)
+    .bind(u64_i64(block.number.0, "block_number")?)
+    .bind(block.hash.0.as_slice())
+    .execute(&mut **transaction)
+    .await?;
+    sqlx::query(
+        "DELETE FROM live_lane_deferred_blocks
+         WHERE instance = ? AND block_number = ? AND block_hash = ?",
+    )
+    .bind(instance)
+    .bind(u64_i64(block.number.0, "block_number")?)
+    .bind(block.hash.0.as_slice())
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
 async fn upsert_cursor(
     transaction: &mut Transaction<'_, Sqlite>,
     instance: &str,
@@ -18126,6 +18853,222 @@ async fn applied_checksum(
     value.map(decode_hash).transpose()
 }
 
+/// What the store already holds for the blocks of one finalized history
+/// batch, read with one query per table rather than one per block.
+struct HistoricalBatchPresence {
+    applied: BTreeMap<u64, Vec<BlockHash>>,
+    covered: BTreeMap<u64, BlockHash>,
+    /// Compact segments reaching into the batch, by end: start, end, end hash.
+    segments: Vec<(u64, u64, BlockHash)>,
+    held: BTreeMap<u64, Vec<(BlockHash, Vec<u8>)>>,
+}
+
+impl HistoricalBatchPresence {
+    /// Whether the store holds nothing for any block of the batch.
+    fn is_empty(&self) -> bool {
+        self.applied.is_empty()
+            && self.covered.is_empty()
+            && self.segments.is_empty()
+            && self.held.is_empty()
+    }
+
+    async fn load(
+        pool: &SqlitePool,
+        instance: &str,
+        first: BlockNumber,
+        last: BlockNumber,
+    ) -> Result<Self, StoreError> {
+        let from = u64_i64(first.0, "block_number")?;
+        let to = u64_i64(last.0, "block_number")?;
+        let mut applied: BTreeMap<u64, Vec<BlockHash>> = BTreeMap::new();
+        let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT block_number, block_hash FROM applied_blocks
+             WHERE instance = ? AND block_number BETWEEN ? AND ?",
+        )
+        .bind(instance)
+        .bind(from)
+        .bind(to)
+        .fetch_all(pool)
+        .await?;
+        for (number, hash) in rows {
+            applied
+                .entry(i64_u64(number, "applied block number")?)
+                .or_default()
+                .push(decode_hash(hash)?);
+        }
+        let mut covered = BTreeMap::new();
+        let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT block_number, block_hash FROM processor_coverage
+             WHERE instance = ? AND block_number BETWEEN ? AND ?",
+        )
+        .bind(instance)
+        .bind(from)
+        .bind(to)
+        .fetch_all(pool)
+        .await?;
+        for (number, hash) in rows {
+            covered.insert(
+                i64_u64(number, "coverage block number")?,
+                decode_hash(hash)?,
+            );
+        }
+        let rows: Vec<(i64, i64, Vec<u8>)> = sqlx::query_as(
+            // Segments never overlap: none past the first one ending at or
+            // after the batch's last block can reach into the batch.
+            "SELECT segment_start, segment_end, end_hash FROM finalized_coverage_segments
+             WHERE instance = ?1 AND segment_end >= ?2 AND segment_start <= ?3
+               AND segment_end <= COALESCE(
+                   (SELECT MIN(segment_end) FROM finalized_coverage_segments
+                    WHERE instance = ?1 AND segment_end >= ?3),
+                   ?3)
+             ORDER BY segment_end",
+        )
+        .bind(instance)
+        .bind(from)
+        .bind(to)
+        .fetch_all(pool)
+        .await?;
+        let segments = rows
+            .into_iter()
+            .map(|(start, end, hash)| {
+                Ok((
+                    i64_u64(start, "compact segment start")?,
+                    i64_u64(end, "compact segment end")?,
+                    decode_hash(hash)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        let mut held: BTreeMap<u64, Vec<(BlockHash, Vec<u8>)>> = BTreeMap::new();
+        let rows: Vec<(i64, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT block_number, block_hash, encoded_delta FROM pending_deltas
+             WHERE instance = ?1 AND block_number BETWEEN ?2 AND ?3
+             UNION ALL
+             SELECT block_number, block_hash, encoded_delta FROM live_lane_deferred_blocks
+             WHERE instance = ?1 AND block_number BETWEEN ?2 AND ?3",
+        )
+        .bind(instance)
+        .bind(from)
+        .bind(to)
+        .fetch_all(pool)
+        .await?;
+        for (number, hash, encoded) in rows {
+            held.entry(i64_u64(number, "pending delta block number")?)
+                .or_default()
+                .push((decode_hash(hash)?, encoded));
+        }
+        Ok(Self {
+            applied,
+            covered,
+            segments,
+            held,
+        })
+    }
+
+    /// One block's checks, taken in block order across a batch: an applied or
+    /// covered block falls back to the per-block path, a different covered
+    /// hash conflicts, and otherwise the delta the live lane holds for the
+    /// block, if any, is returned.
+    fn check(&self, item: &HistoricalBatchItem) -> Result<Option<&[u8]>, StoreError> {
+        let number = item.delta.block.number;
+        let hash = item.delta.block.hash;
+        if self
+            .applied
+            .get(&number.0)
+            .is_some_and(|hashes| hashes.contains(&hash))
+        {
+            return Err(StoreError::HistoricalBatchRequiresFallback);
+        }
+        if let Some(&covered) = self.covered.get(&number.0) {
+            if covered != hash {
+                return Err(StoreError::CanonicalConflict {
+                    block: number,
+                    stored: covered,
+                    incoming: hash,
+                });
+            }
+            return Err(StoreError::HistoricalBatchRequiresFallback);
+        }
+        if let Some(&segment) = self.segments.iter().find(|(_, end, _)| *end >= number.0)
+            && segment_holds(segment, number, hash)?
+        {
+            return Err(StoreError::HistoricalBatchRequiresFallback);
+        }
+        Ok(self.held.get(&number.0).and_then(|deltas| {
+            deltas
+                .iter()
+                .find(|(held, _)| *held == hash)
+                .map(|(_, encoded)| encoded.as_slice())
+        }))
+    }
+}
+
+/// Rows of a multi-row insert: five values each, far below `SQLite`'s
+/// variable limit.
+const FINALIZED_BATCH_ROWS_PER_INSERT: usize = 1_000;
+
+/// The applied and coverage rows of a finalized batch's blocks, a thousand
+/// blocks per statement.
+async fn insert_finalized_batch_rows(
+    transaction: &mut Transaction<'_, Sqlite>,
+    instance: &str,
+    items: &[HistoricalBatchItem],
+) -> Result<(), StoreError> {
+    let now = now_i64()?;
+    let numbers = items
+        .iter()
+        .map(|item| u64_i64(item.delta.block.number.0, "block_number"))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (chunk, numbers) in items
+        .chunks(FINALIZED_BATCH_ROWS_PER_INSERT)
+        .zip(numbers.chunks(FINALIZED_BATCH_ROWS_PER_INSERT))
+    {
+        let mut applied = QueryBuilder::<Sqlite>::new(
+            "INSERT INTO applied_blocks(
+                instance, block_number, block_hash, delta_checksum, applied_at_unix_ms
+             ) ",
+        );
+        applied.push_values(chunk.iter().zip(numbers), |mut row, (item, number)| {
+            row.push_bind(instance)
+                .push_bind(*number)
+                .push_bind(item.delta.block.hash.0.as_slice())
+                .push_bind(item.delta.checksum.0.as_slice())
+                .push_bind(now);
+        });
+        applied.build().execute(&mut **transaction).await?;
+        let mut coverage = QueryBuilder::<Sqlite>::new(
+            "INSERT INTO processor_coverage(
+                instance, block_number, block_hash, parent_hash, finality
+             ) ",
+        );
+        coverage.push_values(chunk.iter().zip(numbers), |mut row, (item, number)| {
+            row.push_bind(instance)
+                .push_bind(*number)
+                .push_bind(item.delta.block.hash.0.as_slice())
+                .push_bind(item.delta.block.parent_hash.0.as_slice())
+                .push_bind(finality_i64(Finality::Finalized));
+        });
+        coverage.build().execute(&mut **transaction).await?;
+    }
+    Ok(())
+}
+
+/// Whether a subscription of `instance` still owns creation-time work, for
+/// which overlapping jobs may need exact coverage rows for stream-safe replay.
+async fn subscriptions_own_creation_work(
+    pool: &SqlitePool,
+    instance: &str,
+) -> Result<bool, StoreError> {
+    let active: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM backfill_subscriptions
+         WHERE instance = ?
+           AND state IN ('waiting_for_consumer', 'queued', 'running', 'backpressured')",
+    )
+    .bind(instance)
+    .fetch_one(pool)
+    .await?;
+    Ok(active != 0)
+}
+
 /// Whether finalized coverage compaction already folded `block_number` into
 /// a compact interval, which replaced its exact coverage and applied rows.
 ///
@@ -18149,15 +19092,33 @@ async fn compacted_coverage_contains(
     let Some((segment_start, segment_end, end_hash)) = segment else {
         return Ok(false);
     };
-    if i64_u64(segment_start, "compact segment start")? > block_number.0 {
+    segment_holds(
+        (
+            i64_u64(segment_start, "compact segment start")?,
+            i64_u64(segment_end, "compact segment end")?,
+            decode_hash(end_hash)?,
+        ),
+        block_number,
+        block_hash,
+    )
+}
+
+/// Whether `segment`, as start, end and end hash, the first segment ending
+/// at or after `number`, holds block `number`. A different hash conflicts
+/// only at the segment's end, the one hash a segment keeps.
+fn segment_holds(
+    (start, end, end_hash): (u64, u64, BlockHash),
+    number: BlockNumber,
+    hash: BlockHash,
+) -> Result<bool, StoreError> {
+    if start > number.0 {
         return Ok(false);
     }
-    let end_hash = decode_hash(end_hash)?;
-    if i64_u64(segment_end, "compact segment end")? == block_number.0 && end_hash != block_hash {
+    if end == number.0 && end_hash != hash {
         return Err(StoreError::CanonicalConflict {
-            block: block_number,
+            block: number,
             stored: end_hash,
-            incoming: block_hash,
+            incoming: hash,
         });
     }
     Ok(true)
@@ -18574,17 +19535,17 @@ const fn default_delivery_stream_kind(descriptor: &ProcessorDescriptor) -> Deliv
     }
 }
 
-#[must_use]
-pub fn backfill_delivery_stream_id(
-    descriptor: &ProcessorDescriptor,
-    subscription_id: &str,
-) -> String {
-    let digest = blake3::hash(subscription_id.as_bytes());
-    format!(
-        "{}:backfill:{}",
-        descriptor.instance,
-        &hex::encode(digest.as_bytes())[..24]
-    )
+fn decode_delivery_stream(row: &SqliteRow) -> Result<DeliveryStream, StoreError> {
+    Ok(DeliveryStream {
+        stream_id: row.try_get("stream_id")?,
+        processor_instance: row.try_get("instance")?,
+        kind: DeliveryStreamKind::parse(row.try_get("stream_kind")?)?,
+        subscription_id: row.try_get("subscription_id")?,
+        created_at_unix_ms: i64_u64(
+            row.try_get("created_at_unix_ms")?,
+            "delivery stream creation time",
+        )?,
+    })
 }
 
 async fn delivery_stream_is_backfill(
@@ -18650,16 +19611,28 @@ fn historical_batch_cursor(
     item: &HistoricalBatchItem,
     sequence: u64,
 ) -> ProcessorCursor {
+    historical_cursor(descriptor, &item.delta, item.finality, sequence)
+}
+
+fn historical_cursor(
+    descriptor: &ProcessorDescriptor,
+    delta: &EncodedDelta,
+    finality: Finality,
+    sequence: u64,
+) -> ProcessorCursor {
     ProcessorCursor {
         processor_id: descriptor.id.to_string(),
         processor_version: descriptor.version.to_string(),
-        chain_id: item.delta.chain_id,
-        block_number: item.delta.block.number,
-        block_hash: item.delta.block.hash,
-        finality: item.finality,
+        chain_id: delta.chain_id,
+        block_number: delta.block.number,
+        block_hash: delta.block.hash,
+        finality,
         sequence,
     }
 }
+
+// One height as the key and three u64s in the payload.
+const PROGRESS_BYTES: u64 = 8 + 24;
 
 fn backfill_progress_change(
     from_block: BlockNumber,
@@ -18958,6 +19931,15 @@ async fn finish_bulk_artifact_accounting(
     Ok(())
 }
 
+fn add_retained_block_bytes(total: u64, mutations: &[Mutation]) -> Result<u64, StoreError> {
+    let retained = estimated_retained_mutation_bytes(mutations, true)?;
+    total
+        .checked_add(retained.saturating_add(256))
+        .ok_or(StoreError::Numeric(
+            "materialization physical admission bytes",
+        ))
+}
+
 fn estimated_retained_mutation_bytes(
     mutations: &[Mutation],
     retain_output: bool,
@@ -19006,69 +19988,203 @@ fn estimated_retained_mutation_bytes(
     })
 }
 
+#[derive(Clone, Copy)]
+struct BackfillCapacity {
+    state: BackfillSubscriptionState,
+    block_limit: u64,
+    byte_limit: u64,
+    ratio: u64,
+    queued_blocks: u64,
+    queued_bytes: u64,
+}
+
+impl BackfillCapacity {
+    fn available_blocks(&self) -> u64 {
+        self.block_limit.saturating_sub(self.queued_blocks)
+    }
+
+    fn can_resume(&self) -> bool {
+        let below = |queued: u64, limit: u64| {
+            u128::from(queued) * 1_000_000 <= u128::from(limit) * u128::from(self.ratio)
+        };
+        self.state != BackfillSubscriptionState::Backpressured
+            || (below(self.queued_blocks, self.block_limit)
+                && below(self.queued_bytes, self.byte_limit))
+    }
+}
+
+async fn backfill_capacity(
+    pool: &SqlitePool,
+    stream_id: &str,
+    retained_bytes: u64,
+) -> Result<Option<BackfillCapacity>, StoreError> {
+    let row = sqlx::query(
+        "SELECT b.state, b.effective_block_limit, b.effective_byte_limit,
+                b.resume_below_ratio_millionths, b.processed_work_blocks,
+                MIN(c.acknowledged_work_blocks) AS acknowledged,
+                MAX(c.lag_bytes) AS queued
+         FROM backfill_subscriptions b
+         LEFT JOIN durable_consumers c ON c.stream_id = b.history_stream_id
+             AND c.role = 'required' AND c.state = 'active'
+         WHERE b.history_stream_id = ?
+         GROUP BY b.subscription_id",
+    )
+    .bind(stream_id)
+    .fetch_optional(pool)
+    .await?;
+    row.map(|row| {
+        let processed = i64_u64(
+            row.try_get("processed_work_blocks")?,
+            "subscription processed work blocks",
+        )?;
+        let acknowledged = i64_u64(
+            row.try_get::<Option<i64>, _>("acknowledged")?.unwrap_or(0),
+            "required acknowledged work blocks",
+        )?;
+        Ok(BackfillCapacity {
+            state: BackfillSubscriptionState::parse(row.try_get("state")?)?,
+            block_limit: i64_u64(
+                row.try_get("effective_block_limit")?,
+                "subscription block limit",
+            )?,
+            byte_limit: i64_u64(
+                row.try_get("effective_byte_limit")?,
+                "subscription byte limit",
+            )?,
+            ratio: i64_u64(
+                row.try_get("resume_below_ratio_millionths")?,
+                "subscription resume ratio",
+            )?,
+            queued_blocks: processed.saturating_sub(acknowledged),
+            queued_bytes: row
+                .try_get::<Option<i64>, _>("queued")?
+                .map(|bytes| i64_u64(bytes, "required consumer lag"))
+                .transpose()?
+                .unwrap_or(retained_bytes),
+        })
+    })
+    .transpose()
+}
+
+// The writer excludes acknowledgements and pruning from this snapshot
+// until the exact output size is known.
+struct DeliveryAdmission<'a> {
+    inner: &'a StoreInner,
+    descriptor: &'a ProcessorDescriptor,
+    instance: &'a str,
+    stream_id: &'a str,
+    stream_kind: DeliveryStreamKind,
+    current: u64,
+    retained: NodeDeliveryBytes,
+    backfill: Option<BackfillCapacity>,
+    incoming_work_blocks: u64,
+}
+
+impl DeliveryAdmission<'_> {
+    fn room(&self) -> u64 {
+        let limits = &self.inner.delivery_budget;
+        let mut bytes = self
+            .descriptor
+            .lifecycle
+            .delivery
+            .max_bytes
+            .saturating_sub(self.current)
+            .min(
+                limits
+                    .maximum_retained_bytes
+                    .saturating_sub(self.retained.total_retained),
+            )
+            .min(
+                self.inner
+                    .storage_budget
+                    .maximum_physical_bytes
+                    .saturating_sub(self.retained.physical),
+            );
+        if self.stream_kind == DeliveryStreamKind::Backfill {
+            bytes = bytes.min(
+                limits
+                    .maximum_history_retained_bytes
+                    .saturating_sub(self.retained.history_retained),
+            );
+        }
+        if let Some(consumer) = self.backfill {
+            bytes = bytes.min(consumer.byte_limit.saturating_sub(consumer.queued_bytes));
+        }
+        bytes
+    }
+}
+
+async fn delivery_admission<'a>(
+    inner: &'a StoreInner,
+    descriptor: &'a ProcessorDescriptor,
+    instance: &'a str,
+    stream_id: &'a str,
+    blocks: u64,
+) -> Result<DeliveryAdmission<'a>, StoreError> {
+    // Acknowledgement frees work-ahead immediately, even when pruning
+    // deliberately keeps those records. The stream still pays for them.
+    let (stream_kind, current) = stream_delivery_usage(&inner.pool, stream_id).await?;
+    let (backfill, incoming_work_blocks) = if stream_kind == DeliveryStreamKind::Backfill {
+        (
+            backfill_capacity(&inner.pool, stream_id, current).await?,
+            blocks,
+        )
+    } else {
+        (None, 0)
+    };
+    let admission = DeliveryAdmission {
+        inner,
+        descriptor,
+        instance,
+        stream_id,
+        stream_kind,
+        current,
+        retained: node_delivery_bytes(inner).await?,
+        backfill,
+        incoming_work_blocks,
+    };
+    // A work-ahead limit applies to the next indivisible block, not to
+    // the transaction chosen by the scheduler.
+    if let Some(limits) = backfill
+        && (1..incoming_work_blocks).contains(&limits.available_blocks())
+        && limits.can_resume()
+        && admission.room() >= PROGRESS_BYTES
+    {
+        return Err(StoreError::HistoricalWorkLimit {
+            fitting_blocks: usize::try_from(limits.available_blocks())
+                .map_err(|_| StoreError::Numeric("available work blocks"))?,
+        });
+    }
+    if incoming_work_blocks > 0
+        && (admission.room() < PROGRESS_BYTES
+            || backfill.is_some_and(|limits| {
+                incoming_work_blocks > limits.available_blocks() || !limits.can_resume()
+            }))
+    {
+        // Even a reduction that emits nothing must publish a progress record.
+        enforce_delivery_capacity(&admission, PROGRESS_BYTES).await?;
+    }
+    Ok(admission)
+}
+
 #[allow(clippy::too_many_lines)]
 async fn enforce_delivery_capacity(
-    inner: &StoreInner,
-    descriptor: &ProcessorDescriptor,
-    instance: &str,
-    stream_id: &str,
+    admission: &DeliveryAdmission<'_>,
     incoming_bytes: u64,
-    incoming_work_blocks: u64,
-) -> Result<(), StoreError> {
+) -> Result<Option<u64>, StoreError> {
+    let DeliveryAdmission {
+        inner,
+        descriptor,
+        instance,
+        stream_id,
+        stream_kind,
+        current,
+        ref retained,
+        backfill,
+        incoming_work_blocks,
+    } = *admission;
     let pool = &inner.pool;
-    let stream_kind: String =
-        sqlx::query_scalar("SELECT stream_kind FROM delivery_streams WHERE stream_id = ?")
-            .bind(stream_id)
-            .fetch_one(pool)
-            .await?;
-    let stream_kind = DeliveryStreamKind::parse(&stream_kind)?;
     let processor_scoped = stream_kind != DeliveryStreamKind::Backfill;
-    let backfill_limits = if stream_kind == DeliveryStreamKind::Backfill {
-        let row = sqlx::query(
-            "SELECT state, effective_block_limit, effective_byte_limit,
-                    resume_below_ratio_millionths, processed_work_blocks,
-                    (
-                        SELECT MIN(acknowledged_work_blocks)
-                        FROM durable_consumers
-                        WHERE stream_id = backfill_subscriptions.history_stream_id
-                          AND role = 'required'
-                          AND state = 'active'
-                    ) AS required_acknowledged_work_blocks
-             FROM backfill_subscriptions
-             WHERE history_stream_id = ?",
-        )
-        .bind(stream_id)
-        .fetch_optional(pool)
-        .await?;
-        row.map(|row| {
-            Ok::<_, StoreError>((
-                BackfillSubscriptionState::parse(row.try_get("state")?)?,
-                i64_u64(
-                    row.try_get("effective_block_limit")?,
-                    "subscription block limit",
-                )?,
-                i64_u64(
-                    row.try_get("effective_byte_limit")?,
-                    "subscription byte limit",
-                )?,
-                i64_u64(
-                    row.try_get("resume_below_ratio_millionths")?,
-                    "subscription resume ratio",
-                )?,
-                i64_u64(
-                    row.try_get("processed_work_blocks")?,
-                    "subscription processed work blocks",
-                )?,
-                row.try_get::<Option<i64>, _>("required_acknowledged_work_blocks")?
-                    .map(|value| i64_u64(value, "required acknowledged work blocks"))
-                    .transpose()?
-                    .unwrap_or(0),
-            ))
-        })
-        .transpose()?
-    } else {
-        None
-    };
     let state = if processor_scoped {
         let state: String =
             sqlx::query_scalar("SELECT state FROM processor_runtime_state WHERE instance = ?")
@@ -19082,14 +20198,22 @@ async fn enforce_delivery_capacity(
     if state == ProcessorRunState::Failed {
         return Err(StoreError::ProcessorFailed(instance.to_owned()));
     }
-    let current = stream_delivery_bytes(pool, stream_id).await?;
-    let limit = backfill_limits
+    let stream_limit = descriptor.lifecycle.delivery.max_bytes;
+    let limit = backfill
         .as_ref()
-        .map_or(descriptor.lifecycle.delivery.max_bytes, |limits| {
-            limits.2.min(descriptor.lifecycle.delivery.max_bytes)
-        });
-    let indivisible_block_limit = backfill_limits.as_ref().map(|limits| limits.1);
-    if incoming_bytes > limit
+        .map_or(stream_limit, |limits| limits.byte_limit.min(stream_limit));
+    let indivisible_block_limit = backfill.as_ref().map(|limits| limits.block_limit);
+    // No acknowledgement or pruning can make an indivisible history
+    // record fit a budget smaller than the record itself.
+    let maximum_item_bytes = if processor_scoped {
+        limit
+    } else {
+        limit
+            .min(inner.delivery_budget.maximum_history_retained_bytes)
+            .min(inner.delivery_budget.maximum_retained_bytes)
+            .min(inner.storage_budget.maximum_physical_bytes)
+    };
+    if incoming_bytes > maximum_item_bytes
         || indivisible_block_limit.is_some_and(|block_limit| incoming_work_blocks > block_limit)
     {
         if processor_scoped {
@@ -19104,7 +20228,7 @@ async fn enforce_delivery_capacity(
         return Err(StoreError::DeliveryItemTooLarge {
             instance: instance.to_owned(),
             observed_bytes: incoming_bytes,
-            maximum_bytes: limit,
+            maximum_bytes: maximum_item_bytes,
             observed_work_blocks: incoming_work_blocks,
             maximum_work_blocks: indivisible_block_limit,
         });
@@ -19123,29 +20247,16 @@ async fn enforce_delivery_capacity(
     let projected = current
         .checked_add(incoming_bytes)
         .ok_or(StoreError::Numeric("projected delivery bytes"))?;
-    let retained = node_delivery_bytes(inner).await?;
-    let blocks_within_limit =
-        backfill_limits
-            .as_ref()
-            .is_none_or(|(_, block_limit, _, _, processed, acknowledged)| {
-                processed
-                    .saturating_sub(*acknowledged)
-                    .saturating_add(incoming_work_blocks)
-                    <= *block_limit
-            });
-    let below_resume_water = backfill_limits.as_ref().is_none_or(
-        |(subscription_state, block_limit, byte_limit, ratio, processed, acknowledged)| {
-            if *subscription_state != BackfillSubscriptionState::Backpressured {
-                return true;
-            }
-            let byte_low_water = byte_limit.saturating_mul(*ratio) / 1_000_000;
-            let block_low_water = block_limit.saturating_mul(*ratio) / 1_000_000;
-            current <= byte_low_water && processed.saturating_sub(*acknowledged) <= block_low_water
-        },
-    );
+    let available = backfill.as_ref().map(BackfillCapacity::available_blocks);
+    let blocks_within_limit = available.is_none_or(|blocks| incoming_work_blocks <= blocks);
+    let queued = backfill
+        .as_ref()
+        .map_or(current, |limits| limits.queued_bytes)
+        .saturating_add(incoming_bytes);
+    let below_resume_water = backfill.as_ref().is_none_or(BackfillCapacity::can_resume);
     let budget_failure = node_delivery_budget_failure(
         inner,
-        &retained,
+        retained,
         incoming_bytes,
         if stream_kind == DeliveryStreamKind::Backfill {
             incoming_bytes
@@ -19153,8 +20264,13 @@ async fn enforce_delivery_capacity(
             0
         },
     )?;
-    if projected <= limit && blocks_within_limit && below_resume_water && budget_failure.is_none() {
-        return Ok(());
+    if projected <= stream_limit
+        && queued <= limit
+        && blocks_within_limit
+        && below_resume_water
+        && budget_failure.is_none()
+    {
+        return Ok(available.map(|blocks| blocks - incoming_work_blocks));
     }
     let action = descriptor.lifecycle.delivery.on_limit;
     if matches!(action, DeliveryLimitAction::ExpireAndReset) {
@@ -19182,7 +20298,15 @@ async fn enforce_delivery_capacity(
         }
     }
     let (scope, effective_limit, effective_projected) =
-        budget_failure.unwrap_or(("stream", limit, projected));
+        budget_failure.unwrap_or(if !blocks_within_limit {
+            ("work-ahead blocks", limit, queued)
+        } else if !below_resume_water {
+            ("resume threshold", limit, queued)
+        } else if projected > stream_limit {
+            ("stream", stream_limit, projected)
+        } else {
+            ("stream", limit, queued)
+        });
     Err(StoreError::DeliveryLimit {
         instance: instance.to_owned(),
         action,
@@ -19196,21 +20320,25 @@ async fn enforce_delivery_capacity(
 /// The bytes a delivery stream holds against its limit: its records and the
 /// changes it defers until finality.
 async fn stream_delivery_bytes(pool: &SqlitePool, stream_id: &str) -> Result<u64, StoreError> {
-    let current: i64 =
-        sqlx::query_scalar("SELECT live_bytes FROM delivery_streams WHERE stream_id = ?")
-            .bind(stream_id)
-            .fetch_one(pool)
-            .await?;
-    let current = i64_u64(current, "delivery stream bytes")?;
-    let deferred_stream: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(bytes), 0) FROM deferred_changes WHERE stream_id = ?",
+    Ok(stream_delivery_usage(pool, stream_id).await?.1)
+}
+
+async fn stream_delivery_usage(
+    pool: &SqlitePool,
+    stream_id: &str,
+) -> Result<(DeliveryStreamKind, u64), StoreError> {
+    let (kind, current, deferred): (String, i64, i64) = sqlx::query_as(
+        "SELECT stream_kind, live_bytes,
+                (SELECT COALESCE(SUM(bytes), 0) FROM deferred_changes WHERE stream_id = ?1)
+         FROM delivery_streams WHERE stream_id = ?1",
     )
     .bind(stream_id)
     .fetch_one(pool)
     .await?;
-    current
-        .checked_add(i64_u64(deferred_stream, "deferred delivery bytes")?)
-        .ok_or(StoreError::Numeric("retained delivery bytes"))
+    let bytes = i64_u64(current, "delivery stream bytes")?
+        .checked_add(i64_u64(deferred, "deferred delivery bytes")?)
+        .ok_or(StoreError::Numeric("retained delivery bytes"))?;
+    Ok((DeliveryStreamKind::parse(&kind)?, bytes))
 }
 
 /// The stream bytes at or below which an apply resumes a lane paused at its
@@ -19562,6 +20690,154 @@ fn merge_block_numbers(numbers: Vec<u64>) -> Result<Vec<BlockRange>, StoreError>
             .map_err(|error| StoreError::Invariant(error.to_string()))?,
     );
     Ok(output)
+}
+
+/// The metadata digest of a compact interval from `start` to `end`, over its
+/// segments' digests in block order.
+fn compact_interval_digest<'a>(
+    start: BlockNumber,
+    end: BlockNumber,
+    segments: impl IntoIterator<Item = &'a BlockHash>,
+) -> BlockHash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&1_u16.to_be_bytes());
+    hasher.update(&start.0.to_be_bytes());
+    hasher.update(&end.0.to_be_bytes());
+    for digest in segments {
+        hasher.update(digest.0.as_slice());
+    }
+    BlockHash::new(*hasher.finalize().as_bytes())
+}
+
+/// Record a finalized batch's contiguous, parent-linked blocks from `first`,
+/// those its source skipped included, as one compact interval of one
+/// segment, as finalized coverage compaction would fold their exact rows.
+/// `start_parent` is the parent of block `first`.
+async fn insert_compact_batch(
+    transaction: &mut Transaction<'_, Sqlite>,
+    instance: &str,
+    items: &[HistoricalBatchItem],
+    first: BlockNumber,
+    start_parent: BlockHash,
+) -> Result<(), StoreError> {
+    let Some(last) = items.last().map(|item| item.delta.block) else {
+        return Err(StoreError::Invariant(
+            "a compact batch needs at least one block".to_owned(),
+        ));
+    };
+    insert_compact_interval(
+        transaction,
+        instance,
+        (first, last.number),
+        last.number.0 - first.0 + 1,
+        &[(first, last.number, start_parent, last.hash)],
+        items.iter().flat_map(|item| {
+            item.skipped
+                .iter()
+                .copied()
+                .chain(std::iter::once(item.delta.block.hash))
+        }),
+    )
+    .await
+}
+
+/// Record a compact interval over `interval`, its `segments` as start, end,
+/// start parent hash and end hash, and the hash of each of its blocks.
+async fn insert_compact_interval(
+    transaction: &mut Transaction<'_, Sqlite>,
+    instance: &str,
+    (first, last): (BlockNumber, BlockNumber),
+    segment_size: u64,
+    segments: &[(BlockNumber, BlockNumber, BlockHash, BlockHash)],
+    hashes: impl Iterator<Item = BlockHash>,
+) -> Result<(), StoreError> {
+    let digests = segments
+        .iter()
+        .map(|&(start, end, parent, hash)| compact_segment_digest(start, end, parent, hash))
+        .collect::<Vec<_>>();
+    let interval_start = u64_i64(first.0, "compact interval start")?;
+    sqlx::query(
+        "INSERT INTO finalized_coverage_intervals(
+            instance, start_block, end_block, segment_size,
+            encoding_version, metadata_digest, created_at_unix_ms
+         ) VALUES (?, ?, ?, ?, 1, ?, ?)",
+    )
+    .bind(instance)
+    .bind(interval_start)
+    .bind(u64_i64(last.0, "compact interval end")?)
+    .bind(u64_i64(segment_size, "coverage segment size")?)
+    .bind(compact_interval_digest(first, last, &digests).0.as_slice())
+    .bind(now_i64()?)
+    .execute(&mut **transaction)
+    .await?;
+    for (&(start, end, parent, hash), digest) in segments.iter().zip(&digests) {
+        sqlx::query(
+            "INSERT INTO finalized_coverage_segments(
+                instance, interval_start, segment_start, segment_end,
+                start_parent_hash, end_hash, metadata_digest
+             ) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(instance)
+        .bind(interval_start)
+        .bind(u64_i64(start.0, "compact segment start")?)
+        .bind(u64_i64(end.0, "compact segment end")?)
+        .bind(parent.0.as_slice())
+        .bind(hash.0.as_slice())
+        .bind(digest.0.as_slice())
+        .execute(&mut **transaction)
+        .await?;
+    }
+    insert_block_hashes(transaction, instance, first, last, hashes).await
+}
+
+/// List the hashes of the blocks from `start` to `end` of a compact interval
+/// that starts at `start`.
+async fn insert_block_hashes(
+    transaction: &mut Transaction<'_, Sqlite>,
+    instance: &str,
+    start: BlockNumber,
+    end: BlockNumber,
+    hashes: impl Iterator<Item = BlockHash>,
+) -> Result<(), StoreError> {
+    let mut listed = Vec::new();
+    for hash in hashes {
+        listed.extend_from_slice(hash.0.as_slice());
+    }
+    sqlx::query(
+        "INSERT INTO finalized_block_hashes(instance, start_block, end_block, hashes)
+         VALUES (?, ?, ?, ?)",
+    )
+    .bind(instance)
+    .bind(u64_i64(start.0, "listed block start")?)
+    .bind(u64_i64(end.0, "listed block end")?)
+    .bind(listed)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+/// The hash of `block` from the hash list of the compact batch that holds it.
+async fn listed_block_hash(
+    pool: &SqlitePool,
+    instance: &str,
+    block: BlockNumber,
+) -> Result<Option<BlockHash>, StoreError> {
+    let number = u64_i64(block.0, "block_number")?;
+    let value: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT substr(hashes, (? - start_block) * 32 + 1, 32) FROM finalized_block_hashes
+         WHERE instance = ? AND end_block >= ? AND start_block = (
+             SELECT MAX(start_block) FROM finalized_block_hashes
+              WHERE instance = ? AND start_block <= ?
+         )",
+    )
+    .bind(number)
+    .bind(instance)
+    .bind(number)
+    .bind(instance)
+    .bind(number)
+    .fetch_optional(pool)
+    .await?;
+    value.map(decode_hash).transpose()
 }
 
 fn compact_segment_digest(
@@ -20499,6 +21775,28 @@ fn state_error(error: impl std::fmt::Display) -> ProcessorError {
     ProcessorError::State(error.to_string())
 }
 
+impl StoreError {
+    fn in_batch(self, index: usize, overlay: &ReducerOverlay) -> Self {
+        match self {
+            Self::Processor(source @ ProcessorError::Unavailable(_)) => {
+                let read = overlay
+                    .chain_view
+                    .get()
+                    .and_then(|view| view.unavailable_read(&source));
+                if index == 0 && read.is_none() {
+                    return Self::Processor(source);
+                }
+                Self::ReductionInputUnavailable {
+                    ready_blocks: index,
+                    source,
+                    read: read.map(Box::new),
+                }
+            }
+            error => error,
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("requested output range {from:?}..{to:?} has unindexed gaps")]
@@ -20581,7 +21879,7 @@ pub enum StoreError {
     #[error("historical job {job_id} in state {state} is not safe to delete")]
     HistoricalWorkNotDeletable { job_id: String, state: String },
     #[error(
-        "processor instance {instance} delivery {scope} limit action {action:?}: projected {projected_bytes} bytes exceeds {limit_bytes}"
+        "processor instance {instance} delivery {scope} limit action {action:?} ({projected_bytes} projected bytes, {limit_bytes} byte limit)"
     )]
     DeliveryLimit {
         instance: String,
@@ -20731,10 +22029,25 @@ pub enum StoreError {
     ConflictingApply { block: BlockNumber },
     #[error("historical microbatch needs single-block commits")]
     HistoricalBatchRequiresFallback,
+    /// Retry this many leading blocks before applying the consumer's limit action.
+    #[error("historical microbatch has room for {fitting_blocks} more work blocks")]
+    HistoricalWorkLimit { fitting_blocks: usize },
+    /// No changes have committed. `ready_blocks` counts the reductions
+    /// that succeeded before a block needed a temporarily missing input.
+    #[error("input unavailable after {ready_blocks} blocks: {source}")]
+    ReductionInputUnavailable {
+        ready_blocks: usize,
+        source: ProcessorError,
+        /// A failed provider request to probe outside the writer. `None`
+        /// means the reducer did not propagate a known read error.
+        read: Option<Box<UnavailableChainRead>>,
+    },
     #[error(
         "historical microbatch uses {observed_changes} changes/{observed_encoded_bytes} encoded bytes; limits are {maximum_changes} changes/{maximum_encoded_bytes} bytes"
     )]
     HistoricalBatchLimit {
+        /// Prefix that fit before the next block crossed a commit limit.
+        fitting_blocks: usize,
         observed_changes: usize,
         maximum_changes: usize,
         observed_encoded_bytes: u64,
@@ -20875,6 +22188,7 @@ mod tests {
                         allow_filtered: false,
                         filter: FilterScope::default(),
                         minimum_finality: Finality::Attested,
+                        sparse: false,
                     }],
                     mode: ReductionMode::OrderedState,
                     delivery_ordering: DeliveryOrdering::Canonical,
@@ -21046,6 +22360,7 @@ mod tests {
             ),
             provenance: Vec::new(),
             verification: VerificationReport::default(),
+            skipped: Vec::new(),
         }
     }
 
@@ -22504,6 +23819,28 @@ mod tests {
         );
     }
 
+    /// Coverage finality has not reached is found by hash, a confirmed
+    /// block's included: finality's check for a hash held at another height
+    /// would otherwise pass over every confirmed block.
+    #[tokio::test]
+    async fn unfinalized_coverage_by_hash_finds_confirmed_blocks() {
+        let (_directory, store) = store().await;
+        let processor = processor_publishing(PublicationPolicy::Attested);
+        let first = unattested(frame(1, BlockHash::ZERO));
+        apply_unattested(&store, &processor, &[&first]).await;
+        store
+            .mark_confirmed(&processor.descriptor, BlockNumber(1), first.block.hash)
+            .await
+            .expect("mark confirmed");
+        assert_eq!(
+            store
+                .unfinalized_coverage_by_hash(&processor.descriptor, first.block.hash)
+                .await
+                .expect("lookup"),
+            Some(BlockNumber(1))
+        );
+    }
+
     #[tokio::test]
     async fn confirmation_releases_changes_an_attested_promotion_missed() {
         let (_directory, store) = store().await;
@@ -23696,6 +25033,451 @@ mod tests {
         assert!(error.to_string().contains("re-initialize"), "{error}");
     }
 
+    #[derive(Debug, Default)]
+    struct LiveHashes {
+        parent: Option<BlockHash>,
+        tip: Option<BlockHash>,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ChainState for LiveHashes {
+        async fn account(
+            &self,
+            _: leani_primitives::Address,
+            _: BlockNumber,
+        ) -> Result<leani_processor_api::ChainAccount, ProcessorError> {
+            Ok(leani_processor_api::ChainAccount::default())
+        }
+
+        async fn storage(
+            &self,
+            _: leani_primitives::Address,
+            _: [u8; 32],
+            _: BlockNumber,
+        ) -> Result<[u8; 32], ProcessorError> {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok([0; 32])
+        }
+
+        async fn code(
+            &self,
+            _: leani_primitives::Address,
+            _: BlockNumber,
+        ) -> Result<Vec<u8>, ProcessorError> {
+            Ok(Vec::new())
+        }
+
+        async fn block_hash(
+            &self,
+            number: BlockNumber,
+        ) -> Result<Option<BlockHash>, ProcessorError> {
+            Ok(match number.0 {
+                0 => self.parent,
+                1 => self.tip,
+                _ => None,
+            })
+        }
+    }
+
+    /// Reads storage at each of `reads` while it reduces its block.
+    struct ReadsAt {
+        fixture: FixtureProcessor,
+        reads: Vec<u64>,
+    }
+
+    #[async_trait]
+    impl Processor for ReadsAt {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn descriptor(&self) -> &ProcessorDescriptor {
+            &self.fixture.descriptor
+        }
+
+        async fn map(&self, block: &BlockFrame) -> Result<EncodedDelta, ProcessorError> {
+            self.fixture.map(block).await
+        }
+
+        async fn reduce(
+            &self,
+            transaction: &mut dyn ReducerTransaction,
+            _: &ProcessorCursor,
+            _: &EncodedDelta,
+        ) -> Result<DomainChanges, ProcessorError> {
+            let chain = transaction.chain_state().expect("a chain state");
+            for block in &self.reads {
+                chain
+                    .storage(
+                        leani_primitives::Address::new([0x11; 20]),
+                        [0xaa; 32],
+                        BlockNumber(*block),
+                    )
+                    .await?;
+            }
+            Ok(DomainChanges {
+                changes: Vec::new(),
+            })
+        }
+    }
+
+    /// A reduce of block N may read chain state at N-1 and N, not at N+1,
+    /// whichever way it asks.
+    #[tokio::test]
+    async fn a_reduce_reads_chain_state_only_at_or_below_its_block() {
+        for (reads, outcome) in [(vec![0, 1], Ok(())), (vec![0, 2], Err(()))] {
+            let directory = tempfile::tempdir().expect("tempdir");
+            let store = SqliteStore::open(
+                StoreConfig::new(directory.path().join("node.sqlite"))
+                    .with_chain_state(Arc::new(LiveHashes::default())),
+            )
+            .await
+            .expect("open");
+            let processor = ReadsAt {
+                fixture: FixtureProcessor::new(),
+                reads,
+            };
+            let block = frame(1, BlockHash::ZERO);
+            store.store_recent_frame(&block).await.expect("frame");
+            let delta = processor.map(&block).await.expect("map");
+            let applied = store
+                .apply(
+                    &processor,
+                    cursor(&processor.fixture, &block, 1),
+                    &delta,
+                    &[],
+                )
+                .await;
+            match outcome {
+                Ok(()) => {
+                    applied.expect("reads at or below the block succeed");
+                }
+                Err(()) => assert!(
+                    matches!(
+                        &applied,
+                        Err(StoreError::Processor(ProcessorError::Input(message)))
+                            if message.contains("above the block being reduced")
+                    ),
+                    "{applied:?}"
+                ),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_live_hash_reader_checks_the_fork_before_returning_an_ancestor() {
+        let expected_parent = BlockHash::new([0xab; 32]);
+        let expected_tip = BlockHash::new([0x42; 32]);
+        let other = BlockHash::new([0xcd; 32]);
+        for (parent, tip, conflict) in [
+            (Some(expected_parent), None, false),
+            (None, None, false),
+            (Some(other), None, true),
+            (Some(expected_parent), Some(other), true),
+            (Some(other), Some(expected_tip), true),
+            (Some(expected_parent), Some(expected_tip), false),
+        ] {
+            let chain = Arc::new(LiveHashes {
+                parent,
+                tip,
+                ..LiveHashes::default()
+            });
+            let view = ReducedBlockChainState::new(chain, BlockNumber(1))
+                .with_live_hash(expected_tip, expected_parent);
+            let result = view.block_hash(BlockNumber(0)).await;
+            if conflict {
+                assert!(
+                    matches!(result, Err(ProcessorError::Unavailable(_))),
+                    "{result:?} for {parent:?} and {tip:?}"
+                );
+            } else {
+                assert_eq!(result.expect("no fork conflict"), parent);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_finalized_parent_read_rejects_a_conflicting_fork_when_the_tip_is_missing() {
+        check_parent_read(Finality::Finalized).await;
+    }
+
+    #[tokio::test]
+    async fn a_live_parent_read_requires_a_matching_fork_when_the_tip_is_missing() {
+        check_parent_read(Finality::Attested).await;
+    }
+
+    async fn check_parent_read(finality: Finality) {
+        let expected = BlockHash::new([0xab; 32]);
+        let other = BlockHash::new([0xcd; 32]);
+        for parent in [Some(expected), None, Some(other)] {
+            let directory = tempfile::tempdir().expect("tempdir");
+            let chain = Arc::new(LiveHashes {
+                parent,
+                ..LiveHashes::default()
+            });
+            let store = SqliteStore::open(
+                StoreConfig::new(directory.path().join("parent.sqlite"))
+                    .with_chain_state(chain.clone()),
+            )
+            .await
+            .expect("store");
+            let processor = ReadsAt {
+                fixture: FixtureProcessor::new(),
+                reads: vec![0],
+            };
+            let mut block = frame(1, expected);
+            block.finality = finality;
+            store.store_recent_frame(&block).await.expect("frame");
+            let delta = processor.map(&block).await.expect("map");
+            let cursor = cursor(&processor.fixture, &block, 1);
+            let result = store.apply(&processor, cursor, &delta, &[]).await;
+            let reads = chain.reads.load(std::sync::atomic::Ordering::Relaxed);
+            if parent != Some(other) {
+                result.expect("no fork conflict");
+                assert_eq!(reads, 1);
+                continue;
+            }
+            if finality == Finality::Finalized {
+                assert!(
+                    matches!(
+                        result,
+                        Err(StoreError::CanonicalConflict {
+                            block: BlockNumber(0),
+                            stored,
+                            incoming,
+                        }) if stored == other && incoming == expected
+                    ),
+                    "{result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(StoreError::Processor(ProcessorError::Unavailable(_)))
+                    ),
+                    "{result:?}"
+                );
+                assert_eq!(reads, 0, "detect the conflict before loading storage");
+            }
+            assert!(
+                store
+                    .processor_cursor(processor.descriptor())
+                    .await
+                    .expect("cursor")
+                    .is_none()
+            );
+        }
+    }
+
+    /// A reducer reads the chain state its store was opened with through
+    /// its transaction, and none without one.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn reducers_read_the_chain_state_their_store_holds() {
+        use leani_primitives::Address;
+        use leani_processor_api::ChainAccount;
+
+        /// Slot values that name the block they were read at.
+        #[derive(Debug)]
+        struct NumberedChain(Option<BlockHash>);
+
+        #[async_trait]
+        impl ChainState for NumberedChain {
+            async fn account(
+                &self,
+                _: Address,
+                _: BlockNumber,
+            ) -> Result<ChainAccount, ProcessorError> {
+                Ok(ChainAccount::default())
+            }
+
+            async fn storage(
+                &self,
+                _: Address,
+                slot: [u8; 32],
+                block: BlockNumber,
+            ) -> Result<[u8; 32], ProcessorError> {
+                let mut value = slot;
+                value[24..].copy_from_slice(&block.0.to_be_bytes());
+                Ok(value)
+            }
+
+            async fn code(&self, _: Address, _: BlockNumber) -> Result<Vec<u8>, ProcessorError> {
+                Ok(Vec::new())
+            }
+
+            async fn block_hash(
+                &self,
+                _: BlockNumber,
+            ) -> Result<Option<BlockHash>, ProcessorError> {
+                Ok(self.0)
+            }
+        }
+
+        /// Keeps the slot its chain state holds at each block.
+        struct ChainReader(FixtureProcessor);
+
+        #[async_trait]
+        impl Processor for ChainReader {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+
+            fn descriptor(&self) -> &ProcessorDescriptor {
+                &self.0.descriptor
+            }
+
+            async fn map(&self, block: &BlockFrame) -> Result<EncodedDelta, ProcessorError> {
+                self.0.map(block).await
+            }
+
+            async fn reduce(
+                &self,
+                transaction: &mut dyn ReducerTransaction,
+                cursor: &ProcessorCursor,
+                _: &EncodedDelta,
+            ) -> Result<DomainChanges, ProcessorError> {
+                let read = match transaction.chain_state() {
+                    Some(chain) => chain
+                        .storage(Address::new([0x11; 20]), [0xaa; 32], cursor.block_number)
+                        .await?
+                        .to_vec(),
+                    None => b"none".to_vec(),
+                };
+                transaction
+                    .put("state", b"read".to_vec(), read.clone())
+                    .await?;
+                let change = DomainChange {
+                    kind: "fixture.read".to_owned(),
+                    key: b"read".to_vec(),
+                    operation: ChangeOperation::Upsert,
+                    payload: read,
+                };
+                transaction.emit(change.clone()).await?;
+                Ok(DomainChanges {
+                    changes: vec![change],
+                })
+            }
+        }
+
+        let mut numbered = [0xaa; 32];
+        numbered[24..].copy_from_slice(&1_u64.to_be_bytes());
+        for (chain, expected) in [
+            (
+                Some(Arc::new(NumberedChain(None)) as Arc<dyn ChainState>),
+                numbered.to_vec(),
+            ),
+            (None, b"none".to_vec()),
+        ] {
+            let directory = tempfile::tempdir().expect("tempdir");
+            let mut config = StoreConfig::new(directory.path().join("node.sqlite"));
+            if let Some(chain) = chain {
+                config = config.with_chain_state(chain);
+            }
+            let store = SqliteStore::open(config).await.expect("open");
+            let processor = ChainReader(FixtureProcessor::new());
+            let block = frame(1, BlockHash::ZERO);
+            store.store_recent_frame(&block).await.expect("frame");
+            let delta = processor.map(&block).await.expect("map");
+            store
+                .apply(&processor, cursor(&processor.0, &block, 1), &delta, &[])
+                .await
+                .expect("apply");
+            assert_eq!(
+                store
+                    .entity(&processor.0.descriptor, "state", b"read")
+                    .await
+                    .expect("read"),
+                Some(expected)
+            );
+        }
+
+        // Historical microbatches, as backfills commit them, read it too.
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(
+            StoreConfig::new(directory.path().join("node.sqlite"))
+                .with_chain_state(Arc::new(NumberedChain(None))),
+        )
+        .await
+        .expect("open");
+        let (fixture, job, stream) = queued_subscription(&store, "chain").await;
+        let items = finalized_items(&fixture, 2).await;
+        let processor = ChainReader(fixture);
+        store
+            .commit_historical_microbatch(
+                &processor,
+                HistoricalBatchMode::Apply,
+                &items,
+                &[],
+                &stream,
+                &job.id,
+                b"chain",
+                1,
+                false,
+                TEST_COMMIT_LIMITS,
+            )
+            .await
+            .expect("microbatch");
+        let read: Vec<Vec<u8>> = store
+            .changes_in_stream(&processor.0.descriptor, &stream, ChainId(1), 0, 10)
+            .await
+            .expect("changes")
+            .into_iter()
+            .filter(|record| record.change.kind == "fixture.read")
+            .map(|record| record.change.payload)
+            .collect();
+        let at = |block: u64| {
+            let mut value = [0xaa; 32];
+            value[24..].copy_from_slice(&block.to_be_bytes());
+            value.to_vec()
+        };
+        assert_eq!(read, [at(1), at(2)]);
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(
+            StoreConfig::new(directory.path().join("fork.sqlite"))
+                .with_chain_state(Arc::new(NumberedChain(Some(BlockHash::new([1; 32]))))),
+        )
+        .await
+        .expect("open");
+        let (fixture, job, stream) = queued_subscription(&store, "fork").await;
+        let items = finalized_items(&fixture, 2).await;
+        let processor = ChainReader(fixture);
+        let result = store
+            .commit_historical_microbatch(
+                &processor,
+                HistoricalBatchMode::Apply,
+                &items,
+                &[],
+                &stream,
+                &job.id,
+                b"fork",
+                1,
+                false,
+                TEST_COMMIT_LIMITS,
+            )
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(StoreError::CanonicalConflict {
+                    block: BlockNumber(2),
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        assert!(
+            store
+                .changes_in_stream(&processor.0.descriptor, &stream, ChainId(1), 0, 10)
+                .await
+                .expect("changes")
+                .is_empty()
+        );
+    }
+
     #[tokio::test]
     async fn hot_cold_handoff_persists_exact_overlap_verdicts() {
         let (_directory, store) = store().await;
@@ -24061,38 +25843,30 @@ mod tests {
                 delta,
                 finality: Finality::Finalized,
                 publish_changes: false,
+                skipped: Vec::new(),
             });
             parent = current.block.hash;
         }
-        let job = JobRecord {
-            id: "node-owned-compaction".to_owned(),
-            kind: "materialization_job".to_owned(),
-            state: JobState::Queued,
-            payload: b"node-owned-compaction-job".to_vec(),
-            checkpoint: None,
-            attempts: 0,
-            updated_at_unix_ms: 1,
-        };
+        // A running handoff keeps the batch's rows exact, for maintenance
+        // compaction to fold once it ends.
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(6)).expect("range");
         store
-            .save_job(&job)
-            .await
-            .expect("save materialization job");
-        store
-            .commit_historical_materialization_microbatch(
-                &processor,
-                &items,
-                &[],
-                &job.id,
-                b"checkpoint",
-                0,
-                HistoricalArtifactTarget::Sqlite,
-                HistoricalCommitLimits {
-                    maximum_changes: 100,
-                    maximum_encoded_bytes: 1024 * 1024,
-                },
+            .begin_hot_cold_handoff(
+                "exact",
+                &processor.descriptor,
+                ChainId(1),
+                range,
+                BlockHash::ZERO,
             )
             .await
+            .expect("handoff");
+        commit_materialization_batch(&store, &processor, &items)
+            .await
             .expect("commit materialization microbatch");
+        store
+            .fail_hot_cold_handoff("exact", &processor.descriptor, "ended by the test")
+            .await
+            .expect("end the handoff");
         let before = store
             .processor_stats(&processor.descriptor)
             .await
@@ -24134,13 +25908,10 @@ mod tests {
         );
         assert_eq!(
             store
-                .finalized_coverage(
-                    &processor.descriptor,
-                    BlockRange::new(BlockNumber(1), BlockNumber(6)).expect("range"),
-                )
+                .finalized_coverage(&processor.descriptor, range)
                 .await
                 .expect("compact coverage"),
-            vec![BlockRange::new(BlockNumber(1), BlockNumber(6)).expect("range")]
+            vec![range]
         );
     }
 
@@ -24229,6 +26000,7 @@ mod tests {
                     delta,
                     finality: Finality::Finalized,
                     publish_changes: true,
+                    skipped: Vec::new(),
                 });
             }
             commit_materialization_batch(&batched, &processor, &items)
@@ -24291,6 +26063,7 @@ mod tests {
                     delta: small.map(&current).await.expect("map"),
                     finality: Finality::Finalized,
                     publish_changes: true,
+                    skipped: Vec::new(),
                 });
             }
             commit_materialization_batch(&store, &big, &items[..1])
@@ -24307,6 +26080,37 @@ mod tests {
                 .await
                 .expect("block 2 commits on its own");
         }
+    }
+
+    #[tokio::test]
+    async fn materialization_stops_reducing_when_the_next_delivery_will_not_fit() {
+        let (_directory, store) = store().await;
+        let mut processor = FixtureProcessor::block_output();
+        processor.descriptor.lifecycle.delivery.max_bytes = 32;
+        let mut items = finalized_items(&processor, 10).await;
+        items[0].publish_changes = false;
+        items[1].publish_changes = false;
+        let refused = commit_materialization_batch(&store, &processor, &items)
+            .await
+            .expect_err("only two 16-byte changes fit");
+        assert!(
+            matches!(
+                refused,
+                StoreError::HistoricalBatchLimit {
+                    fitting_blocks: 4,
+                    observed_changes: 5,
+                    observed_encoded_bytes: 48,
+                    maximum_encoded_bytes: 32,
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
+        let committed = commit_materialization_batch(&store, &processor, &items[..4])
+            .await
+            .expect("two silent blocks and two published blocks");
+        assert_eq!(committed.published_changes, 2);
+        assert_eq!(committed.suggested_blocks, 4);
     }
 
     #[tokio::test]
@@ -24340,6 +26144,7 @@ mod tests {
                     delta: processor.map(&current).await.expect("map"),
                     finality: Finality::Finalized,
                     publish_changes: true,
+                    skipped: Vec::new(),
                 });
             }
             let committed = commit_materialization_batch(&store, &processor, &items).await;
@@ -24371,6 +26176,7 @@ mod tests {
                 delta: processor.map(&current).await.expect("map"),
                 finality: Finality::Finalized,
                 publish_changes: false,
+                skipped: Vec::new(),
             });
             parent = current.block.hash;
         }
@@ -24450,6 +26256,7 @@ mod tests {
                 delta: processor.map(&current).await.expect("map"),
                 finality: Finality::Finalized,
                 publish_changes: false,
+                skipped: Vec::new(),
             });
             parent = current.block.hash;
         }
@@ -24489,14 +26296,14 @@ mod tests {
         assert_eq!(stats.processor_artifact_owners, 0);
         assert_eq!(stats.entities, 0);
         assert_eq!(stats.index_entries, 0);
-        assert_eq!(stats.applied_blocks, 3);
+        assert_eq!(stats.applied_blocks, 0);
+        let covered = BlockRange::new(BlockNumber(1), BlockNumber(3)).expect("range");
         assert_eq!(
             store
-                .stats()
+                .coverage(&processor.descriptor, covered)
                 .await
-                .expect("store stats")
-                .exact_coverage_blocks,
-            3
+                .expect("coverage"),
+            vec![covered]
         );
         assert_eq!(
             store
@@ -25138,7 +26945,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn durable_consumer_credentials_are_isolated_keyed_and_required() {
-        // Audit H24 and Auth-4: a client-chosen credential had no length
+        // A client-chosen credential had no length
         // check, was stored as a bare digest, and was optional on requests.
         let (_directory, store) = store().await;
         let processor = FixtureProcessor::new();
@@ -25236,7 +27043,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_node_secret_is_random_per_store_and_survives_reopen() {
-        // Audit H24: session tokens carried an unkeyed checksum anyone could
+        // Session tokens carried an unkeyed checksum anyone could
         // compute from public values.
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("node.sqlite");
@@ -26426,6 +28233,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn backfill_creation_preserves_the_persisted_id_after_reopen() {
+        let (directory, store) = store().await;
+        let processor = FixtureProcessor::block_output();
+        let descriptor = &processor.descriptor;
+        let instance = store
+            .register_processor(descriptor)
+            .await
+            .expect("register");
+        // A stream created when its suffix was the subscription's BLAKE3 prefix.
+        let saved = format!("{instance}:backfill:44b76dc14e1f0b3336019128");
+        sqlx::query(
+            "INSERT INTO delivery_streams(
+                stream_id, instance, stream_kind, subscription_id, created_at_unix_ms
+             ) VALUES (?, ?, 'backfill', 'subscription-a', 1)",
+        )
+        .bind(&saved)
+        .bind(&instance)
+        .execute(&store.inner.pool)
+        .await
+        .expect("persist stream");
+        let other = store
+            .create_backfill_delivery_stream(descriptor, "subscription-b")
+            .await
+            .expect("second stream");
+        store.inner.pool.close().await;
+        drop(store);
+
+        let reopened = SqliteStore::open(StoreConfig::new(directory.path().join("node.sqlite")))
+            .await
+            .expect("reopen");
+        let resumed = reopened
+            .create_backfill_delivery_stream(descriptor, "subscription-a")
+            .await
+            .expect("resume stored stream");
+        assert_eq!(resumed.stream_id, saved);
+        assert_eq!(resumed.created_at_unix_ms, 1);
+        assert_eq!(
+            reopened
+                .create_backfill_delivery_stream(descriptor, "subscription-b")
+                .await
+                .expect("resume second stream"),
+            other
+        );
+    }
+
+    #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn split_live_and_backfill_consumers_have_independent_progress() {
         let (_directory, store) = store().await;
@@ -26441,6 +28294,14 @@ mod tests {
             .await
             .expect("history stream")
             .stream_id;
+        assert_eq!(
+            store
+                .create_backfill_delivery_stream(&processor.descriptor, "subscription-a")
+                .await
+                .expect("resume history stream")
+                .stream_id,
+            history_stream
+        );
         for stream_id in [&live_stream, &history_stream] {
             store
                 .create_consumer_in_stream(
@@ -26799,6 +28660,12 @@ mod tests {
                 .expect("history stream lookup")
                 .is_none()
         );
+        let recreated = store
+            .create_backfill_delivery_stream(&processor.descriptor, "subscription-a")
+            .await
+            .expect("start again after deletion");
+        assert_ne!(recreated.stream_id, history_stream);
+        assert_eq!(recreated.subscription_id.as_deref(), Some("subscription-a"));
         assert!(
             store
                 .delivery_stream(&live_stream)
@@ -28288,6 +30155,7 @@ mod tests {
                 delta: processor.map(&current).await.expect("map"),
                 finality: Finality::Finalized,
                 publish_changes: true,
+                skipped: Vec::new(),
             });
             parent = current.block.hash;
         }
@@ -28365,6 +30233,375 @@ mod tests {
             .await
             .expect("materialize finalized blocks");
         assert_eq!(undo_rows(&store, &materialized).await, 0);
+    }
+
+    /// A finalized batch records its blocks as one compact interval rather
+    /// than a row per block, for an ordered processor as for a block-local
+    /// one, and still answers for them as covered.
+    #[tokio::test]
+    async fn a_finalized_batch_records_its_blocks_as_one_interval() {
+        for mut processor in [FixtureProcessor::new(), FixtureProcessor::block_output()] {
+            let (_directory, store) = store().await;
+            processor.descriptor.lifecycle.delivery.mode = DeliveryPolicyMode::None;
+            let job = queued_job("interval-job", "materialization_job");
+            store.save_job(&job).await.expect("save job");
+            let items = finalized_items(&processor, 64).await;
+            store
+                .commit_historical_materialization_microbatch(
+                    &processor,
+                    &items,
+                    &[],
+                    &job.id,
+                    b"checkpoint",
+                    0,
+                    HistoricalArtifactTarget::Sqlite,
+                    TEST_COMMIT_LIMITS,
+                )
+                .await
+                .expect("commit finalized blocks");
+            for count in [
+                "SELECT COUNT(*) FROM processor_coverage WHERE instance = ?",
+                "SELECT COUNT(*) FROM applied_blocks WHERE instance = ?",
+            ] {
+                let rows: i64 = sqlx::query_scalar(count)
+                    .bind(processor_instance(&processor.descriptor))
+                    .fetch_one(&store.inner.pool)
+                    .await
+                    .expect("count rows");
+                assert_eq!(
+                    rows, 0,
+                    "{count} for a {:?} processor",
+                    processor.descriptor.mode
+                );
+            }
+            let range = BlockRange::new(BlockNumber(1), BlockNumber(64)).expect("range");
+            assert_eq!(
+                store
+                    .coverage(&processor.descriptor, range)
+                    .await
+                    .expect("coverage"),
+                vec![range]
+            );
+            assert_eq!(
+                store
+                    .finalized_coverage(&processor.descriptor, range)
+                    .await
+                    .expect("finalized coverage"),
+                vec![range]
+            );
+            assert_eq!(
+                store
+                    .coverage_hash(&processor.descriptor, BlockNumber(64))
+                    .await
+                    .expect("hash"),
+                Some(items[63].delta.block.hash)
+            );
+            assert!(matches!(
+                store
+                    .commit_historical_materialization_microbatch(
+                        &processor,
+                        &items,
+                        &[],
+                        &job.id,
+                        b"checkpoint",
+                        0,
+                        HistoricalArtifactTarget::Sqlite,
+                        TEST_COMMIT_LIMITS,
+                    )
+                    .await,
+                Err(StoreError::HistoricalBatchRequiresFallback)
+            ));
+        }
+    }
+
+    /// Blocks a finalized batch records as one interval keep their hashes:
+    /// each block inside it answers its own hash and its parent's, as a live
+    /// catch-up, a gap check or a recompute asks for them.
+    #[tokio::test]
+    async fn a_compact_finalized_batch_keeps_every_block_hash() {
+        for mut processor in [FixtureProcessor::new(), FixtureProcessor::block_output()] {
+            let (_directory, store) = store().await;
+            processor.descriptor.lifecycle.delivery.mode = DeliveryPolicyMode::None;
+            let job = queued_job("hash-list-job", "materialization_job");
+            store.save_job(&job).await.expect("save job");
+            let items = finalized_items(&processor, 64).await;
+            store
+                .commit_historical_materialization_microbatch(
+                    &processor,
+                    &items,
+                    &[],
+                    &job.id,
+                    b"checkpoint",
+                    0,
+                    HistoricalArtifactTarget::Sqlite,
+                    TEST_COMMIT_LIMITS,
+                )
+                .await
+                .expect("commit finalized blocks");
+            for item in &items {
+                let block = item.delta.block;
+                assert_eq!(
+                    store
+                        .coverage_hash(&processor.descriptor, block.number)
+                        .await
+                        .expect("hash"),
+                    Some(block.hash),
+                    "hash of block {}",
+                    block.number.0
+                );
+                assert_eq!(
+                    store
+                        .coverage_parent_hash(&processor.descriptor, block.number)
+                        .await
+                        .expect("parent hash"),
+                    Some(block.parent_hash),
+                    "parent hash of block {}",
+                    block.number.0
+                );
+            }
+            let after = BlockNumber(items[63].delta.block.number.0 + 1);
+            assert_eq!(
+                store
+                    .coverage_hash(&processor.descriptor, after)
+                    .await
+                    .expect("hash"),
+                None
+            );
+        }
+    }
+
+    /// A batch whose source left out blocks lists their hashes too, so every
+    /// block it covers answers its own hash and its parent's.
+    #[tokio::test]
+    async fn a_compact_batch_lists_the_hashes_of_skipped_blocks() {
+        let (_directory, store) = store().await;
+        let mut processor = FixtureProcessor::new();
+        processor.descriptor.lifecycle.delivery.mode = DeliveryPolicyMode::None;
+        let job = queued_job("sparse-job", "materialization_job");
+        store.save_job(&job).await.expect("save job");
+        let every = finalized_items(&processor, 16).await;
+        store
+            .commit_historical_materialization_microbatch(
+                &processor,
+                &sparse_items(&every),
+                &[],
+                &job.id,
+                b"checkpoint",
+                0,
+                HistoricalArtifactTarget::Sqlite,
+                TEST_COMMIT_LIMITS,
+            )
+            .await
+            .expect("commit a sparse batch");
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(16)).expect("range");
+        assert_eq!(
+            store
+                .coverage(&processor.descriptor, range)
+                .await
+                .expect("coverage"),
+            vec![range]
+        );
+        for item in &every {
+            let block = item.delta.block;
+            assert_eq!(
+                store
+                    .coverage_hash(&processor.descriptor, block.number)
+                    .await
+                    .expect("hash"),
+                Some(block.hash),
+                "hash of block {}",
+                block.number.0
+            );
+            assert_eq!(
+                store
+                    .coverage_parent_hash(&processor.descriptor, block.number)
+                    .await
+                    .expect("parent hash"),
+                Some(block.parent_hash),
+                "parent hash of block {}",
+                block.number.0
+            );
+        }
+    }
+
+    /// Exact rows cannot cover the blocks a source left out, so a batch that
+    /// skips blocks commits only as a compact interval.
+    #[tokio::test]
+    async fn a_batch_that_skips_blocks_needs_a_compact_interval() {
+        let (_directory, store) = store().await;
+        let mut processor = FixtureProcessor::new();
+        processor.descriptor.lifecycle.delivery.mode = DeliveryPolicyMode::None;
+        let job = queued_job("sparse-job", "materialization_job");
+        store.save_job(&job).await.expect("save job");
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(16)).expect("range");
+        // A running handoff over the blocks keeps them exact.
+        store
+            .begin_hot_cold_handoff(
+                "overlap",
+                &processor.descriptor,
+                ChainId(1),
+                range,
+                BlockHash::ZERO,
+            )
+            .await
+            .expect("handoff");
+        let items = sparse_items(&finalized_items(&processor, 16).await);
+        let error = store
+            .commit_historical_materialization_microbatch(
+                &processor,
+                &items,
+                &[],
+                &job.id,
+                b"checkpoint",
+                0,
+                HistoricalArtifactTarget::Sqlite,
+                TEST_COMMIT_LIMITS,
+            )
+            .await
+            .expect_err("exact rows cannot skip blocks");
+        assert!(matches!(error, StoreError::InvalidConfig(_)), "{error}");
+        assert!(
+            store
+                .coverage(&processor.descriptor, range)
+                .await
+                .expect("coverage")
+                .is_empty()
+        );
+    }
+
+    /// A reversible block and a windowed reducer that reads its output each
+    /// leave a batch to single blocks, which would not cover the skipped ones.
+    #[tokio::test]
+    async fn a_batch_that_skips_blocks_never_falls_back_to_single_blocks() {
+        for windowed in [false, true] {
+            let (_directory, store) = store().await;
+            let mut processor = FixtureProcessor::new();
+            processor.descriptor.lifecycle.delivery.mode = DeliveryPolicyMode::None;
+            if windowed {
+                processor.reads_output = true;
+                processor.descriptor.lifecycle.output.mode = OutputPolicyMode::Window;
+                processor.descriptor.lifecycle.output.window = Some(OutputWindow {
+                    max_blocks: None,
+                    max_age_seconds: None,
+                    max_rows: None,
+                    max_bytes: Some(1),
+                });
+            }
+            let job = queued_job("sparse-job", "materialization_job");
+            store.save_job(&job).await.expect("save job");
+            let mut items = sparse_items(&finalized_items(&processor, 16).await);
+            if !windowed {
+                items[1].finality = Finality::Attested;
+            }
+            let error = store
+                .commit_historical_materialization_microbatch(
+                    &processor,
+                    &items,
+                    &[],
+                    &job.id,
+                    b"checkpoint",
+                    0,
+                    HistoricalArtifactTarget::Sqlite,
+                    TEST_COMMIT_LIMITS,
+                )
+                .await
+                .expect_err("a batch that skips blocks cannot fall back");
+            assert!(
+                matches!(error, StoreError::InvalidConfig(_)),
+                "windowed {windowed}: {error}"
+            );
+        }
+    }
+
+    /// Blocks 1, 6 and 16 of `every`, each listing the blocks before it that a
+    /// sparse source would have left out.
+    fn sparse_items(every: &[HistoricalBatchItem]) -> Vec<HistoricalBatchItem> {
+        [(0, 0), (1, 5), (6, 15)]
+            .into_iter()
+            .map(|(from, to)| {
+                let mut item = every[to].clone();
+                item.skipped = every[from..to]
+                    .iter()
+                    .map(|item| item.delta.block.hash)
+                    .collect();
+                item
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn historical_commits_write_fewer_pages_than_blocks() {
+        const BATCH: u64 = 128;
+        let (_directory, store) = store().await;
+        let mut processor = FixtureProcessor::new();
+        processor.descriptor.lifecycle.delivery.mode = DeliveryPolicyMode::None;
+        let job = queued_job("bookkeeping-job", "materialization_job");
+        store.save_job(&job).await.expect("save job");
+        // Commits a running handoff overlaps keep exact rows, which the
+        // coverage index keys.
+        store
+            .begin_hot_cold_handoff(
+                "exact",
+                &processor.descriptor,
+                ChainId(1),
+                BlockRange::new(BlockNumber(1), BlockNumber(80 * BATCH)).expect("range"),
+                BlockHash::ZERO,
+            )
+            .await
+            .expect("handoff");
+        let limits = HistoricalCommitLimits {
+            maximum_changes: 10_000,
+            maximum_encoded_bytes: 16 * 1024 * 1024,
+        };
+        // The last commit is measured, after enough history that a b-tree
+        // keyed by hash spans many more pages than a commit has blocks.
+        let batches = 80;
+        let mut parent = BlockHash::ZERO;
+        for batch in 0..batches {
+            let mut items = Vec::new();
+            for number in batch * BATCH + 1..=(batch + 1) * BATCH {
+                let mut current = frame(number, parent);
+                // Spread like real block hashes, so a b-tree keyed by hash
+                // would take each block's row on a different page.
+                current.block.hash =
+                    BlockHash::new(*blake3::hash(&number.to_be_bytes()).as_bytes());
+                current.finality = Finality::Finalized;
+                parent = current.block.hash;
+                items.push(HistoricalBatchItem {
+                    delta: processor.map(&current).await.expect("map"),
+                    finality: Finality::Finalized,
+                    publish_changes: true,
+                    skipped: Vec::new(),
+                });
+            }
+            if batch == batches - 1 {
+                sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+                    .execute(&store.inner.pool)
+                    .await
+                    .expect("empty the WAL");
+            }
+            store
+                .commit_historical_materialization_microbatch(
+                    &processor,
+                    &items,
+                    &[],
+                    &job.id,
+                    b"checkpoint",
+                    0,
+                    HistoricalArtifactTarget::Sqlite,
+                    limits,
+                )
+                .await
+                .expect("commit finalized history");
+        }
+        let (_, frames, _): (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(PASSIVE)")
+            .fetch_one(&store.inner.pool)
+            .await
+            .expect("WAL frames");
+        assert!(
+            frames < i64::try_from(BATCH).expect("batch size"),
+            "a {BATCH}-block historical commit wrote {frames} pages"
+        );
     }
 
     #[tokio::test]
@@ -28848,6 +31085,58 @@ mod tests {
         }
     }
 
+    /// Maintenance compaction keeps the hashes of the blocks it compacts, so
+    /// each block inside the interval still answers its own and its parent's.
+    #[tokio::test]
+    async fn compaction_keeps_every_block_hash() {
+        let (_directory, store) = store().await;
+        let processor = FixtureProcessor::block_output();
+        let mut frames = Vec::new();
+        let mut parent = BlockHash::ZERO;
+        for number in 1_u64..=4 {
+            let mut current = frame(number, parent);
+            current.finality = Finality::Finalized;
+            let delta = processor.map(&current).await.expect("map");
+            store
+                .apply(
+                    &processor,
+                    cursor(&processor, &current, number),
+                    &delta,
+                    &[],
+                )
+                .await
+                .expect("apply finalized block");
+            parent = current.block.hash;
+            frames.push(current);
+        }
+        let compacted = store
+            .compact_finalized_coverage(&processor.descriptor, BlockNumber(4), 2, 4)
+            .await
+            .expect("compact");
+        assert_eq!(compacted.exact_coverage_deleted, 4);
+        for frame in &frames {
+            let block = frame.block;
+            assert_eq!(
+                store
+                    .coverage_hash(&processor.descriptor, block.number)
+                    .await
+                    .expect("hash"),
+                Some(block.hash),
+                "hash of block {}",
+                block.number.0
+            );
+            assert_eq!(
+                store
+                    .coverage_parent_hash(&processor.descriptor, block.number)
+                    .await
+                    .expect("parent hash"),
+                Some(block.parent_hash),
+                "parent hash of block {}",
+                block.number.0
+            );
+        }
+    }
+
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn compacted_coverage_counts_as_already_applied() {
@@ -28952,6 +31241,22 @@ mod tests {
                 .commit_historical_materialization_microbatch(
                     &materialized,
                     &items[..2],
+                    &[],
+                    &job.id,
+                    b"again",
+                    1,
+                    HistoricalArtifactTarget::Sqlite,
+                    TEST_COMMIT_LIMITS,
+                )
+                .await,
+            Err(StoreError::HistoricalBatchRequiresFallback)
+        ));
+        // Block 3 lies in the segment that ends at block 4, after the batch.
+        assert!(matches!(
+            store
+                .commit_historical_materialization_microbatch(
+                    &materialized,
+                    &items[2..3],
                     &[],
                     &job.id,
                     b"again",
@@ -29106,7 +31411,7 @@ mod tests {
 
     #[tokio::test]
     async fn compaction_keeps_live_blocks_until_an_archive_audit_passes_them() {
-        // Report 2026-10-13 §2: compaction discarded the identities and delta
+        // Compaction discarded the identities and delta
         // checksums the archive audit of live blocks compares, and the audit
         // ended the network lanes.
         let (_directory, store) = store().await;
@@ -29294,6 +31599,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transient_output_remains_readable_until_the_reducer_returns() {
+        let (_directory, store) = store().await;
+        let descriptor = FixtureProcessor::new().descriptor;
+        let instance = store
+            .register_processor(&descriptor)
+            .await
+            .expect("register");
+        let mut overlay = ReducerOverlay::new(store.inner.pool.clone(), instance, None);
+        overlay.transient_output = true;
+        overlay
+            .state_put("private", vec![1], vec![7])
+            .await
+            .expect("state");
+        overlay.put("rows", vec![1], vec![2]).await.expect("put");
+        overlay
+            .index_put("by-id", vec![2], vec![1])
+            .await
+            .expect("index");
+        assert_eq!(overlay.get("rows", &[1]).await.expect("get"), Some(vec![2]));
+        overlay.delete("rows", &[1]).await.expect("delete");
+        overlay
+            .index_delete("by-id", &[2], &[1])
+            .await
+            .expect("delete index");
+        assert_eq!(overlay.get("rows", &[1]).await.expect("deleted"), None);
+        assert!(
+            overlay
+                .scan_prefix("rows", &[], 10)
+                .await
+                .expect("empty scan")
+                .is_empty()
+        );
+        overlay
+            .put("rows", vec![1], vec![3])
+            .await
+            .expect("replace");
+        assert_eq!(
+            overlay.scan_prefix("rows", &[], 10).await.expect("scan"),
+            vec![(vec![1], vec![3])]
+        );
+        assert_eq!(
+            overlay
+                .state_get("private", &[1])
+                .await
+                .expect("private state"),
+            Some(vec![7])
+        );
+        assert!(overlay.indexes.is_empty());
+    }
+
+    #[tokio::test]
     async fn reducer_prefix_scans_refill_past_overlay_deletes() {
         let (_directory, store) = store().await;
         let processor = FixtureProcessor::new();
@@ -29324,7 +31680,7 @@ mod tests {
             .await
             .expect("state row");
         }
-        let mut overlay = ReducerOverlay::new(store.inner.pool.clone(), instance);
+        let mut overlay = ReducerOverlay::new(store.inner.pool.clone(), instance, None);
         for number in 1..=5 {
             overlay
                 .delete("rows", &key(number))
@@ -29622,8 +31978,25 @@ mod tests {
         store: &SqliteStore,
         name: &str,
     ) -> (FixtureProcessor, JobRecord, String) {
+        subscription_with_limits(store, name, BackfillDeliveryBatchLimits::default()).await
+    }
+
+    async fn subscription_with_limits(
+        store: &SqliteStore,
+        name: &str,
+        delivery_batch_limits: BackfillDeliveryBatchLimits,
+    ) -> (FixtureProcessor, JobRecord, String) {
         let mut processor = with_id(FixtureProcessor::block_output(), name);
         processor.descriptor.lifecycle.output.mode = OutputPolicyMode::None;
+        subscription_for(store, name, processor, delivery_batch_limits).await
+    }
+
+    async fn subscription_for(
+        store: &SqliteStore,
+        name: &str,
+        processor: FixtureProcessor,
+        delivery_batch_limits: BackfillDeliveryBatchLimits,
+    ) -> (FixtureProcessor, JobRecord, String) {
         let subscription_id = format!("{name}-subscription");
         let stream = store
             .create_backfill_delivery_stream(&processor.descriptor, &subscription_id)
@@ -29663,7 +32036,7 @@ mod tests {
                     effective_block_limit: 16,
                     effective_byte_limit: 1024 * 1024,
                     resume_below_ratio_millionths: 750_000,
-                    delivery_batch_limits: BackfillDeliveryBatchLimits::default(),
+                    delivery_batch_limits,
                     initial_sequence: 0,
                     completion_sequence: None,
                     processed_work_blocks: 0,
@@ -29674,6 +32047,793 @@ mod tests {
             .await
             .expect("subscription");
         (processor, job, stream)
+    }
+
+    #[tokio::test]
+    async fn a_retained_subscription_batch_matches_one_block_at_a_time() {
+        let (_directory, batch) = store().await;
+        let (_single, single) = store().await;
+        let mut processor = with_id(FixtureProcessor::block_output(), "kept");
+        processor.descriptor.lifecycle.output.mode = OutputPolicyMode::Full;
+        let (processor, job, stream) = subscription_for(
+            &batch,
+            "kept",
+            processor,
+            BackfillDeliveryBatchLimits {
+                maximum_processed_blocks: 2,
+                ..BackfillDeliveryBatchLimits::default()
+            },
+        )
+        .await;
+        let descriptor = &processor.descriptor;
+        let items = finalized_items(&processor, 4).await;
+        let outcome = batch
+            .commit_historical_microbatch(
+                &processor,
+                HistoricalBatchMode::Apply,
+                &items,
+                &[],
+                &stream,
+                &job.id,
+                b"checkpoint",
+                1,
+                true,
+                TEST_COMMIT_LIMITS,
+            )
+            .await
+            .expect("commit finalized output");
+        assert_eq!(outcome.processed_blocks, 4);
+        assert_eq!(outcome.published_changes, 4);
+        for item in &items {
+            let number = item.delta.block.number.0;
+            single
+                .apply(
+                    &processor,
+                    historical_batch_cursor(descriptor, item, number),
+                    &item.delta,
+                    &[],
+                )
+                .await
+                .expect("single");
+            let key = number.to_be_bytes();
+            let expected = single
+                .entity(descriptor, "state", &key)
+                .await
+                .expect("single entity");
+            assert_eq!(expected, Some(key.to_vec()));
+            assert_eq!(
+                batch
+                    .entity(descriptor, "state", &key)
+                    .await
+                    .expect("entity"),
+                expected
+            );
+            let meta = |(block, time, finality, _, bytes)| (block, time, finality, bytes);
+            let expected = output_meta(&single, &processor, "state", &key)
+                .await
+                .expect("single metadata");
+            assert_eq!(
+                output_meta(&batch, &processor, "state", &key)
+                    .await
+                    .map(meta),
+                Some(meta(expected))
+            );
+        }
+        assert_eq!(
+            index_rows(&batch, &processor).await,
+            index_rows(&single, &processor).await
+        );
+        assert_eq!(
+            batch
+                .processor_cursor(descriptor)
+                .await
+                .expect("batch cursor"),
+            single
+                .processor_cursor(descriptor)
+                .await
+                .expect("single cursor")
+        );
+        let saved = batch
+            .recovery_checkpoints(descriptor)
+            .await
+            .expect("checkpoints");
+        assert_eq!(saved[0].block_number, BlockNumber(4));
+        let records = batch
+            .changes_in_stream(descriptor, &stream, ChainId(1), 0, 20)
+            .await
+            .expect("delivery");
+        let progress = records
+            .iter()
+            .filter(|record| record.change.kind == "system.backfill_progress")
+            .map(|record| record.cursor.sequence)
+            .collect::<Vec<_>>();
+        assert_eq!(progress, [3, 6]);
+        assert_eq!(records.len(), 7);
+        assert_eq!(records[6].change.kind, "system.backfill_complete");
+    }
+
+    #[tokio::test]
+    async fn one_block_larger_than_the_entire_history_budget_cannot_resume_by_pruning() {
+        let directory = tempfile::tempdir().expect("directory");
+        let store = SqliteStore::open(
+            StoreConfig::new(directory.path().join("node.sqlite")).with_delivery_budget(
+                DeliveryStorageBudget {
+                    maximum_retained_bytes: 1024,
+                    maximum_history_retained_bytes: 40,
+                },
+            ),
+        )
+        .await
+        .expect("store");
+        let (processor, job, stream) =
+            subscription_with_limits(&store, "tiny", BackfillDeliveryBatchLimits::default()).await;
+        let items = finalized_items(&processor, 1).await;
+        let error = store
+            .commit_historical_microbatch(
+                &processor,
+                HistoricalBatchMode::Apply,
+                &items,
+                &[],
+                &stream,
+                &job.id,
+                b"first",
+                1,
+                false,
+                TEST_COMMIT_LIMITS,
+            )
+            .await
+            .expect_err("no amount of pruning makes room");
+        assert!(
+            matches!(
+                error,
+                StoreError::DeliveryItemTooLarge {
+                    observed_bytes: 48,
+                    maximum_bytes: 40,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_subscription_stops_at_the_first_block_beyond_delivery_room() {
+        for node_limit in [false, true] {
+            for (blocks, fit) in [(1, 1_usize), (4, 2)] {
+                let directory = tempfile::tempdir().expect("directory");
+                let mut config = StoreConfig::new(directory.path().join("node.sqlite"));
+                if node_limit {
+                    config = config.with_delivery_budget(DeliveryStorageBudget {
+                        maximum_retained_bytes: 1024,
+                        maximum_history_retained_bytes: 64,
+                    });
+                }
+                let store = SqliteStore::open(config).await.expect("store");
+                let (mut processor, job, stream) = subscription_with_limits(
+                    &store,
+                    "room",
+                    BackfillDeliveryBatchLimits {
+                        maximum_processed_blocks: blocks,
+                        ..BackfillDeliveryBatchLimits::default()
+                    },
+                )
+                .await;
+                if !node_limit {
+                    processor.descriptor.lifecycle.delivery.max_bytes = 64;
+                }
+                let items = finalized_items(&processor, 4).await;
+                let commit = |range: std::ops::Range<usize>| {
+                    store.commit_historical_microbatch(
+                        &processor,
+                        HistoricalBatchMode::Apply,
+                        &items[range],
+                        &[],
+                        &stream,
+                        &job.id,
+                        b"partial",
+                        1,
+                        false,
+                        TEST_COMMIT_LIMITS,
+                    )
+                };
+                let error = commit(0..4).await.expect_err("needs a smaller batch");
+                let StoreError::HistoricalBatchLimit {
+                    fitting_blocks,
+                    observed_changes,
+                    maximum_encoded_bytes,
+                    ..
+                } = error
+                else {
+                    panic!("{error}");
+                };
+                assert_eq!(fitting_blocks, fit);
+                assert_eq!(observed_changes, fit + 1);
+                assert_eq!(maximum_encoded_bytes, 64);
+                let outcome = commit(0..fit).await.expect("prefix fits");
+                assert_eq!(outcome.suggested_blocks, fit);
+                assert!(matches!(
+                    commit(fit..fit + 1).await,
+                    Err(StoreError::DeliveryLimit { .. })
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dense_subscription_stops_reducing_when_a_prefix_requires_a_split() {
+        let (_directory, store) = store().await;
+        let (processor, job, stream) =
+            subscription_with_limits(&store, "prefix", BackfillDeliveryBatchLimits::default())
+                .await;
+        let items = finalized_items(&processor, 4).await;
+        for (maximum_changes, maximum_encoded_bytes, expected) in [(1, 1024, 2), (100, 1, 1)] {
+            let error = store
+                .commit_historical_microbatch(
+                    &processor,
+                    HistoricalBatchMode::Apply,
+                    &items,
+                    &[],
+                    &stream,
+                    &job.id,
+                    b"prefix",
+                    1,
+                    true,
+                    HistoricalCommitLimits {
+                        maximum_changes,
+                        maximum_encoded_bytes,
+                    },
+                )
+                .await
+                .expect_err("split the transaction");
+            let StoreError::HistoricalBatchLimit {
+                fitting_blocks,
+                observed_changes,
+                ..
+            } = error
+            else {
+                panic!("{error}");
+            };
+            assert_eq!(observed_changes, expected);
+            assert_eq!(fitting_blocks, expected - 1);
+        }
+        assert!(
+            store
+                .changes_in_stream(&processor.descriptor, &stream, ChainId(1), 0, 20)
+                .await
+                .expect("uncommitted")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn suggested_blocks_follow_both_output_limits_and_allow_empty_batches_to_grow() {
+        let change = DomainChange {
+            kind: "fixture".to_owned(),
+            key: vec![1],
+            operation: ChangeOperation::Upsert,
+            payload: vec![2; 128],
+        };
+        let list = [change];
+        let mut size = CommitSize::new(
+            HistoricalCommitLimits {
+                maximum_changes: 12,
+                maximum_encoded_bytes: u64::MAX,
+            },
+            4,
+        )
+        .expect("size");
+        for _ in 0..4 {
+            size.include(&list).expect("fits");
+        }
+        assert_eq!(size.suggested_blocks(), 9);
+        size.limits.maximum_changes = 7;
+        assert_eq!(size.suggested_blocks(), 7);
+        size.limits.maximum_changes = 12;
+        size.limits.maximum_encoded_bytes = size.encoded;
+        assert_eq!(size.suggested_blocks(), 4);
+        let mut sparse = CommitSize::new(size.limits, 4).expect("size");
+        for _ in 0..4 {
+            sparse.include(&[]).expect("empty");
+        }
+        assert!(sparse.suggested_blocks() > size.limits.maximum_changes);
+    }
+
+    #[test]
+    fn incremental_commit_size_matches_postcard_at_sequence_length_boundaries() {
+        let change = DomainChange {
+            kind: "fixture".to_owned(),
+            key: vec![1; 127],
+            operation: ChangeOperation::Upsert,
+            payload: vec![2; 128],
+        };
+        let limits = HistoricalCommitLimits {
+            maximum_changes: 10_000,
+            maximum_encoded_bytes: 10_000_000,
+        };
+        for blocks in [1, 2, 127, 128, 4096] {
+            let mut groups = vec![vec![]; blocks];
+            groups[0] = vec![change.clone(); 127];
+            groups[blocks - 1] = vec![change.clone(); 128];
+            let mut size = CommitSize::new(limits, blocks).expect("length");
+            for group in &groups {
+                size.include(group).expect("within both limits");
+            }
+            assert_eq!(size.changes, groups.iter().map(Vec::len).sum::<usize>());
+            assert_eq!(
+                size.encoded,
+                u64::try_from(postcard::to_allocvec(&groups).expect("encode all").len())
+                    .expect("length")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn history_units_budget_the_encoded_array_including_the_final_cursors() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut config = StoreConfig::new(directory.path().join("node.sqlite"));
+        // Two four-byte events fit exactly. After the first progress
+        // boundary, the longer event cursors leave room for one each.
+        config.history_event_size =
+            Some(|_, _, _, event, _| Ok(if event.cursor.sequence <= 3 { 4 } else { 6 }));
+        let store = SqliteStore::open(config).await.expect("store");
+        let (processor, job, stream) = subscription_with_limits(
+            &store,
+            "encoded",
+            BackfillDeliveryBatchLimits {
+                target_encoded_bytes: 10,
+                maximum_encoded_bytes: 11,
+                ..BackfillDeliveryBatchLimits::default()
+            },
+        )
+        .await;
+        store
+            .commit_historical_microbatch(
+                &processor,
+                HistoricalBatchMode::Apply,
+                &finalized_items(&processor, 4).await,
+                &[],
+                &stream,
+                &job.id,
+                b"checkpoint",
+                1,
+                true,
+                TEST_COMMIT_LIMITS,
+            )
+            .await
+            .expect("four blocks");
+        let records = store
+            .changes_in_stream(&processor.descriptor, &stream, ChainId(1), 0, 20)
+            .await
+            .expect("records");
+        let boundaries: Vec<_> = records
+            .iter()
+            .filter(|record| record.change.kind == "system.backfill_progress")
+            .map(|record| (record.block.number.0, record.cursor.sequence))
+            .collect();
+        assert_eq!(boundaries, [(2, 3), (3, 5), (4, 7)]);
+        for (_, sequence) in boundaries {
+            assert!(
+                store
+                    .record_consumer_delivery_in_stream(&stream, "destination", None, sequence)
+                    .await
+                    .expect("deliver")
+            );
+            let consumer = store
+                .acknowledge_consumer_in_stream(
+                    &processor.descriptor,
+                    &stream,
+                    "destination",
+                    sequence,
+                )
+                .await
+                .expect("acknowledge whole progress unit");
+            assert_eq!(consumer.acknowledged_sequence, sequence);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_single_oversized_history_block_cannot_leave_unreachable_progress() {
+        let (_directory, store) = store().await;
+        let (mut processor, job, stream) = subscription_with_limits(
+            &store,
+            "oversized",
+            BackfillDeliveryBatchLimits {
+                maximum_events: 1,
+                ..BackfillDeliveryBatchLimits::default()
+            },
+        )
+        .await;
+        processor.changes_per_block = 2;
+        let error = store
+            .commit_historical_microbatch(
+                &processor,
+                HistoricalBatchMode::Apply,
+                &finalized_items(&processor, 1).await,
+                &[],
+                &stream,
+                &job.id,
+                b"too many",
+                1,
+                false,
+                TEST_COMMIT_LIMITS,
+            )
+            .await
+            .expect_err("one block exceeds the subscription's event limit");
+        assert!(error.to_string().contains("block 1"), "{error}");
+        assert!(
+            store
+                .changes_in_stream(&processor.descriptor, &stream, ChainId(1), 0, 100)
+                .await
+                .expect("records")
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .backfill_subscription_for_job(&job.id)
+                .await
+                .expect("subscription")
+                .expect("present")
+                .processed_work_blocks,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn one_commit_can_publish_several_acknowledgeable_history_units() {
+        for (maximum_events, maximum_processed_blocks, boundaries) in [
+            (3, 10, vec![(1, 1), (2, 1), (3, 1), (4, 1)]),
+            (20, 2, vec![(2, 2), (4, 2)]),
+            (6, 4, vec![(3, 3), (4, 1)]),
+        ] {
+            let (_directory, store) = store().await;
+            let (mut processor, job, stream) = subscription_with_limits(
+                &store,
+                "limited",
+                BackfillDeliveryBatchLimits {
+                    maximum_events,
+                    maximum_processed_blocks,
+                    ..BackfillDeliveryBatchLimits::default()
+                },
+            )
+            .await;
+            processor.changes_per_block = 2;
+            let outcome = store
+                .commit_historical_microbatch(
+                    &processor,
+                    HistoricalBatchMode::Apply,
+                    &finalized_items(&processor, 4).await,
+                    &[],
+                    &stream,
+                    &job.id,
+                    b"all",
+                    1,
+                    true,
+                    TEST_COMMIT_LIMITS,
+                )
+                .await
+                .expect("one transaction");
+            assert_eq!(outcome.processed_blocks, 4);
+            assert_eq!(outcome.published_changes, 8);
+            let records = store
+                .changes_in_stream(&processor.descriptor, &stream, ChainId(1), 0, 100)
+                .await
+                .expect("records");
+            let mut observed = Vec::new();
+            let mut events = 0;
+            for record in &records {
+                match record.change.kind.as_str() {
+                    "fixture.counter" => events += 1,
+                    "system.backfill_progress" => {
+                        let blocks =
+                            backfill_progress_blocks(&record.change.payload).expect("blocks");
+                        assert_eq!(events, 2 * blocks);
+                        observed.push((record.block.number.0, blocks));
+                        events = 0;
+                    }
+                    "system.backfill_complete" => assert_eq!(events, 0),
+                    kind => panic!("unexpected change {kind}"),
+                }
+            }
+            assert_eq!(observed, boundaries);
+            assert_eq!(
+                records.last().expect("completion").change.kind,
+                "system.backfill_complete"
+            );
+            let durable = store
+                .backfill_subscription_for_job(&job.id)
+                .await
+                .expect("subscription")
+                .expect("present");
+            assert_eq!(durable.processed_work_blocks, 4);
+            assert_eq!(
+                durable.completion_sequence,
+                records.last().map(|record| record.cursor.sequence)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dense_commit_preserves_stream_order_lag_and_physical_sink_ids() {
+        let (_directory, store) = store().await;
+        // The global sequence is ahead of the subscription's sequence.
+        let other = FixtureProcessor::new();
+        let initial = frame(1, BlockHash::ZERO);
+        store
+            .apply(
+                &other,
+                cursor(&other, &initial, 1),
+                &other.map(&initial).await.expect("map"),
+                &[],
+            )
+            .await
+            .expect("another stream");
+        let (mut processor, job, stream) = subscription_with_limits(
+            &store,
+            "dense",
+            BackfillDeliveryBatchLimits {
+                maximum_events: 140,
+                ..BackfillDeliveryBatchLimits::default()
+            },
+        )
+        .await;
+        processor.changes_per_block = 129;
+        let sinks = ["left".to_owned(), "right".to_owned()];
+        let outcome = store
+            .commit_historical_microbatch(
+                &processor,
+                HistoricalBatchMode::Apply,
+                &finalized_items(&processor, 4).await,
+                &sinks,
+                &stream,
+                &job.id,
+                b"dense",
+                1,
+                true,
+                HistoricalCommitLimits {
+                    maximum_changes: 1024,
+                    ..TEST_COMMIT_LIMITS
+                },
+            )
+            .await
+            .expect("dense history");
+        assert_eq!(outcome.published_changes, 516);
+        let records = store
+            .changes_in_stream(&processor.descriptor, &stream, ChainId(1), 0, 1000)
+            .await
+            .expect("records");
+        assert_eq!(records.len(), 521);
+        for (index, record) in records.iter().enumerate() {
+            assert_eq!(
+                record.cursor.sequence,
+                u64::try_from(index).expect("index") + 1
+            );
+            assert_eq!(
+                record.block.number.0,
+                u64::try_from(index / 130 + 1).expect("height").min(4)
+            );
+            let kind = if index == 520 {
+                "system.backfill_complete"
+            } else if index % 130 == 129 {
+                "system.backfill_progress"
+            } else {
+                "fixture.counter"
+            };
+            assert_eq!(record.change.kind, kind);
+        }
+        let lag = store
+            .consumer_lag_in_stream(&processor.descriptor, &stream, "destination")
+            .await
+            .expect("lag");
+        assert_eq!((lag.changes, lag.blocks), (521, 4));
+        let bytes: usize = records
+            .iter()
+            .map(|record| record.change.key.len() + record.change.payload.len())
+            .sum();
+        assert_eq!(lag.bytes, u64::try_from(bytes).expect("bytes"));
+        let expected = records
+            .iter()
+            .filter(|record| record.change.kind == "fixture.counter")
+            .map(|record| i64::try_from(record.cursor.sequence).expect("sequence"))
+            .collect::<Vec<_>>();
+        for sink in sinks {
+            let queued: Vec<i64> = sqlx::query_scalar(
+                "SELECT c.stream_sequence FROM sink_outbox s
+                 JOIN change_log c ON c.sequence = s.change_sequence
+                 WHERE s.sink_id = ? ORDER BY s.change_sequence",
+            )
+            .bind(sink)
+            .fetch_all(&store.inner.pool)
+            .await
+            .expect("outbox");
+            assert_eq!(queued, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_terminal_subscription_wakes_the_stream_even_without_another_record() {
+        use futures::FutureExt as _;
+
+        for state in [
+            BackfillSubscriptionState::Failed,
+            BackfillSubscriptionState::Cancelled,
+        ] {
+            let (_directory, store) = store().await;
+            let (_, job, _) = queued_subscription(&store, "terminal").await;
+            let changed = store.wait_for_delivery_changes();
+            store
+                .set_backfill_subscription_state(&job.id, state, None)
+                .await
+                .expect("terminal");
+            assert!(
+                changed.now_or_never().is_some(),
+                "{state:?} must wake an idle stream"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_microbatch_uses_the_last_work_blocks_before_failing_the_consumer() {
+        split_work_before_enforcing(DeliveryLimitAction::Fail).await;
+    }
+
+    #[tokio::test]
+    async fn a_microbatch_uses_the_last_work_blocks_before_resetting_the_consumer() {
+        split_work_before_enforcing(DeliveryLimitAction::ExpireAndReset).await;
+    }
+
+    #[tokio::test]
+    async fn a_microbatch_uses_the_last_work_blocks_before_pausing_the_consumer() {
+        split_work_before_enforcing(DeliveryLimitAction::Pause).await;
+    }
+
+    async fn split_work_before_enforcing(action: DeliveryLimitAction) {
+        let (_directory, store) = store().await;
+        let mut processor = with_id(FixtureProcessor::block_output(), "work-blocks");
+        processor.descriptor.lifecycle.output.mode = OutputPolicyMode::None;
+        processor.descriptor.lifecycle.delivery.on_limit = action;
+        let (processor, job, stream) = subscription_for(
+            &store,
+            "work-blocks",
+            processor,
+            BackfillDeliveryBatchLimits::default(),
+        )
+        .await;
+        sqlx::query("UPDATE backfill_subscriptions SET effective_block_limit = 3 WHERE job_id = ?")
+            .bind(&job.id)
+            .execute(&store.inner.pool)
+            .await
+            .expect("three blocks ahead");
+        let items = finalized_items(&processor, 4).await;
+        let commit = |range: std::ops::Range<usize>| {
+            store.commit_historical_microbatch(
+                &processor,
+                HistoricalBatchMode::Apply,
+                &items[range],
+                &[],
+                &stream,
+                &job.id,
+                b"partial",
+                1,
+                false,
+                TEST_COMMIT_LIMITS,
+            )
+        };
+        let first = commit(0..1).await.expect("one block");
+        assert_eq!(first.remaining_work_blocks, Some(2));
+        let error = commit(1..4).await.expect_err("two blocks fit");
+        let active = || async {
+            sqlx::query_scalar::<_, String>(
+                "SELECT state FROM durable_consumers WHERE stream_id = ? AND role = 'required'",
+            )
+            .bind(&stream)
+            .fetch_one(&store.inner.pool)
+            .await
+            .expect("consumer")
+        };
+        assert_eq!(active().await, "active");
+        assert!(matches!(
+            error,
+            StoreError::HistoricalWorkLimit { fitting_blocks: 2 }
+        ));
+        let prefix = commit(1..3).await.expect("last two blocks");
+        assert_eq!(prefix.remaining_work_blocks, Some(0));
+        assert!(matches!(
+            commit(3..4).await,
+            Err(StoreError::DeliveryLimit { action: actual, scope: "work-ahead blocks", .. }) if action == actual
+        ));
+        if action == DeliveryLimitAction::ExpireAndReset {
+            assert_eq!(active().await, "reset_required");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_paused_backfill_can_prune_its_acknowledged_prefix_without_pausing_live() {
+        let (_directory, store) = store().await;
+        let (mut processor, job, stream) = subscription_with_limits(
+            &store,
+            "history-pressure",
+            BackfillDeliveryBatchLimits {
+                maximum_processed_blocks: 1,
+                ..BackfillDeliveryBatchLimits::default()
+            },
+        )
+        .await;
+        let delivery = &mut processor.descriptor.lifecycle.delivery;
+        delivery.pruning.retain_finalized_blocks = 1;
+        delivery.max_bytes = 100;
+        let items = finalized_items(&processor, 4).await;
+        let commit = |range: std::ops::Range<usize>| {
+            store.commit_historical_microbatch(
+                &processor,
+                HistoricalBatchMode::Apply,
+                &items[range],
+                &[],
+                &stream,
+                &job.id,
+                b"partial",
+                1,
+                false,
+                TEST_COMMIT_LIMITS,
+            )
+        };
+        let filled = commit(0..2).await.expect("two blocks fit");
+        assert_eq!(filled.suggested_blocks, 1, "the next batch has less room");
+        let prune = || {
+            store.prune_delivery_changes_in_stream(&processor.descriptor, &stream, BlockNumber(2))
+        };
+        store
+            .record_consumer_delivery_in_stream(&stream, "destination", None, 4)
+            .await
+            .expect("deliver both progress units");
+        store
+            .acknowledge_consumer_in_stream(&processor.descriptor, &stream, "destination", 2)
+            .await
+            .expect("acknowledge the first");
+        assert_eq!(prune().await.expect("normal pruning").deleted, 0);
+        let room = store.wait_for_delivery_room();
+        tokio::pin!(room);
+        assert!(matches!(
+            commit(2..3).await,
+            Err(StoreError::DeliveryLimit { .. })
+        ));
+        let change = store.wait_for_delivery_capacity_change();
+        store
+            .set_backfill_subscription_state(
+                &job.id,
+                BackfillSubscriptionState::Backpressured,
+                None,
+            )
+            .await
+            .expect("paused");
+        tokio::time::timeout(Duration::from_secs(2), change)
+            .await
+            .expect("maintenance was notified");
+        assert!(
+            futures::poll!(&mut room).is_pending(),
+            "a pause freed no room"
+        );
+        assert_eq!(prune().await.expect("pressure pruning").deleted, 2);
+        assert!(
+            futures::poll!(&mut room).is_ready(),
+            "pruning released space"
+        );
+        commit(2..3).await.expect("another block fits");
+        let protected = store
+            .prune_delivery_changes_in_stream(&processor.descriptor, &stream, BlockNumber(3))
+            .await
+            .expect("watermark at the first block");
+        assert_eq!(protected.deleted, 0, "block two is still unacknowledged");
+        let records = store
+            .changes_in_stream(&processor.descriptor, &stream, ChainId(1), 2, 20)
+            .await
+            .expect("retained records");
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record.block.number.0)
+                .collect::<Vec<_>>(),
+            [2, 2, 3, 3]
+        );
     }
 
     /// Commit blocks 1 and 2 of the subscription's range, then fail it.
@@ -30124,7 +33284,7 @@ mod tests {
 
     #[tokio::test]
     async fn stale_statistics_answer_at_once_and_refresh_behind_the_read() {
-        // Report 2026-10-13 §4: each metrics scrape waited 27–51 s for scans
+        // Each metrics scrape waited 27–51 s for scans
         // longer than the TTL, which meanwhile expired the other entry.
         let (_directory, store) = store().await;
         let processor = FixtureProcessor::new();
@@ -30204,10 +33364,9 @@ mod tests {
             ),
             (EXACT_COVERAGE_HEAD, "PRIMARY KEY"),
             (COMPACT_COVERAGE_HEAD, "finalized_coverage_segments_lookup"),
-            (EXACT_COVERAGE_BY_HASH, "processor_coverage_by_hash"),
             (
-                COMPACT_COVERAGE_BY_HASH,
-                "finalized_coverage_segments_by_hash",
+                UNFINALIZED_COVERAGE_BY_HASH,
+                "processor_coverage_unfinalized_by_hash",
             ),
         ] {
             let plan = query_plan(&store, statement).await;
@@ -30223,7 +33382,7 @@ mod tests {
 
     #[tokio::test]
     async fn retained_output_reads_search_the_block_index() {
-        // Report 2026-10-13 §4: retained bounds, read twice per entity page,
+        // Retained bounds, read twice per entity page,
         // the window pruning of every applied block, and each page of a block
         // range scanned all output of a collection or instance; with nothing
         // to prune, a 64,000-block window took 4.29 times as long to ingest
@@ -30374,7 +33533,12 @@ mod tests {
         // The block index serves only one block's changes: searched by stream
         // alone, it walks every retained change on each acknowledgement.
         let (_directory, store) = store().await;
-        for statement in [ACKNOWLEDGED_LAG, PRUNED_LAG, CONSUMER_LAG_RECOUNT] {
+        for statement in [
+            APPENDED_LAG,
+            ACKNOWLEDGED_LAG,
+            PRUNED_LAG,
+            CONSUMER_LAG_RECOUNT,
+        ] {
             let plan = query_plan(&store, statement).await;
             assert!(
                 plan.iter().any(|step| step.starts_with("SEARCH")
@@ -30728,6 +33892,8 @@ mod tests {
             "ALTER TABLE durable_consumers DROP COLUMN lag_changes;
              ALTER TABLE durable_consumers DROP COLUMN lag_blocks;
              ALTER TABLE durable_consumers DROP COLUMN lag_bytes;
+             DROP TABLE live_lane_deferred_blocks;
+             ALTER TABLE live_lane_gaps DROP COLUMN detail;
              UPDATE node_meta SET value = X'0000001E' WHERE key = 'schema_version';",
         )
         .execute(&store.inner.pool)
@@ -30870,6 +34036,274 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_deferred_live_block_needs_its_own_frame_until_a_history_commit_applies_it() {
+        let (_directory, store) = store().await;
+        let processor = FixtureProcessor::block_output();
+        let descriptor = &processor.descriptor;
+        let items = finalized_items(&processor, 4).await;
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(4)).expect("range");
+        assert!(
+            store
+                .accepts_sparse_history(descriptor, range)
+                .await
+                .expect("empty")
+        );
+        assert!(
+            store
+                .defer_live_block(descriptor, &items[1].delta, "proof", 1)
+                .await
+                .expect("defer")
+        );
+        assert!(
+            !store
+                .accepts_sparse_history(descriptor, range)
+                .await
+                .expect("held")
+        );
+        commit_materialization_batch(&store, &processor, &items)
+            .await
+            .expect("materialize");
+        assert!(
+            store
+                .deferred_live_block_stats(descriptor)
+                .await
+                .expect("stats")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_history_subscription_clears_only_the_deferred_hash_it_applies() {
+        let (_directory, store) = store().await;
+        let (processor, job, stream) = queued_subscription(&store, "deferred").await;
+        let descriptor = &processor.descriptor;
+        let items = finalized_items(&processor, 4).await;
+        let mut other = frame(2, items[0].delta.block.hash);
+        other.block.hash = BlockHash::new([42; 32]);
+        let fork = processor.map(&other).await.expect("other fork");
+        for delta in [&items[1].delta, &fork] {
+            assert!(
+                store
+                    .defer_live_block(descriptor, delta, "code", 2)
+                    .await
+                    .expect("defer")
+            );
+        }
+        store
+            .commit_historical_microbatch(
+                &processor,
+                HistoricalBatchMode::Apply,
+                &items,
+                &[],
+                &stream,
+                &job.id,
+                b"checkpoint",
+                1,
+                true,
+                TEST_COMMIT_LIMITS,
+            )
+            .await
+            .expect("history batch");
+        let remaining = store
+            .deferred_live_blocks(descriptor, false, 4)
+            .await
+            .expect("remaining");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].delta, fork);
+    }
+
+    /// A live lane sets a block aside with its delta, up to a limit, and an
+    /// apply of the block, or a reorg's drop, takes it off the list.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn a_deferred_live_block_is_kept_until_it_applies() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(StoreConfig::new(directory.path().join("node.sqlite")))
+            .await
+            .expect("store");
+        let processor = FixtureProcessor::new();
+        let descriptor = &processor.descriptor;
+        let first = frame(1, BlockHash::ZERO);
+        let second = frame(2, first.block.hash);
+        let third = frame(3, second.block.hash);
+        let delta = async |frame: &BlockFrame| processor.map(frame).await.expect("map");
+        let (first_delta, second_delta) = (delta(&first).await, delta(&second).await);
+        store
+            .persist_delta(descriptor, &first_delta)
+            .await
+            .expect("pending");
+
+        assert_eq!(
+            store
+                .deferred_live_block_stats(descriptor)
+                .await
+                .expect("stats"),
+            None
+        );
+        for reason in ["no peer proved its state", "the next archive release"] {
+            assert!(
+                store
+                    .defer_live_block(descriptor, &first_delta, reason, 1)
+                    .await
+                    .expect("defer")
+            );
+        }
+        assert!(
+            store
+                .pending_deltas(descriptor, BlockNumber(0), 8)
+                .await
+                .expect("pending")
+                .is_empty(),
+            "the list keeps the delta"
+        );
+        assert!(
+            !store
+                .defer_live_block(descriptor, &second_delta, "later", 1)
+                .await
+                .expect("at the limit")
+        );
+        for (frame, most) in [(&second, 2), (&third, 3)] {
+            assert!(
+                store
+                    .defer_live_block(descriptor, &delta(frame).await, "later", most)
+                    .await
+                    .expect("defer")
+            );
+        }
+        let stats = store
+            .deferred_live_block_stats(descriptor)
+            .await
+            .expect("stats")
+            .expect("deferred");
+        assert_eq!(
+            (
+                stats.blocks,
+                stats.oldest_block,
+                stats.oldest_reason.as_str()
+            ),
+            (3, BlockNumber(1), "the next archive release")
+        );
+        let listed = async |newest_first| {
+            store
+                .deferred_live_blocks(descriptor, newest_first, 8)
+                .await
+                .expect("deferred")
+                .into_iter()
+                .map(|deferred| deferred.delta.block.number.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(listed(false).await, [1, 2, 3]);
+        assert_eq!(listed(true).await, [3, 2, 1]);
+        assert_eq!(
+            store
+                .deferred_live_blocks_in(
+                    descriptor,
+                    BlockRange::new(BlockNumber(2), BlockNumber(9)).expect("range")
+                )
+                .await
+                .expect("count"),
+            2
+        );
+
+        store
+            .apply(&processor, cursor(&processor, &first, 1), &first_delta, &[])
+            .await
+            .expect("apply");
+        assert_eq!(
+            listed(false).await,
+            [2, 3],
+            "an applied block is off the list"
+        );
+        assert!(
+            store
+                .drop_deferred_live_block(descriptor, second.block)
+                .await
+                .expect("drop")
+        );
+        assert_eq!(listed(false).await, [3]);
+    }
+
+    /// A schema 34 store gains the list of deferred blocks and the words a
+    /// paused lane waits for in place: what it holds stays as it is.
+    #[tokio::test]
+    async fn schema_34_stores_upgrade_in_place() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("node.sqlite");
+        let store = SqliteStore::open(StoreConfig::new(&path))
+            .await
+            .expect("open fresh store");
+        let processor = FixtureProcessor::new();
+        let descriptor = &processor.descriptor;
+        let first = frame(1, BlockHash::ZERO);
+        let second = frame(2, first.block.hash);
+        let delta = processor.map(&first).await.expect("map");
+        store
+            .apply(&processor, cursor(&processor, &first, 1), &delta, &[])
+            .await
+            .expect("apply");
+        store
+            .park_processor_live_lane_at(
+                descriptor,
+                second.block,
+                "delivery_spool_hard_limit",
+                false,
+            )
+            .await
+            .expect("park");
+        sqlx::raw_sql(
+            "DROP TABLE live_lane_deferred_blocks;
+             ALTER TABLE live_lane_gaps DROP COLUMN detail;
+             UPDATE node_meta SET value = X'00000022' WHERE key = 'schema_version';",
+        )
+        .execute(&store.inner.pool)
+        .await
+        .expect("rewind to schema 34");
+        store.inner.pool.close().await;
+        drop(store);
+
+        let reopened = SqliteStore::open(StoreConfig::new(&path))
+            .await
+            .expect("schema 34 upgrades in place");
+        assert_eq!(
+            reopened.stats().await.expect("stats").schema_version,
+            CURRENT_SCHEMA_VERSION
+        );
+        assert_eq!(
+            reopened
+                .coverage_hash(descriptor, BlockNumber(1))
+                .await
+                .expect("coverage"),
+            Some(first.block.hash)
+        );
+        let gap = reopened
+            .live_lane_gap(descriptor)
+            .await
+            .expect("gap")
+            .expect("the lane keeps its gap");
+        assert_eq!((gap.first_unapplied, gap.detail), (second.block, None));
+        reopened
+            .set_live_lane_gap_detail(descriptor, "the next archive release")
+            .await
+            .expect("detail");
+        assert_eq!(
+            reopened
+                .live_lane_gap(descriptor)
+                .await
+                .expect("gap")
+                .and_then(|gap| gap.detail)
+                .as_deref(),
+            Some("the next archive release")
+        );
+        let second_delta = processor.map(&second).await.expect("map");
+        assert!(
+            reopened
+                .defer_live_block(descriptor, &second_delta, "later", 8)
+                .await
+                .expect("defer")
+        );
+    }
+
+    #[tokio::test]
     async fn schema_21_stores_upgrade_in_place_with_coverage_indexes() {
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("node.sqlite");
@@ -30886,9 +34320,8 @@ mod tests {
         // Rewind to the rc.1 layout: schema 21 without the lookup indexes or
         // the node secret.
         sqlx::raw_sql(
-            "DROP INDEX IF EXISTS processor_coverage_by_hash;
+            "DROP INDEX IF EXISTS processor_coverage_unfinalized_by_hash;
              DROP INDEX IF EXISTS processor_coverage_finalized;
-             DROP INDEX IF EXISTS finalized_coverage_segments_by_hash;
              DROP TABLE IF EXISTS node_secrets;
              DROP TABLE IF EXISTS processor_identity_aliases;
              DROP TABLE IF EXISTS chain_settlement;
@@ -30896,6 +34329,8 @@ mod tests {
              ALTER TABLE durable_consumers DROP COLUMN lag_changes;
              ALTER TABLE durable_consumers DROP COLUMN lag_blocks;
              ALTER TABLE durable_consumers DROP COLUMN lag_bytes;
+             DROP TABLE live_lane_deferred_blocks;
+             ALTER TABLE live_lane_gaps DROP COLUMN detail;
              UPDATE node_meta SET value = X'00000015' WHERE key = 'schema_version';",
         )
         .execute(&store.inner.pool)
@@ -30907,7 +34342,7 @@ mod tests {
         let reopened = SqliteStore::open(StoreConfig::new(&path))
             .await
             .expect("schema 21 upgrades in place");
-        assert_eq!(CURRENT_SCHEMA_VERSION, 31);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 35);
         assert_eq!(
             reopened.stats().await.expect("stats").schema_version,
             CURRENT_SCHEMA_VERSION
@@ -30917,6 +34352,7 @@ mod tests {
              WHERE type = 'index' AND name IN (
                  'processor_coverage_by_hash',
                  'processor_coverage_finalized',
+                 'processor_coverage_unfinalized_by_hash',
                  'finalized_coverage_segments_by_hash'
              ) ORDER BY name",
         )
@@ -30926,14 +34362,13 @@ mod tests {
         assert_eq!(
             indexes,
             [
-                "finalized_coverage_segments_by_hash",
-                "processor_coverage_by_hash",
                 "processor_coverage_finalized",
+                "processor_coverage_unfinalized_by_hash",
             ]
         );
         assert_eq!(
             reopened
-                .coverage_block_by_hash(&processor.descriptor, block.block.hash)
+                .unfinalized_coverage_by_hash(&processor.descriptor, block.block.hash)
                 .await
                 .expect("hash lookup"),
             Some(BlockNumber(1))
@@ -31215,9 +34650,8 @@ mod tests {
                 .expect("consumer as rc.1 kept it");
         }
         sqlx::raw_sql(
-            "DROP INDEX IF EXISTS processor_coverage_by_hash;
+            "DROP INDEX IF EXISTS processor_coverage_unfinalized_by_hash;
              DROP INDEX IF EXISTS processor_coverage_finalized;
-             DROP INDEX IF EXISTS finalized_coverage_segments_by_hash;
              DROP TABLE IF EXISTS node_secrets;
              DROP TABLE IF EXISTS processor_identity_aliases;
              DROP TABLE IF EXISTS chain_settlement;
@@ -31225,6 +34659,8 @@ mod tests {
              ALTER TABLE durable_consumers DROP COLUMN lag_changes;
              ALTER TABLE durable_consumers DROP COLUMN lag_blocks;
              ALTER TABLE durable_consumers DROP COLUMN lag_bytes;
+             DROP TABLE live_lane_deferred_blocks;
+             ALTER TABLE live_lane_gaps DROP COLUMN detail;
              UPDATE node_meta SET value = X'00000015' WHERE key = 'schema_version';",
         )
         .execute(&store.inner.pool)
@@ -31349,10 +34785,10 @@ mod tests {
             .connect()
             .await
             .expect("connection");
-        sqlx::query("UPDATE node_meta SET value = X'00000020' WHERE key = 'schema_version'")
+        sqlx::query("UPDATE node_meta SET value = X'00000024' WHERE key = 'schema_version'")
             .execute(&mut connection)
             .await
-            .expect("schema 32");
+            .expect("schema 36");
         connection.close().await.expect("close");
         let refused = SqliteStore::backup(&newer, &directory.path().join("newer-backup.sqlite"))
             .await
@@ -31362,7 +34798,7 @@ mod tests {
             "{refused}"
         );
         assert!(!directory.path().join("newer-backup.sqlite").exists());
-        assert_eq!(schema_on_disk(&newer).await, 32);
+        assert_eq!(schema_on_disk(&newer).await, 36);
     }
 
     /// Store `current` as a recent frame in schema 1 frame encoding, then
@@ -31395,6 +34831,8 @@ mod tests {
             "ALTER TABLE durable_consumers DROP COLUMN lag_changes;
              ALTER TABLE durable_consumers DROP COLUMN lag_blocks;
              ALTER TABLE durable_consumers DROP COLUMN lag_bytes;
+             DROP TABLE live_lane_deferred_blocks;
+             ALTER TABLE live_lane_gaps DROP COLUMN detail;
              UPDATE node_meta SET value = X'0000001C' WHERE key = 'schema_version';",
         )
         .execute(&store.inner.pool)
@@ -31455,6 +34893,64 @@ mod tests {
         .await
         .expect_err("no header bytes");
         assert!(error.to_string().contains("fee recipient"), "{error}");
+    }
+
+    /// Store `current` as a recent frame in schema 2 frame encoding, then
+    /// rewind the store at `path` to schema 32 and reopen it.
+    async fn upgrade_schema_32_recent_frame(path: &Path, current: &BlockFrame) -> SqliteStore {
+        let store = SqliteStore::open(StoreConfig::new(path))
+            .await
+            .expect("open fresh store");
+        store
+            .store_recent_frame(current)
+            .await
+            .expect("recent frame");
+        // JSON names its fields, so reading it back drops what schema 2 lacks.
+        let schema_2: frame_v2::BlockFrameV2 =
+            serde_json::from_value(serde_json::to_value(current).expect("JSON"))
+                .expect("schema 2 frame");
+        let encoded = leani_primitives::durable::encode(DurableKind::BlockFrame, 2, &schema_2)
+            .expect("schema 2 frame");
+        sqlx::query("UPDATE recent_blocks SET encoded_frame = ?, bytes = ?")
+            .bind(&encoded)
+            .bind(i64::try_from(encoded.len()).expect("bytes"))
+            .execute(&store.inner.pool)
+            .await
+            .expect("schema 2 frame");
+        sqlx::raw_sql("DROP TABLE live_lane_deferred_blocks; ALTER TABLE live_lane_gaps DROP COLUMN detail; UPDATE node_meta SET value = X'00000020' WHERE key = 'schema_version';")
+            .execute(&store.inner.pool)
+            .await
+            .expect("rewind to schema 32");
+        store.inner.pool.close().await;
+        SqliteStore::open(StoreConfig::new(path))
+            .await
+            .expect("upgrade")
+    }
+
+    #[tokio::test]
+    async fn schema_32_recent_frames_upgrade_to_frame_schema_3() {
+        let mut current = frame(7, BlockHash::ZERO);
+        current.logs = Material::Filtered {
+            value: Vec::new(),
+            scope: leani_primitives::FilterScope {
+                addresses: vec![leani_primitives::Address::new([0x33; 20])],
+                ..leani_primitives::FilterScope::default()
+            },
+            completeness: leani_primitives::Completeness::DatasetDeclared,
+        };
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store =
+            upgrade_schema_32_recent_frame(&directory.path().join("node.sqlite"), &current).await;
+        let upgraded = store
+            .recent_frame(ChainId(1), BlockNumber(7))
+            .await
+            .expect("read")
+            .expect("frame");
+        assert_eq!(upgraded, current);
+        assert_eq!(
+            store.stats().await.expect("stats").schema_version,
+            CURRENT_SCHEMA_VERSION
+        );
     }
 
     #[tokio::test]
@@ -31527,6 +35023,8 @@ mod tests {
              ALTER TABLE durable_consumers DROP COLUMN lag_changes;
              ALTER TABLE durable_consumers DROP COLUMN lag_blocks;
              ALTER TABLE durable_consumers DROP COLUMN lag_bytes;
+             DROP TABLE live_lane_deferred_blocks;
+             ALTER TABLE live_lane_gaps DROP COLUMN detail;
              UPDATE node_meta SET value = X'00000016' WHERE key = 'schema_version';",
         )
         .execute(&store.inner.pool)
@@ -31556,7 +35054,7 @@ mod tests {
         let reopened = SqliteStore::open(StoreConfig::new(&path))
             .await
             .expect("schema 22 upgrades in place");
-        assert_eq!(CURRENT_SCHEMA_VERSION, 31);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 35);
         assert_eq!(
             reopened.stats().await.expect("stats").schema_version,
             CURRENT_SCHEMA_VERSION

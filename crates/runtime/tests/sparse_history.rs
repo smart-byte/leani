@@ -1,0 +1,433 @@
+//! A sparse backfill maps only the blocks its source sends, and still covers
+//! every block with its hash.
+
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use futures::TryStreamExt as _;
+use leani_primitives::{BlockFrame, BlockHash, BlockNumber, BlockRange, ChainId, ProcessorCursor};
+use leani_processor_api::{
+    DomainChanges, EncodedDelta, OutputPolicyMode, OutputWindow, Processor, ProcessorDescriptor,
+    ProcessorError, ReducerTransaction,
+};
+use leani_runtime::{
+    BackfillJob, HistoricalMaterialCoordinator, HistoricalMaterialCoordinatorConfig,
+    HistoricalRuntime, HistoricalRuntimeConfig, RuntimeError,
+};
+use leani_source_api::{
+    BlockFrameStream, DataRequest, HistorySource, SourceBudget, SourceChunk, SourceDescriptor,
+    SourceError, SourcePlan, VerificationPolicy,
+};
+use leani_store_sqlite::{ProcessorRunState, SqliteStore, StoreConfig};
+use leani_testkit::{BlockLocalCounter, GeneratedHistorySource, SyntheticCorpusKind};
+use tokio_util::sync::CancellationToken;
+
+const BLOCKS: u64 = 1_024;
+/// The source keeps blocks whose number is a multiple of this, and each
+/// chunk's ends.
+const KEPT_EVERY: u64 = 16;
+const BUDGET: SourceBudget = SourceBudget {
+    max_input_bytes: 1 << 30,
+    max_frame_bytes: 16 << 20,
+    max_frames: BLOCKS,
+    max_buffered_frames: 64,
+    max_in_flight_requests: 8,
+    temporary_disk_bytes: 0,
+    max_resident_bytes: 1 << 30,
+};
+
+/// A generated source that, when a request allows it, leaves out the blocks
+/// it does not keep and lists their hashes on the next frame it sends.
+struct SparseSource {
+    inner: GeneratedHistorySource,
+    sent: Arc<AtomicU64>,
+    planned: Arc<Mutex<Vec<BlockRange>>>,
+    /// Leaves blocks out even for a request that needs every block.
+    skips_unasked: bool,
+}
+
+#[async_trait]
+impl HistorySource for SparseSource {
+    fn descriptor(&self) -> &SourceDescriptor {
+        self.inner.descriptor()
+    }
+
+    async fn plan(&self, request: &DataRequest) -> Result<SourcePlan, SourceError> {
+        self.planned
+            .lock()
+            .expect("planned ranges")
+            .push(request.range);
+        let mut plan = self.inner.plan(request).await?;
+        for chunk in &mut plan.chunks {
+            chunk
+                .partition
+                .insert(0, u8::from(request.sparse || self.skips_unasked));
+        }
+        Ok(plan)
+    }
+
+    async fn open(
+        &self,
+        chunk: &SourceChunk,
+        budget: SourceBudget,
+        cancellation: CancellationToken,
+    ) -> Result<BlockFrameStream, SourceError> {
+        let mut inner = chunk.clone();
+        let sparse = inner.partition.remove(0) == 1;
+        let range = chunk.range;
+        let sent = self.sent.clone();
+        let mut skipped = Vec::new();
+        let frames = self.inner.open(&inner, budget, cancellation).await?;
+        Ok(Box::pin(frames.try_filter_map(move |mut frame| {
+            let number = frame.block.number;
+            let kept = !sparse
+                || number.0 % KEPT_EVERY == 0
+                || number == range.start()
+                || number == range.end();
+            let frame = if kept {
+                sent.fetch_add(1, Ordering::Relaxed);
+                frame.skipped = std::mem::take(&mut skipped);
+                Some(frame)
+            } else {
+                skipped.push(frame.block.hash);
+                None
+            };
+            futures::future::ready(Ok(frame))
+        })))
+    }
+}
+
+/// [`BlockLocalCounter`] declaring that blocks without its material change
+/// nothing, counting how often the runtime maps a block.
+struct SparseCounter {
+    inner: BlockLocalCounter,
+    descriptor: ProcessorDescriptor,
+    maps: AtomicU64,
+}
+
+impl SparseCounter {
+    fn new() -> Arc<Self> {
+        Self::with_descriptor(|_| {})
+    }
+
+    fn with_descriptor(edit: impl FnOnce(&mut ProcessorDescriptor)) -> Arc<Self> {
+        let inner = BlockLocalCounter::default();
+        let mut descriptor = inner.descriptor().clone();
+        descriptor.requirements[0].sparse = true;
+        edit(&mut descriptor);
+        Arc::new(Self {
+            inner,
+            descriptor,
+            maps: AtomicU64::new(0),
+        })
+    }
+}
+
+#[async_trait]
+impl Processor for SparseCounter {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn descriptor(&self) -> &ProcessorDescriptor {
+        &self.descriptor
+    }
+
+    async fn map(&self, block: &BlockFrame) -> Result<EncodedDelta, ProcessorError> {
+        self.maps.fetch_add(1, Ordering::Relaxed);
+        self.inner.map(block).await
+    }
+
+    fn finality_variant_checksums(
+        &self,
+        delta: &EncodedDelta,
+    ) -> Result<Vec<BlockHash>, ProcessorError> {
+        self.inner.finality_variant_checksums(delta)
+    }
+
+    async fn reduce(
+        &self,
+        transaction: &mut dyn ReducerTransaction,
+        cursor: &ProcessorCursor,
+        delta: &EncodedDelta,
+    ) -> Result<DomainChanges, ProcessorError> {
+        self.inner.reduce(transaction, cursor, delta).await
+    }
+}
+
+fn runtime(
+    store: &SqliteStore,
+    source: SparseSource,
+    processor: &Arc<SparseCounter>,
+) -> HistoricalRuntime {
+    HistoricalRuntime::new(
+        store.clone(),
+        Arc::new(source),
+        processor.clone(),
+        HistoricalRuntimeConfig::default(),
+    )
+    .expect("runtime")
+}
+
+#[tokio::test]
+async fn a_sparse_backfill_maps_only_sent_blocks_and_covers_every_block() {
+    let (inner, manifest) =
+        GeneratedHistorySource::new(SyntheticCorpusKind::Sparse, BLOCKS, 7, 256)
+            .expect("generated history");
+    let processor = SparseCounter::new();
+    let job = BackfillJob::for_processor(
+        "sparse",
+        processor.as_ref(),
+        ChainId(1),
+        manifest.range,
+        VerificationPolicy::CompleteCryptographic,
+    )
+    .expect("job");
+    // Every block's hash, as the source sends them to a request that keeps
+    // every block.
+    let mut hashes = Vec::new();
+    for chunk in inner.plan(&job.request).await.expect("plan").chunks {
+        let frames = inner
+            .open(&chunk, BUDGET, CancellationToken::new())
+            .await
+            .expect("open")
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("frames");
+        hashes.extend(frames.iter().map(|frame| frame.block.hash));
+    }
+    let sent = Arc::new(AtomicU64::new(0));
+    let directory = tempfile::tempdir().expect("store directory");
+    let store = SqliteStore::open(StoreConfig::new(directory.path().join("store.sqlite")))
+        .await
+        .expect("store");
+    let source = SparseSource {
+        inner,
+        sent: sent.clone(),
+        planned: Arc::default(),
+        skips_unasked: false,
+    };
+    runtime(&store, source, &processor)
+        .with_material_coordinator(
+            HistoricalMaterialCoordinator::new(HistoricalMaterialCoordinatorConfig::default())
+                .expect("coordinator"),
+        )
+        .run(job, BUDGET, CancellationToken::new())
+        .await
+        .expect("backfill");
+
+    let sent = sent.load(Ordering::Relaxed);
+    assert!(sent < BLOCKS / 8, "{sent} frames sent");
+    assert_eq!(processor.maps.load(Ordering::Relaxed), sent);
+    assert_eq!(
+        store
+            .coverage(&processor.descriptor, manifest.range)
+            .await
+            .expect("coverage"),
+        vec![manifest.range]
+    );
+    for (number, hash) in (manifest.range.start().0..).zip(hashes) {
+        assert_eq!(
+            store
+                .coverage_hash(&processor.descriptor, BlockNumber(number))
+                .await
+                .expect("hash"),
+            Some(hash),
+            "hash of block {number}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_source_that_leaves_out_blocks_a_request_needs_is_corrupt() {
+    let (inner, manifest) =
+        GeneratedHistorySource::new(SyntheticCorpusKind::Sparse, BLOCKS, 7, 256)
+            .expect("generated history");
+    let processor = SparseCounter::new();
+    let job = BackfillJob::for_processor(
+        "unasked",
+        processor.as_ref(),
+        ChainId(1),
+        manifest.range,
+        VerificationPolicy::CompleteCryptographic,
+    )
+    .expect("job");
+    let directory = tempfile::tempdir().expect("store directory");
+    let store = SqliteStore::open(StoreConfig::new(directory.path().join("store.sqlite")))
+        .await
+        .expect("store");
+    // A running handoff keeps its blocks exact, so the backfill asks for
+    // every block.
+    store
+        .begin_hot_cold_handoff(
+            "overlap",
+            &processor.descriptor,
+            ChainId(1),
+            manifest.range,
+            BlockHash::ZERO,
+        )
+        .await
+        .expect("handoff");
+    let source = SparseSource {
+        inner,
+        sent: Arc::default(),
+        planned: Arc::default(),
+        skips_unasked: true,
+    };
+    // Without a material coordinator, whose shared reads check every block
+    // number, the frames reach the runtime as the source sends them.
+    let error = runtime(&store, source, &processor)
+        .run(job, BUDGET, CancellationToken::new())
+        .await
+        .expect_err("a source that leaves out blocks unasked");
+
+    assert!(
+        matches!(error, RuntimeError::Source(SourceError::CorruptFrame(_))),
+        "{error}"
+    );
+}
+
+/// Window output prunes after every block, which a batch that skips blocks
+/// cannot do, so a processor with it takes every block.
+#[tokio::test]
+async fn a_windowed_processor_takes_every_block() {
+    let (inner, manifest) =
+        GeneratedHistorySource::new(SyntheticCorpusKind::Sparse, BLOCKS, 7, 256)
+            .expect("generated history");
+    let processor = SparseCounter::with_descriptor(|descriptor| {
+        descriptor.lifecycle.output.mode = OutputPolicyMode::Window;
+        descriptor.lifecycle.output.window = Some(OutputWindow {
+            max_blocks: Some(64),
+            ..OutputWindow::default()
+        });
+    });
+    let job = BackfillJob::for_processor(
+        "windowed",
+        processor.as_ref(),
+        ChainId(1),
+        manifest.range,
+        VerificationPolicy::CompleteCryptographic,
+    )
+    .expect("job");
+    let directory = tempfile::tempdir().expect("store directory");
+    let store = SqliteStore::open(StoreConfig::new(directory.path().join("store.sqlite")))
+        .await
+        .expect("store");
+    let sent = Arc::new(AtomicU64::new(0));
+    let source = SparseSource {
+        inner,
+        sent: sent.clone(),
+        planned: Arc::default(),
+        skips_unasked: false,
+    };
+    runtime(&store, source, &processor)
+        .run(job, BUDGET, CancellationToken::new())
+        .await
+        .expect("backfill");
+
+    assert_eq!(sent.load(Ordering::Relaxed), BLOCKS);
+    assert_eq!(
+        store
+            .coverage(&processor.descriptor, manifest.range)
+            .await
+            .expect("coverage"),
+        vec![manifest.range]
+    );
+}
+
+/// A frame the full delivery stream refuses waits without its source frame,
+/// and still commits the blocks the source left out before it, so the job
+/// replans only the rest of its range, never a gap behind that frame.
+#[tokio::test]
+async fn a_paused_sparse_frame_keeps_the_blocks_it_skipped() {
+    let (inner, manifest) =
+        GeneratedHistorySource::new(SyntheticCorpusKind::Sparse, BLOCKS, 7, 256)
+            .expect("generated history");
+    let processor = SparseCounter::with_descriptor(|descriptor| {
+        descriptor.lifecycle.delivery.max_bytes = 200;
+        descriptor
+            .lifecycle
+            .delivery
+            .pruning
+            .retain_finalized_blocks = 0;
+    });
+    let job = BackfillJob::for_processor(
+        "paused",
+        processor.as_ref(),
+        ChainId(1),
+        manifest.range,
+        VerificationPolicy::CompleteCryptographic,
+    )
+    .expect("job");
+    let directory = tempfile::tempdir().expect("store directory");
+    let store = SqliteStore::open(StoreConfig::new(directory.path().join("store.sqlite")))
+        .await
+        .expect("store");
+    store
+        .register_processor(&processor.descriptor)
+        .await
+        .expect("register");
+    let planned = Arc::new(Mutex::new(Vec::new()));
+    let source = SparseSource {
+        inner,
+        sent: Arc::default(),
+        planned: planned.clone(),
+        skips_unasked: false,
+    };
+    let runtime = runtime(&store, source, &processor);
+    let mut run =
+        tokio::spawn(async move { runtime.run(job, BUDGET, CancellationToken::new()).await });
+    let mut pauses = 0;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let changed = store.wait_for_delivery_capacity_change();
+            let state = store
+                .processor_runtime_state(&processor.descriptor)
+                .await
+                .expect("state")
+                .state;
+            if state == ProcessorRunState::Paused {
+                pauses += 1;
+                let finalized = store
+                    .finalized_through(&processor.descriptor)
+                    .await
+                    .expect("finalized")
+                    .expect("finalized block");
+                store
+                    .prune_delivery_changes(&processor.descriptor, finalized)
+                    .await
+                    .expect("prune");
+            }
+            tokio::select! {
+                result = &mut run => break result,
+                () = changed => {}
+            }
+        }
+    })
+    .await
+    .expect("the job finishes")
+    .expect("job task")
+    .expect("backfill");
+
+    assert!(pauses > 0, "the stream never filled");
+    let planned = planned.lock().expect("planned ranges").clone();
+    assert!(
+        planned
+            .iter()
+            .all(|range| range.end() == manifest.range.end()),
+        "{planned:?}"
+    );
+    assert_eq!(
+        store
+            .coverage(&processor.descriptor, manifest.range)
+            .await
+            .expect("coverage"),
+        vec![manifest.range]
+    );
+}

@@ -1,7 +1,7 @@
 //! Deterministic scripted source implementations with cancellation and budgets.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -11,7 +11,7 @@ use std::{
 
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
-use leani_primitives::{BlockFrame, BlockRange, TrustModel};
+use leani_primitives::{BlockFrame, BlockNumber, BlockRange, ChainId, TrustModel};
 use leani_source_api::{
     BlockFrameStream, ChainEvent, ChainEventStream, ConsensusCheckpoint, DataRequest,
     FinalityEvent, FinalityEventStream, FinalitySource, HistorySource, LiveSource, LiveStart,
@@ -39,6 +39,7 @@ pub struct ScriptedChunk {
 pub struct ScriptedHistorySource {
     descriptor: SourceDescriptor,
     chunks: Arc<Vec<ScriptedChunk>>,
+    ommers: BTreeMap<u64, Vec<u8>>,
     plan_calls: Arc<AtomicUsize>,
     open_calls: Arc<AtomicUsize>,
 }
@@ -49,9 +50,19 @@ impl ScriptedHistorySource {
         Self {
             descriptor,
             chunks: Arc::new(chunks),
+            ommers: BTreeMap::new(),
             plan_calls: Arc::new(AtomicUsize::new(0)),
             open_calls: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Answer [`HistorySource::ommers`] for block `number` with `list`, as a
+    /// source that reads block bodies would, whether or not it is the list
+    /// the block's header commits to.
+    #[must_use]
+    pub fn with_ommers(mut self, number: BlockNumber, list: Vec<u8>) -> Self {
+        self.ommers.insert(number.0, list);
+        self
     }
 
     #[must_use]
@@ -100,6 +111,17 @@ impl ScriptedHistorySource {
 impl HistorySource for ScriptedHistorySource {
     fn descriptor(&self) -> &SourceDescriptor {
         &self.descriptor
+    }
+
+    async fn ommers(
+        &self,
+        chain_id: ChainId,
+        number: BlockNumber,
+        _budget: SourceBudget,
+    ) -> Result<Option<Vec<u8>>, SourceError> {
+        Ok((chain_id == self.descriptor.chain_id)
+            .then(|| self.ommers.get(&number.0).cloned())
+            .flatten())
     }
 
     async fn plan(&self, request: &DataRequest) -> Result<SourcePlan, SourceError> {
@@ -540,6 +562,7 @@ mod tests {
             filters: FilterSet::default(),
             minimum_finality: Finality::Finalized,
             verification_policy: VerificationPolicy::CompleteCryptographic,
+            sparse: false,
         }
     }
 
@@ -669,7 +692,7 @@ mod tests {
 
     #[tokio::test]
     async fn live_script_rejects_requests_it_cannot_serve() {
-        // Audit probe (Processor-10): the scripted live source ignored the
+        // The scripted live source ignored the
         // request, so a test could subscribe for material no real source
         // would supply.
         let range = BlockRange::single(BlockNumber(1));

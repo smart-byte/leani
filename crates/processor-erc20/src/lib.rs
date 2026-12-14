@@ -155,6 +155,7 @@ impl Erc20BalanceProcessor {
                     ..FilterScope::default()
                 },
                 minimum_finality: Finality::Unattested,
+                sparse: false,
             }],
             mode: ReductionMode::OrderedState,
             delivery_ordering: DeliveryOrdering::Canonical,
@@ -601,7 +602,7 @@ mod tests {
 
     #[tokio::test]
     async fn unsolicited_transfer_marks_the_pair_incomplete_in_a_real_store() {
-        // Audit probe (C4): anyone can emit `Transfer(watched, x, 1)` from a
+        // Anyone can emit `Transfer(watched, x, 1)` from a
         // token that is not allowlisted, and the underflow failed the block.
         let holder = Address::new([0x22; 20]);
         let other = Address::new([0x33; 20]);
@@ -655,7 +656,7 @@ mod tests {
             complete_from_start: false,
         })
         .expect("processor");
-        // Audit probe: dirty address padding failed the whole block.
+        // Dirty address padding failed the whole block.
         let mut dirty = transfer(token, bob, alice, 7, 0);
         dirty.topics[1][0] = 1;
         // An ERC-721 `Transfer` shares the signature: four topics, no data.
