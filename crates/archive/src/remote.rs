@@ -333,7 +333,7 @@ impl RangeRead for HttpFile {
 const MANIFEST_LIMIT: usize = 64 << 20;
 /// Bytes a manifest's signature file may take: a line for each of a few
 /// signers.
-const SIGNATURE_LIMIT: usize = 4 << 10;
+pub const SIGNATURE_LIMIT: usize = 4 << 10;
 
 /// `response`'s body, refused once it passes `limit` bytes: a server sends
 /// what it likes.
@@ -525,7 +525,7 @@ impl<'a> Server<'a> {
             |reason: &str| ArchiveError::Invalid(format!("{}{}: {reason}", self.base, part.name));
         let bytes =
             bytes.ok_or_else(|| invalid("the release names it, the server does not have it"))?;
-        if bytes.len() as u64 != part.bytes || leani_retro_bal::digest(&bytes) != part.digest {
+        if !part.matches(&bytes) {
             return Err(invalid("not the size and digest the release names"));
         }
         Ok(bytes)
@@ -601,7 +601,7 @@ pub struct Expected {
 }
 
 /// Bytes a release may take.
-const RELEASE_LIMIT: usize = 1 << 16;
+pub const RELEASE_LIMIT: usize = 1 << 16;
 
 /// The release at `base`, a directory URL ending in `/`, and the manifests
 /// it names, once `trust` holds for its signature, it is of the `expected`

@@ -136,12 +136,16 @@ pub(super) fn sign_held(key_file: &Path, files: &[PathBuf]) -> Result<Exit> {
             .collect();
         lines.push((signer, line));
         lines.sort();
+        lines.dedup_by_key(|(signer, _)| *signer);
         let mut text = lines
             .iter()
             .map(|(_, line)| line.as_str())
             .collect::<Vec<_>>()
             .join("\n");
         text.push('\n');
+        if text == kept {
+            continue;
+        }
         replace_synced(&path, text.as_bytes())?;
         info!(file = %file.display(), %signer, cosigners = lines.len() - 1, "signed");
     }

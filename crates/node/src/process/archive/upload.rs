@@ -28,7 +28,7 @@ const REPLACED_PIECES: u64 = 4_096;
 /// gone: a removal that stopped halfway leaves a gap before the pieces still
 /// there.
 const REPLACED_GAP: u64 = 64;
-/// Bytes of a release or a periods manifest read from the bucket at most.
+/// Bytes of a periods manifest read from the bucket at most.
 const MAX_MANIFEST_BYTES: u64 = 64 << 20;
 /// `Cache-Control` of an object a publish overwrites in place: a cache keeps
 /// it a minute, so the nodes that poll a release cost the bucket one read a
@@ -47,6 +47,11 @@ pub(super) struct Bucket {
     key_id: String,
     secret: String,
     client: reqwest::Client,
+}
+
+struct Object {
+    bytes: Vec<u8>,
+    etag: Option<reqwest::header::HeaderValue>,
 }
 
 impl Bucket {
@@ -134,13 +139,12 @@ impl Bucket {
         )
     }
 
-    /// A request of `method` on `key`, signed now, with `cache_control` as
-    /// its `Cache-Control` when given.
+    /// Include write conditions in the signature alongside the cache policy.
     fn request(
         &self,
         method: reqwest::Method,
         key: &str,
-        cache_control: Option<&str>,
+        condition: Option<(&'static str, &str)>,
     ) -> Result<reqwest::RequestBuilder> {
         let path = self.path(key);
         let mut url = self.endpoint.clone();
@@ -151,12 +155,14 @@ impl Bucket {
         };
         let date = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
         // Signed headers are in lowercase name order, as the signature takes them.
-        let mut headers = Vec::with_capacity(4);
+        let cache_control = (method == reqwest::Method::PUT).then(|| cache_control(key));
+        let mut headers = Vec::with_capacity(5);
         if let Some(cache_control) = cache_control {
             headers.push(("cache-control", cache_control));
         }
+        headers.push(("host", host.as_str()));
+        headers.extend(condition);
         headers.extend([
-            ("host", host.as_str()),
             ("x-amz-content-sha256", UNSIGNED_PAYLOAD),
             ("x-amz-date", date.as_str()),
         ]);
@@ -180,6 +186,9 @@ impl Bucket {
             .header(reqwest::header::AUTHORIZATION, authorization);
         if let Some(cache_control) = cache_control {
             request = request.header(reqwest::header::CACHE_CONTROL, cache_control);
+        }
+        if let Some((name, value)) = condition {
+            request = request.header(name, value);
         }
         Ok(request)
     }
@@ -214,10 +223,14 @@ impl Bucket {
     /// Returns why the request failed, and that the object is larger than
     /// `limit` bytes.
     async fn get(&self, key: &str, limit: u64) -> Result<Option<Vec<u8>>> {
+        Ok(self.version(key, limit).await?.map(|object| object.bytes))
+    }
+
+    async fn version(&self, key: &str, limit: u64) -> Result<Option<Object>> {
         retried("a read", key, || self.get_once(key, limit)).await
     }
 
-    async fn get_once(&self, key: &str, limit: u64) -> Result<Option<Vec<u8>>> {
+    async fn get_once(&self, key: &str, limit: u64) -> Result<Option<Object>> {
         let response = self
             .request(reqwest::Method::GET, key, None)?
             .send()
@@ -226,6 +239,7 @@ impl Bucket {
             return Ok(None);
         }
         let mut response = succeeded(response).with_context(|| format!("read {key}"))?;
+        let etag = response.headers().get(reqwest::header::ETAG).cloned();
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             ensure!(
@@ -234,7 +248,50 @@ impl Bucket {
             );
             bytes.extend_from_slice(&chunk);
         }
-        Ok(Some(bytes))
+        Ok(Some(Object { bytes, etag }))
+    }
+
+    /// A publisher can lose ownership between the read and the write even
+    /// with the local directory locked. Only replace the version we checked.
+    async fn replace(&self, key: &str, held: Option<&Object>, bytes: Vec<u8>) -> Result<()> {
+        let condition = match held {
+            None => ("if-none-match", "*"),
+            Some(object) => {
+                let tag = object
+                    .etag
+                    .as_ref()
+                    .and_then(|value| value.to_str().ok())
+                    .with_context(|| format!("missing ETag for {key}"))?;
+                let quoted = tag
+                    .strip_prefix('"')
+                    .and_then(|value| value.strip_suffix('"'));
+                ensure!(
+                    quoted.is_some_and(|value| !value.is_empty() && !value.contains(['"', ' '])),
+                    "invalid ETag for {key}"
+                );
+                ("if-match", tag)
+            }
+        };
+        let body = axum::body::Bytes::from(bytes);
+        retried("a conditional upload", key, || async {
+            let response = self
+                .request(reqwest::Method::PUT, key, Some(condition))?
+                .body(body.clone())
+                .send()
+                .await?;
+            succeeded(response).with_context(|| format!("replace {key}"))?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn confirm(&self, key: &str, expected: &[u8]) -> Result<Object> {
+        let read = self
+            .version(key, expected.len() as u64)
+            .await?
+            .with_context(|| format!("{key} is missing after upload"))?;
+        ensure!(read.bytes == expected, "{key} changed during publication");
+        Ok(read)
     }
 
     /// Remove the object at `key`, trying again after a failure. A bucket
@@ -278,7 +335,7 @@ impl Bucket {
             Ok::<_, std::io::Error>(Some((chunk, (file, left - read))))
         });
         succeeded(
-            self.request(reqwest::Method::PUT, key, Some(cache_control(key)))?
+            self.request(reqwest::Method::PUT, key, None)?
                 .header(reqwest::header::CONTENT_LENGTH, length)
                 .body(reqwest::Body::wrap_stream(body))
                 .send()
@@ -312,7 +369,20 @@ where
         tries += 1;
         match request().await {
             Ok(answer) => return Ok(answer),
-            Err(error) if tries == TRIES => return Err(error),
+            Err(error)
+                if tries == TRIES
+                    || error.downcast_ref::<reqwest::Error>().is_some_and(|error| {
+                        matches!(
+                            error.status(),
+                            Some(
+                                reqwest::StatusCode::PRECONDITION_FAILED
+                                    | reqwest::StatusCode::CONFLICT
+                            )
+                        )
+                    }) =>
+            {
+                return Err(error);
+            }
             Err(error) => {
                 tracing::warn!(
                     key,
@@ -514,7 +584,7 @@ pub(super) async fn upload(
     let written = uploaded.iter().filter(|written| **written).count();
     let mut counts = (written, uploaded.len() - written);
     if let Some(release) = release {
-        counts.0 += put_release(bucket, release).await?.0;
+        counts.0 += put_release(bucket, release, false).await?.0;
     }
     Ok(counts)
 }
@@ -546,17 +616,21 @@ fn cache_control(key: &str) -> &'static str {
 /// Refuse to replace the release `held` in the bucket with `bytes`, the
 /// release being published, unless `bytes` is of a greater sequence. A node
 /// reads one sequence once, so a release of an older or the same sequence
-/// would be refused by the nodes that read the held one. A `held` that is no
-/// release is nothing a node reads, so `bytes` replaces it.
+/// would be refused by the nodes that read the held one. The sequence
+/// alone cannot identify a chain or prove its replay has caught up.
 fn check_sequence(held: &[u8], bytes: &[u8]) -> Result<()> {
     if held == bytes {
         return Ok(());
     }
-    let Ok(held) = leani_archive::Release::parse(held) else {
-        return Ok(());
-    };
+    let held = leani_archive::Release::parse(held)
+        .map_err(|reason| anyhow::anyhow!("invalid release in the bucket: {reason}"))?;
     let release = leani_archive::Release::parse(bytes)
         .map_err(|reason| anyhow::anyhow!("{} is no release: {reason}", leani_archive::RELEASE))?;
+    ensure!(
+        release.chain_id == held.chain_id && release.genesis_hash == held.genesis_hash,
+        "the bucket holds a release of another chain"
+    );
+    release.head.check_previous(held.head)?;
     ensure!(
         release.sequence > held.sequence,
         "the bucket holds the release of sequence {}, not older than the release of sequence {} being published",
@@ -567,8 +641,8 @@ fn check_sequence(held: &[u8], bytes: &[u8]) -> Result<()> {
 }
 
 /// The periods indexes the release `bytes` names, read from the bucket's
-/// periods manifest. `None` when `bytes` is no release or the manifest is
-/// not there to read, so nothing is known to be unused.
+/// periods manifest. A missing or mismatched manifest cannot justify
+/// deleting any of the previous release's indexes.
 async fn named_indexes(bucket: &Bucket, bytes: &[u8]) -> Result<Option<BTreeSet<String>>> {
     let Ok(release) = leani_archive::Release::parse(bytes) else {
         return Ok(None);
@@ -576,15 +650,21 @@ async fn named_indexes(bucket: &Bucket, bytes: &[u8]) -> Result<Option<BTreeSet<
     let Some(part) = release.periods else {
         return Ok(Some(BTreeSet::new()));
     };
-    if !part.name.starts_with("periods/") || part.name.contains("..") {
+    if part.bytes > MAX_MANIFEST_BYTES {
         return Ok(None);
     }
     let Some(manifest) = bucket.get(&part.name, MAX_MANIFEST_BYTES).await? else {
         return Ok(None);
     };
+    if !part.matches(&manifest) {
+        return Ok(None);
+    }
     let Ok(periods) = leani_archive::Periods::parse(&manifest) else {
         return Ok(None);
     };
+    if periods.chain_id != release.chain_id {
+        return Ok(None);
+    }
     Ok(Some(
         periods
             .files
@@ -597,44 +677,119 @@ async fn named_indexes(bucket: &Bucket, bytes: &[u8]) -> Result<Option<BTreeSet<
     ))
 }
 
-/// Upload the release and its signature in the corpus directory `corpus`;
-/// how many files that is, and the periods indexes the release it replaces
-/// names, `None` when they cannot be read. The bucket's release must be
-/// older than this one, as [`check_sequence`] requires, before anything goes up.
-async fn put_release(bucket: &Bucket, corpus: &Path) -> Result<(usize, Option<BTreeSet<String>>)> {
-    let names = release_names();
-    // Each is there, the signature of these bytes, before the first goes
-    // up: a release that replaced the bucket's without one would refuse
-    // every node.
-    let read = names
-        .iter()
-        .map(|name| {
-            let path = corpus.join(name);
-            let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-            Ok((name, path, bytes))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    anyhow::ensure!(
-        !leani_archive::manifest_signers(&read[0].2, &String::from_utf8_lossy(&read[1].2))
-            .is_empty(),
-        "{} holds no signature of {}: sign the release again",
-        read[1].1.display(),
-        read[0].1.display()
+fn read_pointer(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(limit as u64 + 1).read_to_end(&mut bytes))
+        .with_context(|| format!("read {}", path.display()))?;
+    ensure!(
+        bytes.len() <= limit,
+        "{} exceeds {limit} bytes",
+        path.display()
     );
-    let held = bucket
-        .get(leani_archive::RELEASE, MAX_MANIFEST_BYTES)
-        .await?;
-    let replaced = match &held {
-        Some(held) => {
-            check_sequence(held, &read[0].2)?;
-            named_indexes(bucket, held).await?
+    Ok(bytes)
+}
+
+/// Both generations must verify if the publisher stops between the two
+/// writes. A signature line counts only for the bytes its signer signed.
+fn overlapping_signatures(new: &[u8], held: &[u8], signatures: &[u8]) -> Result<Vec<u8>> {
+    let mut combined = new.to_vec();
+    for line in String::from_utf8_lossy(signatures).lines() {
+        if !leani_archive::manifest_signers(held, line).is_empty() {
+            if !combined.ends_with(b"\n") {
+                combined.push(b'\n');
+            }
+            combined.extend_from_slice(line.as_bytes());
+            combined.push(b'\n');
         }
-        None => Some(BTreeSet::new()),
-    };
-    for (name, path, bytes) in read {
-        bucket.put(name, &path, 0..bytes.len() as u64).await?;
     }
-    Ok((names.len(), replaced))
+    ensure!(
+        combined.len() <= leani_archive::SIGNATURE_LIMIT,
+        "the signatures of both releases exceed the reader's limit"
+    );
+    Ok(combined)
+}
+
+/// Write the two mutable objects and confirm their contents at the origin.
+/// A follow run also checks its last receipt and skips unchanged objects.
+/// Returns the number of writes and the previous indexes when safe to prune.
+async fn put_release(
+    bucket: &Bucket,
+    corpus: &Path,
+    follow: bool,
+) -> Result<(usize, Option<BTreeSet<String>>)> {
+    use leani_archive::{RELEASE_LIMIT, SIGNATURE_LIMIT};
+
+    let [release, signature] = release_names();
+    let bytes = read_pointer(&corpus.join(&release), RELEASE_LIMIT)?;
+    let signatures = read_pointer(&corpus.join(&signature), SIGNATURE_LIMIT)?;
+    leani_archive::Release::parse(&bytes)
+        .map_err(|reason| anyhow::anyhow!("invalid {release}: {reason}"))?;
+    ensure!(
+        !leani_archive::manifest_signers(&bytes, &String::from_utf8_lossy(&signatures)).is_empty(),
+        "{signature} holds no signature of {release}: sign the release again"
+    );
+
+    let mut signed = bucket.version(&signature, SIGNATURE_LIMIT as u64).await?;
+    let held = bucket.version(&release, RELEASE_LIMIT as u64).await?;
+    let receipt = corpus.join(".uploaded-release.json");
+    let last = if follow && receipt.try_exists()? {
+        Some(read_pointer(&receipt, RELEASE_LIMIT)?)
+    } else {
+        None
+    };
+    if let Some(last) = &last {
+        let current = held
+            .as_ref()
+            .context("the bucket lost its published release")?;
+        check_sequence(last, &current.bytes)?;
+    }
+    let unchanged = held.as_ref().is_some_and(|held| held.bytes == bytes);
+    let mut written = 0;
+    let mut previous = None;
+    if let Some(held) = &held
+        && !unchanged
+    {
+        check_sequence(&held.bytes, &bytes)?;
+        previous = named_indexes(bucket, &held.bytes).await?;
+        if previous.is_none() {
+            tracing::warn!("cannot verify the previous periods manifest, keeping its indexes");
+        }
+        if let Some(object) = &signed {
+            let both = overlapping_signatures(&signatures, &held.bytes, &object.bytes)?;
+            bucket
+                .replace(&signature, Some(object), both.clone())
+                .await?;
+            signed = Some(bucket.confirm(&signature, &both).await?);
+            written += 1;
+        }
+    }
+    if !follow || !unchanged {
+        bucket
+            .replace(&release, held.as_ref(), bytes.clone())
+            .await?;
+        written += 1;
+    }
+    if !follow
+        || signed
+            .as_ref()
+            .is_none_or(|object| object.bytes != signatures)
+    {
+        bucket
+            .replace(&signature, signed.as_ref(), signatures.clone())
+            .await?;
+        written += 1;
+    }
+    if written > 0 {
+        bucket.confirm(&release, &bytes).await?;
+        bucket.confirm(&signature, &signatures).await?;
+    }
+    if follow && last.as_deref() != Some(&bytes) {
+        super::release::replace_synced(&receipt, &bytes)?;
+    }
+    Ok((written, previous))
 }
 
 /// The file in an archive's directory naming what `leani archive generate`
@@ -797,12 +952,13 @@ async fn remove_replaced(
 
 /// Upload what the release `layout` holds names that `uploaded` lacks,
 /// `jobs` files at once, each above its listing's piece size as its pieces,
-/// read from the archive's own files; then with `release` the corpus's
+/// read from the archive's own files, then reconcile the corpus's
 /// `release.json` and its signature. A file or piece the bucket holds at
 /// its size is kept, since a published name holds the root or digest of its
 /// bytes. Once the release is up, the address and key indexes the bucket
 /// holds that neither it nor the release it replaces names are removed
-/// there. Returns how many files the ledger gained and how many it held.
+/// there. Returns the upload count, the files already held and whether
+/// either release object was written.
 ///
 /// # Errors
 ///
@@ -812,9 +968,8 @@ pub(super) async fn upload_release(
     bucket: &Bucket,
     layout: leani_archive::Layout<'_>,
     uploaded: &mut Uploaded,
-    release: bool,
     jobs: usize,
-) -> Result<(usize, usize)> {
+) -> Result<(usize, usize, bool)> {
     use futures::StreamExt as _;
 
     let releases = release_names();
@@ -863,25 +1018,16 @@ pub(super) async fn upload_release(
         },
     )
     .await?;
-    if release {
-        let (written, previous) = put_release(bucket, layout.corpus).await?;
-        count += written;
-        // The release is up either way: a removal that fails is tried
-        // again after the next one.
-        if let Some(previous) = previous {
-            if let Err(error) = remove_replaced(bucket, &named, &previous, uploaded).await {
-                tracing::warn!(
-                    error = format!("{error:#}"),
-                    "could not remove the indexes a newer one replaced"
-                );
-            }
-        } else {
-            tracing::warn!(
-                "the release this one replaces cannot be read: keeping the indexes it replaced"
-            );
-        }
+    let (written, previous) = put_release(bucket, layout.corpus, true).await?;
+    if let Some(previous) = previous
+        && let Err(error) = remove_replaced(bucket, &named, &previous, uploaded).await
+    {
+        tracing::warn!(
+            error = format!("{error:#}"),
+            "could not remove the indexes a newer one replaced"
+        );
     }
-    Ok((count, held.len()))
+    Ok((count + written, held.len(), written > 0))
 }
 
 /// The digest a locator file's published `name` carries:
@@ -964,11 +1110,11 @@ pub(super) async fn upload_erae(
         &fs::read(&local).with_context(|| format!("read {}", local.display()))?,
     )
     .with_context(|| format!("read {}", local.display()))?;
-    let mut listed = match bucket
-        .get(&catalog, leani_source_erae::MAX_CATALOG_BYTES)
-        .await?
-    {
-        Some(bytes) => leani_source_erae::catalog_files(network, &bytes)
+    let held = bucket
+        .version(&catalog, leani_source_erae::MAX_CATALOG_BYTES)
+        .await?;
+    let mut listed = match &held {
+        Some(object) => leani_source_erae::catalog_files(network, &object.bytes)
             .with_context(|| format!("read the bucket's {catalog}"))?,
         None => Vec::new(),
     }
@@ -1008,14 +1154,12 @@ pub(super) async fn upload_erae(
         .values()
         .map(leani_source_erae::CatalogFile::lines)
         .collect::<String>();
-    let staged = tempfile::NamedTempFile::new().context("stage the eraE catalog")?;
-    fs::write(staged.path(), &text).context("stage the eraE catalog")?;
+    ensure!(
+        text.len() as u64 <= leani_source_erae::MAX_CATALOG_BYTES,
+        "the combined eraE catalog exceeds the reader limit"
+    );
     bucket
-        .put(
-            &catalog,
-            staged.path(),
-            0..u64::try_from(text.len()).unwrap_or(u64::MAX),
-        )
+        .replace(&catalog, held.as_ref(), text.into_bytes())
         .await?;
     Ok(count)
 }
@@ -1168,7 +1312,7 @@ pub(super) mod tests {
         );
         let url = Url::parse("http://127.0.0.1:9/").expect("url");
         let request = sepolia(&url)
-            .request(reqwest::Method::PUT, "release.json", Some(BRIEFLY))
+            .request(reqwest::Method::PUT, "release.json", None)
             .expect("request")
             .build()
             .expect("built");
@@ -1213,10 +1357,15 @@ pub(super) mod tests {
     /// and refuses a request not signed with the access key `key` for the
     /// region `auto`.
     pub(in crate::process) async fn bucket() -> (Url, Objects, Puts) {
+        bucket_with_race(None).await
+    }
+
+    async fn bucket_with_race(race: Option<(&'static str, Vec<u8>)>) -> (Url, Objects, Puts) {
         use axum::http::{HeaderMap, Method, StatusCode};
 
         let objects = Objects::default();
         let puts = Puts::default();
+        let race = Arc::new(Mutex::new(race));
         let router = axum::Router::new().route(
             "/{*key}",
             axum::routing::any({
@@ -1225,7 +1374,7 @@ pub(super) mod tests {
                       axum::extract::Path(key): axum::extract::Path<String>,
                       headers: HeaderMap,
                       body: axum::body::Bytes| {
-                    let (objects, puts) = (objects.clone(), puts.clone());
+                    let (objects, puts, race) = (objects.clone(), puts.clone(), race.clone());
                     async move {
                         let signed = headers
                             .get("authorization")
@@ -1238,7 +1387,25 @@ pub(super) mod tests {
                             return (StatusCode::FORBIDDEN, HeaderMap::new(), Vec::new());
                         }
                         let mut objects = objects.lock().expect("objects");
+                        let tag = |bytes: &[u8]| format!("\"{}\"", blake3::hash(bytes));
                         if method == Method::PUT {
+                            let mut race = race.lock().expect("race");
+                            if race.as_ref().is_some_and(|(path, _)| *path == key) {
+                                objects.insert(key.clone(), race.take().expect("race").1);
+                            }
+                            let held = objects.get(&key).map(|bytes| tag(bytes));
+                            if headers
+                                .get("if-match")
+                                .is_some_and(|value| value.to_str().ok() != held.as_deref())
+                                || (headers.get("if-none-match").is_some_and(|v| v == "*")
+                                    && held.is_some())
+                            {
+                                return (
+                                    StatusCode::PRECONDITION_FAILED,
+                                    HeaderMap::new(),
+                                    Vec::new(),
+                                );
+                            }
                             objects.insert(key.clone(), body.to_vec());
                             puts.lock().expect("puts").push(key);
                             return (StatusCode::OK, HeaderMap::new(), Vec::new());
@@ -1250,6 +1417,10 @@ pub(super) mod tests {
                         match objects.get(&key) {
                             Some(bytes) => {
                                 let mut answer = HeaderMap::new();
+                                answer.insert(
+                                    axum::http::header::ETAG,
+                                    tag(bytes).parse().expect("tag"),
+                                );
                                 answer
                                     .insert(axum::http::header::CONTENT_LENGTH, bytes.len().into());
                                 (StatusCode::OK, answer, bytes.clone())
@@ -1471,25 +1642,25 @@ pub(super) mod tests {
         let (endpoint, objects, _) = bucket().await;
         let directory = tempfile::tempdir().expect("tempdir");
         let release = directory.path().join(leani_archive::RELEASE);
-        std::fs::write(&release, b"{}").expect("release");
+        let (bytes, line) = signed_release(1, 1);
+        std::fs::write(&release, &bytes).expect("release");
         let refused = async || {
-            put_release(&sepolia(&endpoint), directory.path())
+            put_release(&sepolia(&endpoint), directory.path(), false)
                 .await
                 .is_err()
                 && objects.lock().expect("objects").is_empty()
         };
         assert!(refused().await);
-        let (_, line) = leani_archive::sign_manifest(b"{}", &[0x42; 32]).expect("signed");
         std::fs::write(
             directory.path().join(&release_names()[1]),
             format!("{line}\n"),
         )
         .expect("signature");
-        std::fs::write(&release, b"{ }").expect("the release written again");
+        std::fs::write(&release, signed_release(2, 1).0).expect("the release written again");
         assert!(refused().await);
-        std::fs::write(&release, b"{}").expect("release");
+        std::fs::write(&release, &bytes).expect("release");
         assert_eq!(
-            put_release(&sepolia(&endpoint), directory.path())
+            put_release(&sepolia(&endpoint), directory.path(), false)
                 .await
                 .expect("uploaded")
                 .0,
@@ -1531,6 +1702,219 @@ pub(super) mod tests {
         fs::write(directory.join(&release_names()[1]), format!("{line}\n")).expect("signature");
     }
 
+    #[test]
+    fn a_new_sequence_cannot_replace_the_chain_or_its_finalized_head() {
+        let (held, _) = signed_release(3, 1);
+        let (next, _) = signed_release(4, 2);
+        let mut release = leani_archive::Release::parse(&next).expect("next");
+        let previous = leani_archive::Release::parse(&held).expect("held");
+        let refused = |release: &leani_archive::Release| {
+            check_sequence(&held, &serde_json::to_vec(release).expect("release")).is_err()
+        };
+        assert!(check_sequence(&held, &next).is_ok());
+        release.chain_id = 1;
+        assert!(refused(&release), "a different network");
+        release.chain_id = previous.chain_id;
+        release.genesis_hash = alloy_primitives::B256::repeat_byte(1);
+        assert!(refused(&release), "a different genesis");
+        release.genesis_hash = previous.genesis_hash;
+        release.head.hash = alloy_primitives::B256::repeat_byte(2);
+        assert!(refused(&release), "a conflicting finalized hash");
+        let newer = leani_archive::Release {
+            head: leani_archive::ReleaseHead {
+                block: previous.head.block + leani_archive::BLOCKS_PER_ERA,
+                ..previous.head
+            },
+            ..previous
+        };
+        assert!(
+            check_sequence(&serde_json::to_vec(&newer).expect("held"), &next).is_err(),
+            "a stale replay with a faster clock"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_substituted_periods_manifest_cannot_authorize_pruning() {
+        let (endpoint, objects, _) = bucket().await;
+        let bucket = sepolia(&endpoint);
+        let mut release = leani_archive::Release::parse(&signed_release(2, 1).0).expect("release");
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "format": leani_archive::PERIODS_FORMAT, "chain_id": release.chain_id,
+            "sequence": 1, "files": []
+        }))
+        .expect("manifest");
+        let digest = leani_retro_bal::digest(&manifest);
+        let name = leani_archive::PartKind::Periods.name(&digest);
+        let key = format!("leani-archive/v1/ethereum-sepolia/{name}");
+        release.periods = Some(leani_archive::ReleasePart {
+            name,
+            digest,
+            bytes: manifest.len() as u64,
+        });
+        let bytes = serde_json::to_vec(&release).expect("release");
+        objects
+            .lock()
+            .expect("objects")
+            .insert(key.clone(), manifest.clone());
+        assert_eq!(
+            named_indexes(&bucket, &bytes).await.expect("indexes"),
+            Some(BTreeSet::new())
+        );
+        let changed = String::from_utf8(manifest)
+            .expect("json")
+            .replace("\"sequence\":1", "\"sequence\":2");
+        objects
+            .lock()
+            .expect("objects")
+            .insert(key, changed.into_bytes());
+        assert!(
+            named_indexes(&bucket, &bytes)
+                .await
+                .expect("indexes")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_publisher_with_a_receipt_refuses_a_lost_or_rolled_back_head() {
+        let (endpoint, objects, puts) = bucket().await;
+        let bucket = sepolia(&endpoint);
+        let dir = tempfile::tempdir().expect("directory");
+        write_release(dir.path(), &signed_release(4, 1));
+        put_release(&bucket, dir.path(), true)
+            .await
+            .expect("publish");
+        puts.lock().expect("puts").clear();
+        let key = "leani-archive/v1/ethereum-sepolia/release.json";
+        objects.lock().expect("objects").remove(key);
+        write_release(dir.path(), &signed_release(5, 1));
+        assert!(put_release(&bucket, dir.path(), true).await.is_err());
+        objects
+            .lock()
+            .expect("objects")
+            .insert(key.into(), signed_release(3, 1).0);
+        assert!(put_release(&bucket, dir.path(), true).await.is_err());
+        assert!(puts.lock().expect("puts").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_signature_changed_by_a_cosigner_survives_a_stale_upload() {
+        let key = "leani-archive/v1/ethereum-sepolia/release.json";
+        let signature = "leani-archive/v1/ethereum-sepolia/release.json.sig";
+        let local = signed_release(4, 1);
+        let other = leani_archive::sign_manifest(&local.0, &[9; 32])
+            .expect("sign")
+            .1
+            .into_bytes();
+        let (endpoint, objects, puts) = bucket_with_race(Some((signature, other.clone()))).await;
+        let dir = tempfile::tempdir().expect("directory");
+        objects
+            .lock()
+            .expect("objects")
+            .insert(key.into(), local.0.clone());
+        write_release(dir.path(), &local);
+        assert!(
+            put_release(&sepolia(&endpoint), dir.path(), true)
+                .await
+                .is_err()
+        );
+        assert_eq!(objects.lock().expect("objects")[signature], other);
+        assert!(puts.lock().expect("puts").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_bad_remote_pointer_cannot_be_overwritten_implicitly() {
+        let (endpoint, objects, puts) = bucket().await;
+        let dir = tempfile::tempdir().expect("directory");
+        let key = "leani-archive/v1/ethereum-sepolia/release.json";
+        objects
+            .lock()
+            .expect("objects")
+            .insert(key.into(), b"{".to_vec());
+        write_release(dir.path(), &signed_release(4, 1));
+        assert!(
+            put_release(&sepolia(&endpoint), dir.path(), false)
+                .await
+                .is_err()
+        );
+        assert!(puts.lock().expect("puts").is_empty());
+        assert_eq!(objects.lock().expect("objects")[key], b"{");
+    }
+
+    #[tokio::test]
+    async fn a_signed_release_must_fit_the_reader_and_parse_before_upload() {
+        let (endpoint, objects, _) = bucket().await;
+        let dir = tempfile::tempdir().expect("directory");
+        let (release, line) = signed_release(4, 1);
+        let too_long = format!("{line}\n").repeat(leani_archive::SIGNATURE_LIMIT / line.len() + 1);
+        write_release(dir.path(), &(release, too_long));
+        assert!(
+            put_release(&sepolia(&endpoint), dir.path(), false)
+                .await
+                .is_err()
+        );
+        for bytes in [b"{}".to_vec(), vec![b' '; leani_archive::RELEASE_LIMIT + 1]] {
+            let (_, signature) = leani_archive::sign_manifest(&bytes, &[7; 32]).expect("sign");
+            write_release(dir.path(), &(bytes, signature));
+            assert!(
+                put_release(&sepolia(&endpoint), dir.path(), false)
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(objects.lock().expect("objects").is_empty());
+    }
+
+    #[tokio::test]
+    async fn replacing_a_release_keeps_both_heads_verifiable_across_the_two_writes() {
+        let key = "leani-archive/v1/ethereum-sepolia/release.json";
+        let signature = "leani-archive/v1/ethereum-sepolia/release.json.sig";
+        let (endpoint, objects, puts) = bucket_with_race(Some((key, signed_release(6, 1).0))).await;
+        let dir = tempfile::tempdir().expect("directory");
+        let bucket = sepolia(&endpoint);
+        let previous = signed_release(4, 1);
+        let next = signed_release(5, 1);
+        objects
+            .lock()
+            .expect("objects")
+            .insert(key.into(), previous.0.clone());
+        objects
+            .lock()
+            .expect("objects")
+            .insert(signature.into(), previous.1.as_bytes().to_vec());
+        write_release(dir.path(), &next);
+        assert!(put_release(&bucket, dir.path(), false).await.is_err());
+        assert_eq!(puts.lock().expect("puts").as_slice(), [signature]);
+        let held = objects.lock().expect("objects");
+        let lines = std::str::from_utf8(&held[signature]).expect("lines");
+        for release in [previous, next] {
+            assert_eq!(leani_archive::manifest_signers(&release.0, lines).len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_publisher_that_lost_the_race_cannot_roll_back_the_bucket() {
+        let key = "leani-archive/v1/ethereum-sepolia/release.json";
+        for existing in [false, true] {
+            let winner = signed_release(5, 1);
+            let (endpoint, objects, _) = bucket_with_race(Some((key, winner.0.clone()))).await;
+            if existing {
+                objects
+                    .lock()
+                    .expect("objects")
+                    .insert(key.into(), signed_release(3, 1).0);
+            }
+            let dir = tempfile::tempdir().expect("directory");
+            write_release(dir.path(), &signed_release(4, 1));
+            assert!(
+                put_release(&sepolia(&endpoint), dir.path(), false)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(objects.lock().expect("objects")[key], winner.0);
+        }
+    }
+
     /// A release the bucket holds of a greater sequence, or of the same one
     /// with other bytes, is not replaced: nodes read a sequence once and
     /// refuse another of it, so an older release would break them. A release
@@ -1548,7 +1932,7 @@ pub(super) mod tests {
                 .lock()
                 .expect("objects")
                 .insert(key.clone(), held.0.clone());
-            put_release(&sepolia(&endpoint), directory.path())
+            put_release(&sepolia(&endpoint), directory.path(), false)
                 .await
                 .is_err()
                 && objects.lock().expect("objects")[&key] == held.0
@@ -1564,7 +1948,7 @@ pub(super) mod tests {
             .lock()
             .expect("objects")
             .insert(key.clone(), signed_release(3, 1).0);
-        put_release(&sepolia(&endpoint), directory.path())
+        put_release(&sepolia(&endpoint), directory.path(), false)
             .await
             .expect("uploaded");
         assert_eq!(objects.lock().expect("objects")[&key], local.0);
@@ -1619,6 +2003,27 @@ pub(super) mod tests {
             objects.lock().expect("objects")[&format!("{prefix}checksums_sha256.txt")],
             format!("{held}{new}").into_bytes()
         );
+    }
+
+    #[tokio::test]
+    async fn an_erae_export_cannot_overwrite_a_concurrently_extended_catalog() {
+        let key = "leani-archive/v1/ethereum-sepolia/erae/checksums_sha256.txt";
+        let newer = format!("{}  sepolia-00002-00000002.erae\n", hex::encode([1; 32])).into_bytes();
+        let (endpoint, objects, _) = bucket_with_race(Some((key, newer.clone()))).await;
+        let folder = tempfile::tempdir().expect("folder");
+        let name = "sepolia-00001-00000001.erae";
+        fs::write(folder.path().join(name), b"one").expect("era");
+        fs::write(
+            folder.path().join(leani_source_erae::CATALOG_FILE),
+            format!("{}  {name}\n", hex::encode(Sha256::digest(b"one"))),
+        )
+        .expect("catalog");
+        assert!(
+            upload_erae(&sepolia(&endpoint), folder.path(), "sepolia", 1 << 20, 4)
+                .await
+                .is_err()
+        );
+        assert_eq!(objects.lock().expect("objects")[key], newer);
     }
 
     /// An eraE file above the piece size goes up as its pieces, `<file>.0000`
@@ -1833,9 +2238,7 @@ pub(super) mod tests {
         std::fs::write(out.join("periods/sepolia-base-00009-bb.erarb"), b"base").expect("base");
         let corpus = directory.path().join("corpus");
         std::fs::create_dir_all(&corpus).expect("corpus");
-        std::fs::write(corpus.join(leani_archive::RELEASE), b"{}").expect("release");
-        let (_, line) = leani_archive::sign_manifest(b"{}", &[0x42; 32]).expect("signed");
-        std::fs::write(corpus.join(&release_names()[1]), line).expect("signature");
+        write_release(&corpus, &signed_release(1, 1));
         let bucket = sepolia(&endpoint);
 
         assert_eq!(

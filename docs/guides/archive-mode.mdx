@@ -818,17 +818,31 @@ each release, and `--publish-to` cannot be combined with `--to-block`. Without
 `--follow`, a run publishes its files once and uploads no eraE files.
 
 A run publishes only after every step succeeds. It first checks the files the
-bucket does not hold yet, and uploads nothing when one fails. It then writes
-and signs `release.json` if the release changed, uploads the eraE files the
-bucket's `erae/` folder lacks when following, uploads the other files the
-bucket lacks, and uploads `release.json` and its signature last. Data files
+bucket does not hold yet, and uploads nothing when one fails. It signs
+`release.json`, uploads missing eraE files when following, uploads the other
+files the bucket lacks and reconciles the release and its signatures. A
+missing signature or a change of keys takes effect on the next successful
+pass even between eras. Data files
 are named by their root or digest and stored with `Cache-Control: public,
 max-age=31536000, immutable`. `release.json`, its signature and the eraE
 catalog are stored with `Cache-Control: public, max-age=60`.
 
-A publish is refused when the bucket holds a different release of the same
-or a greater sequence, before any release file goes up. An identical release
-is accepted. An address or key index that a release replaces stays in the
+Use one writer per bucket prefix. The bucket must support strong ETags and
+conditional PUTs with `If-Match` and `If-None-Match`. These conditions protect
+individual objects. They cannot lock a whole publication across machines.
+When changing a signed head the writer temporarily includes signatures for
+both heads, replaces the release, then removes the previous signatures.
+The writer checks the published bytes at the origin before recording success.
+Caches can still return mismatched versions until both objects refresh.
+
+The writer refuses a malformed previous release, a chain or genesis change,
+a lower head, a different hash at the same height and different release
+bytes at the same or a lower sequence. An identical release is accepted.
+A follower also checks the origin against its last successful receipt in
+`.uploaded-release.json`. If the origin lost that release, stop and restore
+the bucket from a verified copy before resuming.
+
+An address or key index that a release replaces stays in the
 bucket through the next publish, so a node still on the previous release can
 read it, and the publish after removes it. The file `.uploaded` in the archive
 directory records the bucket on its first line and then each name uploaded,
@@ -839,6 +853,36 @@ While a `generate` runs on an archive, `leani archive release`, `sign`,
 `publish` and `generate locator` on the same directory wait up to half a
 second for its lock, then fail with `another archive generate runs` and the
 directory.
+
+### Rotate or revoke a publisher
+
+The key in `--key-file` signs every generation. A co-signature covers only
+the exact bytes of one release. Plan a rotation before the next era closes.
+
+1. Pause the writer. Record the current release, its signatures, chain,
+   sequence and head hash outside the publishing host.
+2. Sign the current release with the replacement key using `archive sign`.
+   It retains the existing valid signatures. Run the publisher with the
+   replacement key and check that both signatures verify at the origin and
+   through the public mirror.
+3. Distribute the replacement address over an independently authenticated
+   channel. On each reader set `--signer` or `archive.remote.signers` to the
+   replacement address alone, set the corresponding threshold and restart.
+   The rollback record is scoped to the signer set and threshold. Verify
+   the release against the recorded checkpoint before changing that set.
+4. Pause the writer again. In an empty directory sign a byte-for-byte copy
+   of the same release with the replacement key alone. Install the resulting
+   `release.json.sig` beside the original, then resume with the replacement
+   key. Check that the replacement signer alone verifies the served release.
+
+If a key may have leaked, stop publishing immediately, revoke the bucket
+credentials and take readers trusting that key out of service. Skip the
+overlap. Verify the last good release independently before signing it with
+a clean key on a clean host. If any reader accepted untrusted data, restore a
+known-good backup and replay affected derived results. Removing a signature
+from the origin leaves existing copies valid. Every reader must withdraw
+trust in the old key, including clients using a built-in default. Those
+clients need an explicit override or a binary with an updated default.
 
 ## Answer `eth_getLogs` from a logs corpus
 
