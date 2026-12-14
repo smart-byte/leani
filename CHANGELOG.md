@@ -863,6 +863,7 @@ record, and documented RPC contracts.
 
 ### Fixed
 
+- Readers validate the signature threshold when reopening a cached archive release.
 - `eth_simulateV1` skips the unrelated account reads that preceded a
   simulation on a remote archive, even for an empty block.
 - Archive state read failures keep file paths and origin diagnostics out of

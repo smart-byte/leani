@@ -579,6 +579,19 @@ pub struct Trust {
     pub threshold: usize,
 }
 
+impl Trust {
+    fn check(&self, base: &Url) -> Result<(), ArchiveError> {
+        if self.threshold == 0 || self.threshold > self.signers.len() {
+            return Err(ArchiveError::Invalid(format!(
+                "{base}{RELEASE}: a threshold of {} among {} trusted signers",
+                self.threshold,
+                self.signers.len()
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// The chain a node reads releases of: its id, and its genesis hash when
 /// the node knows it.
 #[derive(Clone, Copy, Debug)]
@@ -659,6 +672,7 @@ pub fn read_kept_release(
     runtime: &Handle,
     releases: &Releases,
 ) -> Result<Option<VerifiedRelease>, ArchiveError> {
+    trust.check(base)?;
     let key = Releases::key(expected.chain_id, &trust.signers, trust.threshold);
     let signature = format!("{RELEASE}{SIGNATURE_SUFFIX}");
     let Some(kept) = releases
@@ -692,13 +706,7 @@ fn read_signed(
     fallback: bool,
 ) -> Result<Signed, ArchiveError> {
     let invalid = |reason: String| ArchiveError::Invalid(format!("{base}{RELEASE}: {reason}"));
-    if trust.threshold == 0 || trust.threshold > trust.signers.len() {
-        return Err(invalid(format!(
-            "a threshold of {} among {} trusted signers",
-            trust.threshold,
-            trust.signers.len()
-        )));
-    }
+    trust.check(base)?;
     let signature = format!("{RELEASE}{SIGNATURE_SUFFIX}");
     let key = Releases::key(expected.chain_id, &trust.signers, trust.threshold);
     let fetch = || {
@@ -2257,6 +2265,64 @@ mod tests {
 
     fn signer(key: &[u8; 32]) -> Address {
         sign_manifest(b"", key).expect("sign").0
+    }
+
+    #[test]
+    fn a_restart_refuses_an_invalid_threshold_even_without_a_kept_release() {
+        let directory = tempfile::tempdir().expect("directory");
+        let releases = Releases::open(&directory.path().join("releases.json")).expect("releases");
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let base = Url::parse("https://archive.example/").expect("url");
+        let expected = Expected {
+            chain_id: 1,
+            genesis_hash: None,
+        };
+        for threshold in [0, 2] {
+            let trust = Trust {
+                signers: vec![signer(&[7; 32])],
+                threshold,
+            };
+            assert!(
+                read_kept_release(&base, &trust, expected, runtime.handle(), &releases).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn retiring_a_key_excludes_its_releases_online_and_after_restart() {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("releases.json");
+        let published = Published::new();
+        let old = Trust {
+            signers: vec![signer(&[7; 32])],
+            threshold: 1,
+        };
+        let new = Trust {
+            signers: vec![signer(&[8; 32])],
+            threshold: 1,
+        };
+        let read = |trust| published.read(trust, Some(&Releases::open(&path).expect("reopen")));
+        published.release(10, &[[7; 32]], |_| {});
+        read(&old).expect("initial release");
+        assert!(
+            read(&new).is_err(),
+            "the old cache cannot establish the new trust"
+        );
+        published.release(10, &[[7; 32], [8; 32]], |_| {});
+        let previous = read(&old).expect("old signer");
+        let current = read(&new).expect("new signer");
+        assert_eq!(current.digest, previous.digest);
+        published.release(11, &[[7; 32]], |_| {});
+        assert!(
+            published.read(&new, None).is_err(),
+            "a fresh node refuses the retired signer"
+        );
+        assert_eq!(read(&new).expect("kept").digest, current.digest);
+        published.release(11, &[[8; 32]], |_| {});
+        assert_eq!(read(&new).expect("advance").release.sequence, 11);
+        assert!(published.read(&old, None).is_err());
+        published.files.lock().expect("files").clear();
+        assert_eq!(read(&new).expect("restart").release.sequence, 11);
     }
 
     /// A release counts once `threshold` distinct trusted signers signed its
