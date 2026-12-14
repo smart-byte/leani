@@ -313,6 +313,35 @@ impl TryFrom<u32> for WriteOperation {
     }
 }
 
+/// What the `leani.chain` import reads of the chain's state after a block.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum ChainRead {
+    /// An account: its balance, 32 bytes big-endian, its nonce, 8 bytes
+    /// big-endian, and its code hash.
+    Account = 0,
+    /// A storage slot's 32 bytes.
+    Storage = 1,
+    /// An account's code, empty without code.
+    Code = 2,
+    /// The block's hash: none for a block the state does not hold.
+    BlockHash = 3,
+}
+
+impl TryFrom<u32> for ChainRead {
+    type Error = u32;
+
+    fn try_from(code: u32) -> Result<Self, u32> {
+        Ok(match code {
+            0 => Self::Account,
+            1 => Self::Storage,
+            2 => Self::Code,
+            3 => Self::BlockHash,
+            other => return Err(other),
+        })
+    }
+}
+
 /// The material to keep. An empty list matches everything.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

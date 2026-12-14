@@ -6,6 +6,7 @@ resolver = "3"
 members = [
   "abi-probe",
   "block-gas",
+  "chain-reads",
   "erc20-transfers",
   "event-decoder",
   "token-volume",

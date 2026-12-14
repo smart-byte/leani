@@ -28,11 +28,16 @@
 //! | `take_value` | `(dst)` | copy the last read or scan result to `dst` |
 //! | `write` | `(operation, name, name_len, key, key_len, value, value_len) -> i32` | a [`WriteOperation`] |
 //! | `emit` | `(kind, kind_len, key, key_len, delete, payload, payload_len)` | publish a change |
+//! | `chain` | `(read, block: i64, address, slot) -> i32` | length of what a [`ChainRead`] reads of the chain's state after `block`, or -1 for a block hash the state does not hold; `address` is 20 bytes, `slot` 32 |
 //!
-//! State imports are available only in `leani_reduce`, and reads only in
-//! ordered reduction.
+//! State imports are available only in `leani_reduce`, and reads of the
+//! processor's own state only in ordered reduction. A module that imports
+//! `chain` declares that it reads chain state, which a node without an
+//! archive refuses to load.
 
-use crate::{Error, Hash, MapInput, Processor, ReduceInput, Store, WriteOperation};
+use crate::{
+    Address, ChainRead, Error, Hash, MapInput, Processor, ReduceInput, Store, Word, WriteOperation,
+};
 
 #[link(wasm_import_module = "leani")]
 unsafe extern "C" {
@@ -85,6 +90,10 @@ unsafe extern "C" {
         payload: *const u8,
         payload_len: usize,
     );
+    /// Returns the length of what was read, or -1 for a block hash the
+    /// state does not hold.
+    #[link_name = "chain"]
+    fn host_chain(read: u32, block: u64, address: *const u8, slot: *const u8) -> i32;
 }
 
 // Wasm32 pointers are 32 bits wide.
@@ -221,6 +230,18 @@ pub(crate) fn emit(kind: &str, key: &[u8], delete: bool, payload: &[u8]) {
             payload.len(),
         );
     }
+}
+
+pub(crate) fn chain(
+    read: ChainRead,
+    block: u64,
+    address: &Address,
+    slot: &Word,
+) -> Option<Vec<u8>> {
+    // SAFETY: the host only reads the 20 bytes at `address` and the 32 at
+    // `slot`.
+    let len = unsafe { host_chain(read as u32, block, address.as_ptr(), slot.as_ptr()) };
+    (len >= 0).then(|| take(len))
 }
 
 pub(crate) fn keccak256(bytes: &[u8]) -> Hash {
