@@ -11,8 +11,8 @@ pub use extension::{
     QueryContext, QueryExtension, QueryExtensionRegistration, QueryExtensionSummary,
 };
 pub use extensions::{
-    BlobsQueryExtension, BlockSummaryQueryExtension, Erc20QueryExtension,
-    UniswapObservationsQueryExtension, UniswapQueryExtension,
+    AccountStateQueryExtension, BlobsQueryExtension, BlockSummaryQueryExtension,
+    Erc20QueryExtension, UniswapObservationsQueryExtension, UniswapQueryExtension,
 };
 pub use processor_changes::{ProcessorAdmin, ProcessorAdminError, ProcessorChange};
 
@@ -67,7 +67,7 @@ use leani_store_sqlite::{
     ConsumerRole, ConsumerStartPosition, DeliveryStreamKind, DurableConsumer, LIVE_GAP_CHANGE_KIND,
     OutputBounds, OutputQuery, PortableSavepoint, ProcessorArtifactStats, ProcessorRunState,
     QuerySnapshotEntity, RecoveryCheckpoint, SqliteStore, StoreError, UnacknowledgedDelivery,
-    decode_live_gap_notice, default_delivery_stream_id,
+    decode_live_gap_notice, default_delivery_stream_id, encoded_change_array_bytes,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -247,6 +247,14 @@ impl Default for ReadinessHandle {
 #[derive(Clone)]
 pub struct ApiConfig {
     pub chain_id: leani_primitives::ChainId,
+    /// What JSON-RPC answers state reads and `eth_call` from, as the
+    /// capability report names it: `indexed_or_proven_state` for an
+    /// `account-state` index or proofs, `archived` for an archive alone,
+    /// `None` when nothing does.
+    pub call_coverage: Option<&'static str>,
+    /// Whether the node serves an archive, whose corpus reads `/metrics`
+    /// counts by record kind.
+    pub archive: bool,
     pub default_page_size: usize,
     pub max_page_size: usize,
     pub stream_batch_size: usize,
@@ -344,6 +352,8 @@ impl Default for ApiConfig {
     fn default() -> Self {
         Self {
             chain_id: leani_primitives::ChainId(1),
+            call_coverage: None,
+            archive: false,
             default_page_size: 100,
             max_page_size: MAX_PAGE_SIZE,
             stream_batch_size: 100,
@@ -381,6 +391,8 @@ impl std::fmt::Debug for ApiConfig {
         formatter
             .debug_struct("ApiConfig")
             .field("chain_id", &self.chain_id)
+            .field("call_coverage", &self.call_coverage)
+            .field("archive", &self.archive)
             .field("default_page_size", &self.default_page_size)
             .field("max_page_size", &self.max_page_size)
             .field("stream_batch_size", &self.stream_batch_size)
@@ -1009,8 +1021,12 @@ impl ApiState {
                 )));
             }
         }
-        let capabilities =
-            capabilities_response(self.config.chain_id.0, &map, &self.query_extensions);
+        let capabilities = capabilities_response(
+            self.config.chain_id.0,
+            self.config.call_coverage,
+            &map,
+            &self.query_extensions,
+        );
         *self
             .processors
             .write()
@@ -1027,7 +1043,9 @@ impl ApiState {
 #[derive(Clone)]
 struct ApiState {
     store: SqliteStore,
-    primary: Arc<dyn Processor>,
+    /// The first processor, which `/v1/status` names; none on a node that
+    /// only serves an archive.
+    primary: Option<Arc<dyn Processor>>,
     processors: Arc<std::sync::RwLock<Arc<ApiProcessors>>>,
     /// One processor change at a time, from the node's answer to the swap,
     /// so an older answer never replaces a newer one.
@@ -1043,7 +1061,10 @@ impl std::fmt::Debug for ApiState {
         formatter
             .debug_struct("ApiState")
             .field("store", &self.store)
-            .field("primary", &self.primary.descriptor())
+            .field(
+                "primary",
+                &self.primary.as_ref().map(|primary| primary.descriptor()),
+            )
             .field(
                 "processors",
                 &self.processors().map.keys().collect::<Vec<_>>(),
@@ -1085,7 +1106,10 @@ struct EthereumRpcMethods {
 #[derive(Clone, Copy, Debug, Serialize)]
 struct RpcMethodCapability {
     supported: bool,
-    reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coverage: Option<&'static str>,
 }
 
 struct PreparedQueryExtension {
@@ -1259,10 +1283,7 @@ pub fn router_with_processors(
         allowed_hosts: lowercase_set(&config.allowed_hosts),
         allowed_origins: normalized_origins(&config.allowed_origins),
     });
-    let primary = processors
-        .first()
-        .cloned()
-        .ok_or_else(|| ApiError::invalid("at least one processor must be registered"))?;
+    let primary = processors.first().cloned();
     let mut registry = BTreeMap::new();
     for processor in processors {
         let instance = processor.descriptor().instance.to_string();
@@ -1279,7 +1300,12 @@ pub fn router_with_processors(
         .collect::<Vec<_>>();
     let query_extensions = Arc::new(mounted_extensions);
     let processors = ApiProcessors {
-        capabilities: capabilities_response(config.chain_id.0, &registry, &query_extensions),
+        capabilities: capabilities_response(
+            config.chain_id.0,
+            config.call_coverage,
+            &registry,
+            &query_extensions,
+        ),
         map: registry,
         on_demand: config.on_demand_processors.clone(),
         subscriptions: config.application_subscription_processors.clone(),
@@ -1562,7 +1588,8 @@ struct StatusResponse {
     chain_id: u64,
     uptime_seconds: u64,
     database_bytes: u64,
-    processor: ProcessorSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    processor: Option<ProcessorSummary>,
     processors: Vec<ProcessorSummary>,
     readiness: ReadinessSnapshot,
 }
@@ -1578,7 +1605,10 @@ async fn status(State(state): State<ApiState>) -> Result<Json<StatusResponse>, A
         chain_id: state.config.chain_id.0,
         uptime_seconds: state.started.elapsed().as_secs(),
         database_bytes: store_stats.database_bytes,
-        processor: processor_summary(&state, state.primary.as_ref()),
+        processor: state
+            .primary
+            .as_deref()
+            .map(|primary| processor_summary(&state, primary)),
         processors,
         readiness: state.config.readiness.snapshot(),
     }))
@@ -1629,6 +1659,20 @@ struct NetworkProcessorStatus {
     run_state: &'static str,
     pause_reason: Option<String>,
     live_gap: Option<LiveGapStatus>,
+    /// The blocks the live lane set aside because their reducer's input was
+    /// unavailable, absent without any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deferred_blocks: Option<DeferredBlocksStatus>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeferredBlocksStatus {
+    blocks: u64,
+    oldest_block: u64,
+    /// What the lowest of them waits for, in words.
+    oldest_waits_for: String,
+    oldest_since_unix_ms: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -1637,6 +1681,11 @@ struct LiveGapStatus {
     first_unapplied_block: u64,
     first_unapplied_hash: String,
     required_delivery_bytes: String,
+    /// When the lane stopped applying, in Unix milliseconds.
+    since_unix_ms: String,
+    /// What the lane waits for, in words, where it said so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    waits_for: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -1711,6 +1760,18 @@ async fn network_status(
                 first_unapplied_block: gap.first_unapplied.number.0,
                 first_unapplied_hash: hash_hex(gap.first_unapplied.hash),
                 required_delivery_bytes: gap.required_delivery_bytes.to_string(),
+                since_unix_ms: gap.created_at_unix_ms.to_string(),
+                waits_for: gap.detail,
+            });
+        let deferred_blocks = state
+            .store
+            .deferred_live_block_stats(processor.descriptor())
+            .await?
+            .map(|deferred| DeferredBlocksStatus {
+                blocks: deferred.blocks,
+                oldest_block: deferred.oldest_block.0,
+                oldest_waits_for: deferred.oldest_reason,
+                oldest_since_unix_ms: deferred.oldest_deferred_at_unix_ms.to_string(),
             });
         let instance = processor.descriptor().instance.to_string();
         let on_demand = view.on_demand.contains(&instance);
@@ -1772,6 +1833,7 @@ async fn network_status(
                 .map_or("not_started", |runtime| run_state_name(runtime.state)),
             pause_reason: runtime.and_then(|runtime| runtime.reason),
             live_gap,
+            deferred_blocks,
             coverage,
         });
     }
@@ -1992,6 +2054,7 @@ fn processor_summaries_with_extensions(
 
 fn capabilities_response(
     chain_id: u64,
+    call_coverage: Option<&'static str>,
     processors: &BTreeMap<String, Arc<dyn Processor>>,
     query_extensions: &[MountedQueryExtension],
 ) -> CapabilitiesResponse {
@@ -2000,8 +2063,9 @@ fn capabilities_response(
         ethereum_rpc: EthereumRpcCapabilities {
             methods: EthereumRpcMethods {
                 eth_call: RpcMethodCapability {
-                    supported: false,
-                    reason: "evm_state_unavailable",
+                    supported: call_coverage.is_some(),
+                    reason: call_coverage.is_none().then_some("evm_state_unavailable"),
+                    coverage: call_coverage,
                 },
             },
         },
@@ -3000,6 +3064,9 @@ async fn metrics(State(state): State<ApiState>) -> Result<Response, ApiError> {
         state.started.elapsed().as_secs()
     )?;
     append_network_metrics(&mut output, &network)?;
+    if state.config.archive {
+        append_archive_metrics(&mut output)?;
+    }
     for (name, value) in [
         ("database_bytes", store_metrics.database_bytes),
         ("freelist_bytes", store_metrics.freelist_bytes),
@@ -3384,6 +3451,13 @@ async fn append_processor_metrics(output: &mut String, state: &ApiState) -> Resu
                 descriptor.id, descriptor.instance, gap.required_delivery_bytes
             )?;
         }
+        if let Some(deferred) = state.store.deferred_live_block_stats(descriptor).await? {
+            writeln!(
+                output,
+                "leani_processor_deferred_blocks{{processor=\"{}\",instance=\"{}\"}} {}",
+                descriptor.id, descriptor.instance, deferred.blocks
+            )?;
+        }
         writeln!(
             output,
             "leani_processor_head_block{{processor=\"{}\",instance=\"{}\"}} {}",
@@ -3494,6 +3568,42 @@ async fn append_processor_metrics(output: &mut String, state: &ApiState) -> Resu
                 )?;
             }
         }
+    }
+    Ok(())
+}
+
+/// What the archive's reads took from its corpus files by record kind, so
+/// an operator sees which index parts a node reading over the network
+/// fetches.
+fn append_archive_metrics(output: &mut String) -> std::fmt::Result {
+    use std::fmt::Write as _;
+    let reads = leani_retro_bal::record_reads();
+    writeln!(
+        output,
+        "# HELP leani_archive_record_reads_total Corpus records read from disk or the network, by kind; cache hits left out."
+    )?;
+    writeln!(output, "# TYPE leani_archive_record_reads_total counter")?;
+    for read in &reads {
+        writeln!(
+            output,
+            "leani_archive_record_reads_total{{record=\"{}\"}} {}",
+            read.name, read.reads
+        )?;
+    }
+    writeln!(
+        output,
+        "# HELP leani_archive_record_read_bytes_total Bytes of corpus records read from disk or the network, by kind."
+    )?;
+    writeln!(
+        output,
+        "# TYPE leani_archive_record_read_bytes_total counter"
+    )?;
+    for read in &reads {
+        writeln!(
+            output,
+            "leani_archive_record_read_bytes_total{{record=\"{}\"}} {}",
+            read.name, read.bytes
+        )?;
     }
     Ok(())
 }
@@ -4536,6 +4646,8 @@ struct BackfillConsumerStreamState {
     stream_id: String,
     consumer_id: String,
     fetch_after: u64,
+    // A previous session with wider limits may have delivered further.
+    delivered_in_session: u64,
     fetched: VecDeque<ChangeRecord>,
     pending_progress_unit: Vec<ChangeRecord>,
     ready_progress_unit: Option<HistoryProgressUnit>,
@@ -4925,9 +5037,9 @@ async fn poll_live_consumer(
         )
         .unwrap_or(MAX_PAGE_SIZE)
         .min(MAX_PAGE_SIZE);
-        match stream_state
-            .state
-            .store
+        let store = stream_state.state.store.clone();
+        let changed = store.wait_for_delivery_changes();
+        match store
             .consumer_changes_after_in_stream(
                 stream_state.processor.descriptor(),
                 &stream_state.stream_id,
@@ -4956,7 +5068,7 @@ async fn poll_live_consumer(
             }
             Ok(_) => {
                 tokio::select! {
-                    () = stream_state.state.store.wait_for_delivery_changes() => {}
+                    () = changed => {}
                     () = tokio::time::sleep_until(heartbeat_due) => {
                         if !live_stream_session_is_current(&stream_state).await {
                             stream_state.terminal = true;
@@ -5233,9 +5345,8 @@ fn live_record(stream_state: &LiveConsumerStreamState, record: ChangeRecord) -> 
     )
     .map_err(|error| error.to_string())
     .and_then(|change| {
-        let bytes = serde_json::to_vec(&change)
-            .map_err(|error| format!("encode delivery change: {error}"))?;
-        Ok((change, u64::try_from(bytes.len()).unwrap_or(u64::MAX)))
+        let bytes = encoded_event_bytes(&change)?;
+        Ok((change, bytes))
     });
     LiveRecord { record, change }
 }
@@ -5301,13 +5412,14 @@ fn stricter_stream_batch_limits(
 ) -> Result<DeliveryBatchLimits, ApiError> {
     let persisted_delay_ms = u64::try_from(persisted.maximum_delay.as_millis())
         .map_err(|_| ApiError::invalid("persisted delivery delay exceeds the wire range"))?;
+    let maximum_encoded_bytes = requested
+        .maximum_encoded_bytes
+        .unwrap_or(persisted.maximum_encoded_bytes);
     let effective = DeliveryBatchLimits {
         target_encoded_bytes: requested
             .target_encoded_bytes
-            .unwrap_or(persisted.target_encoded_bytes),
-        maximum_encoded_bytes: requested
-            .maximum_encoded_bytes
-            .unwrap_or(persisted.maximum_encoded_bytes),
+            .unwrap_or(persisted.target_encoded_bytes.min(maximum_encoded_bytes)),
+        maximum_encoded_bytes,
         maximum_events: requested.maximum_events.unwrap_or(persisted.maximum_events),
         maximum_processed_blocks: requested
             .maximum_processed_blocks
@@ -5420,6 +5532,7 @@ async fn stream_backfill_consumer(
         stream_id: stream_id.clone(),
         consumer_id: consumer.clone(),
         fetch_after: durable_consumer.acknowledged_sequence,
+        delivered_in_session: durable_consumer.acknowledged_sequence,
         fetched: VecDeque::new(),
         pending_progress_unit: Vec::new(),
         ready_progress_unit: None,
@@ -5516,17 +5629,17 @@ async fn poll_backfill_consumer(
         if let Some(unit) = stream_state.ready_progress_unit.take() {
             let limits = stream_state.batch_limits;
             if history_unit_exceeds_limits(&unit, limits) {
-                stream_state.terminal = true;
-                return Some((
-                    Ok(ndjson_failure(
+                stream_state.ready_progress_unit = Some(unit);
+                return Some(
+                    end_backfill_stream(
+                        stream_state,
+                        heartbeat_due,
                         "single_progress_unit_exceeds_delivery_batch_limit",
                         "one committed history progress unit exceeds the configured delivery batch maximum"
                             .to_owned(),
-                        None,
-                        None,
-                    )),
-                    stream_state,
-                ));
+                    )
+                    .await,
+                );
             }
             if stream_state
                 .pending_batch
@@ -5590,9 +5703,9 @@ async fn poll_backfill_consumer(
             continue;
         }
 
-        match stream_state
-            .state
-            .store
+        let store = stream_state.state.store.clone();
+        let changed = store.wait_for_delivery_changes();
+        match store
             .consumer_changes_after_in_stream(
                 stream_state.processor.descriptor(),
                 &stream_state.stream_id,
@@ -5634,7 +5747,7 @@ async fn poll_backfill_consumer(
                 // schedule meanwhile. They leave the batch as it is.
                 let wake_at = batch_due.map_or(heartbeat_due, |due| due.min(heartbeat_due));
                 tokio::select! {
-                    () = stream_state.state.store.wait_for_delivery_changes() => {}
+                    () = changed => {}
                     () = tokio::time::sleep_until(wake_at) => {
                         if batch_due.is_some_and(|due| due <= tokio::time::Instant::now()) {
                             continue;
@@ -5731,7 +5844,9 @@ async fn end_backfill_stream(
             .await
             .ok()
             .flatten()
-            .is_none_or(|consumer| consumer.acknowledged_sequence >= consumer.delivered_sequence);
+            .is_none_or(|consumer| {
+                consumer.acknowledged_sequence >= stream_state.delivered_in_session
+            });
         if acknowledged {
             break;
         }
@@ -5912,13 +6027,8 @@ fn build_history_progress_unit(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let encoded_change_bytes = changes.iter().try_fold(0_u64, |total, change| {
-        let bytes = serde_json::to_vec(change)
-            .map_err(|error| format!("encode history change: {error}"))?;
         total
-            .checked_add(
-                u64::try_from(bytes.len())
-                    .map_err(|_| "encoded history change is too large".to_owned())?,
-            )
+            .checked_add(encoded_event_bytes(change)?)
             .ok_or_else(|| "encoded history batch size overflowed".to_owned())
     })?;
     Ok(HistoryProgressUnit {
@@ -5935,10 +6045,27 @@ fn build_history_progress_unit(
     })
 }
 
-fn encoded_change_array_bytes(encoded_change_bytes: u64, events: usize) -> u64 {
-    encoded_change_bytes
-        .saturating_add(u64::try_from(events.saturating_sub(1)).unwrap_or(u64::MAX))
-        .saturating_add(2)
+fn encoded_event_bytes(change: &ChangeEnvelope) -> Result<u64, String> {
+    struct Size(usize);
+
+    impl std::io::Write for Size {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_add(bytes.len())
+                .ok_or_else(|| std::io::Error::other("encoded delivery change is too large"))?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut size = Size(0);
+    serde_json::to_writer(&mut size, change)
+        .map_err(|error| format!("encode delivery change: {error}"))?;
+    u64::try_from(size.0).map_err(|_| "encoded delivery change is too large".to_owned())
 }
 
 fn history_unit_exceeds_limits(unit: &HistoryProgressUnit, limits: DeliveryBatchLimits) -> bool {
@@ -6052,6 +6179,7 @@ async fn emit_history_batch(
         stream_state.terminal = true;
         return (Ok(failure), stream_state);
     }
+    stream_state.delivered_in_session = delivered_through;
     (Ok(ndjson_line_or_error(&batch)), stream_state)
 }
 
@@ -6063,14 +6191,14 @@ fn consumer_stream_batch(
 ) -> Result<ConsumerStreamBatch, String> {
     let first_cursor = pending.changes.first().map(|change| change.cursor.clone());
     let last_cursor = pending.changes.last().map(|change| change.cursor.clone());
-    let encoded_event_payload =
-        serde_json::to_vec(&pending.changes).map_err(|error| error.to_string())?;
+    let encoded = encoded_change_array_bytes(pending.encoded_change_bytes, pending.changes.len());
     let transmitted_event_bytes = if gzip {
-        gzip_member(&encoded_event_payload)
-            .map_err(|error| error.to_string())?
-            .len()
+        let payload = serde_json::to_vec(&pending.changes).map_err(|error| error.to_string())?;
+        let bytes = gzip_member(&payload).map_err(|error| error.to_string())?;
+        u64::try_from(bytes.len())
+            .map_err(|_| "compressed event payload is too large".to_owned())?
     } else {
-        encoded_event_payload.len()
+        encoded
     };
     Ok(ConsumerStreamBatch {
         record_type: "batch",
@@ -6084,7 +6212,7 @@ fn consumer_stream_batch(
         domain_change_count: pending.domain_changes.to_string(),
         progress_unit_count: pending.progress_units.to_string(),
         raw_payload_bytes: pending.raw_payload_bytes.to_string(),
-        uncompressed_encoded_bytes: encoded_event_payload.len().to_string(),
+        uncompressed_encoded_bytes: encoded.to_string(),
         transmitted_bytes: transmitted_event_bytes.to_string(),
         build_delay_ms: pending.started.elapsed().as_millis().to_string(),
         first_cursor,
@@ -7976,11 +8104,49 @@ pub fn change_envelope_json(
     serde_json::to_value(envelope).map_err(ApiError::from)
 }
 
-#[allow(clippy::too_many_lines)]
 fn render_change_envelope(
     processor: &dyn Processor,
     cursor: String,
     record: ChangeRecord,
+) -> Result<ChangeEnvelope, ApiError> {
+    render_envelope(processor.descriptor(), cursor, record, &|change| {
+        processor.change_json(change)
+    })
+}
+
+/// Measure a history event with the same cursor and representation its
+/// delivery stream uses. Install as [`leani_store_sqlite::StoreConfig::history_event_size`]
+/// when the store publishes HTTP backfills.
+///
+/// # Errors
+///
+/// Returns an encoding error when the cursor or event cannot be rendered.
+pub fn history_event_size(
+    processor: &ProcessorDescriptor,
+    epoch: [u8; 16],
+    stream_id: &str,
+    record: ChangeRecord,
+    change_json: &leani_store_sqlite::ChangeRenderer<'_>,
+) -> Result<u64, StoreError> {
+    let cursor = stream_cursor(
+        epoch,
+        record.cursor.chain_id.0,
+        processor,
+        stream_id,
+        record.cursor.sequence,
+    )
+    .map_err(|error| StoreError::Encoding(error.to_string()))?;
+    let envelope = render_envelope(processor, cursor, record, change_json)
+        .map_err(|error| StoreError::Encoding(error.to_string()))?;
+    encoded_event_bytes(&envelope).map_err(StoreError::Encoding)
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_envelope(
+    processor: &ProcessorDescriptor,
+    cursor: String,
+    record: ChangeRecord,
+    change_json: &leani_store_sqlite::ChangeRenderer<'_>,
 ) -> Result<ChangeEnvelope, ApiError> {
     let data = match record.change.operation {
         ChangeOperation::Delete => None,
@@ -8048,12 +8214,11 @@ fn render_change_envelope(
                 })?;
             Some(serde_json::to_value(UniswapPoolPrice::from(&entity))?)
         }
-        ChangeOperation::Upsert => processor
-            .change_json(&record.change)
+        ChangeOperation::Upsert => change_json(&record.change)
             .map_err(|error| {
                 ApiError::internal(&format!(
                     "processor {} could not render change JSON: {error}",
-                    processor.descriptor().id
+                    processor.id
                 ))
             })?
             .or_else(|| {
@@ -8092,7 +8257,7 @@ fn render_change_envelope(
         }),
         finality: finality_name(record.finality),
         kind: format!("{}.{}", record.change.kind, suffix),
-        schema: processor.descriptor().schemas.change_schema.clone(),
+        schema: processor.schemas.change_schema.clone(),
         key: Some(format!("0x{}", hex::encode(record.change.key))),
         data,
         coverage: None,
@@ -8164,12 +8329,28 @@ fn encode_stream_cursor(
     stream_id: &str,
     sequence: u64,
 ) -> Result<String, ApiError> {
+    stream_cursor(
+        state.store.epoch(),
+        state.config.chain_id.0,
+        processor.descriptor(),
+        stream_id,
+        sequence,
+    )
+}
+
+fn stream_cursor(
+    epoch: [u8; 16],
+    chain_id: u64,
+    processor: &ProcessorDescriptor,
+    stream_id: &str,
+    sequence: u64,
+) -> Result<String, ApiError> {
     encode_cursor(&StreamApiCursor {
         version: 3,
-        epoch: state.store.epoch(),
-        chain_id: state.config.chain_id.0,
-        processor_id: processor.descriptor().instance.to_string(),
-        processor_version: processor.descriptor().version.to_string(),
+        epoch,
+        chain_id,
+        processor_id: processor.instance.to_string(),
+        processor_version: processor.version.to_string(),
         stream_id: stream_id.to_owned(),
         sequence,
     })
@@ -9244,6 +9425,29 @@ mod tests {
     }
 
     #[test]
+    fn a_smaller_stream_byte_limit_also_lowers_an_implicit_target() {
+        let persisted = DeliveryBatchLimits::history_default();
+        let requested = ConsumerStreamBatchingQuery {
+            maximum_encoded_bytes: Some(65_536),
+            ..ConsumerStreamBatchingQuery::default()
+        };
+        let effective = stricter_stream_batch_limits(persisted, requested)
+            .expect("only the byte limit was set");
+        assert_eq!(effective.maximum_encoded_bytes, 65_536);
+        assert_eq!(effective.target_encoded_bytes, 65_536);
+        assert!(
+            stricter_stream_batch_limits(
+                persisted,
+                ConsumerStreamBatchingQuery {
+                    target_encoded_bytes: Some(65_537),
+                    ..requested
+                }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn stream_batching_overrides_can_only_tighten_durable_limits() {
         let persisted = DeliveryBatchLimits::history_default();
         let effective = stricter_stream_batch_limits(
@@ -9775,9 +9979,9 @@ mod tests {
         let query_extensions = Arc::new(Vec::new());
         let state = ApiState {
             store,
-            primary: processor.clone(),
+            primary: Some(processor.clone()),
             processors: Arc::new(std::sync::RwLock::new(Arc::new(ApiProcessors {
-                capabilities: capabilities_response(1, &processors, &query_extensions),
+                capabilities: capabilities_response(1, None, &processors, &query_extensions),
                 map: Arc::unwrap_or_clone(processors),
                 on_demand: BTreeSet::new(),
                 subscriptions: BTreeSet::new(),
@@ -10541,7 +10745,7 @@ mod tests {
 
     #[tokio::test]
     async fn latest_uniswap_observation_needs_no_retained_canonical_block() {
-        // Audit Processor-9: the latest observation needed a retained
+        // The latest observation needed a retained
         // canonical block, which a backfilled block does not leave, so it
         // answered 404 for an indexed observation.
         let directory = tempfile::tempdir().expect("tempdir");
@@ -10759,9 +10963,9 @@ mod tests {
         let query_extensions = Arc::new(Vec::new());
         let state = ApiState {
             store,
-            primary: processor.clone(),
+            primary: Some(processor.clone()),
             processors: Arc::new(std::sync::RwLock::new(Arc::new(ApiProcessors {
-                capabilities: capabilities_response(1, &processors, &query_extensions),
+                capabilities: capabilities_response(1, None, &processors, &query_extensions),
                 map: Arc::unwrap_or_clone(processors),
                 on_demand: BTreeSet::new(),
                 subscriptions: BTreeSet::new(),
@@ -11286,18 +11490,30 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
     async fn failed_backfill_stream_delivers_its_committed_batch_before_the_failure() {
+        history_failure_after_batch(false).await;
+    }
+
+    #[tokio::test]
+    async fn an_oversized_progress_unit_keeps_the_preceding_batch_acknowledgeable() {
+        history_failure_after_batch(true).await;
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn history_failure_after_batch(oversized: bool) {
         use leani_primitives::ProcessorCursor;
         use leani_testkit::{BlockLocalCounter, fixture_frame};
 
         let directory = tempfile::tempdir().expect("tempdir");
-        let store = SqliteStore::open(leani_store_sqlite::StoreConfig::new(
-            directory.path().join("node.sqlite"),
-        ))
-        .await
-        .expect("store");
-        let processor = Arc::new(BlockLocalCounter::default().with_split_delivery());
+        let mut config = leani_store_sqlite::StoreConfig::new(directory.path().join("node.sqlite"));
+        config.history_event_size = Some(history_event_size);
+        let store = SqliteStore::open(config).await.expect("store");
+        let processor = BlockLocalCounter::default().with_split_delivery();
+        let processor = Arc::new(if oversized {
+            processor.with_output_none()
+        } else {
+            processor
+        });
         store
             .register_processor(processor.descriptor())
             .await
@@ -11361,7 +11577,7 @@ mod tests {
             )
             .await
             .expect("subscription");
-        // The job committed block 1, then failed before block 2.
+        // The first unit fits even the narrowest stream.
         let frame = fixture_frame(1, BlockHash::ZERO);
         let delta = processor.map(&frame).await.expect("map");
         store
@@ -11383,6 +11599,54 @@ mod tests {
             )
             .await
             .expect("history apply");
+        if oversized {
+            let mut parent = frame.block.hash;
+            let mut items = Vec::new();
+            for block in 2..=3 {
+                let frame = fixture_frame(block, parent);
+                parent = frame.block.hash;
+                items.push(leani_store_sqlite::HistoricalBatchItem {
+                    delta: processor.map(&frame).await.expect("map"),
+                    finality: Finality::Finalized,
+                    publish_changes: true,
+                    skipped: Vec::new(),
+                });
+            }
+            store
+                .commit_historical_microbatch(
+                    processor.as_ref(),
+                    leani_store_sqlite::HistoricalBatchMode::Apply,
+                    &items,
+                    &[],
+                    &stream_id,
+                    subscription_id,
+                    b"checkpoint",
+                    1,
+                    false,
+                    leani_store_sqlite::HistoricalCommitLimits {
+                        maximum_changes: 10,
+                        maximum_encoded_bytes: 1 << 20,
+                    },
+                )
+                .await
+                .expect("two-block unit");
+            let previous = store
+                .changes_in_stream(processor.descriptor(), &stream_id, frame.chain_id, 0, 100)
+                .await
+                .expect("previous delivery");
+            // A previous session with wider limits delivered both units.
+            assert!(
+                store
+                    .record_consumer_delivery_in_stream(
+                        &stream_id,
+                        "destination",
+                        None,
+                        previous.last().expect("second unit").cursor.sequence,
+                    )
+                    .await
+                    .expect("unacknowledged delivery")
+            );
+        }
         let control = Arc::new(StaticBackfillControl {
             status: BackfillStatus {
                 id: subscription_id.to_owned(),
@@ -11399,16 +11663,20 @@ mod tests {
                     to_block: 3,
                 }],
                 requested_blocks: 3,
-                processed_blocks: 1,
-                remaining_blocks: 2,
+                processed_blocks: if oversized { 3 } else { 1 },
+                remaining_blocks: if oversized { 0 } else { 2 },
                 captured_finalized_target: Some(3),
                 mode: BackfillExecutionMode::FillMissing,
                 batching: None,
-                state: BackfillState::Failed,
+                state: if oversized {
+                    BackfillState::Draining
+                } else {
+                    BackfillState::Failed
+                },
                 attempts: 1,
                 updated_at_unix_ms: 1,
                 report: None,
-                last_error: Some("source unavailable at block 2".to_owned()),
+                last_error: (!oversized).then(|| "source unavailable at block 2".to_owned()),
             },
         });
         let app = router_with_processors(
@@ -11417,10 +11685,10 @@ mod tests {
             Vec::new(),
             ApiConfig {
                 backfill_control: Some(control),
-                // The one committed block never fills a batch, and its delay
-                // outlasts the test: only the failure can release it.
+                // A failed job flushes the pending batch even before its
+                // delay. A narrower stream cannot split the second unit.
                 history_batch_limits: DeliveryBatchLimits {
-                    maximum_processed_blocks: 100,
+                    maximum_processed_blocks: if oversized { 1 } else { 100 },
                     maximum_delay: Duration::from_secs(600),
                     ..ApiConfig::default().history_batch_limits
                 },
@@ -11470,15 +11738,26 @@ mod tests {
         assert_eq!(acknowledged.status(), StatusCode::OK);
         // The stream holds its session, with heartbeats, until that
         // acknowledgement; only then does it end with the failure.
-        let failure = loop {
-            let record = next_ndjson_record(&mut body, &mut buffered).await;
-            if record["type"] != "heartbeat" {
-                break record;
+        let failure = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let record = next_ndjson_record(&mut body, &mut buffered).await;
+                if record["type"] != "heartbeat" {
+                    break record;
+                }
             }
-        };
+        })
+        .await
+        .expect("only this session's deliveries must be acknowledged");
         assert_eq!(failure["type"], "error", "unexpected record: {failure}");
-        assert_eq!(failure["code"], "backfill_failed");
-        assert_eq!(failure["message"], "source unavailable at block 2");
+        if oversized {
+            assert_eq!(
+                failure["code"],
+                "single_progress_unit_exceeds_delivery_batch_limit"
+            );
+        } else {
+            assert_eq!(failure["code"], "backfill_failed");
+            assert_eq!(failure["message"], "source unavailable at block 2");
+        }
         let consumer = store
             .consumer_in_stream(processor.descriptor(), &stream_id, "destination")
             .await
@@ -11494,10 +11773,29 @@ mod tests {
             )
             .await
             .expect("records");
+        let size = history_event_size(
+            processor.descriptor(),
+            store.epoch(),
+            &stream_id,
+            records[0].clone(),
+            &|change| processor.change_json(change),
+        )
+        .expect("encoded size");
+        assert_eq!(
+            batch["uncompressedEncodedBytes"],
+            encoded_change_array_bytes(size, 1).to_string()
+        );
         assert_eq!(
             Some(consumer.acknowledged_sequence),
-            records.last().map(|record| record.cursor.sequence),
-            "every committed record is acknowledged"
+            if oversized {
+                records
+                    .iter()
+                    .find(|r| r.change.kind == "system.backfill_progress")
+            } else {
+                records.last()
+            }
+            .map(|record| record.cursor.sequence),
+            "every delivered record is acknowledged"
         );
     }
 
@@ -12497,7 +12795,7 @@ mod tests {
             .expect("response");
         assert_eq!(create.status(), StatusCode::CREATED);
 
-        // Audit H24: the credential is required once the consumer has one.
+        // The credential is required once the consumer has one.
         let unauthenticated = router
             .clone()
             .oneshot(
@@ -12585,7 +12883,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn consumer_credentials_guard_every_consumer_scoped_route() {
-        // Audit H24 and Auth-4: a credential was checked only when a request
+        // A credential was checked only when a request
         // sent one, and a client could choose any 16-byte credential.
         let directory = tempfile::tempdir().expect("tempdir");
         let store = SqliteStore::open(leani_store_sqlite::StoreConfig::new(
@@ -12743,7 +13041,7 @@ mod tests {
 
     #[tokio::test]
     async fn session_tokens_are_authenticated_by_the_node() {
-        // Audit H24: a session token carried an unkeyed checksum over values
+        // A session token carried an unkeyed checksum over values
         // anyone could read, so a client could forge another's session.
         let directory = tempfile::tempdir().expect("tempdir");
         let store = SqliteStore::open(leani_store_sqlite::StoreConfig::new(
@@ -13339,6 +13637,12 @@ mod tests {
             .as_str()
             .and_then(|bytes| bytes.parse::<u64>().ok())
             .expect("encoded bytes");
+        assert_eq!(
+            usize::try_from(bytes).expect("live batch length"),
+            serde_json::to_vec(&packed["changes"])
+                .expect("event array")
+                .len(),
+        );
         let (_directory, _app, (mut body, mut buffered), _token) = fan_out_live_stream(
             30,
             DeliveryBatchLimits {
@@ -13497,7 +13801,7 @@ mod tests {
 
     #[tokio::test]
     async fn change_streams_resume_from_last_event_id() {
-        // Audit SSE-1: EventSource reconnects with Last-Event-ID, which the
+        // EventSource reconnects with Last-Event-ID, which the
         // stream ignored, so it restarted from the oldest retained change.
         let directory = tempfile::tempdir().expect("tempdir");
         let store = SqliteStore::open(leani_store_sqlite::StoreConfig::new(
@@ -14636,6 +14940,46 @@ mod tests {
         assert!(!object.contains_key("coverage"));
     }
 
+    /// A node that only serves an archive runs no processor: its status
+    /// names none, and its metrics count the archive's corpus reads.
+    #[tokio::test]
+    async fn an_archive_node_without_processors_serves_status_and_metrics() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(leani_store_sqlite::StoreConfig::new(
+            directory.path().join("archive.sqlite"),
+        ))
+        .await
+        .expect("store");
+        let router = router_with_processors(
+            store,
+            Vec::new(),
+            Vec::new(),
+            ApiConfig {
+                archive: true,
+                ..ApiConfig::default()
+            },
+        )
+        .expect("router without processors");
+        let get = |path: &'static str| {
+            let router = router.clone();
+            async move {
+                let response = router
+                    .oneshot(Request::get(path).body(Body::empty()).expect("request"))
+                    .await
+                    .expect("response");
+                assert_eq!(response.status(), StatusCode::OK, "{path}");
+                to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("body")
+            }
+        };
+        let status: Value = serde_json::from_slice(&get("/v1/status").await).expect("JSON");
+        assert!(status.get("processor").is_none());
+        assert_eq!(status["processors"], Value::Array(Vec::new()));
+        let metrics = String::from_utf8(get("/metrics").await.to_vec()).expect("text");
+        assert!(metrics.contains("leani_archive_record_read_bytes_total{record=\"key_filter\"}"));
+    }
+
     #[tokio::test]
     async fn generic_router_does_not_require_blobs_processor() {
         use leani_testkit::BlockLocalCounter;
@@ -14792,7 +15136,7 @@ mod tests {
 
     #[tokio::test]
     async fn requests_need_an_allowed_host_and_origin() {
-        // Audit H25: with no Host or Origin check, a page that rebinds its own
+        // With no Host or Origin check, a page that rebinds its own
         // name to 127.0.0.1, or any cross-site page, could call the API.
         let (router, _directory) = blobs_router(ApiConfig {
             allowed_hosts: BTreeSet::from(["leani".to_owned()]),
@@ -14898,7 +15242,7 @@ mod tests {
 
     #[tokio::test]
     async fn mutations_need_a_json_content_type_or_the_leani_request_header() {
-        // Audit H25: body-less mutations went through as simple cross-site
+        // Body-less mutations went through as simple cross-site
         // requests, which carry no preflight.
         let (router, _directory) = blobs_router(ApiConfig::default()).await;
         let release = |headers: &[(&str, &str)]| {
@@ -15043,7 +15387,6 @@ mod tests {
 
     #[tokio::test]
     async fn bearer_scheme_is_case_insensitive_and_the_token_exact() {
-        // Audit Auth-1.
         let (router, _directory) = blobs_router(ApiConfig {
             bearer_token: Some(Arc::from("very-secret-token")),
             ..ApiConfig::default()
@@ -15106,7 +15449,7 @@ mod tests {
 
     #[tokio::test]
     async fn cross_site_subresource_requests_are_refused() {
-        // Audit H25, review 1: a no-cors GET such as an image load carries no
+        // A no-cors GET such as an image load carries no
         // `Origin`; only its Fetch Metadata tells it apart from a navigation.
         let (router, _directory) = blobs_router(ApiConfig::default()).await;
         for path in [
@@ -15187,7 +15530,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_cross_site_image_cannot_take_a_consumer_session() {
-        // Audit H25, review 1: opening a consumer's live stream takes its
+        // Opening a consumer's live stream takes its
         // session lease, so an image on any page could lock the consumer out.
         let directory = tempfile::tempdir().expect("tempdir");
         let store = SqliteStore::open(leani_store_sqlite::StoreConfig::new(
@@ -15356,6 +15699,38 @@ mod tests {
             .body(Body::empty())
             .expect("request");
         assert_eq!(send(&router, request).await.0, StatusCode::OK);
+    }
+
+    /// `<scheme>://*` allows every extension of that browser, whose ids
+    /// differ by installation, and nothing else: no other browser's
+    /// extensions and no site.
+    #[tokio::test]
+    async fn an_extension_wildcard_allows_that_browsers_extensions_alone() {
+        let (router, _directory) = blobs_router(ApiConfig {
+            allowed_origins: BTreeSet::from([
+                "moz-extension://*".to_owned(),
+                "https://*".to_owned(),
+            ]),
+            ..ApiConfig::default()
+        })
+        .await;
+        for (origin, status) in [
+            (
+                "moz-extension://2c127fa4-62a7-4e6f-a2c8-9a1b0d3e5f77",
+                StatusCode::OK,
+            ),
+            (
+                "chrome-extension://nkbihfbeogaeaoehlefnkodbefgpgknn",
+                StatusCode::FORBIDDEN,
+            ),
+            ("https://app.example", StatusCode::FORBIDDEN),
+        ] {
+            let request = Request::get("/v1/status")
+                .header(header::ORIGIN, origin)
+                .body(Body::empty())
+                .expect("request");
+            assert_eq!(send(&router, request).await.0, status, "{origin}");
+        }
     }
 
     #[tokio::test]
@@ -16191,7 +16566,7 @@ mod tests {
 
     #[test]
     fn remaining_history_counts_only_jobs_that_can_still_run() {
-        // Report 2026-10-13 §4: leani_historical_remaining_blocks read
+        // Leani_historical_remaining_blocks read
         // 473,649 with no job running; cancelled jobs stayed counted.
         let job = |id: &str, state, remaining_blocks| BackfillStatus {
             id: id.to_owned(),
@@ -16337,6 +16712,71 @@ mod tests {
         assert_eq!(body["processors"][0]["storedRangeContiguous"], true);
         assert_eq!(body["processors"][0]["syncTargetBlock"], 3);
         assert_eq!(body["processors"][0]["blocksRemaining"], 2);
+    }
+
+    /// The status says what a paused lane waits for and since when, and how
+    /// many blocks a lane set aside, with the lowest of them.
+    #[tokio::test]
+    async fn the_network_status_says_what_a_lane_waits_for() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let (store, processor) = counter_store_through_block_one(&directory).await;
+        let descriptor = processor.descriptor();
+        let second = leani_testkit::fixture_frame(2, BlockHash::ZERO);
+        let third = leani_testkit::fixture_frame(3, second.block.hash);
+        store
+            .defer_live_block(
+                descriptor,
+                &processor.map(&second).await.expect("map"),
+                "it waits for the next archive release",
+                8,
+            )
+            .await
+            .expect("defer");
+        store
+            .park_processor_live_lane_at(
+                descriptor,
+                third.block,
+                "processor_input_unavailable",
+                false,
+            )
+            .await
+            .expect("park");
+        store
+            .set_live_lane_gap_detail(descriptor, "no peer proved its state yet")
+            .await
+            .expect("detail");
+        let configured: Arc<dyn Processor> = processor;
+        let router =
+            router_with_processors(store, vec![configured], Vec::new(), ApiConfig::default())
+                .expect("router");
+
+        let response = router
+            .oneshot(
+                Request::get("/v1/network/status")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body: Value = serde_json::from_slice(&body).expect("JSON");
+        let lane = &body["processors"][0];
+        assert_eq!(lane["pauseReason"], "processor_input_unavailable");
+        assert_eq!(lane["liveGap"]["firstUnappliedBlock"], 3);
+        assert_eq!(lane["liveGap"]["waitsFor"], "no peer proved its state yet");
+        assert!(lane["liveGap"]["sinceUnixMs"].is_string(), "{lane}");
+        assert_eq!(lane["deferredBlocks"]["blocks"], 1);
+        assert_eq!(lane["deferredBlocks"]["oldestBlock"], 2);
+        assert_eq!(
+            lane["deferredBlocks"]["oldestWaitsFor"],
+            "it waits for the next archive release"
+        );
+        assert!(
+            lane["deferredBlocks"]["oldestSinceUnixMs"].is_string(),
+            "{lane}"
+        );
     }
 
     #[tokio::test]

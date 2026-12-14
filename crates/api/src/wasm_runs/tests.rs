@@ -708,6 +708,41 @@ async fn malformed_runs_are_refused_before_they_start() {
     );
 }
 
+/// A run reduces into a throwaway store, which holds no chain state: a
+/// module that reads it is refused with the way to run it.
+#[tokio::test]
+async fn a_module_that_reads_chain_state_is_refused_as_a_run() {
+    let manifest = r#"{"abi":1,"name":"chain","reduction":"block_local","requires":{"capabilities":["header"]}}"#;
+    let module = wat::parse_str(format!(
+        r#"(module
+  (import "leani" "output" (func $output (param i32 i32)))
+  (import "leani" "chain" (func $chain (param i32 i64 i32 i32) (result i32)))
+  (memory (export "memory") 32)
+  (data (i32.const 0) "{}")
+  (func (export "leani_alloc") (param i32) (result i32) (i32.const 1048576))
+  (func (export "leani_describe") (param i32 i32) (result i32)
+    (call $output (i32.const 0) (i32.const {})) (i32.const 0))
+  (func (export "leani_map") (param i32 i32) (result i32)
+    (call $output (i32.const 0) (i32.const 0)) (i32.const 0))
+  (func (export "leani_reduce") (param i32 i32) (result i32)
+    (drop (call $chain (i32.const 3) (i64.const 1) (i32.const 0) (i32.const 0))) (i32.const 0)))"#,
+        manifest.replace('"', "\\\""),
+        manifest.len(),
+    ))
+    .expect("wat");
+    let (_directory, app) = node(&[], ApiConfig::default()).await;
+    let response = start(&app, &json!({ "module": hex::encode(module) })).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let text = std::str::from_utf8(&body).expect("UTF-8");
+    assert!(
+        text.contains("reads chain state, which a run has none of"),
+        "{text}"
+    );
+}
+
 #[tokio::test]
 async fn runs_past_the_node_limit_are_refused_until_one_ends() {
     let first = frame(1, BlockHash::ZERO, 0, &[5]);
