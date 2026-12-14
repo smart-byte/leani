@@ -28,9 +28,28 @@ record, and documented RPC contracts.
   (EIP-8189) as well as `snap/1`, whichever is newer of what a peer speaks.
   Both are offered on sessions only: the node's record names neither, so
   DNS lists of snap servers never list it.
+- Experimental: an era file whose blocks commit to their access lists comes
+  with a reads file (`*.erarbr`, the manifest entry's `reads`): what the
+  lists hold beyond the changes the era keeps, the slots each block read
+  without writing and the accounts it accessed without changing. With it
+  each block's list is rebuilt byte for byte: `leani archive verify` checks
+  the reads file against its era, and `leani archive check-lists` checks such
+  an era against the headers alone, each rebuilt list against the hash its
+  header commits to, so no peer needs to keep the lists. A reads file adds
+  about 16 % to a Sepolia era.
 - An eraE mirror may store an era file as pieces, `<file>.0000` on, which
   its catalog lists with their SHA-256 in place of the file, so a CDN that
   caches files only up to a size caches recent eras too.
+- Experimental: a logs corpus answers `eth_getLogs` for named contracts from
+  each contract's logs per era, grouped by first topic, instead of every
+  block's receipts, over up to 10,000 blocks a query where any other query
+  spans 1,024; `leani_getCapabilities` names both as `maximumContractRange`
+  and `maximumRange`. `leani archive generate logs` writes one from eraE over
+  the blocks of a state corpus (`--corpus`), each block's hash checked against
+  the corpus's, from genesis on; `[archive] logs` names it, and a node with
+  `[archive] remote` reads the one a server publishes in `logs/`. A node whose
+  JSON-RPC has no other source of history refuses at startup a remote release
+  without a logs corpus.
 - Experimental: a reducer whose chain state read cannot be answered now is
   tried again instead of failing its processor. Such a read, of a proof no
   peer gave within a few seconds, a block not attested or covered by no
@@ -74,6 +93,12 @@ record, and documented RPC contracts.
   (`eip7928.account-changes.v1`). On chains that schedule Amsterdam the node
   advertises eth/70 and eth/71, and P2P history backfills lists as far back
   as peers keep them. `leani source probe p2p` fetches them too.
+- An `account-state` backfill asks its sources for only the blocks that
+  change a key it keeps. A `retro_bal` corpus sends those, its range's first
+  and last block, and on each frame the hashes of the blocks it left out, so
+  the run maps and stores only those blocks while coverage keeps every
+  block's hash. It applies to a backfill whose finalized commits are compact
+  intervals; others still take every block.
 - `leani erae export --out <folder>` writes eraE files for complete, finalized
   post-merge eras from execution P2P and adds each to the folder's
   `checksums_sha256.txt`, so the folder serves blocks after the public
@@ -85,6 +110,13 @@ record, and documented RPC contracts.
   run continues after the folder's last era. It exports any merged Ethereum
   chain, from the era of its merge block, in files named as the chain's mirror
   names them, the eras after Amsterdam included.
+- Experimental: the address index is kept in up to three segments, split as
+  the hash locator is: the years before the head's, the periods of its year
+  and the eras of its period, listed as `address_indexes` in `periods.json`.
+  An era more writes the last segment alone, and segments merge once a period
+  and once a year without their era files. A read that finds a segment or a
+  key index of its release gone, as after a newer release replaced it, reads
+  the eras by their filters instead.
 - A BSC chain entry (`bsc-mainnet`) and its Parlia seal check: the validator
   that sealed a header is recovered from it, BSC's per-block trust anchor. BSC
   execution P2P is not wired yet (it needs BSC's status extension and fork
@@ -203,6 +235,9 @@ record, and documented RPC contracts.
   asks for an ancestor's hash. If the provider lacks the reduced block,
   the store compares known parent hashes. A mismatch pauses a live lane
   or rejects the batch for finalized history.
+- Short account history queries no longer require address indexes
+  outside the requested range. Whole-storage reads skip periods whose
+  index rules out every change to the account.
 - A single history delivery larger than the node's entire history budget
   fails with its size and limit instead of waiting indefinitely for pruning.
 - A smaller maximum encoded batch size on a history subscription or
@@ -222,6 +257,8 @@ record, and documented RPC contracts.
   writer and the processor available for live blocks and other jobs.
 - History commits include deferred live blocks in sparse range checks
   and clear the deferred record for each block hash they apply.
+- The archive record cache rotates before a decoded unit would exceed
+  its share of the configured byte budget.
 - Parallel history mapping can finish when the mapped-byte budget only
   fits one delta and a later block finishes mapping first.
 - A job flushing a batch or waiting for mapped bytes releases its map
@@ -250,6 +287,9 @@ record, and documented RPC contracts.
 - A reducer using chain state refuses to commit when the state provider
   reports a different hash for the block it is reducing. A conflict
   aborts the whole historical batch before subscribers see any changes.
+- The archive logs reader streams through a bounded queue and enforces the
+  frame count, individual frame size and resident memory budgets. Cancelling
+  a read stops decoding the rest of the chunk.
 - A rerun of a failed release keeps each candidate its earlier attempt started
   to publish. It took the newest successful preparation run, so a candidate
   rebuilt in between, whose archives never match byte for byte, stopped every
