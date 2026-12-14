@@ -1,0 +1,31 @@
+[package]
+name = "leani-archive"
+description = "Reads any account and slot at any block from state snapshots and a retro-BAL corpus"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[dependencies]
+alloy-primitives = { workspace = true, features = ["k256"] }
+k256.workspace = true
+leani-primitives = { path = "../primitives" }
+leani-retro-bal = { path = "../retro-bal" }
+rayon.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+alloy-eip7928.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

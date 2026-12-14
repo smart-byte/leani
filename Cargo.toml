@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
   "crates/api",
+  "crates/archive",
   "crates/chain",
   "crates/finality-beacon-api",
   "crates/finality-consensus-p2p",
@@ -96,6 +97,7 @@ libp2p = { version = "0.57.1", default-features = false, features = [
   "tokio",
   "yamux",
 ] }
+k256 = { version = "0.13.4", default-features = false, features = ["ecdsa"] }
 libp2p-stream = "0.5.0-alpha"
 # Keep this aligned with Parquet's object_store major/minor to avoid two
 # incompatible ObjectStore trait identities.
