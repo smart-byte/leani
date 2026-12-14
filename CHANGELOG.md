@@ -8,6 +8,9 @@ record, and documented RPC contracts.
 
 ### Added
 
+- `leani archive verify-signatures` authenticates a small file against
+  explicit signers without fetching an archive. With `--network` it also
+  checks the release format, chain ID and genesis hash.
 - The homepage compares an archive RPC call at one block with indexing a
   range. Explore a Mainnet pool's balance and a day of swaps. The archive
   guide covers fast historical startup, live proofs, signed history and

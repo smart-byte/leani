@@ -580,13 +580,33 @@ pub struct Trust {
 }
 
 impl Trust {
-    fn check(&self, base: &Url) -> Result<(), ArchiveError> {
+    fn check(&self) -> Result<(), String> {
         if self.threshold == 0 || self.threshold > self.signers.len() {
-            return Err(ArchiveError::Invalid(format!(
-                "{base}{RELEASE}: a threshold of {} among {} trusted signers",
+            return Err(format!(
+                "a threshold of {} among {} trusted signers",
                 self.threshold,
                 self.signers.len()
-            )));
+            ));
+        }
+        Ok(())
+    }
+
+    /// Authenticate the exact bytes before interpreting a signed file.
+    /// Each trusted signer counts once regardless of line order or repeats.
+    /// The caller checks the file format and freshness separately.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the threshold is invalid or too few trusted signers
+    /// signed these bytes.
+    pub fn verify_signatures(&self, bytes: &[u8], signatures: &[u8]) -> Result<(), String> {
+        self.check()?;
+        let trusted = trusted_signers(self, bytes, signatures);
+        if trusted < self.threshold {
+            return Err(format!(
+                "signed by {trusted} trusted signers, fewer than the {} it takes",
+                self.threshold
+            ));
         }
         Ok(())
     }
@@ -598,6 +618,29 @@ impl Trust {
 pub struct Expected {
     pub chain_id: u64,
     pub genesis_hash: Option<alloy_primitives::B256>,
+}
+
+impl Expected {
+    /// Parse a signed release after checking its signatures. When the
+    /// expected genesis is unknown, only the chain ID identifies the chain.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the release is malformed or names another chain.
+    pub fn parse_release(self, bytes: &[u8]) -> Result<Release, String> {
+        let release = Release::parse(bytes)?;
+        if release.chain_id != self.chain_id
+            || self
+                .genesis_hash
+                .is_some_and(|genesis| genesis != release.genesis_hash)
+        {
+            return Err(format!(
+                "of chain {} with genesis {}, not this node's",
+                release.chain_id, release.genesis_hash
+            ));
+        }
+        Ok(release)
+    }
 }
 
 /// Bytes a release may take.
@@ -672,7 +715,9 @@ pub fn read_kept_release(
     runtime: &Handle,
     releases: &Releases,
 ) -> Result<Option<VerifiedRelease>, ArchiveError> {
-    trust.check(base)?;
+    trust
+        .check()
+        .map_err(|reason| ArchiveError::Invalid(format!("{base}{RELEASE}: {reason}")))?;
     let key = Releases::key(expected.chain_id, &trust.signers, trust.threshold);
     let signature = format!("{RELEASE}{SIGNATURE_SUFFIX}");
     let Some(kept) = releases
@@ -706,7 +751,7 @@ fn read_signed(
     fallback: bool,
 ) -> Result<Signed, ArchiveError> {
     let invalid = |reason: String| ArchiveError::Invalid(format!("{base}{RELEASE}: {reason}"));
-    trust.check(base)?;
+    trust.check().map_err(invalid)?;
     let signature = format!("{RELEASE}{SIGNATURE_SUFFIX}");
     let key = Releases::key(expected.chain_id, &trust.signers, trust.threshold);
     let fetch = || {
@@ -771,24 +816,10 @@ fn signed(
     let invalid = |reason: String| ArchiveError::Invalid(format!("{base}{RELEASE}: {reason}"));
     let key = Releases::key(expected.chain_id, &trust.signers, trust.threshold);
     let signature = format!("{RELEASE}{SIGNATURE_SUFFIX}");
-    let trusted = trusted_signers(trust, &bytes, &signatures);
-    if trusted < trust.threshold {
-        return Err(invalid(format!(
-            "signed by {trusted} trusted signers, fewer than the {} it takes",
-            trust.threshold
-        )));
-    }
-    let release = Release::parse(&bytes).map_err(invalid)?;
-    if release.chain_id != expected.chain_id
-        || expected
-            .genesis_hash
-            .is_some_and(|genesis| genesis != release.genesis_hash)
-    {
-        return Err(invalid(format!(
-            "of chain {} with genesis {}, not this node's",
-            release.chain_id, release.genesis_hash
-        )));
-    }
+    trust
+        .verify_signatures(&bytes, &signatures)
+        .map_err(invalid)?;
+    let release = expected.parse_release(&bytes).map_err(invalid)?;
     let digest = leani_retro_bal::digest(&bytes);
     let previous = match releases {
         Some(releases) => releases.checked_head(&key, &release, digest)?,

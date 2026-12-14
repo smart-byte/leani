@@ -120,6 +120,16 @@ pub(super) async fn run(
             .await?
         }
         ArchiveCommand::Sign { key_file, files } => sign(&key_file, &files),
+        ArchiveCommand::VerifySignatures {
+            file,
+            signers,
+            threshold,
+            network,
+        } => sign::verify_signatures(
+            &file,
+            &leani_archive::Trust { signers, threshold },
+            network.as_deref(),
+        ),
         ArchiveCommand::CheckLists { corpus, era } => {
             super::archive_lists::run(config, &corpus, era).await
         }

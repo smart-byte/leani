@@ -880,6 +880,24 @@ hex and must be readable by its owner alone.")]
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
+    /// Check a local file and its adjacent .sig against explicit signers.
+    /// With --network, also check the release format, chain and genesis.
+    /// This reads no archive data and does not check freshness.
+    #[command(after_help = "Example:
+  leani archive verify-signatures --network mainnet --signer 0x... ./release.json")]
+    VerifySignatures {
+        /// A file of up to 64 KiB with a detached signature file of up to 4 KiB.
+        file: PathBuf,
+        /// Trusted Ethereum address. Repeat for multiple signers.
+        #[arg(long = "signer", value_name = "ADDRESS", required = true)]
+        signers: Vec<alloy_primitives::Address>,
+        /// Number of distinct trusted signatures required.
+        #[arg(long, default_value_t = 1)]
+        threshold: usize,
+        /// Require a release for this network, such as mainnet or sepolia.
+        #[arg(long)]
+        network: Option<String>,
+    },
     /// Check a corpus's blocks against the zkVM proofs Ethproofs publishes:
     /// a zkVM counts for a block when its verifier accepts a proof of the
     /// block hash the corpus holds.

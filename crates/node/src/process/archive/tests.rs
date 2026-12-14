@@ -686,6 +686,43 @@ fn signed_remote_fixture(directory: &Path) -> (PathBuf, String) {
     (corpus, signer)
 }
 
+#[test]
+fn offline_signature_checks_bind_the_file_to_distinct_signers_and_the_network() {
+    let dir = tempfile::tempdir().expect("directory");
+    let (corpus, _) = signed_remote_fixture(dir.path());
+    let file = corpus.join(leani_archive::RELEASE);
+    let signature = corpus.join("release.json.sig");
+    let bytes = fs::read(&file).expect("release");
+    let mut release = leani_archive::Release::parse(&bytes).expect("release");
+    let mainnet = leani_chain::ChainRegistry::standard()
+        .get("mainnet")
+        .expect("mainnet");
+    release.genesis_hash = mainnet.genesis_hash;
+    let bytes = serde_json::to_vec(&release).expect("release");
+    fs::write(&file, &bytes).expect("release");
+    let (a, first) = leani_archive::sign_manifest(&bytes, &[7; 32]).expect("first");
+    let (b, second) = leani_archive::sign_manifest(&bytes, &[8; 32]).expect("second");
+    let check = |threshold, network| {
+        let trust = leani_archive::Trust {
+            signers: vec![a, b],
+            threshold,
+        };
+        sign::verify_signatures(&file, &trust, network)
+    };
+    fs::write(&signature, format!("{first}\n{first}\n")).expect("duplicate");
+    assert!(check(0, None).is_err());
+    assert!(check(2, None).is_err());
+    fs::write(&signature, format!("{first}\n{second}\n")).expect("both");
+    assert!(check(2, Some("mainnet")).is_ok());
+    assert!(check(2, Some("sepolia")).is_err());
+    fs::write(&file, b"control").expect("other file");
+    assert!(check(1, None).is_err());
+    let (_, line) = leani_archive::sign_manifest(b"control", &[7; 32]).expect("signature");
+    fs::write(&signature, line).expect("control signature");
+    assert!(check(1, None).is_ok());
+    assert!(check(1, Some("mainnet")).is_err());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn publication_rotates_signers_and_repairs_a_missing_signature_between_eras() {
     let dir = tempfile::tempdir().expect("directory");

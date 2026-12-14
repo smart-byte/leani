@@ -5447,6 +5447,111 @@
             "subcommands": []
           },
           {
+            "name": "verify-signatures",
+            "about": "Check a local file and its adjacent .sig against explicit signers. With --network, also check the release format, chain and genesis. This reads no archive data and does not check freshness",
+            "usage": "Usage: leani archive verify-signatures [OPTIONS] --signer <ADDRESS> <FILE>",
+            "arguments": [
+              {
+                "id": "file",
+                "long": null,
+                "short": null,
+                "help": "A file of up to 64 KiB with a detached signature file of up to 4 KiB",
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "signers",
+                "long": "signer",
+                "short": null,
+                "help": "Trusted Ethereum address. Repeat for multiple signers",
+                "required": true,
+                "action": "Append",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "threshold",
+                "long": "threshold",
+                "short": null,
+                "help": "Number of distinct trusted signatures required",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "1"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "network",
+                "long": "network",
+                "short": null,
+                "help": "Require a release for this network, such as mainnet or sepolia",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "config",
+                "long": "config",
+                "short": null,
+                "help": "Path to the versioned TOML configuration",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "log_format",
+                "long": "log-format",
+                "short": null,
+                "help": "Log rendering format",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "pretty"
+                ],
+                "possibleValues": [
+                  "pretty",
+                  "json"
+                ]
+              },
+              {
+                "id": "log_filter",
+                "long": "log-filter",
+                "short": null,
+                "help": "Tracing filter, e.g. `info,leani=debug`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "help",
+                "long": "help",
+                "short": "h",
+                "help": "Print help (see more with '--help')",
+                "required": false,
+                "action": "Help",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "version",
+                "long": "version",
+                "short": "V",
+                "help": "Print version",
+                "required": false,
+                "action": "Version",
+                "defaultValues": [],
+                "possibleValues": []
+              }
+            ],
+            "subcommands": []
+          },
+          {
             "name": "proofs",
             "about": "Check a corpus's blocks against the zkVM proofs Ethproofs publishes: a zkVM counts for a block when its verifier accepts a proof of the block hash the corpus holds",
             "usage": "Usage: leani archive proofs [OPTIONS] --corpus <CORPUS> --from-block <FROM_BLOCK> --to-block <TO_BLOCK>",
@@ -6315,6 +6420,13 @@
                 "name": "sign",
                 "about": "Sign files, such as the `release.json` `leani archive release` wrote, with an Ethereum key as EIP-191 messages; each signature goes next to its file as a line of `<file>.sig`, which keeps other signers' signatures of the same bytes",
                 "usage": "Usage: leani archive help sign",
+                "arguments": [],
+                "subcommands": []
+              },
+              {
+                "name": "verify-signatures",
+                "about": "Check a local file and its adjacent .sig against explicit signers. With --network, also check the release format, chain and genesis. This reads no archive data and does not check freshness",
+                "usage": "Usage: leani archive help verify-signatures",
                 "arguments": [],
                 "subcommands": []
               },
@@ -8821,6 +8933,13 @@
                 "name": "sign",
                 "about": "Sign files, such as the `release.json` `leani archive release` wrote, with an Ethereum key as EIP-191 messages; each signature goes next to its file as a line of `<file>.sig`, which keeps other signers' signatures of the same bytes",
                 "usage": "Usage: leani help archive sign",
+                "arguments": [],
+                "subcommands": []
+              },
+              {
+                "name": "verify-signatures",
+                "about": "Check a local file and its adjacent .sig against explicit signers. With --network, also check the release format, chain and genesis. This reads no archive data and does not check freshness",
+                "usage": "Usage: leani help archive verify-signatures",
                 "arguments": [],
                 "subcommands": []
               },
