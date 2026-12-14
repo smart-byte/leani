@@ -113,6 +113,24 @@ record, and documented RPC contracts.
   250 to 370 first calls a second over 64 connections, bound by the network,
   and 2,750 to 3,000 a second asked a second time over 32 connections; on a 1
   Gbit/s line, 3,350 first calls a second over 256 connections.
+- Experimental: reducers read the archive's state after any block through
+  `ReducerTransaction::chain_state` when the node has `[archive]`, in `serve`
+  and in standalone backfills, which open the archive on a reducer's first
+  read, and `leani_evm::ChainCalls` runs calls on it from genesis on, loading
+  each account, slot and block hash a call reads, a round's keys at once, and
+  first what the call read when it last ran. The example
+  `examples/chain-calls` runs configured calls after every block, or after the
+  last of every so many, on the published Mainnet archive with the headers
+  from its eraE mirror: Aave v3's supplied value, 204 calls in one Multicall3,
+  takes 12 s at a first block and 1.2 s at a block a day later, and USDC's
+  supply after each of 10,000 blocks 17 s, every answer a hosted archive
+  RPC's. In `serve`, a node that follows its chain answers these reads at the
+  blocks it retains past the archive as well, each account and slot proven by
+  peers or `rpc.proof_endpoints` against the state root of the canonical block
+  at that number: at attested blocks, and from Amsterdam on at unattested ones
+  through their access lists. A read above the block a reducer reduces fails
+  with an input error, natively and through `leani.chain`, and a `ChainCalls`
+  call fails when its block is reorged during its reads.
 - Experimental: a reducer whose chain state read cannot be answered now is
   tried again instead of failing its processor. Such a read, of a proof no
   peer gave within a few seconds, a block not attested or covered by no
@@ -143,6 +161,10 @@ record, and documented RPC contracts.
   changed back to `"wait"`, and `leani doctor` and the processor admin
   endpoint reject `"skip"` on a processor that cannot skip, as the node does
   at startup.
+- Experimental: `ChainCalls::call_with_header` runs a call on the block's
+  header where a source sent its canonical bytes, so the call may read the
+  base fee, fee recipient, gas limit, `prevrandao` and blob base fee.
+  `examples/chain-calls` passes each sampled block's header.
 - A backfill from a trusted dataset reads only the sampled blocks for a
   processor that requires headers alone and declares its requirement sparse
   and sampled every 256 blocks or more (`FilterScope::sampling`), on a node
@@ -156,6 +178,12 @@ record, and documented RPC contracts.
   (`eip7928.account-changes.v1`). On chains that schedule Amsterdam the node
   advertises eth/70 and eth/71, and P2P history backfills lists as far back
   as peers keep them. `leani source probe p2p` fetches them too.
+- Experimental: the `account-state` processor keeps exact balances, nonces, code, and
+  storage from those lists: every changed account or a list of them, whole
+  contracts, single slots, mapping entries, and the ERC-20 balance of every
+  holder a `Transfer` names, with optional per-block versions. A key is known from the first block that
+  changes it, never assumed zero. Query extension `account-state-v1`
+  (`/v1/q/state`).
 - Experimental: `leani archive generate corpus` re-executes Ethereum Mainnet
   from genesis on a flat state of sorted, compressed runs, reading blocks from
   the eraE mirror and, past its last block, over execution P2P proven back
@@ -211,6 +239,24 @@ record, and documented RPC contracts.
   the run maps and stores only those blocks while coverage keeps every
   block's hash. It applies to a backfill whose finalized commits are compact
   intervals; others still take every block.
+- `account-state` takes `sampling = { blocks = n }`, `"daily"` or `"weekly"`:
+  a backfill from a `retro_bal` corpus then takes history only at the last
+  block of each period (UTC days, weeks from Monday) and at the first and last
+  block of each corpus file, with each key at its value as of that block, so
+  it handles a few blocks per period. Live blocks still apply one by one. It
+  cannot be combined with `tokens`. JSON-RPC state reads do not answer from an
+  instance with `sampling` set, whose values hold only at sampled blocks.
+- Experimental: the `leani-evm` library runs `eth_call` in a native processor's `reduce`,
+  on the state of the contracts it names, which it keeps from genesis in the
+  processor's working state; a call that reads anything else fails the same
+  way on every run. `examples/contract-calls` indexes WETH's `totalSupply()`
+  from a corpus written with `--contract`.
+- `account-state` takes `owners`: accounts whose own fields it keeps, with
+  every slot of any contract whose key names them, such as their ERC-20
+  balances and allowances, and the zeros a contract's destruction leaves in
+  those slots. Regenerated diffs name keys through their preimages; for
+  peers' access lists, which carry none, it guesses the owners' keys and
+  keeps every later write to a slot it holds.
 - `leani erae export --out <folder>` writes eraE files for complete, finalized
   post-merge eras from execution P2P and adds each to the folder's
   `checksums_sha256.txt`, so the folder serves blocks after the public
@@ -268,6 +314,19 @@ record, and documented RPC contracts.
   when the next block would exceed the remaining delivery budget. They
   retry the prefix that fit and use observed delivery bytes to size the
   next batch.
+- Concurrent processor calls share cold account, storage and block hash
+  lookups at the same immutable height in an archive release. A reducer
+  finishing on an older release leaves the current release's cache intact.
+- Native processors can use `ChainCalls::preload_batch` to predict up
+  to 256 calls before reduction and `ChainCalls::call_batch` to overlap
+  archive reads for up to 16 independent calls after one block. The
+  chain call example uses both while preserving the configured order.
+- `ChainCalls` checks a small group of missing keys before following a
+  contract branch that depends on them. This avoids large speculative
+  downloads for swap quotes and still widens reads for large scans.
+  If a call exhausts its key or round budget, `call_batch` fails the
+  group so processors cannot publish a cache-dependent error as a
+  contract result. Reverts still appear at their input positions.
 - Block-local history subscriptions can commit full queryable output in
   batches when filling gaps. Each row keeps its own block metadata.
 - Finalized processors with `output.mode = "none"` skip database reads
@@ -281,8 +340,24 @@ record, and documented RPC contracts.
   measured JSON event sizes when building subscription batches.
 - Historical jobs that read chain state start with smaller commit batches
   and adjust their size as the time spent holding the writer changes.
+- Recurring contract calls keep their key hints when many other calls
+  have different arguments. All hints on a `ChainCalls` instance share
+  the same key budget as one call.
 - Limited field history queries stop decoding data units in each archive
   file once they have enough changes, even for frequently written slots.
+- Native processors can warm remote archive reads from mapped historical
+  frames with `Processor::preload_chain_state` and `ChainCalls::preload`.
+  A backfill can warm its first group even when the archive opens lazily.
+  If a preload times out while the archive opens, the next reader joins
+  the same open instead of starting another release update.
+  The node warms groups of ready frames under a shared deadline and
+  limits concurrent frames and reads. Shared reads can finish while
+  earlier blocks commit. Dense frames contribute more reads to the
+  group budget and wide calls can request room for keys discovered
+  during execution, even in blocks without logs. For known calls the
+  node refreshes keys according to how often the call appears, tracking
+  up to four distant ranges separately for each call.
+  Reducers still execute and check their calls against the block they commit.
 - Concurrent archive reads of the same byte range share a download even
   when the node has no disk cache.
 - The build toolchain moves to Rust 1.100.0. Rebuilding the bundled Wasm
@@ -437,6 +512,8 @@ record, and documented RPC contracts.
   delivery limits now lets the consumer acknowledge earlier batches before
   reporting the error. Reconnecting with tighter bounds no longer traps
   the consumer in a replay loop.
+- Processor contract calls can follow a different branch even when an
+  account or slot used only by an earlier call is unavailable.
 - Archive reads ahead validate the returned byte range before caching it.
   A server answering with the right length at the wrong offset can no
   longer populate the cache with another range's bytes. The returned
@@ -449,6 +526,10 @@ record, and documented RPC contracts.
 - The archive logs reader streams through a bounded queue and enforces the
   frame count, individual frame size and resident memory budgets. Cancelling
   a read stops decoding the rest of the chunk.
+- Contract calls made by processors check new bytecode against its account
+  before caching it. A reorg during a read can no longer poison a later
+  call, and a backfill after a live call no longer asks for future block
+  hashes that the earlier call read.
 - A rerun of a failed release keeps each candidate its earlier attempt started
   to publish. It took the newest successful preparation run, so a candidate
   rebuilt in between, whose archives never match byte for byte, stopped every
