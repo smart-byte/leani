@@ -1,0 +1,829 @@
+//! `leani archive generate` without a step: every step in order, once or
+//! following the chain, each going on from what it finds, and the upload
+//! of what a pass wrote.
+
+use std::{
+    collections::BTreeSet,
+    fs,
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, anyhow, ensure};
+use leani_primitives::BlockNumber;
+use leani_retro_bal::{BLOCKS_PER_ERA, EraFile, Listing, Manifest, ManifestFile};
+use leani_source_erae::EraeSource;
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+use url::Url;
+
+use super::{
+    bundles::index,
+    first_era,
+    indexes::{addresses, keys},
+    locator::locator,
+    logs::logs,
+    periods::{base, listed_periods, periods},
+    pool, prune, read_corpus,
+    release::release_held,
+    sign::{read_key, sign_held},
+    threads, upload,
+    verify::verify_except,
+    whole_eras,
+};
+use crate::{
+    cli::{GenerateArchive, GenerateCommand, LONG_PERIOD_ERAS, PERIOD_ERAS},
+    process::Exit,
+};
+
+/// Run the step of generating an archive `generate` names, or with none
+/// every step in order.
+pub(super) async fn generate_archive(generate: GenerateArchive, config: &Path) -> Result<Exit> {
+    let chain = leani_chain::ChainRegistry::standard().get(&generate.network)?;
+    let Some(command) = generate.command else {
+        return Box::pin(generate_all(generate, config)).await;
+    };
+    match command {
+        GenerateCommand::Corpus {
+            state,
+            corpus,
+            base,
+            to_block,
+            to_hash,
+            owners,
+            contracts,
+            erae_endpoint,
+            stats,
+            logs,
+            threads,
+            repack,
+        } => {
+            crate::process::replay::run(crate::process::replay::ReplayOptions {
+                state,
+                corpus,
+                base,
+                to_block,
+                to_hash,
+                owners,
+                contracts,
+                erae_endpoint,
+                stats,
+                logs,
+                locator: None,
+                repack,
+                threads,
+                config: config.to_owned(),
+                chain,
+            })
+            .await
+        }
+        GenerateCommand::Periods {
+            corpus,
+            out,
+            eras,
+            from_era,
+            jobs,
+        } => {
+            tokio::task::spawn_blocking(move || periods(&corpus, &out, eras, from_era, jobs))
+                .await?
+        }
+        GenerateCommand::Base {
+            corpus,
+            out,
+            to_era,
+            erae_endpoint,
+            jobs,
+        } => base_from_erae(corpus, out, to_era, &chain, erae_endpoint, jobs).await,
+        GenerateCommand::Addresses {
+            corpus,
+            out,
+            to_era,
+            jobs,
+        } => tokio::task::spawn_blocking(move || addresses(&corpus, &out, to_era, jobs)).await?,
+        GenerateCommand::Keys {
+            corpus,
+            out,
+            eras,
+            from_era,
+            jobs,
+        } => tokio::task::spawn_blocking(move || keys(&corpus, &out, eras, from_era, jobs)).await?,
+        GenerateCommand::Locator {
+            out,
+            from_block,
+            to_block,
+            erae_endpoint,
+            jobs,
+        } => {
+            // The archive is the locator's parent: the directory whose lock a
+            // run of every step holds while it adds to the locator.
+            let _lock = lock_archive(out.parent().unwrap_or(Path::new(".")))?;
+            locator(
+                &out,
+                from_block,
+                to_block,
+                &chain,
+                erae_endpoint,
+                threads(jobs),
+            )
+            .await
+        }
+        GenerateCommand::Logs {
+            corpus,
+            out,
+            from_era,
+            to_era,
+            erae_endpoint,
+            jobs,
+        } => logs(&corpus, &out, from_era, to_era, &chain, erae_endpoint, jobs).await,
+        GenerateCommand::Index { corpus, periods } => {
+            tokio::task::spawn_blocking(move || index(&corpus, periods.as_deref())).await?
+        }
+    }
+}
+
+/// Every step of generating the archive in `generate.dir` in order, each
+/// going on from what it finds: the corpus through `--to-block`, the
+/// periods of its complete runs of eras, a base after each era holding
+/// January 1, the logs and locator of the eras they lack, the address
+/// index through the last whole era and the index bundle.
+pub(super) async fn generate_all(generate: GenerateArchive, config: &Path) -> Result<Exit> {
+    let (Some(dir), Some(state)) = (generate.dir, generate.state) else {
+        return Err(anyhow!(
+            "name the archive with --dir and the replay's state with --state"
+        ));
+    };
+    let mirror = match &generate.erae_endpoint {
+        Some(endpoint) if endpoint.scheme() == "file" => endpoint.to_file_path().ok(),
+        _ => None,
+    };
+    ensure!(
+        !generate.follow || mirror.is_some(),
+        "--follow writes the eras finalized since into the eraE mirror: name a file:// folder \
+         with --erae-endpoint"
+    );
+    // What would fail after the steps fails before them.
+    let publish = generate
+        .publish_to
+        .as_ref()
+        .map(|to| -> Result<Publish> {
+            let key_file = generate
+                .key_file
+                .clone()
+                .context("--publish-to signs its releases with --key-file")?;
+            read_key(&key_file)?;
+            Ok(Publish {
+                bucket: upload::Bucket::from_env(to, generate.region.clone())?,
+                key_file,
+                long_runs: vec![LONG_PERIOD_ERAS],
+            })
+        })
+        .transpose()?;
+    announce(
+        &dir,
+        &state,
+        generate.to_block,
+        publish.as_ref().map(|publish| publish.bucket.url()),
+        generate.yes,
+    )?;
+    if generate.follow {
+        eprintln!(
+            "  then again every {}, first writing the eraE files of new finalized eras",
+            humantime::format_duration(generate.every)
+        );
+    }
+    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let _lock = lock_archive(&dir)?;
+    let exports = mirror.filter(|_| generate.follow);
+    let run = Run {
+        dir,
+        state,
+        to_block: generate.to_block,
+        endpoint: generate.erae_endpoint,
+        exports: exports.clone(),
+        config: config.to_owned(),
+        chain: leani_chain::ChainRegistry::standard().get(&generate.network)?,
+        publish,
+    };
+    let Some(mirror) = exports else {
+        return run.pass().await;
+    };
+    // Held for the whole follow: once a signal handler is registered, the
+    // default action no longer ends the process.
+    let mut signals = crate::process::shutdown::ShutdownSignals::new()?;
+    let stop = CancellationToken::new();
+    let stopping = stop.clone();
+    drop(tokio::spawn(async move {
+        if signals.recv().await.is_ok() {
+            stopping.cancel();
+        }
+    }));
+    Ok(follow(generate.every, &stop, || async {
+        let passed =
+            match Box::pin(crate::process::erae_export::run(&run.config, &mirror, None)).await {
+                Ok(Exit::Success) => run.pass().await,
+                exported => exported,
+            };
+        match passed {
+            Ok(Exit::Success) => info!(dir = %run.dir.display(), "the archive is current"),
+            Ok(_) => warn!("a run of every step failed: trying again on the next"),
+            Err(error) => warn!(
+                error = format!("{error:#}"),
+                "a run of every step failed: trying again on the next"
+            ),
+        }
+    })
+    .await)
+}
+
+/// Run `iteration` now and again each `every` until `stop` is cancelled,
+/// which ends the pause at once and a run where it next waits: work a step
+/// runs on a blocking thread finishes first, and each step leaves its files
+/// whole or not at all.
+pub(super) async fn follow<F, Fut>(
+    every: Duration,
+    stop: &CancellationToken,
+    mut iteration: F,
+) -> Exit
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    loop {
+        tokio::select! {
+            () = iteration() => {}
+            () = stop.cancelled() => return Exit::Interrupted,
+        }
+        tokio::select! {
+            () = tokio::time::sleep(every) => {}
+            () = stop.cancelled() => return Exit::Interrupted,
+        }
+    }
+}
+
+/// What a run of every step generates and from where.
+pub(super) struct Run {
+    pub(super) dir: PathBuf,
+    pub(super) state: PathBuf,
+    pub(super) to_block: Option<u64>,
+    pub(super) endpoint: Option<Url>,
+    /// The eraE mirror a following run exports the eras finalized since
+    /// into, whose files it publishes.
+    pub(super) exports: Option<PathBuf>,
+    pub(super) config: PathBuf,
+    pub(super) chain: Arc<leani_chain::Chain>,
+    pub(super) publish: Option<Publish>,
+}
+
+/// Where a run of every step publishes the archive, and the key that signs
+/// its releases.
+pub(super) struct Publish {
+    pub(super) bucket: upload::Bucket,
+    pub(super) key_file: PathBuf,
+    /// The runs of eras longer than a bundle range the job compacts
+    /// periods of: a range's files stay until each such period over it is
+    /// listed, since it is compacted from them.
+    pub(super) long_runs: Vec<u64>,
+}
+
+/// Files [`Publish::pass`] checks at once.
+const PUBLISH_CHECKS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+
+/// Files [`Publish::pass`] uploads at once.
+const PUBLISH_UPLOADS: usize = 8;
+
+/// The copy of the last `release.json` a run uploaded, next to it.
+const SENT_RELEASE: &str = ".uploaded-release.json";
+
+impl Publish {
+    /// Publish the archive in `dir`: check the files the bucket lacks,
+    /// release and sign it, upload those files, the eraE files of `erae`'s
+    /// export folder of a network's eras the bucket lacks, and then the
+    /// release, and remove what later runs do not read. Nothing goes up when
+    /// a file fails its check.
+    pub(super) async fn pass(&self, dir: &Path, erae: Option<(&Path, &str)>) -> Result<Exit> {
+        let periods = Some(dir.join("periods")).filter(|path| path.is_dir());
+        let logs = Some(dir.join("logs")).filter(|path| path.is_dir());
+        let locator = Some(dir.join("locator")).filter(|path| path.is_dir());
+        let mut uploaded = upload::Uploaded::open(dir, &self.bucket)?;
+        let (owned, periods_owned, logs_owned, names) = (
+            dir.to_owned(),
+            periods.clone(),
+            logs.clone(),
+            uploaded.names().clone(),
+        );
+        let checked = tokio::task::spawn_blocking(move || {
+            verify_except(
+                &owned,
+                periods_owned.as_deref(),
+                logs_owned.as_deref(),
+                None,
+                PUBLISH_CHECKS,
+                None,
+                &names,
+            )
+        })
+        .await??;
+        if !matches!(checked, Exit::Success) {
+            tracing::error!("a file failed verify: nothing was uploaded");
+            return Ok(Exit::Failure);
+        }
+        release_held(dir, periods.as_deref(), logs.as_deref(), locator.as_deref())?;
+        let release_path = dir.join(leani_archive::RELEASE);
+        let sent = dir.join(SENT_RELEASE);
+        let released = fs::read(&release_path)
+            .with_context(|| format!("read {}", release_path.display()))?
+            != fs::read(&sent).unwrap_or_default();
+        if released {
+            sign_held(&self.key_file, std::slice::from_ref(&release_path))?;
+        }
+        let layout = leani_archive::Layout {
+            corpus: dir,
+            periods: periods.as_deref(),
+            logs: logs.as_deref(),
+            locator: locator.as_deref(),
+        };
+        if let Some((folder, network)) = erae {
+            let added = upload::upload_erae(
+                &self.bucket,
+                folder,
+                network,
+                leani_archive::PIECE_BYTES,
+                PUBLISH_UPLOADS,
+            )
+            .await?;
+            if added > 0 {
+                info!(
+                    added,
+                    "published the eraE files of the eras the bucket lacked"
+                );
+            }
+        }
+        let (went_up, held) = upload::upload_release(
+            &self.bucket,
+            layout,
+            &mut uploaded,
+            released,
+            PUBLISH_UPLOADS,
+        )
+        .await?;
+        if released {
+            fs::copy(&release_path, &sent).with_context(|| format!("write {}", sent.display()))?;
+        }
+        info!(
+            bucket = %self.bucket.url(),
+            uploaded = went_up,
+            held,
+            released,
+            "published the archive"
+        );
+        let removed = prune::prune(
+            dir,
+            periods.as_deref(),
+            logs.as_deref(),
+            &uploaded,
+            &self.long_runs,
+        )?;
+        if removed > 0 {
+            info!(
+                removed,
+                "removed what the bucket holds and later runs do not read"
+            );
+        }
+        Ok(Exit::Success)
+    }
+}
+
+impl Run {
+    /// Run every step once, then publish what they wrote when the run
+    /// publishes.
+    pub(super) async fn pass(&self) -> Result<Exit> {
+        let ran = self.steps().await?;
+        match &self.publish {
+            Some(publish) if matches!(ran, Exit::Success) => {
+                let erae = self
+                    .exports
+                    .as_deref()
+                    .map(|folder| (folder, crate::process::erae_network(&self.chain)));
+                publish.pass(&self.dir, erae).await
+            }
+            _ => Ok(ran),
+        }
+    }
+
+    /// Run every step once, in order, each going on from what it finds.
+    async fn steps(&self) -> Result<Exit> {
+        let Self {
+            dir,
+            state,
+            to_block,
+            endpoint,
+            exports: _,
+            config,
+            chain,
+            publish: _,
+        } = self;
+        let (dir, state) = (dir.clone(), state.clone());
+        let periods_dir = dir.join("periods");
+        let head = state
+            .exists()
+            .then(|| leani_state_replay::Snapshot::head_of(&state))
+            .transpose()
+            .context("read the state's head")?
+            .map(|head| head.number);
+        let logs = replay_logs(&dir, head)?;
+        let corpus = crate::process::replay::run(crate::process::replay::ReplayOptions {
+            state,
+            corpus: dir.clone(),
+            base: None,
+            to_block: *to_block,
+            to_hash: None,
+            owners: Vec::new(),
+            contracts: Vec::new(),
+            erae_endpoint: endpoint.clone(),
+            stats: None,
+            logs,
+            locator: Some(dir.join("locator")),
+            repack: false,
+            threads: None,
+            config: config.clone(),
+            chain: chain.clone(),
+        })
+        .await?;
+        if !matches!(corpus, Exit::Success) {
+            return Ok(corpus);
+        }
+        let blocking = |step: Box<dyn FnOnce() -> Result<Exit> + Send>| async move {
+            tokio::task::spawn_blocking(step).await?
+        };
+        for eras in [PERIOD_ERAS, LONG_PERIOD_ERAS] {
+            let (from, out) = (dir.clone(), periods_dir.clone());
+            let compacted = blocking(Box::new(move || {
+                periods(&from, &out, eras, 0, NonZeroUsize::MIN)
+            }))
+            .await?;
+            if !matches!(compacted, Exit::Success) {
+                return Ok(compacted);
+            }
+        }
+        for era in bases_to_build(&dir, &periods_dir)? {
+            let base = base_from_erae(
+                dir.clone(),
+                periods_dir.clone(),
+                Some(era as u64),
+                chain,
+                endpoint.clone(),
+                None,
+            )
+            .await?;
+            if !matches!(base, Exit::Success) {
+                return Ok(base);
+            }
+        }
+        let mirrored = self.mirrored_steps().await?;
+        if !matches!(mirrored, Exit::Success) {
+            return Ok(mirrored);
+        }
+        if !index_listed(&dir, &periods_dir)? {
+            let (from, out) = (dir.clone(), periods_dir.clone());
+            let addresses = blocking(Box::new(move || {
+                addresses(&from, &out, None, NonZeroUsize::MIN)
+            }))
+            .await?;
+            if !matches!(addresses, Exit::Success) {
+                return Ok(addresses);
+            }
+        }
+        let (from, out) = (dir.clone(), periods_dir.clone());
+        let keys = blocking(Box::new(move || {
+            keys(&from, &out, PERIOD_ERAS, 0, NonZeroUsize::MIN)
+        }))
+        .await?;
+        if !matches!(keys, Exit::Success) {
+            return Ok(keys);
+        }
+        blocking(Box::new(move || index(&dir, Some(&periods_dir)))).await
+    }
+
+    /// The steps that read each block from eraE, logs and the locator, as
+    /// far as its mirror goes: a chain's mirror can end before its corpus.
+    pub(super) async fn mirrored_steps(&self) -> Result<Exit> {
+        let Self {
+            dir,
+            endpoint,
+            chain,
+            ..
+        } = self;
+        let (logs_dir, locator_dir) = (dir.join("logs"), dir.join("locator"));
+        let source = EraeSource::new(crate::process::erae_config_for(chain, endpoint.as_ref())?)?;
+        let mirrored = source.last_block().await?.map(|block| block.0);
+        // A mirror that starts after what a step lacks leaves it to a mirror
+        // that holds it.
+        let first_mirrored = source.first_block().await?.map(|block| block.0);
+        let reaches = |block: u64| first_mirrored.is_some_and(|first| first <= block);
+        if let Some(from_era) = logs_from(dir, &logs_dir)?
+            && reaches(from_era * BLOCKS_PER_ERA)
+            && let Some(to_era) = mirrored
+                .map(|last| last / BLOCKS_PER_ERA)
+                .filter(|to_era| from_era <= *to_era)
+        {
+            let logs = logs(
+                dir,
+                &logs_dir,
+                from_era,
+                Some(to_era),
+                chain,
+                endpoint.clone(),
+                None,
+            )
+            .await?;
+            if !matches!(logs, Exit::Success) {
+                return Ok(logs);
+            }
+        }
+        if let Some((from_block, to_block)) = locator_from(dir, &locator_dir)?
+            && reaches(from_block)
+            && let Some(to_block) = mirrored
+                .map(|last| last.min(to_block))
+                .filter(|to_block| from_block <= *to_block)
+        {
+            let located = locator(
+                &locator_dir,
+                from_block,
+                to_block,
+                chain,
+                endpoint.clone(),
+                threads(None),
+            )
+            .await?;
+            if !matches!(located, Exit::Success) {
+                return Ok(located);
+            }
+        }
+        Ok(Exit::Success)
+    }
+}
+
+/// Say what each step of generating the archive in `dir` will do, and ask
+/// whether to start unless `yes`.
+fn announce(
+    dir: &Path,
+    state: &Path,
+    to_block: Option<u64>,
+    publish: Option<String>,
+    yes: bool,
+) -> Result<()> {
+    let through = to_block.map_or_else(
+        || "the newest finalized block".to_owned(),
+        |block| format!("block {block}"),
+    );
+    eprintln!(
+        "leani: generating the archive in {}, each step going on from what it finds:",
+        dir.display()
+    );
+    eprintln!(
+        "  corpus     re-executes the blocks through {through}, its state in {}",
+        state.display()
+    );
+    eprintln!(
+        "  periods    compacts each complete run of {PERIOD_ERAS} eras and of {LONG_PERIOD_ERAS} not in periods/"
+    );
+    eprintln!("  base       builds the state after each era holding January 1 periods/ lacks");
+    eprintln!("  logs       writes the logs of the eras logs/ lacks");
+    eprintln!("  locator    adds the hashes of the eras locator/ lacks");
+    eprintln!("  addresses  indexes which eras hold each address, unless periods/ lists it");
+    eprintln!("  keys       indexes which eras change each key, by runs of {PERIOD_ERAS} eras");
+    eprintln!("  index      writes the index bundle of the corpus and its periods");
+    if let Some(bucket) = publish {
+        eprintln!(
+            "  publish    uploads what {bucket} lacks, the signed release last, then removes the files later runs do not read"
+        );
+    }
+    if !yes {
+        use std::io::{IsTerminal as _, Write as _};
+        ensure!(
+            std::io::stdin().is_terminal(),
+            "generating an archive asks on a terminal, or takes --yes"
+        );
+        eprint!("Generate it? [y/N] ");
+        std::io::stderr().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        ensure!(
+            matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
+            "generating the archive was not confirmed"
+        );
+    }
+    Ok(())
+}
+
+/// The file `leani archive generate` holds locked in the archive's
+/// directory while it runs.
+pub(super) const GENERATE_LOCK: &str = ".generate.lock";
+
+/// Lock the archive in `dir` for a command writing it, so no other one
+/// writes the same files at once. Fails when another holds the lock.
+pub(super) fn lock_archive(dir: &Path) -> Result<fs::File> {
+    let lock = fs::File::create(dir.join(GENERATE_LOCK))
+        .with_context(|| format!("create the lock in {}", dir.display()))?;
+    crate::local_state::lock_retrying(&lock)
+        .map_err(|_| anyhow!("another archive generate runs in {}", dir.display()))?;
+    Ok(lock)
+}
+
+/// The file in a directory of an archive naming the files of it that were
+/// uploaded and then removed: they stay listed, and the steps that read
+/// listed files take them as done.
+pub(super) const PRUNED: &str = ".pruned";
+
+/// The names `directory`'s [`PRUNED`] file holds.
+pub(super) fn pruned(directory: &Path) -> Result<BTreeSet<String>> {
+    let path = directory.join(PRUNED);
+    match fs::read_to_string(&path) {
+        Ok(text) => Ok(text.lines().map(str::to_owned).collect()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+/// The whole eras of the corpus in `corpus` holding January 1 of a year
+/// that the periods directory `out` lists no checked base after, oldest
+/// first: an archive keeps a base each year.
+pub(super) fn bases_to_build(corpus: &Path, out: &Path) -> Result<Vec<usize>> {
+    let manifest = read_corpus(corpus)?;
+    let headers = leani_retro_bal::RecordCache::new(1 << 20);
+    let (listed, _, _, checked) = listed_periods(out)?;
+    let pruned = pruned(corpus)?;
+    let mut eras = Vec::new();
+    let mut year_before = None;
+    let whole = whole_eras(&manifest)?;
+    let first = first_era(whole);
+    for (era, file) in whole
+        .iter()
+        .enumerate()
+        .map(|(at, file)| (first + at, file))
+    {
+        // Pruned eras lie before the newest base, whose years have theirs.
+        if pruned.contains(&file.name) {
+            year_before = None;
+            continue;
+        }
+        let (_, timestamp, _) =
+            EraFile::open_local(corpus, file, Listing::Corpus, manifest.chain_id)?
+                .header(file.last_block, &headers)?
+                .with_context(|| format!("{} lacks the header of its last block", file.name))?;
+        let year = utc_year(timestamp);
+        if year_before.is_some_and(|before| year > before)
+            && !listed.values().any(|entry| {
+                entry.first_block == 0
+                    && entry.last_block == file.last_block
+                    && checked.contains(&entry.name)
+            })
+        {
+            eras.push(era);
+        }
+        year_before = Some(year);
+    }
+    Ok(eras)
+}
+
+/// The year of Unix time `timestamp`, UTC: Howard Hinnant's days to civil
+/// date, of which the year alone.
+pub(super) fn utc_year(timestamp: u64) -> i64 {
+    let days = i64::try_from(timestamp / 86_400).unwrap_or(i64::MAX) + 719_468;
+    let (cycle, day) = (days.div_euclid(146_097), days.rem_euclid(146_097));
+    let year_of_cycle = (day - day / 1_460 + day / 36_524 - day / 146_096) / 365;
+    let day_of_year = day - (365 * year_of_cycle + year_of_cycle / 4 - year_of_cycle / 100);
+    // Years count from March: January and February close the year before.
+    let march_based_month = (5 * day_of_year + 2) / 153;
+    year_of_cycle + cycle * 400 + i64::from(march_based_month >= 10)
+}
+
+/// Whether the periods directory `out` lists address index segments that
+/// follow each other from the first whole era of the corpus in `corpus`
+/// through its last.
+pub(super) fn index_listed(corpus: &Path, out: &Path) -> Result<bool> {
+    let manifest = read_corpus(corpus)?;
+    let whole = whole_eras(&manifest)?;
+    let (Some(first), Some(last)) = (whole.first(), whole.last()) else {
+        return Ok(true);
+    };
+    let (_, addresses, _, _) = listed_periods(out)?;
+    let mut next = first.first_block;
+    for index in &addresses {
+        if index.first_block != next {
+            return Ok(false);
+        }
+        next = index.last_block + 1;
+    }
+    Ok(next == last.last_block + 1)
+}
+
+/// The first era of the corpus in `corpus` the logs corpus in `logs` does
+/// not hold through its last block, `None` when it holds them all: eras are
+/// listed in order, and a partial last era grows.
+pub(super) fn logs_from(corpus: &Path, logs: &Path) -> Result<Option<u64>> {
+    let manifest = read_corpus(corpus)?;
+    let held: BTreeSet<(u64, u64)> = Manifest::read_logs(logs)?
+        .map(|listed| {
+            listed
+                .files
+                .iter()
+                .map(|file| (file.first_block, file.last_block))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(manifest
+        .files
+        .iter()
+        .find(|file| !held.contains(&(file.first_block, file.last_block)))
+        .map(|file| file.first_block / BLOCKS_PER_ERA))
+}
+
+/// The logs corpus `dir/logs` that a run's replay writes beside the corpus
+/// in `dir`, its state at block `head` (`None` before there is one): for a
+/// new archive, or one whose logs reach that block, where the replay goes
+/// on. Logs that lag are left to the logs step, which fills them from eraE.
+pub(super) fn replay_logs(dir: &Path, head: Option<u64>) -> Result<Option<PathBuf>> {
+    let logs = dir.join("logs");
+    let reaches = match (head, Manifest::read_logs(&logs)?) {
+        (None, None) => true,
+        (Some(head), Some(listed)) => listed
+            .files
+            .last()
+            .is_some_and(|last| last.last_block >= head),
+        _ => false,
+    };
+    Ok(reaches.then_some(logs))
+}
+
+/// The blocks of the corpus in `corpus` the locator in `locator` lacks,
+/// from the first era whose last block it does not find to the corpus's
+/// last block, `None` when it finds every era's: the replay adds the eras it
+/// executes, which may follow eras eraE has yet to add.
+pub(super) fn locator_from(corpus: &Path, locator: &Path) -> Result<Option<(u64, u64)>> {
+    let manifest = read_corpus(corpus)?;
+    let Some(last) = manifest.files.last() else {
+        return Ok(None);
+    };
+    Ok(unlocated(&manifest.files, locator)?.map(|file| (file.first_block, last.last_block)))
+}
+
+/// The first of `files` whose last block the locator in `locator` does not
+/// place: the locator adds whole eras, so it holds every era before it.
+pub(super) fn unlocated<'a>(
+    files: &'a [ManifestFile],
+    locator: &Path,
+) -> Result<Option<&'a ManifestFile>> {
+    let locator = leani_archive::Locator::open(locator);
+    for file in files {
+        if !locator
+            .locate(&file.last_hash)?
+            .contains(&leani_archive::Located::Block {
+                block: file.last_block,
+            })
+        {
+            return Ok(Some(file));
+        }
+    }
+    Ok(None)
+}
+
+/// What a read of one block's header from eraE may take.
+const HEADER_BUDGET: leani_source_api::SourceBudget = leani_source_api::SourceBudget {
+    max_input_bytes: 1 << 30,
+    max_frame_bytes: 64 << 20,
+    max_frames: 1,
+    max_buffered_frames: 1,
+    max_in_flight_requests: 4,
+    temporary_disk_bytes: 1,
+    max_resident_bytes: 1 << 30,
+};
+
+/// [`base`] on `jobs` threads, its head the header of its last block from
+/// the eraE mirror at `endpoint`.
+async fn base_from_erae(
+    corpus: PathBuf,
+    out: PathBuf,
+    to_era: Option<u64>,
+    chain: &leani_chain::Chain,
+    endpoint: Option<Url>,
+    jobs: Option<NonZeroUsize>,
+) -> Result<Exit> {
+    let source = EraeSource::new(crate::process::erae_config_for(chain, endpoint.as_ref())?)?;
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let head = |listed: &ManifestFile| {
+            runtime
+                .block_on(source.header_rlp(
+                    BlockNumber(listed.last_block),
+                    HEADER_BUDGET,
+                    &CancellationToken::new(),
+                ))
+                .with_context(|| format!("read the header of block {}", listed.last_block))
+        };
+        pool(threads(jobs))?.install(|| base(&corpus, &out, to_era, &head))
+    })
+    .await?
+}

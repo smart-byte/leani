@@ -11,7 +11,10 @@ publish = false
 
 [dependencies]
 alloy-primitives.workspace = true
+alloy-rpc-types-eth.workspace = true
 anyhow.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 blake3.workspace = true
@@ -19,9 +22,12 @@ bytes.workspace = true
 chrono.workspace = true
 clap.workspace = true
 futures.workspace = true
+rayon.workspace = true
 flate2.workspace = true
 hex.workspace = true
+hmac.workspace = true
 humantime.workspace = true
+leani-archive = { path = "../archive" }
 leani-api = { path = "../api" }
 leani-chain = { path = "../chain" }
 leani-finality-beacon-api = { path = "../finality-beacon-api" }
@@ -32,6 +38,7 @@ leani-primitives = { path = "../primitives" }
 leani-processor-api = { path = "../processor-api" }
 leani-processor-block-summary = { path = "../processor-block-summary" }
 leani-processor-blobs = { path = "../processor-blobs" }
+leani-processor-account-state = { path = "../processor-account-state" }
 leani-processor-erc20 = { path = "../processor-erc20" }
 leani-processor-evm-events = { path = "../processor-evm-events" }
 leani-processor-rollup-txs = { path = "../processor-rollup-txs" }
@@ -43,19 +50,26 @@ leani-runtime = { path = "../runtime" }
 leani-source-api = { path = "../source-api" }
 leani-source-archive = { path = "../source-archive" }
 leani-source-erae = { path = "../source-erae" }
+leani-retro-bal = { path = "../retro-bal" }
 leani-source-p2p = { path = "../source-p2p" }
 leani-source-rpc = { path = "../source-rpc" }
 leani-source-aws = { path = "../source-aws" }
 leani-source-xatu = { path = "../source-xatu" }
+leani-state-replay = { path = "../state-replay" }
+reth-chainspec.workspace = true
+reth-ethereum-primitives.workspace = true
+reth-primitives-traits.workspace = true
 leani-store-history = { path = "../store-history" }
 leani-store-artifacts = { path = "../store-artifacts" }
 leani-store-sqlite = { path = "../store-sqlite" }
 leani-testkit = { path = "../testkit" }
+parquet.workspace = true
 postcard.workspace = true
 reqwest = { workspace = true, features = ["json", "stream"] }
 serde.workspace = true
 semver.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["process"] }
@@ -66,12 +80,15 @@ tracing-subscriber.workspace = true
 url.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+tikv-jemallocator.workspace = true
 # Ends a Wasm build's whole process group: cargo's rustc, npm's scripts.
 rustix = { version = "1.1.4", features = ["process"] }
 
 [dev-dependencies]
+alloy-trie = { workspace = true, features = ["ethereum"] }
 jsonschema = { version = "0.64.1", default-features = false }
 tokio = { workspace = true, features = ["test-util"] }
+wat.workspace = true
 
 [lints]
 workspace = true

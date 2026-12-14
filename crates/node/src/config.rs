@@ -48,6 +48,85 @@ pub struct Config {
     pub processors: Vec<ProcessorConfig>,
     pub rpc: RpcConfig,
     pub api: ApiConfig,
+    /// Serve state at every block a retro-BAL corpus holds over JSON-RPC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<ArchiveConfig>,
+}
+
+/// Archive mode: JSON-RPC answers state reads and calls at any block up to
+/// a retro-BAL corpus's last from the corpus, down to the newest base at or
+/// before the block. A node that only serves an archive needs no
+/// processors.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveConfig {
+    /// A directory `leani archive generate corpus` wrote its corpus to, keeping every
+    /// account. With `remote`, a directory holding any of the remote
+    /// corpus's files, which reads take from disk instead of the network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corpus: Option<PathBuf>,
+    /// A corpus on a web server, read by byte range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteCorpusConfig>,
+    /// A directory of period files and bases that `leani archive` compacted
+    /// from the corpus, which a read crosses with one lookup each instead of
+    /// one per era. With `remote`, a directory holding any of the files the
+    /// server's `periods/` lists, or, when it lists none, periods of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub periods: Option<PathBuf>,
+    /// A directory of the index bundles `leani archive generate index` wrote
+    /// for the remote corpus and periods, as its manifest names them: their
+    /// files' footers, index tops and filter chunk hashes, which reads then
+    /// take from memory instead of the network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<PathBuf>,
+    /// A directory of transaction and block hash locators, which answer
+    /// lookups by hash for the blocks they cover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locator: Option<PathBuf>,
+    /// A logs corpus `leani archive generate logs` wrote, which answers `eth_getLogs`
+    /// for named contracts over the blocks it covers. Without it, a node
+    /// with `remote` reads the one the server publishes in `logs/`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logs: Option<PathBuf>,
+    /// What a node reading a remote archive keeps of it on disk, in
+    /// `archive/` in its data directory. Without it, every read of a range
+    /// the memory cache let go fetches it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<ArchiveLocalConfig>,
+}
+
+/// The disk archive mode may take: what reads fetched from a remote archive
+/// and the blocks history sources sent stay there, least recently used first
+/// out past `max_disk`, each range checked against its file's root when read,
+/// as one from the network is.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveLocalConfig {
+    pub max_disk: HumanBytes,
+    /// Historical timeframe to pin for configured presets and contracts
+    /// (`full`, `3y`, `2y`, `1y`, `90d`, `30d`, or `latest`; default `full`).
+    /// Shorter timeframes still pin the newest base snapshot at or before the
+    /// window so latest `eth_call`s hit local disk.
+    #[serde(default)]
+    pub pin_window: leani_archive::PinWindow,
+    /// Whether to pre-fetch historical and live event logs alongside contract
+    /// state for pinned targets (default `true`).
+    #[serde(default = "default_pin_logs")]
+    pub pin_logs: bool,
+    /// Built-in protocol preset IDs (such as `defi`, `uniswap-v3`, `aave-v3`,
+    /// `aave-v4`, `lido`, `tokens`) expanded into pinned contracts on startup.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pin_presets: Vec<String>,
+    /// Contract or user addresses whose historical and newly released archive
+    /// state and logs are pre-fetched into the local disk cache and protected
+    /// from LRU eviction while unpinned ranges exist.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pin_contracts: Vec<String>,
+}
+
+const fn default_pin_logs() -> bool {
+    true
 }
 
 /// Endpoints whose Fast Confirmation events back the `confirmed` level.
@@ -61,6 +140,32 @@ pub struct ConfirmationConfig {
     pub endpoints: Vec<Url>,
     #[serde(default = "default_minimum_agreement")]
     pub minimum_agreement: usize,
+}
+
+/// An archive served over HTTPS: its `release.json` must carry the
+/// signatures of `threshold` of `signers`, and every record read is checked
+/// against the manifests the release names.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteCorpusConfig {
+    /// The archive directory's URL, ending in `/`.
+    pub url: Url,
+    /// Ethereum addresses whose EIP-191 signature of `release.json` is
+    /// trusted.
+    pub signers: Vec<String>,
+    /// How many distinct `signers` must have signed a release.
+    #[serde(default = "default_release_threshold")]
+    pub threshold: usize,
+    /// Whether the node keeps the index bundles the server lists in its
+    /// data directory, fetching each release's once: with them a cold read
+    /// skips the round trips that open each file. `[archive] index` names a
+    /// directory of bundles to read instead, and the node then fetches none.
+    #[serde(default = "default_true")]
+    pub index: bool,
+}
+
+const fn default_release_threshold() -> usize {
+    1
 }
 
 /// The opt-in L1 anchor: verified Ethereum finality names finalized L1
@@ -151,6 +256,11 @@ pub(crate) struct StarterConfig {
     pub blocks: Option<StarterBlocksConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uniswap: Option<StarterUniswapConfig>,
+    /// An archive JSON-RPC answers state from at every block it holds; a
+    /// node with one and neither `[blocks]` nor `[uniswap]` runs no
+    /// processor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<ArchiveConfig>,
     #[serde(default)]
     pub api: StarterApiConfig,
 }
@@ -161,6 +271,10 @@ pub(crate) struct StarterFinalityConfig {
     pub checkpoint: String,
     pub checkpoint_slot: u64,
     pub endpoints: Vec<Url>,
+    /// The finality source, when not the default's consensus P2P:
+    /// `beacon_api` follows the endpoints alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<FinalitySourceKind>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -218,6 +332,7 @@ impl StarterConfig {
             confirmation: None,
             blocks: None,
             uniswap: Some(StarterUniswapConfig { markets }),
+            archive: None,
             api: StarterApiConfig::default(),
         }
     }
@@ -235,6 +350,7 @@ impl StarterConfig {
             confirmation: None,
             blocks: Some(StarterBlocksConfig::default()),
             uniswap: None,
+            archive: None,
             api: StarterApiConfig::default(),
         }
     }
@@ -247,11 +363,18 @@ impl StarterConfig {
         let finality = self
             .finality
             .map(|finality| {
+                let kind = finality.kind;
                 crate::config_builder::finality(
                     finality.checkpoint,
                     finality.checkpoint_slot,
                     finality.endpoints,
                 )
+                .map(|mut built| {
+                    if let Some(kind) = kind {
+                        built.kind = kind;
+                    }
+                    built
+                })
             })
             .transpose()?;
         match (finality, chain.family) {
@@ -272,10 +395,11 @@ impl StarterConfig {
             (None, _) => {}
         }
         let processor = match (self.blocks, self.uniswap) {
-            (Some(_), None) => Ok(crate::block_summaries::processor_config(
+            (None, None) if self.archive.is_some() => None,
+            (Some(_), None) => Some(Ok(crate::block_summaries::processor_config(
                 crate::block_summaries::COMPACT_INSTANCE,
                 PublishMode::Unattested,
-            )),
+            ))),
             (None, Some(_)) if chain.chain_id != 1 => {
                 return Err(format!(
                     "Uniswap markets are Ethereum Mainnet's; use [blocks] on {}",
@@ -285,18 +409,21 @@ impl StarterConfig {
             (None, Some(uniswap)) => {
                 let markets = crate::uniswap_markets::resolve_markets(&uniswap.markets)
                     .map_err(|error| error.to_string())?;
-                crate::uniswap_markets::processor_config(
+                Some(crate::uniswap_markets::processor_config(
                     &markets,
                     crate::uniswap_markets::COMPACT_INSTANCE,
                     PublishMode::Unattested,
-                )
+                ))
             }
             _ => {
                 return Err(
-                    "compact config must define exactly one of [blocks] or [uniswap]".to_owned(),
+                    "compact config must define exactly one of [blocks] or [uniswap], or an \
+                     [archive] alone"
+                        .to_owned(),
                 );
             }
         }
+        .transpose()
         .map_err(|error| error.to_string())?;
 
         config.config_version = self.config_version;
@@ -304,7 +431,10 @@ impl StarterConfig {
         if self.confirmation.is_some() {
             config.confirmation = self.confirmation;
         }
-        config.processors = vec![processor];
+        config.processors = processor.into_iter().collect();
+        if let Some(archive) = self.archive {
+            config.archive = Some(archive);
+        }
         config.api.bind = self.api.bind;
         config.api.allow_wasm_builds = self.api.allow_wasm_builds;
         config.api.allow_processor_changes = self.api.allow_processor_changes;
@@ -682,8 +812,8 @@ pub struct HistorySourceConfig {
     /// Parquet rows decoded per bounded Arrow batch by Xatu.
     #[serde(default)]
     pub batch_rows: Option<usize>,
-    /// An archive source's manifest. [`Config::load`] resolves a relative
-    /// path against the configuration file's directory.
+    /// An archive or retro-BAL source's manifest. [`Config::load`] resolves
+    /// a relative path against the configuration file's directory.
     #[serde(default)]
     pub manifest: Option<PathBuf>,
     #[serde(default)]
@@ -707,6 +837,9 @@ pub enum HistorySourceKind {
     /// name `xatu`, which reads public Parquet history.
     Parquet,
     Archive,
+    /// A corpus of regenerated block access lists that `leani archive generate corpus`
+    /// wrote: `manifest` names its `manifest.json`.
+    RetroBal,
 }
 
 impl HistorySourceKind {
@@ -720,6 +853,7 @@ impl HistorySourceKind {
             Self::AwsPublic => "aws_public",
             Self::Parquet => "parquet",
             Self::Archive => "archive",
+            Self::RetroBal => "retro_bal",
         }
     }
 }
@@ -1080,6 +1214,10 @@ pub struct ProcessorConfig {
     /// it skips.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_gap_fill: Option<LiveGapFillConfig>,
+    /// What the live lane does with a block whose reducer's input, such as
+    /// chain state, is not available now.
+    #[serde(default, skip_serializing_if = "UnavailableInput::is_wait")]
+    pub on_unavailable_input: UnavailableInput,
     #[serde(default)]
     pub settings: toml::Table,
 }
@@ -1096,6 +1234,28 @@ impl Default for ProcessorCoverageConfig {
         Self {
             verification_segment_blocks: default_coverage_verification_segment_blocks(),
         }
+    }
+}
+
+/// What a processor's live lane does with a block whose reducer's input is
+/// not available now and may be later.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnavailableInput {
+    /// The lane waits at the block and tries it again; the blocks after it
+    /// wait behind it and apply in order.
+    #[default]
+    Wait,
+    /// The lane sets the block aside, applies the blocks after it and fills
+    /// the block once its input is there. For a block-local processor whose
+    /// changes are delivered block-versioned; the node refuses any other.
+    Skip,
+}
+
+impl UnavailableInput {
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    fn is_wait(&self) -> bool {
+        *self == Self::Wait
     }
 }
 
@@ -1564,6 +1724,11 @@ pub struct RpcConfig {
     /// Serve JSON-RPC, which has no authentication, on a non-loopback bind.
     #[serde(default)]
     pub allow_unauthenticated_remote: bool,
+    /// `Host` names, besides `localhost`, that requests to the
+    /// Etherscan-style API on this listener may address. IP addresses
+    /// always pass.
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
     /// Browser origins, besides loopback ones, that may call JSON-RPC.
     #[serde(default)]
     pub allowed_origins: Vec<String>,
@@ -1585,6 +1750,32 @@ pub struct RpcConfig {
     pub max_subscription_event_bytes: HumanBytes,
     #[serde(default = "default_rpc_max_outbound_bytes")]
     pub max_outbound_bytes: HumanBytes,
+    /// Untrusted `eth_getProof` endpoints for state reads the account-state
+    /// index cannot answer; answers are checked against verified state roots.
+    #[serde(default)]
+    pub proof_endpoints: Vec<Url>,
+    /// Ask execution P2P peers for the state of recent blocks over `snap/1`
+    /// or `snap/2` first; proof endpoints are asked too only for a read no
+    /// peer answers within half a second. Peers' answers are checked against
+    /// verified state roots as the endpoints' are, and peers learn the hashed
+    /// addresses and slots asked about. Unset, a node with an `[archive]`
+    /// asks them, for the blocks past its archive's last, and another node
+    /// does not: [`Config::state_from_peers`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_from_peers: Option<bool>,
+    /// Endpoints `eth_sendRawTransaction` hands signed transactions to, in
+    /// order, until one takes it.
+    #[serde(default)]
+    pub transaction_relays: Vec<Url>,
+    /// Serve Otterscan / Erigon explorer JSON-RPC methods (`ots_*` and
+    /// `erigon_getHeaderByNumber`). Disabled by default.
+    #[serde(default)]
+    pub otterscan: bool,
+    /// Mount the Etherscan-compatible account HTTP API (`GET /api` and
+    /// `GET /v2/api`) on the JSON-RPC listener when `[archive]` is configured.
+    /// Disabled by default.
+    #[serde(default)]
+    pub account_api: bool,
 }
 
 const fn default_rpc_max_batch_requests() -> usize {
@@ -1887,7 +2078,10 @@ impl Config {
 
     /// Finalize the rollup's blocks from its settlement contracts on
     /// Ethereum, whose finality `ethereum` follows.
-    pub(crate) fn anchor_to(&mut self, ethereum: FinalityConfig) {
+    pub(crate) fn anchor_to(&mut self, mut ethereum: FinalityConfig) {
+        // An anchor reads op-stack batch blobs from its Beacon APIs, so it
+        // follows them whatever an Ethereum node follows by default.
+        ethereum.kind = FinalitySourceKind::BeaconApi;
         self.l1_anchor = Some(L1AnchorConfig {
             finality: ethereum,
             listener_port: 0,
@@ -2008,6 +2202,14 @@ impl Config {
                     .to_owned(),
             ),
         }
+    }
+
+    /// Whether the node asks its execution peers for the state of recent
+    /// blocks: as `rpc.state_from_peers` says, and without it when the node
+    /// has an `[archive]`, whose last block is up to a day behind the chain.
+    #[must_use]
+    pub fn state_from_peers(&self) -> bool {
+        (self.rpc.state_from_peers).unwrap_or(self.archive.is_some())
     }
 
     /// The built-in chain entry `[chain] name` names, checked against the
@@ -2168,6 +2370,9 @@ impl Config {
             if let Some(manifest) = source.manifest.as_mut() {
                 *manifest = resolve_relative_to_file(path, manifest);
             }
+        }
+        if let Some(archive) = config.archive.as_mut() {
+            resolve_archive_paths(path, archive);
         }
         for processor in &mut config.processors {
             if processor.id == leani_processor_wasm::PROCESSOR_ID
@@ -2658,11 +2863,96 @@ impl Config {
                 "an op-stack chain has no beacon chain: use op_gossip",
             ));
         }
-        if self.processors.is_empty() {
+        if self.processors.is_empty() && self.archive.is_none() {
             errors.push(ValidationError::new(
                 "processors",
-                "at least one processor is required",
+                "at least one processor is required, unless the node serves an [archive]",
             ));
+        }
+        if let Some(archive) = &self.archive {
+            if self
+                .chain_entry()
+                .is_ok_and(|chain| chain.family != leani_chain::Family::Ethereum)
+            {
+                errors.push(ValidationError::new(
+                    "archive",
+                    "applies to Ethereum chains only; remove the section",
+                ));
+            }
+            if archive.corpus.is_none() && archive.remote.is_none() {
+                errors.push(ValidationError::new(
+                    "archive",
+                    "name a corpus, a remote corpus, or both",
+                ));
+            }
+            if archive.index.is_some() && archive.remote.is_none() {
+                errors.push(ValidationError::new(
+                    "archive.index",
+                    "is for a remote corpus: a local one reads its files from disk",
+                ));
+            }
+            if let Some(remote) = &archive.remote {
+                let signers: Option<std::collections::BTreeSet<alloy_primitives::Address>> = remote
+                    .signers
+                    .iter()
+                    .map(|signer| signer.parse().ok())
+                    .collect();
+                if remote.signers.is_empty() || signers.is_none() {
+                    errors.push(ValidationError::new(
+                        "archive.remote.signers",
+                        "name at least one signer, each a 20-byte hex address",
+                    ));
+                } else if signers.is_some_and(|signers| signers.len() < remote.signers.len()) {
+                    errors.push(ValidationError::new(
+                        "archive.remote.signers",
+                        "name each signer once: one named twice counts once toward the threshold",
+                    ));
+                }
+                if remote.threshold == 0 || remote.threshold > remote.signers.len() {
+                    errors.push(ValidationError::new(
+                        "archive.remote.threshold",
+                        "must be at least one and at most the number of signers",
+                    ));
+                }
+                if remote.url.scheme() != "https" && !leani_source_erae::is_loopback(&remote.url) {
+                    errors.push(ValidationError::new(
+                        "archive.remote.url",
+                        "must use https, or http on a loopback host",
+                    ));
+                }
+                if !remote.url.path().ends_with('/') {
+                    errors.push(ValidationError::new(
+                        "archive.remote.url",
+                        "must name the archive's directory, ending in /",
+                    ));
+                }
+            }
+            if let Some(local) = archive.local.as_ref() {
+                if local.max_disk.bytes() == 0 {
+                    errors.push(ValidationError::new(
+                        "archive.local.max_disk",
+                        "must be above zero; leave out the table to keep nothing",
+                    ));
+                }
+                for (index, preset) in local.pin_presets.iter().enumerate() {
+                    if let Err(reason) =
+                        leani_archive::resolve_pin_preset(preset, self.chain.chain_id)
+                    {
+                        errors.push(ValidationError::new(
+                            format!("archive.local.pin_presets[{index}]"),
+                            reason,
+                        ));
+                    }
+                }
+                for (index, address) in local.pin_contracts.iter().enumerate() {
+                    if address.parse::<alloy_primitives::Address>().is_err() {
+                        errors.push(ValidationError::new(
+                            format!("archive.local.pin_contracts[{index}]"),
+                            "must be a 20-byte 0x-prefixed Ethereum address",
+                        ));
+                    }
+                }
+            }
         }
         unique_non_empty_ids(
             self.processors
@@ -2807,6 +3097,22 @@ impl Config {
     }
 }
 
+/// Make `archive`'s relative paths relative to the configuration `file`.
+fn resolve_archive_paths(file: &Path, archive: &mut ArchiveConfig) {
+    for named in [
+        archive.corpus.as_mut(),
+        archive.periods.as_mut(),
+        archive.index.as_mut(),
+        archive.locator.as_mut(),
+        archive.logs.as_mut(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        *named = resolve_relative_to_file(file, named);
+    }
+}
+
 /// Where a path written in the configuration file at `file` points. A
 /// relative path is beside the file, not under whatever working directory
 /// the node started in. A file named without a directory is in the working
@@ -2833,7 +3139,7 @@ fn beneath(directory: &Path, path: &Path) -> PathBuf {
 /// on an empty store and the old one would look lost. When both hold state,
 /// the operator already runs this layout, so warn and use the documented
 /// location. An absolute `data_dir` never reaches this check.
-// ponytail: an rc.1 upgrade shim; remove it once rc.1 stores are gone.
+// Only stores of 0.1.0-rc.1 lie there: the check goes once none is left.
 fn check_data_directory(previous: &Path, current: &Path) -> Result<Option<String>, ConfigError> {
     let holds_state = |directory: &Path| {
         ["leani.sqlite", "subscriptions"]
@@ -2883,12 +3189,17 @@ fn validate_exposure(api: &ApiConfig, rpc: &RpcConfig, errors: &mut Vec<Validati
             ));
         }
     }
-    for (index, host) in api.allowed_hosts.iter().enumerate() {
-        if allowed_host(host).is_none() {
-            errors.push(ValidationError::new(
-                format!("api.allowed_hosts[{index}]"),
-                "must be a host name or IP address, without a scheme or port; IPv6 in brackets",
-            ));
+    for (field, hosts) in [
+        ("api.allowed_hosts", &api.allowed_hosts),
+        ("rpc.allowed_hosts", &rpc.allowed_hosts),
+    ] {
+        for (index, host) in hosts.iter().enumerate() {
+            if allowed_host(host).is_none() {
+                errors.push(ValidationError::new(
+                    format!("{field}[{index}]"),
+                    "must be a host name or IP address, without a scheme or port; IPv6 in brackets",
+                ));
+            }
         }
     }
     for (field, origins) in [
@@ -2944,7 +3255,7 @@ fn validate_exposure(api: &ApiConfig, rpc: &RpcConfig, errors: &mut Vec<Validati
     }
 }
 
-/// An `api.allowed_hosts` entry as the API compares `Host` names: lowercase,
+/// An allowed-host entry as a listener compares `Host` names: lowercase,
 /// an IPv6 address in brackets. `None` for anything but a bare host name or
 /// address.
 pub(crate) fn allowed_host(value: &str) -> Option<String> {
@@ -2959,14 +3270,22 @@ pub(crate) fn allowed_host(value: &str) -> Option<String> {
 /// origin without credentials, path, query, or fragment.
 pub(crate) fn allowed_origin(value: &str) -> Option<String> {
     let url = Url::parse(value).ok()?;
-    (matches!(url.scheme(), "http" | "https")
-        && url.has_host()
-        && url.username().is_empty()
+    let bare = url.username().is_empty()
         && url.password().is_none()
-        && url.path() == "/"
         && url.query().is_none()
-        && url.fragment().is_none())
-    .then(|| url.origin().ascii_serialization())
+        && url.fragment().is_none();
+    match url.scheme() {
+        "http" | "https" => (bare && url.has_host() && url.path() == "/")
+            .then(|| url.origin().ascii_serialization()),
+        // A browser extension's origin, such as an extension wallet's, which
+        // its URL does not serialize to.
+        scheme @ ("chrome-extension" | "moz-extension" | "safari-web-extension") => {
+            let host = url.host_str()?;
+            (bare && matches!(url.path(), "" | "/") && url.port().is_none())
+                .then(|| format!("{scheme}://{}", host.to_ascii_lowercase()))
+        }
+        _ => None,
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2984,17 +3303,19 @@ fn validate_history_sources(
             ));
         }
         match source.kind {
-            HistorySourceKind::Archive if source.manifest.is_none() => {
+            HistorySourceKind::Archive | HistorySourceKind::RetroBal
+                if source.manifest.is_none() =>
+            {
                 errors.push(ValidationError::new(
                     format!("sources.history[{index}].manifest"),
-                    "is required for an archive source",
+                    "is required for an archive or retro_bal source",
                 ));
             }
-            HistorySourceKind::Archive => {}
+            HistorySourceKind::Archive | HistorySourceKind::RetroBal => {}
             _ if source.manifest.is_some() => {
                 errors.push(ValidationError::new(
                     format!("sources.history[{index}].manifest"),
-                    "is only valid for an archive source",
+                    "is only valid for an archive or retro_bal source",
                 ));
             }
             _ => {}
@@ -3112,6 +3433,14 @@ fn validate_history_sources(
             errors.push(ValidationError::new(
                 format!("sources.history[{index}].trust"),
                 "normalized archives are trusted datasets; verified raw material needs a source-specific adapter",
+            ));
+        }
+        if matches!(source.kind, HistorySourceKind::RetroBal)
+            && matches!(source.trust, HistoryTrust::VerifiedMaterial)
+        {
+            errors.push(ValidationError::new(
+                format!("sources.history[{index}].trust"),
+                "no header commits to a regenerated access list before Amsterdam, so a corpus is a trusted dataset",
             ));
         }
         if matches!(source.kind, HistorySourceKind::EraE)
@@ -3487,12 +3816,6 @@ fn validate_finality(finality: &FinalityConfig, errors: &mut Vec<ValidationError
                     "must identify the non-zero beacon slot of the checkpoint for consensus_p2p finality",
                 ));
             }
-            if !finality.endpoints.is_empty() {
-                errors.push(ValidationError::new(
-                    "finality.endpoints",
-                    "must be empty for consensus_p2p finality",
-                ));
-            }
             let maximum = leani_finality_consensus_p2p::DEFAULT_MAXIMUM_PEERS;
             if finality.minimum_peers == 0 || finality.minimum_peers > maximum {
                 errors.push(ValidationError::new(
@@ -3776,7 +4099,7 @@ const fn default_artifact_compaction_segments_per_cycle() -> usize {
 }
 
 const fn default_history_commit_blocks() -> usize {
-    128
+    leani_runtime::HISTORICAL_COMMIT_MAX_BLOCKS
 }
 
 const fn default_history_commit_changes() -> usize {
@@ -4077,6 +4400,64 @@ verification_segment_blocks = 8192"#;
         toml::from_str(VALID_CONFIG_TOML).expect("valid fixture")
     }
 
+    /// A node that serves an archive needs no processors; one without an
+    /// archive does, and an index bundle is for a remote corpus.
+    #[test]
+    fn an_archive_node_needs_no_processors() {
+        let mut config = config();
+        config.processors.clear();
+        let errors = config.clone().validate().expect_err("nothing to serve").0;
+        assert!(errors.iter().any(|error| error.field == "processors"));
+        config.archive = Some(ArchiveConfig {
+            corpus: Some(PathBuf::from("corpus")),
+            remote: None,
+            periods: None,
+            index: Some(PathBuf::from("index.bundle")),
+            locator: None,
+            logs: None,
+            local: None,
+        });
+        let errors = config.clone().validate().expect_err("a local index").0;
+        assert!(errors.iter().all(|error| error.field == "archive.index"));
+        if let Some(archive) = &mut config.archive {
+            archive.index = None;
+        }
+        config.validate().expect("an archive-only node");
+    }
+
+    #[test]
+    fn archive_mode_needs_an_ethereum_chain() {
+        let mut config = config();
+        config.archive = Some(ArchiveConfig {
+            corpus: Some(PathBuf::from("corpus")),
+            remote: None,
+            periods: None,
+            index: None,
+            locator: None,
+            logs: None,
+            local: None,
+        });
+        let base = leani_chain::ChainRegistry::standard()
+            .get("base")
+            .expect("base");
+        config.chain = ChainConfig {
+            name: base.name.clone(),
+            chain_id: base.chain_id,
+            merge_block: base.merge_block,
+        };
+        let errors = config
+            .validate()
+            .err()
+            .map(|errors| errors.0)
+            .unwrap_or_default();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.field == "archive" && error.message.contains("Ethereum")),
+            "{errors:?}"
+        );
+    }
+
     /// `VALID_CONFIG_TOML` with `extra` in its processor: lines before a
     /// `[processors.delivery]` header go after `start_block`, lines after it
     /// into the existing delivery table.
@@ -4185,7 +4566,7 @@ verification_segment_blocks = 8192"#;
             config.budgets.history_pipeline.maximum_mapped_bytes.bytes(),
             128 * 1_024 * 1_024
         );
-        assert_eq!(config.budgets.history_pipeline.commit.maximum_blocks, 128);
+        assert_eq!(config.budgets.history_pipeline.commit.maximum_blocks, 1_024);
         assert_eq!(
             config.budgets.history_pipeline.commit.maximum_changes,
             10_000
@@ -4776,7 +5157,7 @@ verification_segment_blocks = 8192"#,
 
     #[test]
     fn xatu_history_sources_are_mainnet_only() {
-        // Audit History-3: Xatu stamps every frame as chain 1.
+        // Xatu stamps every frame as chain 1.
         let mut config = config();
         config.chain.name = "ethereum-sepolia".to_owned();
         config.chain.chain_id = 11_155_111;
@@ -4870,6 +5251,41 @@ max_blocks = 64"#,
             Some(64)
         );
         assert!(error_fields(&subscriptions).is_empty());
+    }
+
+    /// A processor waits at a block whose input is unavailable unless its
+    /// table says to skip it; no other word is taken.
+    #[test]
+    fn a_processor_says_what_it_does_with_unavailable_input() {
+        assert_eq!(
+            config().processors[0].on_unavailable_input,
+            UnavailableInput::Wait
+        );
+        let with = |policy: &str| {
+            toml::from_str::<Config>(&VALID_CONFIG_TOML.replacen(
+                "[[processors]]\n",
+                &format!("[[processors]]\non_unavailable_input = \"{policy}\"\n"),
+                1,
+            ))
+        };
+        let skipping = with("skip").expect("skip parses");
+        assert_eq!(
+            skipping.processors[0].on_unavailable_input,
+            UnavailableInput::Skip
+        );
+        assert!(error_fields(&skipping).is_empty());
+        assert!(
+            toml::to_string(&skipping)
+                .expect("serializes")
+                .contains("on_unavailable_input = \"skip\"")
+        );
+        assert!(
+            !toml::to_string(&config())
+                .expect("serializes")
+                .contains("on_unavailable_input")
+        );
+        let refused = with("drop").expect_err("an unknown policy").to_string();
+        assert!(refused.contains("unknown variant `drop`"), "{refused}");
     }
 
     #[test]
@@ -5029,6 +5445,25 @@ max_blocks = 64"#,
         );
     }
 
+    /// An Ethereum node follows consensus P2P finality by default, with the
+    /// managed Beacon API endpoints behind it; a rollup's L1 anchor keeps
+    /// following those endpoints, whose blobs its batches are read from.
+    #[test]
+    fn ethereum_follows_consensus_p2p_by_default_and_anchors_beacon_apis() {
+        let defaults = Config::ethereum_mainnet_defaults().expect("defaults");
+        assert!(matches!(
+            defaults.finality.kind,
+            FinalitySourceKind::ConsensusP2p
+        ));
+        assert!(!defaults.finality.endpoints.is_empty());
+        let mut rollup = defaults.clone();
+        rollup.anchor_to(defaults.finality);
+        assert!(matches!(
+            rollup.l1_anchor.expect("anchored").finality.kind,
+            FinalitySourceKind::BeaconApi
+        ));
+    }
+
     #[test]
     fn consensus_p2p_follows_any_beacon_chain() {
         let mut config = config();
@@ -5166,6 +5601,38 @@ endpoints = ["https://ethereum-hoodi-beacon-api.publicnode.com/"]
             HistoricalMode::Disabled
         ));
         assert_eq!(config.chain_entry().expect("entry").name, "ethereum-hoodi");
+    }
+
+    /// A compact configuration with an `[archive]` alone serves that
+    /// archive without a processor, its state past it from peers.
+    #[test]
+    fn compact_archive_configuration_runs_no_processor() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let config_path = temp.path().join("leani.toml");
+        let text = compact_blocks_config("sepolia")
+            .replace("[blocks]\n", "[archive]\ncorpus = \"/srv/corpus\"\n");
+        fs::write(&config_path, text).expect("write config");
+        let config = Config::load(&config_path).expect("load compact config");
+        config
+            .clone()
+            .validate()
+            .expect("expanded configuration validates");
+        assert!(config.processors.is_empty());
+        assert!(config.state_from_peers());
+        assert_eq!(
+            config.archive.and_then(|archive| archive.corpus),
+            Some(PathBuf::from("/srv/corpus"))
+        );
+        fs::write(
+            &config_path,
+            compact_blocks_config("sepolia").replace(
+                "[blocks]\n",
+                "[blocks]\n\n[archive]\ncorpus = \"/srv/corpus\"\n",
+            ),
+        )
+        .expect("write config");
+        let both = Config::load(&config_path).expect("blocks beside an archive");
+        assert_eq!(both.processors.len(), 1);
     }
 
     fn compact_rollup_config(network: &str, checkpoint: bool) -> String {
@@ -5951,6 +6418,7 @@ markets = ["LINK/ETH"]
                 checkpoint: format!("0x{}", "11".repeat(32)),
                 checkpoint_slot: 15_000_000,
                 endpoints: vec![Url::parse("https://beacon.example/").expect("URL")],
+                kind: None,
             },
         );
         let encoded = toml::to_string_pretty(&starter).expect("serialize starter config");
@@ -5971,6 +6439,7 @@ markets = ["LINK/ETH"]
                 checkpoint: format!("0x{}", "11".repeat(32)),
                 checkpoint_slot: 15_000_000,
                 endpoints: vec![Url::parse("https://beacon.example/").expect("URL")],
+                kind: None,
             }),
         );
         let encoded = toml::to_string_pretty(&starter).expect("serialize blocks config");
@@ -5986,6 +6455,32 @@ markets = ["LINK/ETH"]
         );
         assert_eq!(config.processors[0].version, "1.3.0");
         assert!(config.processors[0].settings.is_empty());
+        assert!(matches!(
+            config.finality.kind,
+            FinalitySourceKind::ConsensusP2p
+        ));
+    }
+
+    /// A compact `[finality]` that names `beacon_api` follows its endpoints
+    /// alone; one that names no kind follows the default's consensus P2P.
+    #[test]
+    fn a_compact_finality_may_name_beacon_api() {
+        let compact = |kind: &str| {
+            toml::from_str::<StarterConfig>(&format!(
+                "config_version = 1\nnetwork = \"ethereum-mainnet\"\n\n[finality]\ncheckpoint = \"0x{}\"\ncheckpoint_slot = 15000000\nendpoints = [\"https://beacon.example/\"]\n{kind}\n\n[blocks]\n",
+                "11".repeat(32)
+            ))
+            .expect("compact config")
+            .expand()
+            .expect("expanded")
+            .finality
+            .kind
+        };
+        assert!(matches!(
+            compact("kind = \"beacon_api\""),
+            FinalitySourceKind::BeaconApi
+        ));
+        assert!(matches!(compact(""), FinalitySourceKind::ConsensusP2p));
     }
 
     #[test]
@@ -6096,6 +6591,7 @@ markets = ["LINK/ETH"]
         ]
         .map(ToOwned::to_owned)
         .to_vec();
+        config.rpc.allowed_hosts = ["leani", "leani:8545"].map(ToOwned::to_owned).to_vec();
         assert_eq!(
             error_fields(&config),
             [
@@ -6103,6 +6599,7 @@ markets = ["LINK/ETH"]
                 "api.allowed_hosts[4]",
                 "api.allowed_hosts[5]",
                 "api.allowed_hosts[6]",
+                "rpc.allowed_hosts[1]",
                 "api.allowed_origins[2]",
                 "api.allowed_origins[3]",
                 "rpc.allowed_origins[1]",
@@ -6127,6 +6624,18 @@ markets = ["LINK/ETH"]
         );
         assert_eq!(allowed_origin("https://app.example?x=1"), None);
         assert_eq!(allowed_origin("https://app.example#f"), None);
+        // Extension wallets call from their extension's origin.
+        assert_eq!(
+            allowed_origin("chrome-extension://ABCdef/").as_deref(),
+            Some("chrome-extension://abcdef")
+        );
+        assert_eq!(allowed_origin("chrome-extension://abcdef/popup.html"), None);
+        // Every extension of a browser, whose ids differ by installation.
+        assert_eq!(
+            allowed_origin("moz-extension://*").as_deref(),
+            Some("moz-extension://*")
+        );
+        assert_eq!(allowed_origin("ftp://app.example"), None);
     }
 
     #[test]
@@ -6194,6 +6703,7 @@ markets = ["LINK/ETH"]
                 "rpc",
                 &[
                     "allow_unauthenticated_remote",
+                    "allowed_hosts",
                     "allowed_origins",
                     "max_batch_requests",
                     "max_response_bytes",
@@ -6203,6 +6713,8 @@ markets = ["LINK/ETH"]
                     "max_subscriptions_per_connection",
                     "max_websocket_connections",
                     "max_subscription_event_bytes",
+                    "otterscan",
+                    "account_api",
                 ][..],
             ),
         ] {
@@ -6217,7 +6729,7 @@ markets = ["LINK/ETH"]
 
     #[test]
     fn transaction_locator_is_optional_and_ignored_with_a_warning() {
-        // Audit Config-6: `rpc.transaction_locator` was required, yet nothing
+        // `rpc.transaction_locator` was required, yet nothing
         // read it.
         let without = VALID_CONFIG_TOML;
         assert!(!without.contains("transaction_locator"));
@@ -6371,7 +6883,7 @@ allow_wasm_builds = true
 
     #[test]
     fn a_relative_data_dir_is_beside_its_configuration_file() {
-        // Audit Config-8: a relative `data_dir` named a directory under
+        // A relative `data_dir` named a directory under
         // whatever working directory the node started in.
         let temp = tempfile::tempdir().expect("temporary directory");
         let directory = temp.path().join("node");
@@ -6423,6 +6935,169 @@ allow_wasm_builds = true
         );
     }
 
+    /// A signer named twice counts once toward a release's threshold, so
+    /// the list names each signer once.
+    #[test]
+    fn a_remote_archive_names_each_signer_once() {
+        let errors = |signers: &str| {
+            toml::from_str::<Config>(&format!(
+                "{VALID_CONFIG_TOML}\n[archive.remote]\nurl = \"https://archive.example/\"\n\
+                 signers = [{signers}]\nthreshold = 2\n"
+            ))
+            .expect("configuration")
+            .validate()
+            .err()
+            .map(|errors| errors.0)
+            .unwrap_or_default()
+        };
+        let (one, other) = (
+            format!("\"0x{}\"", "ab".repeat(20)),
+            format!("\"0x{}\"", "22".repeat(20)),
+        );
+        assert!(
+            errors(&format!("{one}, \"0x{}\"", "AB".repeat(20)))
+                .iter()
+                .any(|error| error.field == "archive.remote.signers")
+        );
+        assert!(
+            !errors(&format!("{one}, {other}"))
+                .iter()
+                .any(|error| error.field.starts_with("archive.remote"))
+        );
+    }
+
+    /// The archive's files are relative to the configuration file, as its
+    /// data directory is.
+    /// A remote archive's URL names its directory, ending in `/`: without it
+    /// every file's URL would drop the directory's last segment.
+    #[test]
+    fn a_remote_archive_url_ends_in_a_slash() {
+        let errors = |url: &str| {
+            toml::from_str::<Config>(&format!(
+                "{VALID_CONFIG_TOML}\n[archive.remote]\nurl = \"{url}\"\nsigners = [\"0x{}\"]\n",
+                "11".repeat(20)
+            ))
+            .expect("configuration")
+            .validate()
+            .err()
+            .map(|errors| errors.0)
+            .unwrap_or_default()
+        };
+        assert!(
+            errors("https://archive.example/corpus")
+                .iter()
+                .any(|error| error.field == "archive.remote.url")
+        );
+        assert!(
+            !errors("https://archive.example/corpus/")
+                .iter()
+                .any(|error| error.field == "archive.remote.url")
+        );
+    }
+
+    /// Everything archive mode keeps on disk is bounded by one size,
+    /// written as a human size; a node keeping nothing leaves the table out.
+    #[test]
+    fn archive_local_storage_takes_one_size() {
+        let archive = |table: &str| -> Config {
+            toml::from_str(&format!(
+                "{VALID_CONFIG_TOML}\n[archive.remote]\nurl = \"https://archive.example/corpus/\"\n\
+                 signers = [\"0x{}\"]\n\n[archive.local]\n{table}\n",
+                "11".repeat(20)
+            ))
+            .expect("configuration")
+        };
+        let config = archive("max_disk = \"50GiB\"");
+        assert_eq!(
+            config
+                .archive
+                .as_ref()
+                .and_then(|archive| archive.local.as_ref())
+                .map(|local| local.max_disk.bytes()),
+            Some(50 << 30)
+        );
+        let errors = archive("max_disk = \"0B\"")
+            .validate()
+            .expect_err("nothing to keep")
+            .0;
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.field == "archive.local.max_disk")
+        );
+
+        let pinned = archive(&format!(
+            "max_disk = \"50GiB\"\npin_window = \"1y\"\npin_presets = [\"defi\", \"uniswap-v3\"]\npin_contracts = [\"0x{}\"]",
+            "22".repeat(20)
+        ));
+        assert_eq!(
+            pinned
+                .archive
+                .as_ref()
+                .and_then(|a| a.local.as_ref())
+                .map(|l| l.pin_window),
+            Some(leani_archive::PinWindow::Years1)
+        );
+        assert!(pinned.validate().is_ok(), "valid pinned preset and address");
+        let bad_preset = archive("max_disk = \"50GiB\"\npin_presets = [\"unknown-proto\"]")
+            .validate()
+            .expect_err("unknown preset")
+            .0;
+        assert!(
+            bad_preset
+                .iter()
+                .any(|error| error.field == "archive.local.pin_presets[0]")
+        );
+        let bad_pin = archive("max_disk = \"50GiB\"\npin_contracts = [\"not-an-address\"]")
+            .validate()
+            .expect_err("invalid pinned address")
+            .0;
+        assert!(
+            bad_pin
+                .iter()
+                .any(|error| error.field == "archive.local.pin_contracts[0]")
+        );
+    }
+
+    #[test]
+    fn archive_paths_are_beside_their_configuration_file() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let directory = temp.path().join("node");
+        fs::create_dir_all(&directory).expect("configuration directory");
+        let file = directory.join("leani.toml");
+        fs::write(
+            &file,
+            format!(
+                "{VALID_CONFIG_TOML}\n[archive]\ncorpus = \"corpus\"\nperiods = \"periods\"\n\
+                 index = \"index.bundle\"\nlocator = \"locator\"\nlogs = \"logs\"\n\n\
+                 [archive.remote]\nurl = \"https://archive.example/corpus/\"\n\
+                 signers = [\"0x{}\"]\n",
+                "11".repeat(20)
+            ),
+        )
+        .expect("configuration");
+        let archive = Config::load(&file)
+            .expect("configuration")
+            .archive
+            .expect("archive");
+        assert_eq!(
+            (
+                archive.corpus,
+                archive.periods,
+                archive.index,
+                archive.locator,
+                archive.logs,
+            ),
+            (
+                Some(directory.join("corpus")),
+                Some(directory.join("periods")),
+                Some(directory.join("index.bundle")),
+                Some(directory.join("locator")),
+                Some(directory.join("logs")),
+            )
+        );
+    }
+
     #[test]
     fn data_dir_resolution_keeps_what_needs_no_directory() {
         // A configuration named without a directory is in the working
@@ -6455,7 +7130,7 @@ allow_wasm_builds = true
 
     #[test]
     fn output_finalized_only_is_refused_in_favour_of_publish() {
-        // Audit: nothing read `[processors.output] finalized_only`.
+        // Nothing read `[processors.output] finalized_only`.
         for value in [true, false] {
             let stale = VALID_CONFIG_TOML.replace(
                 "[processors.output]\nmode = \"full\"",
@@ -6475,7 +7150,7 @@ allow_wasm_builds = true
 
     #[test]
     fn parquet_history_sources_are_refused() {
-        // Audit: a `parquet` source validated, and the node then skipped it.
+        // A `parquet` source validated, and the node then skipped it.
         let mut config = config();
         config.sources.history.push(
             toml::from_str(

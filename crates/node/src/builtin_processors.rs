@@ -64,6 +64,7 @@ pub(crate) fn processor_contract(
         },
         coverage: ProcessorCoverageConfig::default(),
         live_gap_fill: None,
+        on_unavailable_input: crate::config::UnavailableInput::Wait,
         settings: toml::Table::new(),
     }
 }

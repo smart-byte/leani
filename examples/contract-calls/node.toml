@@ -1,0 +1,83 @@
+config_version = 1
+data_dir = "./data/contract-call-example"
+
+[chain]
+name = "ethereum-mainnet"
+chain_id = 1
+
+[budgets]
+memory_bytes = 1073741824
+temporary_disk_bytes = 5368709120
+pending_delta_bytes = 1073741824
+recent_raw_soft_bytes = 1073741824
+recent_raw_hard_bytes = 2147483648
+source_concurrency = 8
+mapper_concurrency = 8
+
+[budgets.delivery]
+maximum_retained_bytes = "1536MiB"
+maximum_history_retained_bytes = "1GiB"
+
+[budgets.store]
+maximum_physical_bytes = "2GiB"
+
+# docs:start contract-call-config
+# A corpus that keeps WETH whole, written by
+# `leani archive generate corpus --state ./replay-state --corpus ./corpus --contract 0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2`.
+[[sources.history]]
+id = "corpus"
+kind = "retro_bal"
+priority = 10
+trust = "trusted_dataset"
+manifest = "corpus/manifest.json"
+
+[[processors]]
+id = "example-contract-call"
+instance = "weth-total-supply"
+version = "1.0.0"
+history_mode = "on_demand"
+start_block = 0
+
+[processors.state]
+mode = "durable"
+
+[processors.output]
+mode = "full"
+
+[processors.delivery]
+mode = "window"
+
+[processors.checkpoint]
+mode = "automatic"
+keep = 3
+
+[processors.undo]
+mode = "unfinalized"
+safety_blocks = 256
+
+[processors.coverage]
+verification_segment_blocks = 8192
+
+# WETH's totalSupply(), which reads only WETH's own balance.
+[processors.settings]
+contracts = ["0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"]
+to = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+data = "0x18160ddd"
+# docs:end contract-call-config
+
+[sources.live]
+kind = "disabled"
+minimum_peers = 0
+
+[finality]
+kind = "disabled"
+checkpoint = ""
+
+[rpc]
+http_bind = "127.0.0.1:9547"
+ws_bind = "127.0.0.1:9548"
+historical_mode = "on_demand"
+minimum_recent_blocks = 128
+
+[api]
+bind = "127.0.0.1:9081"

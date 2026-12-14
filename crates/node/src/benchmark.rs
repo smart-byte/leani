@@ -2365,7 +2365,7 @@ async fn run_once(
     match options.mode {
         BenchmarkMode::Acquire => run_acquire(options, kind, iteration).await,
         BenchmarkMode::Process => run_process(options, kind, iteration).await,
-        BenchmarkMode::Deliver => run_deliver(options, kind, iteration).await,
+        BenchmarkMode::Deliver => Box::pin(run_deliver(options, kind, iteration)).await,
         BenchmarkMode::EndToEnd => Box::pin(run_end_to_end(options, kind, iteration)).await,
     }
 }
@@ -4480,6 +4480,7 @@ async fn consume_subscription(
     let mut after = 0_u64;
     let mut complete = false;
     while !complete {
+        let delivery_changed = store.wait_for_delivery_changes();
         let records = store
             .consumer_changes_after_in_stream(
                 descriptor,
@@ -4492,7 +4493,7 @@ async fn consume_subscription(
             .await?;
         if records.is_empty() {
             tokio::select! {
-                () = store.wait_for_delivery_changes() => {}
+                () = delivery_changed => {}
                 () = tokio::time::sleep(Duration::from_millis(10)) => {}
             }
             continue;
@@ -7014,7 +7015,7 @@ mod tests {
 
     #[test]
     fn fewer_than_ten_runs_report_min_median_and_max_but_no_p95() {
-        // Audit Bench-1: the nearest-rank "p95" of three runs was the slowest
+        // The nearest-rank "p95" of three runs was the slowest
         // run's time and the fastest run's throughput.
         let runs = [300, 100, 200].map(|elapsed| measured_run(elapsed, Vec::new()));
         let summary = serde_json::to_value(summarize(&runs)).expect("summary JSON");
@@ -7048,7 +7049,7 @@ mod tests {
 
     #[test]
     fn peak_rss_is_the_kernel_high_water_mark_where_one_is_reported() {
-        // Audit Bench-2: the peak was the largest VmRSS sample, which misses
+        // The peak was the largest VmRSS sample, which misses
         // any spike between samples.
         let status =
             "Name:\tleani\nVmPeak:\t  900000 kB\nVmHWM:\t     500 kB\nVmRSS:\t     100 kB\n";
@@ -7089,7 +7090,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_benchmark_refuses_a_held_data_directory_before_opening_anything() {
-        // Carried from audit CLI-8: the benchmark opened the execution P2P
+        // The benchmark opened the execution P2P
         // peer store and identity in its data directory without holding the
         // directory, so it could share them with a running node. It now
         // refuses before it reads even its configuration, which is absent.

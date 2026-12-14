@@ -132,25 +132,28 @@ fn lock_directory(data_dir: &Path) -> Result<RuntimeDirectoryLock> {
         .write(true)
         .open(&path)
         .with_context(|| format!("open runtime lock {}", path.display()))?;
+    lock_retrying(&file).with_context(|| {
+        format!(
+            "runtime data directory {} is already in use by another Leani process",
+            data_dir.display()
+        )
+    })?;
+    Ok(RuntimeDirectoryLock { _file: file })
+}
+
+/// Take `file`'s exclusive lock, retrying for a moment while it is busy.
+/// `WouldBlock` means another holder kept it past the retry.
+pub(crate) fn lock_retrying(file: &File) -> Result<(), std::fs::TryLockError> {
     // A child forked by another thread holds a copy of the descriptor, and
     // so the lock, until it execs: a lock this process just released can
     // still look busy for a moment. Another process holds it far longer.
-    // ponytail: bounded sleep-retry, fine for startup and CLI paths.
     let deadline = std::time::Instant::now() + LOCK_RETRY;
     loop {
         match file.try_lock() {
             Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            result => {
-                result.with_context(|| {
-                    format!(
-                        "runtime data directory {} is already in use by another Leani process",
-                        data_dir.display()
-                    )
-                })?;
-                return Ok(RuntimeDirectoryLock { _file: file });
-            }
+            result => return result,
         }
     }
 }
@@ -517,7 +520,7 @@ mod tests {
 
     #[test]
     fn only_new_or_derived_directories_become_subscription_state() {
-        // Audit CLI-7: `reset subscription` deletes only marked directories,
+        // `reset subscription` deletes only marked directories,
         // so a node's data_dir must never be marked.
         let root = tempfile::tempdir().expect("temporary directory");
         let fresh = root.path().join("fresh");
@@ -540,7 +543,7 @@ mod tests {
 
     #[test]
     fn full_reset_refuses_while_an_embedded_subscription_runs() {
-        // Audit CLI-6: `reset all` deleted `subscriptions/` from under a
+        // `reset all` deleted `subscriptions/` from under a
         // running embedded subscriber.
         let root = tempfile::tempdir().expect("temporary directory");
         let working_directory = root.path().join("workspace");

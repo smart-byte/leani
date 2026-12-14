@@ -3,7 +3,7 @@
 mod sse;
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs,
     hash::Hash,
     io::{self, IsTerminal, Write},
@@ -1103,6 +1103,7 @@ async fn subscribe_embedded(
     let mut output = EmbeddedOutput::default();
     let outcome = async {
     loop {
+        let delivery_changed = store.wait_for_delivery_changes();
         if runtime.is_finished() {
             bail!("embedded network runtime stopped before the subscription completed");
         }
@@ -1203,7 +1204,7 @@ async fn subscribe_embedded(
                     changed.context("verified anchor channel closed")?;
                     persist_current_verified_anchor(&runtime, &data_dir, &config)?;
                 }
-                () = store.wait_for_delivery_changes() => {}
+                () = delivery_changed => {}
                 () = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
             continue;
@@ -1242,7 +1243,7 @@ async fn subscribe_embedded(
                 changed.context("verified anchor channel closed")?;
                 persist_current_verified_anchor(&runtime, &data_dir, &config)?;
             }
-            () = store.wait_for_delivery_changes() => {}
+            () = delivery_changed => {}
             () = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
     }
@@ -1319,10 +1320,10 @@ async fn embedded_config(
         {
             config.finality.kind
         }
-        SubscribeFinalitySource::Auto | SubscribeFinalitySource::BeaconApi => {
-            FinalitySourceKind::BeaconApi
+        SubscribeFinalitySource::BeaconApi => FinalitySourceKind::BeaconApi,
+        SubscribeFinalitySource::Auto | SubscribeFinalitySource::P2p => {
+            FinalitySourceKind::ConsensusP2p
         }
-        SubscribeFinalitySource::P2p => FinalitySourceKind::ConsensusP2p,
     };
     let invalid_checkpoint = config.finality.checkpoint.trim().is_empty()
         || config.finality.checkpoint.starts_with("REPLACE_")
@@ -1361,8 +1362,13 @@ async fn embedded_config(
                 .minimum_agreement
                 .clamp(1, config.finality.endpoints.len());
         }
+        // The endpoints stay: consensus P2P takes the checkpoint's bootstrap
+        // from them when no peer serves it, and follows them while peers fail.
         FinalitySourceKind::ConsensusP2p => {
-            config.finality.endpoints.clear();
+            config.finality.minimum_agreement = config
+                .finality
+                .minimum_agreement
+                .clamp(1, config.finality.endpoints.len().max(1));
             config.finality.minimum_peers = config.finality.minimum_peers.max(1);
         }
         FinalitySourceKind::JsonRpc
@@ -1702,24 +1708,63 @@ async fn fetch_checkpoint_quorum(options: &SubscribeOptions) -> Result<Checkpoin
         .context("build the checkpoint provider client")?;
     let labels =
         leani_finality_beacon_api::endpoint_labels(&options.checkpoint_urls, "--checkpoint-url");
-    let responses = futures::future::join_all(
-        options
-            .checkpoint_urls
-            .iter()
-            .cloned()
-            .zip(labels.iter().cloned())
-            .map(|(provider, label)| fetch_checkpoint(&client, provider, label)),
-    )
-    .await;
-    let mut successful = Vec::new();
-    let mut failures = Vec::new();
-    for (label, response) in labels.iter().zip(responses) {
-        match response {
-            Ok(response) => successful.push(response),
-            Err(error) => failures.push(format!("{label}: {error:#}")),
+    let mut round = 1;
+    loop {
+        let responses = futures::future::join_all(
+            options
+                .checkpoint_urls
+                .iter()
+                .cloned()
+                .zip(labels.iter().cloned())
+                .map(|(provider, label)| fetch_checkpoint(&client, provider, label)),
+        )
+        .await;
+        let mut successful = Vec::new();
+        let mut failures = Vec::new();
+        for (label, response) in labels.iter().zip(responses) {
+            match response {
+                Ok(response) => successful.push(response),
+                Err(error) => failures.push(format!("{label}: {error:#}")),
+            }
+        }
+        match select_checkpoint_quorum(&successful, failures, attempted, options.checkpoint_quorum)
+        {
+            Err(error) if round < CHECKPOINT_ROUNDS && finality_moved_between(&successful) => {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    "checkpoint providers named checkpoints a finality update apart: asking again"
+                );
+                tokio::time::sleep(CHECKPOINT_ROUND_DELAY).await;
+                round += 1;
+            }
+            selected => return selected,
         }
     }
-    select_checkpoint_quorum(&successful, failures, attempted, options.checkpoint_quorum)
+}
+
+/// Rounds of asking the checkpoint providers while finality moves on
+/// between their answers, and the pause between rounds.
+const CHECKPOINT_ROUNDS: usize = 3;
+const CHECKPOINT_ROUND_DELAY: Duration = Duration::from_secs(12);
+/// How far apart, in slots, the checkpoints of a failed quorum may lie for
+/// it to count as finality moving on between the providers' answers: two
+/// epochs.
+const MOVING_FINALITY_SLOTS: u64 = 64;
+
+/// Whether `successful` providers named different checkpoints at different
+/// slots no more than [`MOVING_FINALITY_SLOTS`] apart: finality moved on
+/// between their answers, and asking again may find them agreeing. Two roots
+/// at one slot are dissent, never finality moving on.
+fn finality_moved_between(successful: &[ProviderCheckpoint]) -> bool {
+    let named = successful
+        .iter()
+        .map(|response| (response.slot, response.root.as_str()))
+        .collect::<BTreeSet<_>>();
+    let slots = named.iter().map(|(slot, _)| *slot).collect::<BTreeSet<_>>();
+    let (Some(first), Some(last)) = (slots.first(), slots.last()) else {
+        return false;
+    };
+    named.len() > 1 && slots.len() == named.len() && last - first <= MOVING_FINALITY_SLOTS
 }
 
 /// The HTTP client for untrusted checkpoint providers: a bounded timeout,
@@ -1945,6 +1990,17 @@ fn checkpoint_summary(checkpoint: &CheckpointQuorum) -> Vec<String> {
 }
 
 fn confirm_checkpoint(options: &SubscribeOptions, checkpoint: &CheckpointQuorum) -> Result<()> {
+    if options.accept_checkpoint && crate::process::json_logging_enabled() {
+        tracing::info!(
+            agreeing = checkpoint.agreeing_providers.len(),
+            attempted = checkpoint.attempted,
+            root = %checkpoint.root,
+            slot = checkpoint.slot,
+            providers = ?checkpoint.observations,
+            "weak-subjectivity checkpoint bootstrap accepted"
+        );
+        return Ok(());
+    }
     eprintln!("leani: weak-subjectivity checkpoint bootstrap");
     for line in checkpoint_summary(checkpoint) {
         eprintln!("{line}");
@@ -4047,7 +4103,7 @@ mod tests {
 
     #[test]
     fn a_closed_stdout_ends_the_subscription_successfully() {
-        // Audit CLI-1: `println!` panicked on EPIPE.
+        // `println!` panicked on EPIPE.
         let error = write_row(&mut ClosedPipe, "row").expect_err("the reader has gone");
         assert!(matches!(
             finish_subscription(Err(error.context("render a price"))),
@@ -4241,7 +4297,7 @@ mod tests {
 
     #[tokio::test]
     async fn embedded_undo_of_a_created_entity_renders_the_item_it_reverts() {
-        // Audit H18: embedded mode decoded every undo's payload, and the store
+        // Embedded mode decoded every undo's payload, and the store
         // undoes a created entity with an empty `Delete`, so any reorg exited.
         let market = resolve_markets(&["ETH/USDC".to_owned()]).expect("market");
         for (protocol, markets) in [
@@ -4324,7 +4380,7 @@ mod tests {
 
     #[tokio::test]
     async fn attached_undo_of_a_created_entity_renders_the_item_it_reverts() {
-        // Audit H18: attached mode returned early on `data: null`, so the
+        // Attached mode returned early on `data: null`, so the
         // undo of a created entity vanished.
         let market = resolve_markets(&["ETH/USDC".to_owned()]).expect("market");
         let other_market = resolve_markets(&["ETH/USDT".to_owned()]).expect("market");
@@ -4539,7 +4595,7 @@ mod tests {
 
     #[test]
     fn retryable_stream_errors_reconnect_instead_of_ending_the_subscription() {
-        // Audit SSE-6: every `event: error` ended the subscription, even one
+        // Every `event: error` ended the subscription, even one
         // the node marks retryable.
         let options = attached_included_options();
         for retryable in [true, false] {
@@ -4558,7 +4614,7 @@ mod tests {
 
     #[test]
     fn attached_streams_fail_closed_without_a_matching_hello() {
-        // Audit CLI-5: the stream's hello was discarded, so a node serving
+        // The stream's hello was discarded, so a node serving
         // another chain or processor was printed as this feed.
         let now = unix_seconds();
         let options = attached_included_options();
@@ -4616,7 +4672,7 @@ mod tests {
 
     #[test]
     fn a_subscription_reset_never_removes_a_node_data_directory() {
-        // Audit CLI-7: `reset subscription --data-dir` accepted any directory
+        // `reset subscription --data-dir` accepted any directory
         // with a Leani lock file, such as an idle node's data_dir.
         let root = tempfile::tempdir().expect("temporary directory");
         let node = root.path().join("node-data");
@@ -5800,6 +5856,29 @@ mod tests {
             ),
             "0.12345678"
         );
+    }
+
+    /// Providers a finality update apart are asked again; dissent at one
+    /// slot, checkpoints far apart, or a single answer are not.
+    #[test]
+    fn checkpoint_providers_a_finality_update_apart_are_asked_again() {
+        let at = |root, slot| checkpoint_provider("https://a.example/", root, slot);
+        assert!(finality_moved_between(&[
+            at(0xaa, 11_685_408),
+            at(0xbb, 11_685_439)
+        ]));
+        assert!(finality_moved_between(&[
+            at(0xaa, 100),
+            at(0xaa, 100),
+            at(0xbb, 132)
+        ]));
+        assert!(!finality_moved_between(&[at(0xaa, 100), at(0xbb, 100)]));
+        assert!(!finality_moved_between(&[
+            at(0xaa, 100),
+            at(0xbb, 100 + 65)
+        ]));
+        assert!(!finality_moved_between(&[at(0xaa, 100), at(0xaa, 100)]));
+        assert!(!finality_moved_between(&[at(0xaa, 100)]));
     }
 
     #[test]

@@ -12,8 +12,9 @@
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use leani_api::{
-    BlobsQueryExtension, BlockSummaryQueryExtension, Erc20QueryExtension, QueryExtension,
-    QueryExtensionRegistration, UniswapObservationsQueryExtension, UniswapQueryExtension,
+    AccountStateQueryExtension, BlobsQueryExtension, BlockSummaryQueryExtension,
+    Erc20QueryExtension, QueryExtension, QueryExtensionRegistration,
+    UniswapObservationsQueryExtension, UniswapQueryExtension,
 };
 use leani_primitives::{Address, BlockNumber};
 use leani_processor_api::{
@@ -169,8 +170,9 @@ impl ProcessorRegistry {
     pub fn standard() -> Self {
         let mut factories: BTreeMap<String, Arc<dyn ProcessorFactory>> = BTreeMap::new();
         for factory in [
-            Arc::new(BlockSummaryProcessorFactory) as Arc<dyn ProcessorFactory>,
-            Arc::new(BlobsProcessorFactory) as Arc<dyn ProcessorFactory>,
+            Arc::new(AccountStateProcessorFactory) as Arc<dyn ProcessorFactory>,
+            Arc::new(BlockSummaryProcessorFactory),
+            Arc::new(BlobsProcessorFactory),
             Arc::new(Erc20ProcessorFactory),
             Arc::new(EvmEventsProcessorFactory),
             Arc::new(RollupTxsProcessorFactory),
@@ -260,18 +262,42 @@ impl ProcessorRegistry {
         configured: &ProcessorConfig,
         chain_id: u64,
     ) -> Result<ProcessorComponents, ProcessorRegistryError> {
+        let components = self.create(configured, chain_id)?;
+        validate_instance(configured, components.processor.as_ref())?;
+        Ok(components)
+    }
+
+    /// What the factory `configured` names builds from it, unchecked.
+    fn create(
+        &self,
+        configured: &ProcessorConfig,
+        chain_id: u64,
+    ) -> Result<ProcessorComponents, ProcessorRegistryError> {
         let factory = self
             .factories
             .get(&configured.id)
             .ok_or_else(|| ProcessorRegistryError::Unknown(configured.id.clone()))?;
-        let components = factory
+        factory
             .create(configured, ProcessorFactoryContext { chain_id })
             .map_err(|error| ProcessorRegistryError::Factory {
                 id: configured.id.clone(),
                 error,
-            })?;
-        validate_instance(configured, components.processor.as_ref())?;
-        Ok(components)
+            })
+    }
+
+    /// The version the processor that `configured` builds reports, which a
+    /// configuration naming it must carry.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an unknown ID and settings its factory refuses.
+    pub(crate) fn implementation_version(
+        &self,
+        configured: &ProcessorConfig,
+        chain_id: u64,
+    ) -> Result<String, ProcessorRegistryError> {
+        let components = self.create(configured, chain_id)?;
+        Ok(components.processor.descriptor().version.to_string())
     }
 
     /// Instantiate every configured processor in configuration order.
@@ -286,8 +312,25 @@ impl ProcessorRegistry {
         config
             .processors
             .iter()
-            .map(|configured| self.instantiate(configured, config.chain.chain_id))
+            .map(|configured| Ok(self.instantiate_for(config, configured)?.processor))
             .collect()
+    }
+
+    /// [`Self::instantiate_components`] for the node `config` describes,
+    /// which refuses a processor that reads chain state where the node has
+    /// none: without an `[archive]` every block's reduce would fail.
+    pub(crate) fn instantiate_for(
+        &self,
+        config: &Config,
+        configured: &ProcessorConfig,
+    ) -> Result<ProcessorComponents, ProcessorRegistryError> {
+        let components = self.instantiate_components(configured, config.chain.chain_id)?;
+        if components.processor.reads_chain_state() && config.archive.is_none() {
+            return Err(ProcessorRegistryError::ChainState(
+                components.processor.descriptor().instance.to_string(),
+            ));
+        }
+        Ok(components)
     }
 
     /// Instantiate every configured processor and preserve all factory-owned
@@ -303,7 +346,7 @@ impl ProcessorRegistry {
         let mut processors = Vec::with_capacity(config.processors.len());
         let mut extensions = Vec::new();
         for configured in &config.processors {
-            let components = self.instantiate_components(configured, config.chain.chain_id)?;
+            let components = self.instantiate_for(config, configured)?;
             if let Some(extension) = components.query_extension {
                 extensions.push(QueryExtensionRegistration::new(
                     components.processor.clone(),
@@ -324,11 +367,9 @@ impl ProcessorRegistry {
             .iter()
             .enumerate()
             .filter_map(|(index, configured)| {
-                self.instantiate(configured, config.chain.chain_id)
-                    .err()
-                    .map(|error| {
-                        ValidationError::new(format!("processors[{index}]"), error.to_string())
-                    })
+                self.instantiate_for(config, configured).err().map(|error| {
+                    ValidationError::new(format!("processors[{index}]"), error.to_string())
+                })
             })
             .collect()
     }
@@ -384,6 +425,8 @@ pub enum ProcessorRegistryError {
     },
     #[error("processor `{id}` descriptor is inconsistent: {message}")]
     Descriptor { id: String, message: String },
+    #[error("processor `{0}` reads chain state, which this node has none of: give it an [archive]")]
+    ChainState(String),
 }
 
 fn validate_instance(
@@ -449,6 +492,11 @@ fn validate_instance(
             configured,
             "live_gap_fill requires a block-local processor; an ordered lane holds later blocks instead of skipping them",
         ));
+    }
+    if configured.on_unavailable_input == crate::config::UnavailableInput::Skip
+        && let Some(refusal) = leani_runtime::unavailable_input_skip_refusal(descriptor)
+    {
+        return Err(descriptor_error(configured, refusal));
     }
     Ok(())
 }
@@ -548,6 +596,127 @@ impl ProcessorFactory for BlobsProcessorFactory {
         let processor = processor.with_contract(instance, publication, lifecycle);
         let erased: Arc<dyn Processor> = Arc::new(processor);
         Ok(ProcessorComponents::new(erased).with_query_extension(Arc::new(BlobsQueryExtension)))
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccountStateSettings {
+    #[serde(default)]
+    all_accounts: bool,
+    #[serde(default)]
+    accounts: Vec<String>,
+    #[serde(default)]
+    contracts: Vec<String>,
+    #[serde(default)]
+    slots: Vec<ConfiguredSlot>,
+    #[serde(default)]
+    mappings: Vec<ConfiguredMapping>,
+    #[serde(default)]
+    tokens: Vec<ConfiguredSlot>,
+    #[serde(default)]
+    owners: Vec<String>,
+    #[serde(default)]
+    history: bool,
+    #[serde(default)]
+    sampling: Option<leani_primitives::Sampling>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfiguredSlot {
+    contract: String,
+    slot: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfiguredMapping {
+    contract: String,
+    slot: String,
+    keys: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AccountStateProcessorFactory;
+
+impl ProcessorFactory for AccountStateProcessorFactory {
+    fn id(&self) -> &str {
+        "account-state"
+    }
+
+    fn description(&self) -> &str {
+        "Exact balances, nonces, code and storage from verified block access lists (from Amsterdam)"
+    }
+
+    fn create(
+        &self,
+        configured: &ProcessorConfig,
+        _context: ProcessorFactoryContext,
+    ) -> Result<ProcessorComponents, ProcessorFactoryError> {
+        use leani_processor_account_state::{
+            AccountStateConfig, AccountStateProcessor, StorageMapping, StorageSlot, TokenBalances,
+        };
+
+        let settings: AccountStateSettings = decode_settings(configured)?;
+        let addresses = |values: &[String]| {
+            values
+                .iter()
+                .map(|value| parse_address(value))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let processor = AccountStateProcessor::new(AccountStateConfig {
+            start_block: BlockNumber(configured.start_block),
+            all_accounts: settings.all_accounts,
+            accounts: addresses(&settings.accounts)?,
+            contracts: addresses(&settings.contracts)?,
+            slots: settings
+                .slots
+                .iter()
+                .map(|slot| {
+                    Ok(StorageSlot {
+                        contract: parse_address(&slot.contract)?,
+                        slot: parse_word(&slot.slot)?,
+                    })
+                })
+                .collect::<Result<_, ProcessorFactoryError>>()?,
+            mappings: settings
+                .mappings
+                .iter()
+                .map(|mapping| {
+                    Ok(StorageMapping {
+                        contract: parse_address(&mapping.contract)?,
+                        slot: parse_word(&mapping.slot)?,
+                        keys: mapping
+                            .keys
+                            .iter()
+                            .map(|key| parse_word(key))
+                            .collect::<Result<_, _>>()?,
+                    })
+                })
+                .collect::<Result<_, ProcessorFactoryError>>()?,
+            tokens: settings
+                .tokens
+                .iter()
+                .map(|token| {
+                    Ok(TokenBalances {
+                        contract: parse_address(&token.contract)?,
+                        slot: parse_word(&token.slot)?,
+                    })
+                })
+                .collect::<Result<_, ProcessorFactoryError>>()?,
+            owners: addresses(&settings.owners)?,
+            history: settings.history,
+            sampling: settings.sampling,
+        })
+        .map_err(|error| ProcessorFactoryError::configuration(error.to_string()))?;
+        let (instance, publication, lifecycle) = configured_contract(configured)?;
+        Ok(ProcessorComponents::new(Arc::new(processor.with_contract(
+            instance,
+            publication,
+            lifecycle,
+        )))
+        .with_query_extension(Arc::new(AccountStateQueryExtension)))
     }
 }
 
@@ -1044,6 +1213,16 @@ fn parse_address(value: &str) -> Result<Address, ProcessorFactoryError> {
     Ok(Address::new(address))
 }
 
+/// A 0x-prefixed word of up to 32 bytes, left-padded: a slot such as `0x9`,
+/// or a mapping key such as an address.
+fn parse_word(value: &str) -> Result<[u8; 32], ProcessorFactoryError> {
+    leani_processor_account_state::parse_word(value).ok_or_else(|| {
+        ProcessorFactoryError::configuration(format!(
+            "invalid 0x-prefixed word of at most 32 bytes `{value}`"
+        ))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1166,6 +1345,84 @@ minValue = 1000000
             missing.contains("cannot read Wasm module missing.wasm"),
             "{missing}"
         );
+    }
+
+    /// A module that imports the chain state call is refused by a node
+    /// that reads no archive, when it is loaded, and runs on one that does.
+    #[test]
+    fn a_module_that_reads_chain_state_needs_an_archive() {
+        let manifest = r#"{"abi":1,"name":"chain","reduction":"block_local","requires":{"capabilities":["header"]}}"#;
+        let module = wat::parse_str(format!(
+            r#"(module
+  (import "leani" "output" (func $output (param i32 i32)))
+  (import "leani" "chain" (func $chain (param i32 i64 i32 i32) (result i32)))
+  (memory (export "memory") 32)
+  (data (i32.const 0) "{}")
+  (func (export "leani_alloc") (param i32) (result i32) (i32.const 1048576))
+  (func (export "leani_describe") (param i32 i32) (result i32)
+    (call $output (i32.const 0) (i32.const {})) (i32.const 0))
+  (func (export "leani_map") (param i32 i32) (result i32)
+    (call $output (i32.const 0) (i32.const 0)) (i32.const 0))
+  (func (export "leani_reduce") (param i32 i32) (result i32)
+    (drop (call $chain (i32.const 3) (i64.const 1) (i32.const 0) (i32.const 0))) (i32.const 0)))"#,
+            manifest.replace('"', "\\\""),
+            manifest.len(),
+        ))
+        .expect("wat");
+        let directory = tempfile::tempdir().expect("directory");
+        std::fs::write(directory.path().join("chain.wasm"), module).expect("module");
+        let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let base = std::fs::read_to_string(repository.join("config/modes/windowed.toml"))
+            .expect("base configuration");
+        let path = directory.path().join("leani.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "{base}
+[[processors]]
+id = \"wasm\"
+instance = \"chain\"
+version = \"1.0.0\"
+history_mode = \"on_demand\"
+start_block = 19000000
+publish = \"attested\"
+state = {{ mode = \"durable\" }}
+output = {{ mode = \"full\" }}
+delivery = {{ mode = \"window\" }}
+checkpoint = {{ mode = \"automatic\", keep = 3 }}
+undo = {{ mode = \"unfinalized\", safety_blocks = 256 }}
+
+[processors.settings]
+module = \"chain.wasm\"
+"
+            ),
+        )
+        .expect("configuration");
+        let mut config = Config::load(&path).expect("load");
+        let registry = ProcessorRegistry::standard();
+        let refused = "processor `chain` reads chain state, which this node has none of: \
+                       give it an [archive]";
+        let errors = registry.validation_errors(&config);
+        assert!(
+            errors.iter().any(|error| error.message == refused),
+            "{errors:?}"
+        );
+        assert_eq!(
+            registry
+                .instantiate_all(&config)
+                .err()
+                .map(|error| error.to_string()),
+            Some(refused.to_owned())
+        );
+        config.archive = Some(
+            serde_json::from_value(serde_json::json!({"corpus": "/srv/corpus"})).expect("archive"),
+        );
+        let errors = registry.validation_errors(&config);
+        assert!(
+            errors.iter().all(|error| error.message != refused),
+            "{errors:?}"
+        );
+        registry.instantiate_all(&config).expect("with an archive");
     }
 
     #[test]
@@ -1383,6 +1640,27 @@ minValue = 1000000
         block_local.processors[0].live_gap_fill = fill;
         let errors = registry.validation_errors(&block_local);
         assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn skipping_unavailable_input_requires_a_processor_that_can_skip() {
+        let modes = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/modes");
+        let registry = ProcessorRegistry::standard();
+
+        // transaction-stats is ordered, so it cannot apply a block out of order.
+        let mut ordered = Config::load(&modes.join("aggregate-only.toml")).expect("profile");
+        assert!(registry.validation_errors(&ordered).is_empty());
+        ordered.processors[0].on_unavailable_input = crate::config::UnavailableInput::Skip;
+        let errors = registry.validation_errors(&ordered);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].field, "processors[0]");
+        assert!(
+            errors[0].message.contains(
+                "processor instance treasury-flow-total cannot skip a block whose input is unavailable: it is ordered"
+            ),
+            "{}",
+            errors[0].message
+        );
     }
 
     #[test]

@@ -4514,7 +4514,11 @@ name = "leani"
 version = "0.2.0-rc.3"
 dependencies = [
  "alloy-primitives",
+ "alloy-rpc-types-eth",
+ "alloy-trie",
  "anyhow",
+ "arrow-array",
+ "arrow-schema",
  "async-trait",
  "axum",
  "blake3",
@@ -4524,15 +4528,18 @@ dependencies = [
  "flate2",
  "futures",
  "hex",
+ "hmac 0.13.0",
  "humantime",
  "jsonschema",
  "leani-api",
+ "leani-archive",
  "leani-chain",
  "leani-finality-beacon-api",
  "leani-finality-consensus-p2p",
  "leani-finality-op-gossip",
  "leani-l1-anchor",
  "leani-primitives",
+ "leani-processor-account-state",
  "leani-processor-api",
  "leani-processor-blobs",
  "leani-processor-block-summary",
@@ -4542,6 +4549,7 @@ dependencies = [
  "leani-processor-transaction-stats",
  "leani-processor-uniswap",
  "leani-processor-wasm",
+ "leani-retro-bal",
  "leani-rpc",
  "leani-runtime",
  "leani-source-api",
@@ -4551,24 +4559,33 @@ dependencies = [
  "leani-source-p2p",
  "leani-source-rpc",
  "leani-source-xatu",
+ "leani-state-replay",
  "leani-store-artifacts",
  "leani-store-history",
  "leani-store-sqlite",
  "leani-testkit",
+ "parquet",
  "postcard",
+ "rayon",
  "reqwest 0.12.28",
+ "reth-chainspec",
+ "reth-ethereum-primitives",
+ "reth-primitives-traits",
  "rustix",
  "semver 1.0.28",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",
+ "tikv-jemallocator",
  "tokio",
  "tokio-util",
  "toml",
  "tracing",
  "tracing-subscriber",
  "url",
+ "wat",
 ]
 
 [[package]]
@@ -4642,6 +4659,42 @@ dependencies = [
  "thiserror 2.0.21",
  "toml",
  "url",
+]
+
+[[package]]
+name = "leani-chain-call-example"
+version = "0.2.0-rc.3"
+dependencies = [
+ "async-trait",
+ "blake3",
+ "leani",
+ "leani-evm",
+ "leani-primitives",
+ "leani-processor-api",
+ "leani-testkit",
+ "semver 1.0.28",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "leani-contract-call-example"
+version = "0.2.0-rc.3"
+dependencies = [
+ "alloy-primitives",
+ "async-trait",
+ "blake3",
+ "leani",
+ "leani-evm",
+ "leani-primitives",
+ "leani-processor-api",
+ "leani-testkit",
+ "postcard",
+ "semver 1.0.28",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -9538,6 +9591,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d050e60b33d41c19108b32cea32164033a9013fe3b46cbd4457559bfbf77afaa"
 dependencies = [
  "num_cpus",
+]
+
+[[package]]
+name = "tikv-jemalloc-sys"
+version = "0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cd8aa5b2ab86a2cefa406d889139c162cbb230092f7d1d7cbc1716405d852a3b"
+dependencies = [
+ "cc",
+ "libc",
+]
+
+[[package]]
+name = "tikv-jemallocator"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0359b4327f954e0567e69fb191cf1436617748813819c94b8cd4a431422d053a"
+dependencies = [
+ "libc",
+ "tikv-jemalloc-sys",
 ]
 
 [[package]]

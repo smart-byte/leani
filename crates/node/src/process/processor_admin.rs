@@ -70,7 +70,7 @@ impl NodeProcessorAdmin {
             .into_inner();
         let components = self
             .registry
-            .instantiate_components(&entry, config.chain.chain_id)
+            .instantiate_for(&config, &entry)
             .map_err(|error| ProcessorAdminError::Invalid(format!("{error:#}")))?;
         if components.query_extension.is_some() {
             return Err(ProcessorAdminError::Invalid(format!(
