@@ -1669,6 +1669,174 @@ paths:
                 $ref: "#/components/schemas/Erc20Balance"
         default:
           $ref: "#/components/responses/Error"
+  /v1/q/state/accounts/{address}:
+    parameters:
+      - name: address
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/Address"
+    get:
+      summary: Read an account's latest indexed state
+      operationId: getAccountState
+      responses:
+        "200":
+          description: The account after the last block that changed it.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccountState"
+        default:
+          $ref: "#/components/responses/Error"
+  /v1/q/state/accounts/{address}/blocks/{block}:
+    parameters:
+      - name: address
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/Address"
+      - name: block
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/SafeInteger"
+    get:
+      summary: Read an account's indexed state at a block
+      operationId: getAccountStateAtBlock
+      responses:
+        "200":
+          description: The account after the newest block at or before `block` that changed it; needs `history = true`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccountState"
+        default:
+          $ref: "#/components/responses/Error"
+  /v1/q/state/storage/{contract}/{slot}:
+    parameters:
+      - name: contract
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/Address"
+      - name: slot
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/StorageWord"
+    get:
+      summary: Read a storage slot's latest indexed value
+      operationId: getStorageState
+      responses:
+        "200":
+          description: The slot after the last block that wrote it.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StorageState"
+        default:
+          $ref: "#/components/responses/Error"
+  /v1/q/state/storage/{contract}/{slot}/blocks/{block}:
+    parameters:
+      - name: contract
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/Address"
+      - name: slot
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/StorageWord"
+      - name: block
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/SafeInteger"
+    get:
+      summary: Read a storage slot's indexed value at a block
+      operationId: getStorageStateAtBlock
+      responses:
+        "200":
+          description: The slot after the newest block at or before `block` that wrote it; needs `history = true`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StorageState"
+        default:
+          $ref: "#/components/responses/Error"
+  /v1/q/state/token-balances/{token}/{holder}:
+    parameters:
+      - name: token
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/Address"
+      - name: holder
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/Address"
+    get:
+      summary: Read a holder's indexed token balance
+      operationId: getTokenBalanceState
+      responses:
+        "200":
+          description: The balance after the last block that wrote it since a Transfer named the holder.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TokenBalanceState"
+        default:
+          $ref: "#/components/responses/Error"
+  /v1/q/state/token-balances/{token}/{holder}/blocks/{block}:
+    parameters:
+      - name: token
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/Address"
+      - name: holder
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/Address"
+      - name: block
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/SafeInteger"
+    get:
+      summary: Read a holder's indexed token balance at a block
+      operationId: getTokenBalanceStateAtBlock
+      responses:
+        "200":
+          description: The balance after the newest block at or before `block` that wrote it; needs `history = true`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TokenBalanceState"
+        default:
+          $ref: "#/components/responses/Error"
+  /v1/q/state/code/{hash}:
+    parameters:
+      - name: hash
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/Hash32"
+    get:
+      summary: Read contract code by hash
+      operationId: getContractCode
+      responses:
+        "200":
+          description: Code a block deployed while the processor ran.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ContractCode"
+        default:
+          $ref: "#/components/responses/Error"
   /v1/q/uniswap/pools/{address}:
     parameters:
       - name: address
@@ -2024,7 +2192,7 @@ components:
       type: object
       additionalProperties: false
       required:
-        [apiVersion, project, version, chainId, uptimeSeconds, databaseBytes, processor, processors, readiness]
+        [apiVersion, project, version, chainId, uptimeSeconds, databaseBytes, processors, readiness]
       properties:
         apiVersion:
           const: "1"
@@ -2737,6 +2905,88 @@ components:
         source:
           type: string
           enum: [chain_spec, eth_config, configured]
+    StorageWord:
+      type: string
+      pattern: "^0x[0-9a-fA-F]{1,64}$"
+      description: A storage slot or word of up to 32 bytes, left-padded.
+    AccountState:
+      type: object
+      additionalProperties: false
+      required: [address, balance, nonce, codeHash, asOfBlock, blockHash, finality, coverageFrom]
+      properties:
+        address:
+          $ref: "#/components/schemas/Address"
+        balance:
+          description: Null until a block from coverageFrom on changes it.
+          oneOf:
+            - $ref: "#/components/schemas/DecimalQuantity"
+            - type: "null"
+        nonce:
+          description: Null until a block from coverageFrom on changes it.
+          oneOf:
+            - $ref: "#/components/schemas/SafeInteger"
+            - type: "null"
+        codeHash:
+          description: Null until a block from coverageFrom on changes it.
+          oneOf:
+            - $ref: "#/components/schemas/Hash32"
+            - type: "null"
+        asOfBlock:
+          $ref: "#/components/schemas/SafeInteger"
+        blockHash:
+          $ref: "#/components/schemas/Hash32"
+        finality:
+          $ref: "#/components/schemas/Finality"
+        coverageFrom:
+          $ref: "#/components/schemas/SafeInteger"
+    StorageState:
+      type: object
+      additionalProperties: false
+      required: [contract, slot, value, asOfBlock, blockHash, finality, coverageFrom]
+      properties:
+        contract:
+          $ref: "#/components/schemas/Address"
+        slot:
+          $ref: "#/components/schemas/Hash32"
+        value:
+          $ref: "#/components/schemas/Hash32"
+        asOfBlock:
+          $ref: "#/components/schemas/SafeInteger"
+        blockHash:
+          $ref: "#/components/schemas/Hash32"
+        finality:
+          $ref: "#/components/schemas/Finality"
+        coverageFrom:
+          $ref: "#/components/schemas/SafeInteger"
+    TokenBalanceState:
+      type: object
+      additionalProperties: false
+      required: [token, holder, balance, asOfBlock, blockHash, finality, coverageFrom]
+      properties:
+        token:
+          $ref: "#/components/schemas/Address"
+        holder:
+          $ref: "#/components/schemas/Address"
+        balance:
+          $ref: "#/components/schemas/DecimalQuantity"
+        asOfBlock:
+          $ref: "#/components/schemas/SafeInteger"
+        blockHash:
+          $ref: "#/components/schemas/Hash32"
+        finality:
+          $ref: "#/components/schemas/Finality"
+        coverageFrom:
+          $ref: "#/components/schemas/SafeInteger"
+    ContractCode:
+      type: object
+      additionalProperties: false
+      required: [codeHash, code]
+      properties:
+        codeHash:
+          $ref: "#/components/schemas/Hash32"
+        code:
+          type: string
+          pattern: "^0x([0-9a-f]{2})*$"
     Erc20Balance:
       type: object
       additionalProperties: false

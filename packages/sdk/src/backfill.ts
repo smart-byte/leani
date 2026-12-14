@@ -184,7 +184,7 @@ export type CreateBackfillSubscription = CreateBackfillSubscriptionBase &
  * announces, its `LiveGapChangeData`, or any other range the destination
  * lacks. Its idempotency key derives from the consumer and the range, so
  * creating it again, as after the notice is delivered again, returns the
- * same subscription.
+ * same subscription until deletion.
  */
 export function liveGapBackfill(
   range: BackfillRange,
@@ -803,10 +803,11 @@ export interface RunBackfillResult {
 /**
  * Run an application-owned history subscription to its end: create it,
  * apply and acknowledge each history batch, and delete it once complete.
- * Creation is idempotent by `idempotencyKey`, so running the identical
- * request again, as after a crash, resumes the same subscription after its
- * last acknowledged batch; a batch applied but not acknowledged is delivered
- * again, so `onBatch` must be idempotent. After a lost connection or
+ * Until deletion, repeating the identical request with the same
+ * `idempotencyKey` resumes after the last acknowledged batch. A batch
+ * applied but not acknowledged is delivered again. Reusing the key after
+ * deletion starts a fresh stream, so keep `onBatch` idempotent across
+ * streams as well as retries. After a lost connection or
  * consumer session, it backs off, reads the subscription's state, and opens
  * the stream again unless the subscription ended meanwhile. A failed
  * subscription follows `onFailure`; a cancelled one is deleted with its
@@ -1801,13 +1802,19 @@ async function renewSessionUntilStopped(
   let renewedAt = performance.now();
   let delayMs = intervalMs;
   let retryMs = firstRetryMs;
+  let lastResponse: LeaniError | undefined;
   while (!stop.aborted) {
     await abortableDelay(delayMs, stop);
     if (stop.aborted) {
       return;
     }
     const attemptedAt = performance.now();
-    const leaseLeftMs = renewedAt + leaseTtlMs - attemptedAt;
+    const leaseLeftMs = Math.floor(renewedAt + leaseTtlMs - attemptedAt);
+    // A delayed timer can wake after the lease has already expired.
+    if (leaseLeftMs < 1) {
+      throw lastResponse ?? new TransportError("Leani session lease expired before renewal");
+    }
+    const deadline = withDeadline(stop, Math.min(timeoutMs, leaseLeftMs));
     try {
       const response = await send(fetchImpl, resolveUnder(baseUrl, renewPath), {
         method: "POST",
@@ -1815,26 +1822,25 @@ async function renewSessionUntilStopped(
           requestHeaders(token, "application/json", credential, sessionToken),
         ),
         // An answer after the lease lapsed could not keep it.
-        signal: withDeadline(
-          stop,
-          Math.max(1, Math.min(timeoutMs, Math.floor(leaseLeftMs))),
-        ),
+        signal: deadline,
       }, stop);
       if (!response.ok) {
         throw await responseError(response);
       }
       await readText(response, stop);
       renewedAt = attemptedAt;
+      lastResponse = undefined;
       delayMs = intervalMs;
       retryMs = firstRetryMs;
     } catch (error) {
       // Retry a transient failure, with backoff, while the lease holds.
-      const retryable = error instanceof LeaniError && error.retryable;
-      if (
-        stop.aborted ||
-        !retryable ||
-        renewedAt + leaseTtlMs - performance.now() <= retryMs
-      ) {
+      if (stop.aborted || !(error instanceof LeaniError) || !error.retryable) {
+        throw error;
+      }
+      if (!(error instanceof TransportError)) lastResponse = error;
+      if (renewedAt + leaseTtlMs - performance.now() <= retryMs) {
+        // The last HTTP response carries the node's reason and request ID.
+        if (deadline.aborted && lastResponse) throw lastResponse;
         throw error;
       }
       delayMs = retryMs;

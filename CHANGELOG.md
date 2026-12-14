@@ -921,6 +921,8 @@ record, and documented RPC contracts.
   writer and the processor available for live blocks and other jobs.
 - History commits include deferred live blocks in sparse range checks
   and clear the deferred record for each block hash they apply.
+- The SDK stops renewing expired stream leases. If the last retry times
+  out, it preserves the node's preceding retryable error and request ID.
 - `simulate_call_range` includes the lowest and highest heights of each
   worker's input when callers supply blocks out of order.
 - The archive record cache rotates before a decoded unit would exceed

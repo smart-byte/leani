@@ -60,8 +60,9 @@ never a change's own cursor; a backfill session's `deliveryBatches()` yields
 every such boundary with its changes, while `events()` yields changes only.
 `runBackfill(client, request, { onBatch })` runs one application-owned
 subscription to its end: it creates it, applies and acknowledges each batch,
-and deletes it once complete. After a crash or an abort, the identical request
-resumes it.
+and deletes it once complete. Until deletion, the identical request resumes
+it. After deletion the same key creates a fresh stream. Scope cursors to the
+stream ID and deduplicate facts by application key across runs.
 
 The browser build assumes a same-origin deployment or a reverse proxy that
 adds the application's CORS policy. Leani does not enable cross-origin access

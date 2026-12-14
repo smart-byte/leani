@@ -1517,6 +1517,146 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/q/state/accounts/{address}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                address: components["schemas"]["Address"];
+            };
+            cookie?: never;
+        };
+        /** Read an account's latest indexed state */
+        get: operations["getAccountState"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/q/state/accounts/{address}/blocks/{block}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                address: components["schemas"]["Address"];
+                block: components["schemas"]["SafeInteger"];
+            };
+            cookie?: never;
+        };
+        /** Read an account's indexed state at a block */
+        get: operations["getAccountStateAtBlock"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/q/state/storage/{contract}/{slot}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                contract: components["schemas"]["Address"];
+                slot: components["schemas"]["StorageWord"];
+            };
+            cookie?: never;
+        };
+        /** Read a storage slot's latest indexed value */
+        get: operations["getStorageState"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/q/state/storage/{contract}/{slot}/blocks/{block}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                contract: components["schemas"]["Address"];
+                slot: components["schemas"]["StorageWord"];
+                block: components["schemas"]["SafeInteger"];
+            };
+            cookie?: never;
+        };
+        /** Read a storage slot's indexed value at a block */
+        get: operations["getStorageStateAtBlock"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/q/state/token-balances/{token}/{holder}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                token: components["schemas"]["Address"];
+                holder: components["schemas"]["Address"];
+            };
+            cookie?: never;
+        };
+        /** Read a holder's indexed token balance */
+        get: operations["getTokenBalanceState"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/q/state/token-balances/{token}/{holder}/blocks/{block}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                token: components["schemas"]["Address"];
+                holder: components["schemas"]["Address"];
+                block: components["schemas"]["SafeInteger"];
+            };
+            cookie?: never;
+        };
+        /** Read a holder's indexed token balance at a block */
+        get: operations["getTokenBalanceStateAtBlock"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/q/state/code/{hash}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                hash: components["schemas"]["Hash32"];
+            };
+            cookie?: never;
+        };
+        /** Read contract code by hash */
+        get: operations["getContractCode"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/q/uniswap/pools/{address}": {
         parameters: {
             query?: never;
@@ -1710,7 +1850,7 @@ export interface components {
             chainId: components["schemas"]["SafeInteger"];
             uptimeSeconds: components["schemas"]["SafeInteger"];
             databaseBytes: components["schemas"]["SafeInteger"];
-            processor: components["schemas"]["ProcessorSummary"];
+            processor?: components["schemas"]["ProcessorSummary"];
             processors: components["schemas"]["ProcessorSummary"][];
             readiness: components["schemas"]["Readiness"];
         };
@@ -2039,6 +2179,43 @@ export interface components {
             eip7918: boolean;
             /** @enum {string} */
             source: "chain_spec" | "eth_config" | "configured";
+        };
+        /** @description A storage slot or word of up to 32 bytes, left-padded. */
+        StorageWord: string;
+        AccountState: {
+            address: components["schemas"]["Address"];
+            /** @description Null until a block from coverageFrom on changes it. */
+            balance: components["schemas"]["DecimalQuantity"] | null;
+            /** @description Null until a block from coverageFrom on changes it. */
+            nonce: components["schemas"]["SafeInteger"] | null;
+            /** @description Null until a block from coverageFrom on changes it. */
+            codeHash: components["schemas"]["Hash32"] | null;
+            asOfBlock: components["schemas"]["SafeInteger"];
+            blockHash: components["schemas"]["Hash32"];
+            finality: components["schemas"]["Finality"];
+            coverageFrom: components["schemas"]["SafeInteger"];
+        };
+        StorageState: {
+            contract: components["schemas"]["Address"];
+            slot: components["schemas"]["Hash32"];
+            value: components["schemas"]["Hash32"];
+            asOfBlock: components["schemas"]["SafeInteger"];
+            blockHash: components["schemas"]["Hash32"];
+            finality: components["schemas"]["Finality"];
+            coverageFrom: components["schemas"]["SafeInteger"];
+        };
+        TokenBalanceState: {
+            token: components["schemas"]["Address"];
+            holder: components["schemas"]["Address"];
+            balance: components["schemas"]["DecimalQuantity"];
+            asOfBlock: components["schemas"]["SafeInteger"];
+            blockHash: components["schemas"]["Hash32"];
+            finality: components["schemas"]["Finality"];
+            coverageFrom: components["schemas"]["SafeInteger"];
+        };
+        ContractCode: {
+            codeHash: components["schemas"]["Hash32"];
+            code: string;
         };
         Erc20Balance: {
             token: components["schemas"]["Address"];
@@ -4643,6 +4820,174 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Erc20Balance"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    getAccountState: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                address: components["schemas"]["Address"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The account after the last block that changed it. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccountState"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    getAccountStateAtBlock: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                address: components["schemas"]["Address"];
+                block: components["schemas"]["SafeInteger"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The account after the newest block at or before `block` that changed it; needs `history = true`. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccountState"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    getStorageState: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                contract: components["schemas"]["Address"];
+                slot: components["schemas"]["StorageWord"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The slot after the last block that wrote it. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StorageState"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    getStorageStateAtBlock: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                contract: components["schemas"]["Address"];
+                slot: components["schemas"]["StorageWord"];
+                block: components["schemas"]["SafeInteger"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The slot after the newest block at or before `block` that wrote it; needs `history = true`. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StorageState"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    getTokenBalanceState: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                token: components["schemas"]["Address"];
+                holder: components["schemas"]["Address"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The balance after the last block that wrote it since a Transfer named the holder. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TokenBalanceState"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    getTokenBalanceStateAtBlock: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                token: components["schemas"]["Address"];
+                holder: components["schemas"]["Address"];
+                block: components["schemas"]["SafeInteger"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The balance after the newest block at or before `block` that wrote it; needs `history = true`. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TokenBalanceState"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    getContractCode: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                hash: components["schemas"]["Hash32"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Code a block deployed while the processor ran. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ContractCode"];
                 };
             };
             default: components["responses"]["Error"];

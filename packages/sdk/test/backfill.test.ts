@@ -381,7 +381,7 @@ describe("backfill subscriptions", () => {
   });
 
   test("delivery batches carry every acknowledgement boundary with their changes", async () => {
-    // Audit SDK-3: events() drops the batch acknowledgement cursor, and a
+    // Events() drops the batch acknowledgement cursor, and a
     // batch without changes or the completion yields nothing at all.
     const acknowledged: string[] = [];
     const client = createBackfillSubscriptionClient({
@@ -854,13 +854,22 @@ describe("backfill subscriptions", () => {
 
   test("an active iterator renews its session before the lease expires", async () => {
     const encoder = new TextEncoder();
+    const leaseTtlMs = 1_500;
     const renewals: Request[] = [];
+    let stream: ReadableStreamDefaultController<Uint8Array>;
+    let issuedAt = 0;
+    let renewedAt = 0;
     const client = createBackfillSubscriptionClient({
       baseUrl: "http://node.test",
       fetch: async (input, init) => {
         const request = new Request(input, init);
         if (request.url.endsWith("/lease") && request.method === "POST") {
           renewals.push(request);
+          renewedAt = performance.now();
+          stream.enqueue(
+            encoder.encode('{"type":"heartbeat","emittedAt":"2026-08-08T00:00:00.000Z"}\n'),
+          );
+          stream.close();
           return Response.json({ leaseActive: true });
         }
         if (request.url.endsWith("/lease") && request.method === "DELETE") {
@@ -869,19 +878,13 @@ describe("backfill subscriptions", () => {
         return new Response(
           new ReadableStream<Uint8Array>({
             start(controller) {
+              stream = controller;
+              issuedAt = performance.now();
               controller.enqueue(
                 encoder.encode(
-                  '{"type":"hello","sessionToken":"live-session","leaseTtlMs":"180","heartbeatIntervalMs":"15000"}\n',
+                  `{"type":"hello","sessionToken":"live-session","leaseTtlMs":"${leaseTtlMs}","heartbeatIntervalMs":"15000"}\n`,
                 ),
               );
-              setTimeout(() => {
-                controller.enqueue(
-                  encoder.encode(
-                    '{"type":"heartbeat","emittedAt":"2026-08-08T00:00:00.000Z"}\n',
-                  ),
-                );
-              }, 90);
-              setTimeout(() => controller.close(), 140);
             },
           }),
         );
@@ -893,10 +896,11 @@ describe("backfill subscriptions", () => {
       "blobs-api",
       { credential: "consumer-secret" },
     );
-    for await (const _record of session) {
-      // Keep the iterator open until the fixture closes after one renewal.
-    }
-    expect(renewals.length).toBeGreaterThanOrEqual(1);
+    const records = [];
+    for await (const record of session) records.push(record.type);
+    expect(records).toEqual(["heartbeat"]);
+    expect(renewals).toHaveLength(1);
+    expect(renewedAt - issuedAt).toBeLessThan(leaseTtlMs);
     expect(renewals[0]?.headers.get("x-leani-consumer-session")).toBe(
       "live-session",
     );
