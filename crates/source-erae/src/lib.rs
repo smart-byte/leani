@@ -8,6 +8,7 @@
 //! each era's object, and the source checks the execution commitments of the
 //! components it reads, but nothing anchors a block hash to consensus.
 
+pub mod export;
 mod projection;
 
 use projection::{EraeProjection, normalize_block};
@@ -23,7 +24,7 @@ use std::{
 };
 
 use alloy_consensus::{
-    EthereumReceipt, Header,
+    Header,
     proofs::{calculate_receipt_root, calculate_transaction_root},
 };
 use alloy_primitives::{Address as AlloyAddress, U256};
@@ -41,8 +42,8 @@ use leani_source_api::{
 use reqwest::{
     Client, StatusCode,
     header::{
-        ACCEPT, ACCEPT_ENCODING, CONTENT_LENGTH, ETAG, HeaderMap, IF_MODIFIED_SINCE, IF_NONE_MATCH,
-        LAST_MODIFIED, RANGE,
+        ACCEPT, ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, ETAG, HeaderMap, IF_MODIFIED_SINCE,
+        IF_NONE_MATCH, LAST_MODIFIED, RANGE,
     },
 };
 use reth_era::{
@@ -52,14 +53,19 @@ use reth_era::{
         group::{DYNAMIC_BLOCK_INDEX, DynamicBlockIndex},
     },
 };
-use reth_ethereum_primitives::BlockBody;
+use reth_ethereum_primitives::{Block, BlockBody};
 use serde::{Deserialize, Serialize};
+use sha2::Digest as _;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-const BLOCKS_PER_FILE: u64 = 8_192;
-const CATALOG_FILE: &str = "checksums_sha256.txt";
-const MAX_CATALOG_BYTES: u64 = 16 * 1_024 * 1_024;
+/// Blocks in one `eraE` file: an era.
+pub const BLOCKS_PER_FILE: u64 = 8_192;
+/// The file of an eraE mirror's folder that lists its files with their
+/// SHA-256, as `sha256sum` writes them.
+pub const CATALOG_FILE: &str = "checksums_sha256.txt";
+/// The largest catalog a mirror is read with.
+pub const MAX_CATALOG_BYTES: u64 = 16 * 1_024 * 1_024;
 const MAX_CATALOG_OBJECTS: usize = 16_384;
 /// A cached checksum catalog is refetched once it is this old, so a
 /// long-running source sees the eras its mirror publishes later.
@@ -68,11 +74,11 @@ const CATALOG_TTL: Duration = Duration::from_mins(10);
 /// this old. The interval doubles, up to [`CATALOG_TTL`], each time a refetch
 /// still lacks the range, and starts over once a refetch brings new eras.
 const CATALOG_MISS_REFRESH: Duration = Duration::from_secs(30);
-/// First mainnet block whose receipts carry a status code (EIP-658). Earlier
-/// receipts carry an intermediate state root, which frames cannot represent.
-const MAINNET_BYZANTIUM_BLOCK: u64 = 4_370_000;
 /// Size of an e2store record header: type, payload length, and reserved bytes.
 const E2STORE_HEADER_BYTES: usize = 8;
+/// The most bytes an index takes: 8,192 blocks of five components, their
+/// starting number and two counts, in one record.
+const MAX_INDEX_BYTES: u64 = BLOCKS_PER_FILE * 5 * 8 + 24 + E2STORE_HEADER_BYTES as u64;
 /// Largest decompressed header, body, and receipt list of one block together.
 /// They share one decode budget, the frame budget capped at this size, which
 /// their normalized frame must meet as well. Bodies stay below 10 MiB even at
@@ -86,7 +92,7 @@ const TARGET_ACQUISITION_BYTES: u64 = 16 * 1_024 * 1_024;
 /// Each index has at most 8,192 * 5 offsets and their sorted positions. Keep
 /// metadata for a few adjacent eras, bounded independently of archive size.
 const MAX_CACHED_INDEXES: usize = 8;
-const RETH_REVISION: &str = "b9abbcc1b982755baa9021e6874e2e58936ca65f";
+const RETH_REVISION: &str = "749867fecaafa39bdc1b176976df0cee2c8f8f37";
 
 /// Construction settings for one archive mirror.
 #[derive(Clone)]
@@ -125,13 +131,45 @@ impl EraeConfig {
     ///
     /// Returns an error only if a compile-time URL or source ID is invalid.
     pub fn public_mainnet() -> Result<Self, EraeError> {
+        Self::at(
+            "mainnet",
+            ChainId(1),
+            "https://data.ethpandaops.io/erae/mainnet/",
+        )
+    }
+
+    /// The public ethPandaOps mirror of `network`, as its eraE files are
+    /// named (`mainnet`, `sepolia`), for chain `chain_id`: `None` for a
+    /// network it publishes no mirror of.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a network that makes no valid source ID.
+    pub fn public(network: &str, chain_id: ChainId) -> Result<Option<Self>, EraeError> {
+        if !matches!(network, "mainnet" | "sepolia") {
+            return Ok(None);
+        }
+        Self::at(
+            network,
+            chain_id,
+            &format!("https://data.ethpandaops.io/erae/{network}/"),
+        )
+        .map(Some)
+    }
+
+    /// A mirror of `network`'s eraE files for chain `chain_id` at `base_url`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a network that makes no valid source ID, or a URL
+    /// that does not parse.
+    pub fn at(network: &str, chain_id: ChainId, base_url: &str) -> Result<Self, EraeError> {
         Ok(Self {
-            id: SourceId::new("erae-mainnet")
+            id: SourceId::new(format!("erae-{network}"))
                 .map_err(|error| EraeError::InvalidConfig(error.to_string()))?,
-            chain_id: ChainId(1),
-            network: "mainnet".to_owned(),
-            base_url: Url::parse("https://data.ethpandaops.io/erae/mainnet/")
-                .map_err(EraeError::Url)?,
+            chain_id,
+            network: network.to_owned(),
+            base_url: Url::parse(base_url).map_err(EraeError::Url)?,
             priority: 20,
             request_timeout: Duration::from_secs(30),
             allow_insecure_http: false,
@@ -207,11 +245,26 @@ struct CatalogObject {
     locator: Url,
     /// The locator without mirror credentials, for errors and provenance.
     label: String,
-    /// The catalog's SHA-256 of the whole object. Sparse reads never
-    /// recompute it.
+    /// The catalog's SHA-256 of the whole object, or for an object in pieces
+    /// a hash over its pieces' in order. Sparse reads never recompute it.
     checksum: [u8; 32],
     advertised_range: BlockRange,
     short_last_hash: [u8; 4],
+    /// How many pieces, `<file>.0000` on, the mirror stores the object as,
+    /// which its catalog lists in place of the file; 0 for a whole file.
+    pieces: u32,
+    /// The size of every piece but the last, learnt from the first piece
+    /// along with the object's size.
+    piece_bytes: Arc<std::sync::OnceLock<u64>>,
+}
+
+impl CatalogObject {
+    /// Where piece `index` of the object is.
+    fn piece(&self, index: u32) -> (Url, String) {
+        let mut locator = self.locator.clone();
+        locator.set_path(&format!("{}.{index:04}", self.locator.path()));
+        (locator, format!("{}.{index:04}", self.label))
+    }
 }
 
 impl fmt::Debug for CatalogObject {
@@ -223,6 +276,7 @@ impl fmt::Debug for CatalogObject {
             .field("checksum", &hex::encode(self.checksum))
             .field("advertised_range", &self.advertised_range)
             .field("short_last_hash", &hex::encode(self.short_last_hash))
+            .field("pieces", &self.pieces)
             .finish_non_exhaustive()
     }
 }
@@ -280,6 +334,18 @@ struct ArchivedBlock {
     receipts: Option<Vec<SlimReceipt>>,
 }
 
+/// Where a source keeps what it read to open an eraE object, so that opening
+/// the object again, in this process or a later one, asks the mirror
+/// nothing: an object a catalog lists under one checksum never changes.
+pub trait KeptIndexes: fmt::Debug + Send + Sync {
+    /// The bytes kept under `key`, `None` when none are.
+    fn get(&self, key: [u8; 32]) -> Option<Vec<u8>>;
+
+    /// Keep `bytes` under `key`. They may be dropped at any time; bytes
+    /// [`Self::get`] returns changed are read from the mirror again.
+    fn keep(&self, key: [u8; 32], bytes: &[u8]);
+}
+
 #[derive(Clone, Debug)]
 pub struct EraeSource {
     config: EraeConfig,
@@ -287,6 +353,7 @@ pub struct EraeSource {
     client: Client,
     catalog: Arc<tokio::sync::Mutex<Option<CachedCatalog>>>,
     indexes: Arc<Mutex<VecDeque<CachedIndex>>>,
+    kept_indexes: Option<Arc<dyn KeptIndexes>>,
     acquisition_metrics: Arc<Mutex<SourceAcquisitionMetrics>>,
 }
 
@@ -330,8 +397,17 @@ impl EraeSource {
             client,
             catalog: Arc::new(tokio::sync::Mutex::new(None)),
             indexes: Arc::new(Mutex::new(VecDeque::new())),
+            kept_indexes: None,
             acquisition_metrics: Arc::new(Mutex::new(SourceAcquisitionMetrics::default())),
         })
+    }
+
+    /// Keep the index of each object the source opens in `kept`, and open an
+    /// object whose index is kept there from it.
+    #[must_use]
+    pub fn with_kept_indexes(mut self, kept: Arc<dyn KeptIndexes>) -> Self {
+        self.kept_indexes = Some(kept);
+        self
     }
 
     fn record_physical_read(&self) {
@@ -386,6 +462,37 @@ impl EraeSource {
             .saturating_add(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
     }
 
+    /// The last block of the newest era the mirror's catalog lists: where a
+    /// step that reads every era's blocks from the mirror stops.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of fetching or parsing the catalog, an empty one
+    /// among them.
+    pub async fn last_block(&self) -> Result<Option<BlockNumber>, SourceError> {
+        Ok(self
+            .catalog(Some(CATALOG_TTL))
+            .await?
+            .iter()
+            .map(|object| object.advertised_range.end())
+            .max())
+    }
+
+    /// The first block of the oldest era the mirror's catalog lists: a
+    /// mirror an export continues may start long after the merge.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::last_block`].
+    pub async fn first_block(&self) -> Result<Option<BlockNumber>, SourceError> {
+        Ok(self
+            .catalog(Some(CATALOG_TTL))
+            .await?
+            .iter()
+            .map(|object| object.advertised_range.start())
+            .min())
+    }
+
     /// Read and verify a finite range through the same planner and sparse
     /// streaming path used by backfills and on-demand RPC.
     ///
@@ -433,6 +540,117 @@ impl EraeSource {
             normalized_bytes,
         };
         Ok((frames, report))
+    }
+
+    /// The blocks of `range`, ommers included, for re-executing them: frames
+    /// carry no ommers, which pre-merge block rewards pay. Headers chain by
+    /// parent hash, bodies match their header's roots, and a range that ends
+    /// at its archive object's last block ends at the hash its checksummed
+    /// file name carries; the caller links the first header to its parent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceError::MissingRange`] unless one archive object holds
+    /// all of `range`, and the errors of fetching or verifying it.
+    pub async fn execution_blocks(
+        &self,
+        range: BlockRange,
+        budget: SourceBudget,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<Block>, SourceError> {
+        let budget = budget.validate()?;
+        let catalog = self.catalog(None).await?;
+        let object = catalog
+            .iter()
+            .find(|object| {
+                object.advertised_range.start().0 <= range.start().0
+                    && range.end().0 <= object.advertised_range.end().0
+            })
+            .cloned()
+            .ok_or(SourceError::MissingRange(range))?;
+        let index = self.load_index(&object, budget, cancellation).await?;
+        let projection = Arc::new(EraeProjection {
+            required: CapabilitySet::of(Capability::Body),
+            scope: None,
+            log_fields: leani_primitives::LogFieldSet::NONE,
+        });
+        let mut archived = Vec::with_capacity(usize::try_from(range.len()).unwrap_or(0));
+        let mut observed_input_bytes = 0;
+        let mut next = range.start();
+        while next <= range.end() {
+            let window = BlockRange::new(next, range.end())
+                .map_err(|error| SourceError::InvalidPlan(error.to_string()))?;
+            let acquired = read_sparse_batch(
+                self,
+                &object,
+                &index,
+                window,
+                &projection,
+                budget,
+                observed_input_bytes,
+                cancellation,
+            )
+            .await?;
+            observed_input_bytes = observed_input_bytes.saturating_add(acquired.input_bytes);
+            next = BlockNumber(acquired.range.end().0.saturating_add(1));
+            let (index, projection, cancellation) = (
+                Arc::clone(&index),
+                Arc::clone(&projection),
+                cancellation.clone(),
+            );
+            archived.extend(
+                tokio::task::spawn_blocking(move || {
+                    decode_sparse_blocks(
+                        &index,
+                        &acquired,
+                        acquired.range,
+                        &projection,
+                        budget,
+                        &cancellation,
+                    )
+                })
+                .await
+                .map_err(|error| SourceError::Unavailable(error.to_string()))??,
+            );
+        }
+        let (headers, bodies): (Vec<_>, Vec<_>) = archived
+            .into_iter()
+            .map(|block| {
+                block
+                    .body
+                    .map(|body| (block.header, body))
+                    .ok_or_else(|| SourceError::CorruptFrame("eraE body missing".to_owned()))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .unzip();
+        validate_headers(range, &headers)?;
+        validate_bodies(&headers, &bodies)?;
+        check_object_end(&object, &index, range, &headers)?;
+        Ok(headers
+            .into_iter()
+            .zip(bodies)
+            .map(|(header, body)| Block::new(header, body))
+            .collect())
+    }
+
+    /// The RLP of block `number`'s header, read and checked as
+    /// [`Self::execution_blocks`] reads a block.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the mirror does not hold the block or what it
+    /// serves does not check.
+    pub async fn header_rlp(
+        &self,
+        number: BlockNumber,
+        budget: SourceBudget,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<u8>, SourceError> {
+        let range = BlockRange::single(number);
+        let blocks = self.execution_blocks(range, budget, cancellation).await?;
+        let block = blocks.first().ok_or(SourceError::MissingRange(range))?;
+        Ok(alloy_rlp::encode(&block.header))
     }
 
     /// The checksum catalog, fetched again once it is older than `max_age`,
@@ -502,7 +720,11 @@ impl EraeSource {
             catalog.fetched_at = now;
             return Ok(Arc::clone(&catalog.objects));
         };
-        let objects = Arc::new(parse_catalog(&self.config, &bytes)?);
+        let objects = Arc::new(parse_catalog(
+            &self.config.network,
+            &self.config.base_url,
+            &bytes,
+        )?);
         // New eras start the miss interval over.
         let miss_refresh = cached
             .as_ref()
@@ -587,38 +809,50 @@ impl EraeSource {
     }
 
     async fn object_size(&self, object: &CatalogObject) -> Result<u64, SourceError> {
+        let size = if object.pieces == 0 {
+            self.locator_size(&object.locator, &object.label).await?
+        } else {
+            let (first, first_label) = object.piece(0);
+            let (last, last_label) = object.piece(object.pieces - 1);
+            let (piece, last) = tokio::try_join!(
+                self.locator_size(&first, &first_label),
+                self.locator_size(&last, &last_label),
+            )?;
+            pieces_size(object, piece, last)?
+        };
+        self.record_source_object(size);
+        Ok(size)
+    }
+
+    /// The size of the file at `locator`.
+    async fn locator_size(&self, locator: &Url, label: &str) -> Result<u64, SourceError> {
         self.record_physical_read();
-        if object.locator.scheme() == "file" {
-            let path = file_path(&object.locator, &object.label)?;
-            let size = tokio::task::spawn_blocking(move || std::fs::metadata(path))
+        if locator.scheme() == "file" {
+            let path = file_path(locator, label)?;
+            return tokio::task::spawn_blocking(move || std::fs::metadata(path))
                 .await
                 .map_err(|error| SourceError::Unavailable(error.to_string()))?
                 .map(|metadata| metadata.len())
-                .map_err(|error| SourceError::Unavailable(format!("{}: {error}", object.label)))?;
-            self.record_source_object(size);
-            return Ok(size);
+                .map_err(|error| SourceError::Unavailable(format!("{label}: {error}")));
         }
         let response = self
             .client
-            .head(object.locator.clone())
+            .head(locator.clone())
             .send()
             .await
-            .map_err(|error| transport_error(&object.label, error))?;
+            .map_err(|error| transport_error(label, error))?;
         if !response.status().is_success() {
             return Err(SourceError::Unavailable(format!(
-                "{} returned HTTP {}",
-                object.label,
+                "{label} returned HTTP {}",
                 response.status()
             )));
         }
-        let size = response
+        response
             .headers()
             .get(CONTENT_LENGTH)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse().ok())
-            .ok_or_else(|| SourceError::Protocol("eraE object has no content length".to_owned()))?;
-        self.record_source_object(size);
-        Ok(size)
+            .ok_or_else(|| SourceError::Protocol("eraE object has no content length".to_owned()))
     }
 
     /// Read bytes `start..=end` of `object`. Callers bound the length: the
@@ -635,38 +869,90 @@ impl EraeSource {
                 "invalid eraE byte range".to_owned(),
             ));
         }
-        let expected = end.saturating_sub(start).saturating_add(1);
+        if object.pieces == 0 {
+            return self
+                .read_locator_range(&object.locator, &object.label, start, end, cancellation)
+                .await;
+        }
+        let piece = if let Some(piece) = object.piece_bytes.get() {
+            *piece
+        } else {
+            self.object_size(object).await?;
+            *object
+                .piece_bytes
+                .get()
+                .ok_or_else(|| SourceError::Protocol(format!("{}: no piece size", object.label)))?
+        };
+        let mut bytes = Vec::new();
+        let mut at = start;
+        loop {
+            let index = at / piece;
+            let last = end.min(index.saturating_add(1).saturating_mul(piece) - 1);
+            let index = u32::try_from(index)
+                .ok()
+                .filter(|index| *index < object.pieces)
+                .ok_or_else(|| {
+                    SourceError::Protocol(format!("{}: range past its pieces", object.label))
+                })?;
+            let (locator, label) = object.piece(index);
+            let offset = u64::from(index) * piece;
+            bytes.extend(
+                self.read_locator_range(&locator, &label, at - offset, last - offset, cancellation)
+                    .await?,
+            );
+            if last == end {
+                return Ok(bytes);
+            }
+            at = last + 1;
+        }
+    }
+
+    /// Read bytes `start..=end` of the file at `locator`.
+    async fn read_locator_range(
+        &self,
+        locator: &Url,
+        label: &str,
+        start: u64,
+        end: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<u8>, SourceError> {
+        let read = self.read_locator(locator, label, Wanted::Span(start, end), cancellation);
+        Ok(read.await?.0)
+    }
+
+    /// Read what is `wanted` of the file at `locator`, with the file's
+    /// size: always for a tail, and for a span where its answer names it.
+    async fn read_locator(
+        &self,
+        locator: &Url,
+        label: &str,
+        wanted: Wanted,
+        cancellation: &CancellationToken,
+    ) -> Result<(Vec<u8>, Option<u64>), SourceError> {
         if cancellation.is_cancelled() {
             return Err(SourceError::Cancelled);
         }
-        let label = &object.label;
-        if object.locator.scheme() == "file" {
+        if locator.scheme() == "file" {
             self.record_physical_read();
-            let path = file_path(&object.locator, label)?;
-            let bytes = tokio::task::spawn_blocking(move || {
-                use std::io::{Seek, SeekFrom};
-                let mut file = std::fs::File::open(path)?;
-                file.seek(SeekFrom::Start(start))?;
-                let length = usize::try_from(expected).map_err(|_| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "range too large")
-                })?;
-                let mut bytes = vec![0; length];
-                file.read_exact(&mut bytes)?;
-                Ok::<_, std::io::Error>(bytes)
-            })
-            .await
-            .map_err(|error| SourceError::Unavailable(error.to_string()))?
-            .map_err(|error| SourceError::Unavailable(format!("{label}: {error}")))?;
+            let path = file_path(locator, label)?;
+            let (bytes, size) = tokio::task::spawn_blocking(move || read_file(&path, wanted))
+                .await
+                .map_err(|error| SourceError::Unavailable(error.to_string()))?
+                .map_err(|error| SourceError::Unavailable(format!("{label}: {error}")))?;
             self.record_fetched_bytes(bytes.len());
-            return Ok(bytes);
+            return Ok((bytes, Some(size)));
         }
+        let range = match wanted {
+            Wanted::Span(start, end) => format!("{start}-{end}"),
+            Wanted::Tail(length) => format!("-{length}"),
+        };
         let mut response = None;
         for attempt in 1..=3 {
             self.record_physical_read();
             let request = self
                 .client
-                .get(object.locator.clone())
-                .header(RANGE, format!("bytes={start}-{end}"))
+                .get(locator.clone())
+                .header(RANGE, format!("bytes={range}"))
                 .header(ACCEPT, "application/octet-stream")
                 .header(ACCEPT_ENCODING, "identity")
                 .send();
@@ -683,7 +969,7 @@ impl EraeSource {
             drop(candidate);
             if attempt == 3 {
                 return Err(SourceError::Protocol(format!(
-                    "{label} ignored byte range {start}-{end} with HTTP {status}",
+                    "{label} ignored byte range {range} with HTTP {status}",
                 )));
             }
             tokio::select! {
@@ -694,9 +980,30 @@ impl EraeSource {
         let response = response.ok_or_else(|| {
             SourceError::Protocol("eraE byte-range retry loop ended without a response".to_owned())
         })?;
+        let named = response
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(content_range);
+        let expected = match wanted {
+            Wanted::Span(start, end) => end.saturating_sub(start).saturating_add(1),
+            // Only the answer says where a tail starts: it is the file's
+            // last bytes, as many as were asked for or the whole file.
+            Wanted::Tail(length) => named
+                .filter(|(first, last, size)| {
+                    last.checked_add(1) == Some(*size)
+                        && size.checked_sub(*first) == Some(length.min(*size))
+                })
+                .map(|(first, _, size)| size - first)
+                .ok_or_else(|| {
+                    SourceError::Protocol(format!(
+                        "{label} answered range {range} without naming its last bytes"
+                    ))
+                })?,
+        };
         let read = read_capped(response, label, expected, |observed| {
             SourceError::Protocol(format!(
-                "{label} returned at least {observed} bytes for range {start}-{end}, expected {expected}"
+                "{label} returned at least {observed} bytes for range {range}, expected {expected}"
             ))
         });
         let bytes = tokio::select! {
@@ -710,7 +1017,7 @@ impl EraeSource {
             )));
         }
         self.record_fetched_bytes(bytes.len());
-        Ok(bytes)
+        Ok((bytes, named.map(|(_, _, size)| size)))
     }
 
     async fn load_index(
@@ -745,7 +1052,12 @@ impl EraeSource {
         let index = tokio::select! {
             () = cancellation.cancelled() => return Err(SourceError::Cancelled),
             index = cell.get_or_try_init(|| async {
-                self.read_index(object, budget, cancellation).await.map(Arc::new)
+                if let Some(index) = self.kept_index(object).await {
+                    return Ok(Arc::new(index));
+                }
+                let (index, opened) = self.read_index(object, budget, cancellation).await?;
+                self.keep_index(object, &opened).await;
+                Ok::<_, SourceError>(Arc::new(index))
             }) => Arc::clone(index?),
         };
         // A cache hit never lets a caller bypass its own input budget. Charge
@@ -758,60 +1070,165 @@ impl EraeSource {
         Ok(index)
     }
 
+    /// The index of `object` from what an earlier open kept: `None` when
+    /// nothing is kept for it or what is kept does not open it.
+    async fn kept_index(&self, object: &CatalogObject) -> Option<ObjectIndex> {
+        let kept = self.kept_indexes.clone()?;
+        let object = object.clone();
+        // Reading and checking an index of up to 8,192 blocks is no work for
+        // a thread that runs requests.
+        tokio::task::spawn_blocking(move || {
+            let opened = Opened::from_bytes(&kept.get(kept_key(&object))?)?;
+            let pieces = u64::from(object.pieces);
+            let in_pieces = pieces != 0
+                && opened.piece_bytes.checked_mul(pieces).is_some_and(|bytes| {
+                    (bytes - opened.piece_bytes..bytes).contains(&opened.file_size.wrapping_sub(1))
+                });
+            if pieces != 0 && !in_pieces {
+                return None;
+            }
+            let (layout, index) = parsed_index(&object, opened.file_size, &opened.encoded).ok()?;
+            let components = index.offsets_for_block(index.starting_number())?.len();
+            if components != opened.component_types.len() {
+                return None;
+            }
+            let index = object_index(layout, index, opened.component_types).ok()?;
+            if in_pieces {
+                let _ = object.piece_bytes.set(opened.piece_bytes);
+            }
+            Some(index)
+        })
+        .await
+        .ok()?
+    }
+
+    /// Keep what opening `object` read. The object is open whether it is
+    /// kept or not.
+    async fn keep_index(&self, object: &CatalogObject, opened: &Opened) {
+        let Some(kept) = self.kept_indexes.clone() else {
+            return;
+        };
+        let (key, bytes) = (kept_key(object), opened.to_bytes());
+        let _ = tokio::task::spawn_blocking(move || kept.keep(key, &bytes)).await;
+    }
+
+    /// The first 8 bytes of `object`, its size, and its last `length` bytes
+    /// or all of a shorter last piece, the two reads sent at once: the tail
+    /// read names the size.
+    async fn read_ends(
+        &self,
+        object: &CatalogObject,
+        length: u64,
+        at_once: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<(Vec<u8>, u64, Vec<u8>), SourceError> {
+        let (first, first_label) = object.piece(0);
+        let (last, last_label) = object.piece(object.pieces.saturating_sub(1));
+        let (first, first_label, last, last_label) = if object.pieces == 0 {
+            (
+                &object.locator,
+                &object.label,
+                &object.locator,
+                &object.label,
+            )
+        } else {
+            (&first, &first_label, &last, &last_label)
+        };
+        let start = self.read_locator(first, first_label, Wanted::Span(0, 7), cancellation);
+        let tail = self.read_locator(last, last_label, Wanted::Tail(length), cancellation);
+        let (start, tail) = if at_once {
+            tokio::join!(start, tail)
+        } else {
+            (start.await, tail.await)
+        };
+        let (version, piece) = start?;
+        let (file_size, tail) = match tail {
+            Ok((tail, Some(last))) if object.pieces == 0 => {
+                self.record_source_object(last);
+                (last, tail)
+            }
+            Ok((tail, Some(last))) => {
+                let piece = piece
+                    .ok_or_else(|| SourceError::Protocol(format!("{first_label} named no size")))?;
+                let size = pieces_size(object, piece, last)?;
+                self.record_source_object(size);
+                (size, tail)
+            }
+            // A mirror that answers no range by its end is asked the size.
+            Ok((_, None)) | Err(SourceError::Protocol(_)) => {
+                let size = self.object_size(object).await?;
+                let from = size.saturating_sub(length);
+                let last = size.saturating_sub(1);
+                (
+                    size,
+                    self.read_range(object, from, last, cancellation).await?,
+                )
+            }
+            Err(error) => return Err(error),
+        };
+        Ok((version, file_size, tail))
+    }
+
+    /// Open `object` in two steps of requests sent at once: its tail, which
+    /// holds the index and names the size, with its first bytes, then the
+    /// record types of the first block's components.
     async fn read_index(
         &self,
         object: &CatalogObject,
         budget: SourceBudget,
         cancellation: &CancellationToken,
-    ) -> Result<ObjectIndex, SourceError> {
-        let file_size = self.object_size(object).await?;
+    ) -> Result<(ObjectIndex, Opened), SourceError> {
+        // A budget with room for the longest index reads a tail of that
+        // length, which holds any index whole. A smaller one reads the
+        // trailer, then the index it names, and only what it has room for.
+        let longest = MAX_INDEX_BYTES.saturating_add(64);
+        let room = budget.max_input_bytes.min(budget.max_resident_bytes);
+        let length = if room >= longest { MAX_INDEX_BYTES } else { 16 };
+        // No more requests at once than the caller allows.
+        let at_once = budget.max_in_flight_requests.max(1);
+        let (version, file_size, tail) = self
+            .read_ends(object, length, at_once > 1, cancellation)
+            .await?;
         if file_size < 32 {
             return Err(SourceError::CorruptFrame(
                 "eraE object is too short".to_owned(),
             ));
         }
-        let trailer = self
-            .read_range(
-                object,
-                file_size.saturating_sub(16),
-                file_size.saturating_sub(1),
-                cancellation,
-            )
-            .await?;
-        let layout = index_layout(file_size, &trailer)?;
-        // The trailer, the index, the version record, and one record header
-        // per component of the first block.
-        let initial_input_bytes = 16_u64
-            .saturating_add(layout.entry_bytes)
-            .saturating_add(8)
-            .saturating_add(layout.component_count.saturating_mul(8));
-        enforce_budget(initial_input_bytes, budget.max_input_bytes, "input_bytes")?;
-        let encoded = self
-            .read_range(
-                object,
-                layout.position,
-                file_size.saturating_sub(1),
-                cancellation,
-            )
-            .await?;
-        let (entry_type, payload) = e2store_record(&encoded)?;
-        if entry_type != DYNAMIC_BLOCK_INDEX
-            || payload.len().saturating_add(E2STORE_HEADER_BYTES) != encoded.len()
-        {
-            return Err(SourceError::CorruptFrame(
-                "eraE final entry is not the dynamic block index".to_owned(),
-            ));
-        }
-        let index = DynamicBlockIndex::from_entry(&Entry::new(entry_type, payload.to_vec()))
-            .map_err(|error| SourceError::CorruptFrame(error.to_string()))?;
-        if index.starting_number() != object.advertised_range.start().0 {
-            return Err(SourceError::CorruptFrame(format!(
-                "eraE filename starts at {}, index starts at {}",
-                object.advertised_range.start().0,
-                index.starting_number()
-            )));
-        }
-        let version = self.read_range(object, 0, 7, cancellation).await?;
+        // A last piece shorter than the trailer: its start lies in the
+        // piece before.
+        let tail = if tail.len() < 16 {
+            self.read_range(object, file_size - 16, file_size - 1, cancellation)
+                .await?
+        } else {
+            tail
+        };
+        let trailer = tail
+            .len()
+            .checked_sub(16)
+            .map_or(&tail[..], |from| &tail[from..]);
+        let layout = index_layout(file_size, trailer)?;
+        enforce_budget(
+            initial_input_bytes(layout),
+            budget.max_input_bytes,
+            "input_bytes",
+        )?;
+        let read = u64::try_from(tail.len()).unwrap_or(u64::MAX);
+        let held = usize::try_from(layout.entry_bytes)
+            .ok()
+            .and_then(|entry| tail.len().checked_sub(entry));
+        let encoded = if let Some(from) = held {
+            tail[from..].to_vec()
+        } else {
+            // The tail read held the trailer alone, or a last piece shorter
+            // than the index: its start lies before.
+            let before = file_size.saturating_sub(read).saturating_sub(1);
+            let mut encoded = self
+                .read_range(object, layout.position, before, cancellation)
+                .await?;
+            encoded.extend(tail);
+            encoded
+        };
+        let (layout, index) = parsed_index(object, file_size, &encoded)?;
         if version[..2] != VERSION || version[2..] != [0; 6] {
             return Err(SourceError::CorruptFrame(
                 "invalid eraE e2store version record".to_owned(),
@@ -820,31 +1237,102 @@ impl EraeSource {
         let first_offsets = index
             .offsets_for_block(index.starting_number())
             .ok_or_else(|| SourceError::CorruptFrame("eraE index has no first block".to_owned()))?;
-        let mut component_types = Vec::with_capacity(first_offsets.len());
-        for offset in first_offsets {
-            let position = resolve_offset(layout.position, *offset)?;
-            let header = self
-                .read_range(object, position, position.saturating_add(7), cancellation)
-                .await?;
-            component_types.push([header[0], header[1]]);
-        }
-        validate_component_layout(&component_types)?;
-        let mut object_index = ObjectIndex {
-            index_position: layout.position,
-            index,
-            component_types,
-            initial_input_bytes,
-            positions: Vec::new(),
+        let component_types = stream::iter(first_offsets.iter().copied())
+            .map(|offset| async move {
+                let position = resolve_offset(layout.position, offset)?;
+                let header = self
+                    .read_range(object, position, position.saturating_add(7), cancellation)
+                    .await?;
+                Ok::<_, SourceError>([header[0], header[1]])
+            })
+            .buffered(at_once)
+            .try_collect::<Vec<_>>()
+            .await?;
+        let opened = Opened {
+            file_size,
+            piece_bytes: object.piece_bytes.get().copied().unwrap_or(0),
+            component_types: component_types.clone(),
+            encoded,
         };
-        object_index.positions = sorted_positions(&object_index)?;
-        Ok(object_index)
+        Ok((object_index(layout, index, component_types)?, opened))
     }
+}
+
+/// What a read asks of a file: the bytes from the first to the last named,
+/// or its last ones, as many as named.
+#[derive(Clone, Copy)]
+enum Wanted {
+    Span(u64, u64),
+    Tail(u64),
+}
+
+/// What is `wanted` of the file at `path`, and the file's size.
+fn read_file(path: &std::path::Path, wanted: Wanted) -> std::io::Result<(Vec<u8>, u64)> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    let (start, expected) = match wanted {
+        Wanted::Span(start, end) => (start, end.saturating_sub(start).saturating_add(1)),
+        Wanted::Tail(length) => (size.saturating_sub(length), length.min(size)),
+    };
+    file.seek(SeekFrom::Start(start))?;
+    let length = usize::try_from(expected)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "range too large"))?;
+    let mut bytes = vec![0; length];
+    file.read_exact(&mut bytes)?;
+    Ok((bytes, size))
+}
+
+/// The first and last byte and the size a `Content-Range` names.
+fn content_range(value: &str) -> Option<(u64, u64, u64)> {
+    let (span, size) = value.trim().strip_prefix("bytes ")?.split_once('/')?;
+    let (first, last) = span.split_once('-')?;
+    let (first, last) = (first.parse().ok()?, last.parse().ok()?);
+    (first <= last).then_some((first, last, size.parse().ok()?))
+}
+
+/// The size of `object` in pieces of `piece` bytes with a last one of
+/// `last`, which it keeps the piece size of.
+fn pieces_size(object: &CatalogObject, piece: u64, last: u64) -> Result<u64, SourceError> {
+    if piece == 0 || last == 0 || last > piece {
+        return Err(SourceError::Protocol(format!(
+            "{}: pieces of {piece} bytes and a last one of {last}",
+            object.label
+        )));
+    }
+    let _ = object.piece_bytes.set(piece);
+    piece
+        .checked_mul(u64::from(object.pieces - 1))
+        .and_then(|size| size.checked_add(last))
+        .ok_or_else(|| SourceError::Protocol(format!("{}: too large", object.label)))
 }
 
 #[async_trait]
 impl HistorySource for EraeSource {
     fn descriptor(&self) -> &SourceDescriptor {
         &self.descriptor
+    }
+
+    async fn ommers(
+        &self,
+        chain_id: ChainId,
+        number: BlockNumber,
+        budget: SourceBudget,
+    ) -> Result<Option<Vec<u8>>, SourceError> {
+        if chain_id != self.descriptor.chain_id {
+            return Ok(None);
+        }
+        let range = BlockRange::single(number);
+        match self
+            .execution_blocks(range, budget, &CancellationToken::new())
+            .await
+        {
+            Ok(blocks) => Ok(blocks
+                .first()
+                .map(|block| alloy_rlp::encode(&block.body.ommers))),
+            Err(SourceError::MissingRange(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     fn acquisition_metrics(&self) -> Option<SourceAcquisitionMetrics> {
@@ -868,14 +1356,6 @@ impl HistorySource for EraeSource {
             return Err(SourceError::InvalidPlan(
                 "eraE cannot satisfy the requested chain, capabilities, or finality".to_owned(),
             ));
-        }
-        if requires_receipts(request.required)
-            && self.config.chain_id == ChainId(1)
-            && request.range.start().0 < MAINNET_BYZANTIUM_BLOCK
-        {
-            return Err(SourceError::InvalidPlan(format!(
-                "eraE cannot serve receipts or logs before Byzantium (block {MAINNET_BYZANTIUM_BLOCK}): older receipts carry an intermediate state root instead of a status; request headers and bodies only, or start at block {MAINNET_BYZANTIUM_BLOCK}"
-            )));
         }
         let catalog = self.catalog(Some(CATALOG_TTL)).await?;
         let chunks = match plan_chunks(&self.descriptor, &catalog, request) {
@@ -1351,6 +1831,33 @@ fn decode_sparse_batch(
     budget: SourceBudget,
     cancellation: &CancellationToken,
 ) -> Result<Vec<BlockFrame>, SourceError> {
+    let blocks = decode_sparse_blocks(
+        object_index,
+        acquired,
+        range,
+        projection,
+        budget,
+        cancellation,
+    )?;
+    let frames = decode_verify_normalize(source, object, object_index, range, blocks, projection)?;
+    for frame in &frames {
+        enforce_budget(
+            frame.estimated_heap_bytes(),
+            budget.max_frame_bytes,
+            "frame_bytes",
+        )?;
+    }
+    Ok(frames)
+}
+
+fn decode_sparse_blocks(
+    object_index: &ObjectIndex,
+    acquired: &AcquiredBatch,
+    range: BlockRange,
+    projection: &EraeProjection,
+    budget: SourceBudget,
+    cancellation: &CancellationToken,
+) -> Result<Vec<ArchivedBlock>, SourceError> {
     let needed_types = needed_component_types(projection);
     let decode_limit = budget.max_frame_bytes.min(MAX_BLOCK_DECODE_BYTES);
     let mut blocks = Vec::with_capacity(usize::try_from(range.len()).unwrap_or(0));
@@ -1395,15 +1902,7 @@ fn decode_sparse_batch(
             receipts,
         });
     }
-    let frames = decode_verify_normalize(source, object, object_index, range, blocks, projection)?;
-    for frame in &frames {
-        enforce_budget(
-            frame.estimated_heap_bytes(),
-            budget.max_frame_bytes,
-            "frame_bytes",
-        )?;
-    }
-    Ok(frames)
+    Ok(blocks)
 }
 
 fn decode_component<T: alloy_rlp::Decodable>(bytes: &[u8]) -> Result<T, SourceError> {
@@ -1439,7 +1938,7 @@ fn decode_verify_normalize(
                     "eraE object omits receipts required by this request".to_owned(),
                 )
             })?;
-            receipts.push(expand_receipts(slim)?);
+            receipts.push(slim);
         }
     }
     validate_headers(range, &headers)?;
@@ -1449,22 +1948,7 @@ fn decode_verify_normalize(
     if needs_receipts {
         validate_receipts(&headers, &bodies, &receipts)?;
     }
-    let actual_end = object_index
-        .index
-        .starting_number()
-        .saturating_add(u64::try_from(object_index.index.block_count()).unwrap_or(u64::MAX))
-        .saturating_sub(1);
-    if range.end().0 == actual_end {
-        let last = headers
-            .last()
-            .ok_or_else(|| SourceError::CorruptFrame("eraE batch is empty".to_owned()))?
-            .hash_slow();
-        if last.as_slice()[..4] != object.short_last_hash {
-            return Err(SourceError::CorruptFrame(
-                "eraE filename hash does not match its last block".to_owned(),
-            ));
-        }
-    }
+    check_object_end(object, object_index, range, &headers)?;
     headers
         .iter()
         .enumerate()
@@ -1484,24 +1968,31 @@ fn decode_verify_normalize(
         .collect()
 }
 
-fn expand_receipts(receipts: Vec<SlimReceipt>) -> Result<Vec<EthereumReceipt>, SourceError> {
-    receipts
-        .into_iter()
-        .map(|receipt| {
-            let success = receipt.status.as_eip658().ok_or_else(|| {
-                SourceError::InvalidPlan(
-                    "pre-Byzantium post-state receipts are not representable by the current RPC frame schema"
-                        .to_owned(),
-                )
-            })?;
-            Ok(EthereumReceipt {
-                tx_type: receipt.tx_type,
-                success,
-                cumulative_gas_used: receipt.cumulative_gas_used,
-                logs: receipt.logs,
-            })
-        })
-        .collect()
+/// A batch that ends at its object's last block must end at the block whose
+/// hash the object's checksummed file name carries.
+fn check_object_end(
+    object: &CatalogObject,
+    object_index: &ObjectIndex,
+    range: BlockRange,
+    headers: &[Header],
+) -> Result<(), SourceError> {
+    let actual_end = object_index
+        .index
+        .starting_number()
+        .saturating_add(u64::try_from(object_index.index.block_count()).unwrap_or(u64::MAX))
+        .saturating_sub(1);
+    if range.end().0 == actual_end {
+        let last = headers
+            .last()
+            .ok_or_else(|| SourceError::CorruptFrame("eraE batch is empty".to_owned()))?
+            .hash_slow();
+        if last.as_slice()[..4] != object.short_last_hash {
+            return Err(SourceError::CorruptFrame(
+                "eraE filename hash does not match its last block".to_owned(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_headers(range: BlockRange, headers: &[Header]) -> Result<(), SourceError> {
@@ -1553,10 +2044,13 @@ fn validate_bodies(headers: &[Header], bodies: &[BlockBody]) -> Result<(), Sourc
     Ok(())
 }
 
+/// Check each block's receipts against its header in the form eraE keeps
+/// them: a status from Byzantium on, the state root after the transaction
+/// before it, as the receipts root commits to either.
 fn validate_receipts(
     headers: &[Header],
     bodies: &[BlockBody],
-    receipts: &[Vec<EthereumReceipt>],
+    receipts: &[Vec<SlimReceipt>],
 ) -> Result<(), SourceError> {
     if headers.len() != receipts.len() {
         return Err(SourceError::CorruptFrame(
@@ -1582,7 +2076,8 @@ fn validate_receipts(
         }
         let with_bloom = block_receipts
             .iter()
-            .map(alloy_consensus::TxReceipt::with_bloom_ref)
+            .cloned()
+            .map(alloy_consensus::ReceiptEnvelope::from)
             .collect::<Vec<_>>();
         if calculate_receipt_root(&with_bloom) != header.receipts_root {
             return Err(SourceError::CorruptFrame(format!(
@@ -1593,7 +2088,7 @@ fn validate_receipts(
         let bloom = with_bloom
             .iter()
             .fold(alloy_primitives::Bloom::ZERO, |total, receipt| {
-                total | receipt.bloom_ref()
+                total | alloy_consensus::TxReceipt::bloom(receipt)
             });
         if bloom != header.logs_bloom {
             return Err(SourceError::CorruptFrame(format!(
@@ -1605,12 +2100,30 @@ fn validate_receipts(
     Ok(())
 }
 
-fn parse_catalog(config: &EraeConfig, bytes: &[u8]) -> Result<Vec<CatalogObject>, SourceError> {
+/// `filename` without the suffix `.NNNN` of a piece, which a mirror may list
+/// in place of an object it stores as pieces, and the piece's index.
+fn split_piece(filename: &str) -> (&str, Option<u32>) {
+    match filename.rsplit_once('.') {
+        Some((whole, index))
+            if index.len() == 4 && index.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            (whole, index.parse().ok())
+        }
+        _ => (filename, None),
+    }
+}
+
+/// The objects a `network` catalog lists, located under `base_url`.
+fn parse_catalog(
+    network: &str,
+    base_url: &Url,
+    bytes: &[u8],
+) -> Result<Vec<CatalogObject>, SourceError> {
     let text = std::str::from_utf8(bytes).map_err(|error| SourceError::SchemaDrift {
         expected: "sha256sum catalog".to_owned(),
         actual: error.to_string(),
     })?;
-    let mut by_era = BTreeMap::new();
+    let mut by_era: BTreeMap<u64, CatalogObject> = BTreeMap::new();
     for (line_index, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() {
@@ -1632,7 +2145,27 @@ fn parse_catalog(config: &EraeConfig, bytes: &[u8]) -> Result<Vec<CatalogObject>
                 expected: "32-byte SHA-256".to_owned(),
                 actual: format!("line {}", line_index.saturating_add(1)),
             })?;
-        let (era, short_last_hash) = parse_filename(filename, &config.network)?;
+        let (filename, piece) = split_piece(filename);
+        let (era, short_last_hash) = parse_filename(filename, network)?;
+        let out_of_order = || SourceError::SchemaDrift {
+            expected: "an eraE object's pieces in order from .0000".to_owned(),
+            actual: format!("line {}", line_index.saturating_add(1)),
+        };
+        if let (Some(index), Some(object)) = (piece, by_era.get_mut(&era)) {
+            if object.pieces == 0 || object.pieces != index || object.filename != filename {
+                return Err(out_of_order());
+            }
+            object.pieces += 1;
+            object.checksum = sha2::Sha256::new()
+                .chain_update(object.checksum)
+                .chain_update(checksum)
+                .finalize()
+                .into();
+            continue;
+        }
+        if piece.is_some_and(|index| index != 0) {
+            return Err(out_of_order());
+        }
         let start = era
             .checked_mul(BLOCKS_PER_FILE)
             .ok_or_else(|| SourceError::SchemaDrift {
@@ -1644,8 +2177,7 @@ fn parse_catalog(config: &EraeConfig, bytes: &[u8]) -> Result<Vec<CatalogObject>
             BlockNumber(start.saturating_add(BLOCKS_PER_FILE - 1)),
         )
         .map_err(|error| SourceError::InvalidPlan(error.to_string()))?;
-        let locator = config
-            .base_url
+        let locator = base_url
             .join(filename)
             .map_err(|error| SourceError::SchemaDrift {
                 expected: "safe eraE filename".to_owned(),
@@ -1654,10 +2186,12 @@ fn parse_catalog(config: &EraeConfig, bytes: &[u8]) -> Result<Vec<CatalogObject>
         let object = CatalogObject {
             filename: filename.to_owned(),
             locator,
-            label: mirror_file_label(&config.base_url, filename),
+            label: mirror_file_label(base_url, filename),
             checksum,
             advertised_range,
             short_last_hash,
+            pieces: u32::from(piece.is_some()),
+            piece_bytes: Arc::default(),
         };
         if by_era.insert(era, object).is_some() {
             return Err(SourceError::SchemaDrift {
@@ -1680,6 +2214,83 @@ fn parse_catalog(config: &EraeConfig, bytes: &[u8]) -> Result<Vec<CatalogObject>
         });
     }
     Ok(by_era.into_values().collect())
+}
+
+/// An eraE file a catalog lists, whole or as pieces `<filename>.0000` on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogFile {
+    /// The era it holds.
+    pub era: u64,
+    pub filename: String,
+    /// The SHA-256 of the whole file, or of each of its pieces in order.
+    pub sha256: Vec<[u8; 32]>,
+    /// Whether the catalog lists it as pieces.
+    pub pieces: bool,
+}
+
+impl CatalogFile {
+    /// Its lines in a catalog.
+    #[must_use]
+    pub fn lines(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut lines = String::new();
+        for (n, sha256) in self.sha256.iter().enumerate() {
+            let piece = if self.pieces {
+                format!(".{n:04}")
+            } else {
+                String::new()
+            };
+            let _ = writeln!(lines, "{}  {}{piece}", hex::encode(sha256), self.filename);
+        }
+        lines
+    }
+}
+
+/// The files `catalog`, an eraE catalog of `network`'s eras, lists, in era
+/// order; none for a catalog of whitespace alone.
+///
+/// # Errors
+///
+/// Returns [`SourceError::SchemaDrift`] for a catalog that is not one, and
+/// for one that lists an era in pieces.
+pub fn catalog_files(network: &str, catalog: &[u8]) -> Result<Vec<CatalogFile>, SourceError> {
+    if catalog.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Vec::new());
+    }
+    // Only locators use the base, and no file is fetched here.
+    let base =
+        Url::parse("file:///").map_err(|error| SourceError::InvalidPlan(error.to_string()))?;
+    let objects = parse_catalog(network, &base, catalog)?;
+    // An object folds its pieces' hashes into one; the lines, which
+    // parse_catalog checked, keep each.
+    let text = std::str::from_utf8(catalog).map_err(|error| SourceError::SchemaDrift {
+        expected: "sha256sum catalog".to_owned(),
+        actual: error.to_string(),
+    })?;
+    let mut hashes: BTreeMap<&str, Vec<[u8; 32]>> = BTreeMap::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(checksum), Some(filename)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let (filename, _) = split_piece(filename.trim_start_matches('*'));
+        let mut sha256 = [0; 32];
+        hex::decode_to_slice(checksum, &mut sha256).map_err(|error| SourceError::SchemaDrift {
+            expected: "32-byte SHA-256".to_owned(),
+            actual: error.to_string(),
+        })?;
+        hashes.entry(filename).or_default().push(sha256);
+    }
+    Ok(objects
+        .into_iter()
+        .map(|object| CatalogFile {
+            era: object.advertised_range.start().0 / BLOCKS_PER_FILE,
+            sha256: hashes.remove(object.filename.as_str()).unwrap_or_default(),
+            pieces: object.pieces != 0,
+            filename: object.filename,
+        })
+        .collect())
 }
 
 #[allow(clippy::case_sensitive_file_extension_comparisons)]
@@ -1834,6 +2445,132 @@ fn e2store_record(extent: &[u8]) -> Result<([u8; 2], &[u8]), SourceError> {
 
 /// Locate the dynamic block index from the object's size and its final 16
 /// bytes, which hold the component count and the block count.
+/// The first byte of what [`Opened::to_bytes`] writes: bytes of another
+/// layout take another.
+const KEPT_INDEX_VERSION: u8 = 1;
+
+/// What opening an object read from its mirror, which opens it again
+/// without the mirror.
+struct Opened {
+    file_size: u64,
+    /// The size of each of the object's pieces but the last; 0 for an object
+    /// stored whole.
+    piece_bytes: u64,
+    component_types: Vec<[u8; 2]>,
+    /// The index record, which ends the object.
+    encoded: Vec<u8>,
+}
+
+impl Opened {
+    /// The fields in order, then the SHA-256 of them.
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = vec![KEPT_INDEX_VERSION];
+        bytes.extend_from_slice(&self.file_size.to_le_bytes());
+        bytes.extend_from_slice(&self.piece_bytes.to_le_bytes());
+        // An index has at most five components.
+        bytes.push(u8::try_from(self.component_types.len()).unwrap_or(u8::MAX));
+        bytes.extend(self.component_types.iter().flatten());
+        bytes.extend_from_slice(&self.encoded);
+        let digest = sha2::Sha256::digest(&bytes);
+        bytes.extend_from_slice(&digest);
+        bytes
+    }
+
+    /// `None` for bytes other than [`Self::to_bytes`] wrote.
+    fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (bytes, digest) = bytes.split_at_checked(bytes.len().checked_sub(32)?)?;
+        if sha2::Sha256::digest(bytes).as_slice() != digest {
+            return None;
+        }
+        let (version, rest) = bytes.split_first()?;
+        if *version != KEPT_INDEX_VERSION {
+            return None;
+        }
+        let (file_size, rest) = rest.split_first_chunk::<8>()?;
+        let (piece_bytes, rest) = rest.split_first_chunk::<8>()?;
+        let (components, rest) = rest.split_first()?;
+        let (types, encoded) = rest.split_at_checked(usize::from(*components) * 2)?;
+        Some(Self {
+            file_size: u64::from_le_bytes(*file_size),
+            piece_bytes: u64::from_le_bytes(*piece_bytes),
+            component_types: types.as_chunks::<2>().0.to_vec(),
+            encoded: encoded.to_vec(),
+        })
+    }
+}
+
+/// The key [`KeptIndexes`] keeps `object`'s index under: its name and the
+/// checksum its catalog lists it by.
+fn kept_key(object: &CatalogObject) -> [u8; 32] {
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"leani eraE index\0");
+    hasher.update(object.filename.as_bytes());
+    hasher.update([0]);
+    hasher.update(object.checksum);
+    hasher.finalize().into()
+}
+
+/// The bytes a caller's budget is charged for opening an object: the
+/// trailer, the index, the version record, and one record header per
+/// component of the first block.
+fn initial_input_bytes(layout: IndexLayout) -> u64 {
+    16_u64
+        .saturating_add(layout.entry_bytes)
+        .saturating_add(8)
+        .saturating_add(layout.component_count.saturating_mul(8))
+}
+
+/// The dynamic block index `encoded`, the record that ends `object`, an
+/// object of `file_size` bytes, and where it lies.
+fn parsed_index(
+    object: &CatalogObject,
+    file_size: u64,
+    encoded: &[u8],
+) -> Result<(IndexLayout, DynamicBlockIndex), SourceError> {
+    let trailer = encoded
+        .len()
+        .checked_sub(16)
+        .map_or(&[][..], |start| &encoded[start..]);
+    let layout = index_layout(file_size, trailer)?;
+    let (entry_type, payload) = e2store_record(encoded)?;
+    if entry_type != DYNAMIC_BLOCK_INDEX
+        || payload.len().saturating_add(E2STORE_HEADER_BYTES) != encoded.len()
+        || layout.entry_bytes != encoded.len() as u64
+    {
+        return Err(SourceError::CorruptFrame(
+            "eraE final entry is not the dynamic block index".to_owned(),
+        ));
+    }
+    let index = DynamicBlockIndex::from_entry(&Entry::new(entry_type, payload.to_vec()))
+        .map_err(|error| SourceError::CorruptFrame(error.to_string()))?;
+    if index.starting_number() != object.advertised_range.start().0 {
+        return Err(SourceError::CorruptFrame(format!(
+            "eraE filename starts at {}, index starts at {}",
+            object.advertised_range.start().0,
+            index.starting_number()
+        )));
+    }
+    Ok((layout, index))
+}
+
+/// The index of an object whose blocks hold `component_types` in order.
+fn object_index(
+    layout: IndexLayout,
+    index: DynamicBlockIndex,
+    component_types: Vec<[u8; 2]>,
+) -> Result<ObjectIndex, SourceError> {
+    validate_component_layout(&component_types)?;
+    let mut object_index = ObjectIndex {
+        index_position: layout.position,
+        index,
+        component_types,
+        initial_input_bytes: initial_input_bytes(layout),
+        positions: Vec::new(),
+    };
+    object_index.positions = sorted_positions(&object_index)?;
+    Ok(object_index)
+}
+
 fn index_layout(file_size: u64, trailer: &[u8]) -> Result<IndexLayout, SourceError> {
     if file_size < 32 {
         return Err(SourceError::CorruptFrame(
@@ -2057,7 +2794,35 @@ pub struct EraeProbeReport {
 
 #[cfg(test)]
 mod tests {
+    /// The public mirrors are of Mainnet and Sepolia, each under its
+    /// network's name; other networks have none.
+    #[test]
+    fn public_mirrors_are_named_by_their_network() {
+        let sepolia = EraeConfig::public("sepolia", ChainId(11_155_111))
+            .expect("config")
+            .expect("a mirror");
+        assert_eq!(
+            sepolia.base_url.as_str(),
+            "https://data.ethpandaops.io/erae/sepolia/"
+        );
+        assert_eq!(sepolia.network, "sepolia");
+        assert_eq!(sepolia.chain_id, ChainId(11_155_111));
+        let mainnet = EraeConfig::public_mainnet().expect("config");
+        assert_eq!(
+            mainnet.base_url.as_str(),
+            "https://data.ethpandaops.io/erae/mainnet/"
+        );
+        assert_eq!(mainnet.id.as_str(), "erae-mainnet");
+        assert!(
+            EraeConfig::public("hoodi", ChainId(560_048))
+                .expect("config")
+                .is_none()
+        );
+    }
+
     mod http;
+
+    use alloy_consensus::EthereumReceipt;
 
     use super::*;
     use alloy_eips::Encodable2718;
@@ -2067,7 +2832,8 @@ mod tests {
     fn public_catalog_lines_are_strict_and_ordered() {
         let config = EraeConfig::public_mainnet().expect("config");
         let objects = parse_catalog(
-            &config,
+            &config.network,
+            &config.base_url,
             b"ee0bf48ac736558538b597261beba4c7352e4e06a2cdb090dab5bc68b6149959  mainnet-00000-a6860fef.erae\n5e466b724a0852010dbbe8d22a1a1cd43a17fa65f9ea3371aebb36c1694b87a8  mainnet-00001-05c64fc4.erae\n",
         )
         .expect("catalog");
@@ -2337,12 +3103,308 @@ mod tests {
         }
     }
 
+    /// A loopback mirror of era zero as `object` that answers byte ranges,
+    /// suffix ranges included, and a HEAD with the size. A request for the
+    /// object waits until the mirror has as many as the first of `steps`
+    /// not below its own number, so only a source that sends a step's
+    /// requests at once gets an answer. Without `suffixes` it refuses a
+    /// range named by its end. The requests for the object arrive on the
+    /// channel as `METHOD range`.
+    async fn ranged_mirror(
+        object: Vec<u8>,
+        steps: &'static [usize],
+        suffixes: bool,
+    ) -> (
+        Url,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::Ordering::SeqCst;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // The most requests in hand at once, each held a moment so that
+        // requests sent together meet.
+        let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let in_hand = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counters = (most.clone(), in_hand);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("loopback listener");
+        let address = listener.local_addr().expect("address");
+        let (asked, requests) = tokio::sync::mpsc::unbounded_channel();
+        let object = Arc::new(object);
+        let waiting = Arc::new(tokio::sync::watch::channel(0_usize).0);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (object, asked, waiting) = (object.clone(), asked.clone(), waiting.clone());
+                let (most, in_hand) = counters.clone();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut buffer = [0_u8; 1_024];
+                    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match stream.read(&mut buffer).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => head.extend_from_slice(&buffer[..read]),
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                    let method = head.split(' ').next().unwrap_or_default().to_uppercase();
+                    if head.contains("checksums_sha256.txt") {
+                        let catalog = catalog_text(&[ERA_ZERO]);
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{catalog}",
+                            catalog.len()
+                        );
+                        let _ = stream.write_all(reply.as_bytes()).await;
+                        return;
+                    }
+                    let range = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("range: bytes="))
+                        .unwrap_or_default()
+                        .trim()
+                        .to_owned();
+                    let _ = asked.send(format!("{method} {range}"));
+                    most.fetch_max(in_hand.fetch_add(1, SeqCst) + 1, SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let mut number = 0;
+                    waiting.send_modify(|waiting| {
+                        *waiting += 1;
+                        number = *waiting;
+                    });
+                    let step = steps.iter().find(|step| **step >= number).copied();
+                    let _ = waiting
+                        .subscribe()
+                        .wait_for(|waiting| *waiting >= step.unwrap_or(0))
+                        .await;
+                    let size = object.len();
+                    let (start, end) = match range.split_once('-') {
+                        Some(("", suffix)) => {
+                            let suffix: usize = suffix.parse().expect("suffix");
+                            (size.saturating_sub(suffix), size - 1)
+                        }
+                        Some((start, end)) => {
+                            (start.parse().expect("start"), end.parse().expect("end"))
+                        }
+                        None => (0, size - 1),
+                    };
+                    let reply = if method == "HEAD" {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"
+                        )
+                    } else if range.starts_with('-') && !suffixes {
+                        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_owned()
+                    } else {
+                        format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{size}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            end - start + 1
+                        )
+                    };
+                    in_hand.fetch_sub(1, SeqCst);
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                    if reply.contains("206") {
+                        let _ = stream.write_all(&object[start..=end]).await;
+                    }
+                });
+            }
+        });
+        (
+            Url::parse(&format!("http://{address}/")).expect("loopback URL"),
+            requests,
+            most,
+        )
+    }
+
+    /// An object opens in two steps: its tail, which holds the index and
+    /// names its size, with its first bytes, then the first block's
+    /// component types, each step's requests sent at once. Every request
+    /// waits a round trip, so an open costs two, not one for each.
+    #[tokio::test]
+    async fn an_object_opens_in_two_steps_of_requests_sent_at_once() {
+        let object = erae_object(
+            0,
+            &[vec![
+                (COMPRESSED_HEADER, vec![0xab; 100]),
+                (COMPRESSED_BODY, vec![0xcd; 100]),
+            ]],
+        );
+        // The tail and the first bytes come together, then the two types.
+        let (mirror, mut requests, _) = ranged_mirror(object, &[2, 4], true).await;
+        let mut config = EraeConfig::public_mainnet().expect("config");
+        config.base_url = mirror;
+        let source = EraeSource::new(config).expect("loopback mirror");
+        let plan = source
+            .plan(&request(range(0, 0), headers_and_bodies()))
+            .await
+            .expect("plan");
+        let opened = tokio::time::timeout(
+            Duration::from_secs(5),
+            source.open(
+                &plan.chunks[0],
+                SourceBudget {
+                    max_in_flight_requests: 4,
+                    ..budget(1 << 20, 1 << 20)
+                },
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("requests of a step are sent at once");
+        drop(opened.expect("open"));
+        let mut asked = Vec::new();
+        while let Ok(request) = requests.try_recv() {
+            asked.push(request);
+        }
+        asked.truncate(4);
+        let tail = format!("GET -{MAX_INDEX_BYTES}");
+        assert!(asked[..2].contains(&"GET 0-7".to_owned()), "{asked:?}");
+        assert!(asked[..2].contains(&tail), "{asked:?}");
+        assert!(
+            asked[2..].iter().all(|read| read.starts_with("GET ")),
+            "{asked:?}"
+        );
+    }
+
+    /// A caller that allows one request at a time gets one at a time: the
+    /// steps of an open send their requests one after another.
+    #[tokio::test]
+    async fn an_open_limited_to_one_request_sends_one_at_a_time() {
+        let object = erae_object(
+            0,
+            &[vec![
+                (COMPRESSED_HEADER, vec![0xab; 100]),
+                (COMPRESSED_BODY, vec![0xcd; 100]),
+            ]],
+        );
+        let (mirror, _requests, most) = ranged_mirror(object, &[], true).await;
+        let mut config = EraeConfig::public_mainnet().expect("config");
+        config.base_url = mirror;
+        let source = EraeSource::new(config).expect("loopback mirror");
+        let plan = source
+            .plan(&request(range(0, 0), headers_and_bodies()))
+            .await
+            .expect("plan");
+        let one_at_a_time = budget(1 << 20, 1 << 20);
+        assert_eq!(one_at_a_time.max_in_flight_requests, 1);
+        let opened = source.open(&plan.chunks[0], one_at_a_time, CancellationToken::new());
+        drop(opened.await.expect("open"));
+        assert_eq!(most.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A mirror that answers no range named by its end still opens: the
+    /// source asks it for the object's size and reads the tail by position.
+    #[tokio::test]
+    async fn an_object_opens_from_a_mirror_without_suffix_ranges() {
+        let object = erae_object(
+            0,
+            &[vec![
+                (COMPRESSED_HEADER, vec![0xab; 100]),
+                (COMPRESSED_BODY, vec![0xcd; 100]),
+            ]],
+        );
+        let (mirror, mut requests, _) = ranged_mirror(object, &[], false).await;
+        let mut config = EraeConfig::public_mainnet().expect("config");
+        config.base_url = mirror;
+        let source = EraeSource::new(config).expect("loopback mirror");
+        let plan = source
+            .plan(&request(range(0, 0), headers_and_bodies()))
+            .await
+            .expect("plan");
+        drop(
+            source
+                .open(
+                    &plan.chunks[0],
+                    budget(1 << 20, 1 << 20),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("open"),
+        );
+        let mut asked = Vec::new();
+        while let Ok(request) = requests.try_recv() {
+            asked.push(request);
+        }
+        assert!(asked.iter().any(|request| request == "HEAD "), "{asked:?}");
+    }
+
+    /// A transaction of a block before Homestead may carry a high-`s`
+    /// signature, which EIP-2 refuses only from Homestead on: its sender is
+    /// recovered as the chain recovered it.
+    #[test]
+    fn a_high_s_signature_before_homestead_names_its_sender() {
+        use alloy_consensus::transaction::SignerRecoverable as _;
+
+        let source =
+            EraeSource::new(EraeConfig::public_mainnet().expect("config")).expect("source");
+        let objects = parse_catalog(
+            &source.config.network,
+            &source.config.base_url,
+            catalog_text(&[ERA_ZERO]).as_bytes(),
+        )
+        .expect("catalog");
+        let signed = |signature| {
+            reth_ethereum_primitives::TransactionSigned::Legacy(
+                alloy_consensus::Signed::new_unhashed(
+                    alloy_consensus::TxLegacy::default(),
+                    signature,
+                ),
+            )
+        };
+        let low = alloy_primitives::Signature::test_signature();
+        let sender = signed(low).recover_signer().expect("signer");
+        let order = alloy_primitives::U256::from_str_radix(
+            "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",
+            16,
+        )
+        .expect("the curve's order");
+        let high = signed(alloy_primitives::Signature::new(
+            low.r(),
+            order - low.s(),
+            !low.v(),
+        ));
+        assert!(high.recover_signer().is_err(), "EIP-2 refuses it");
+        let body = BlockBody {
+            transactions: vec![high],
+            ..BlockBody::default()
+        };
+        let header = Header {
+            number: 1,
+            transactions_root: calculate_transaction_root(&body.transactions),
+            ..Header::default()
+        };
+        let frame = normalize_block(
+            &source,
+            &objects[0],
+            &header,
+            Some(&body),
+            None,
+            0,
+            false,
+            &EraeProjection::from_request(&request(
+                range(1, 1),
+                headers_and_bodies().with(Capability::Senders),
+            )),
+        )
+        .expect("frame");
+        let transactions = frame.transactions.as_complete().expect("transactions");
+        assert_eq!(
+            transactions[0].from,
+            Some(leani_primitives::Address::new(sender.0.0))
+        );
+    }
+
     #[test]
     fn frames_label_self_computed_hashes_and_unverified_digests_honestly() {
         let source =
             EraeSource::new(EraeConfig::public_mainnet().expect("config")).expect("source");
-        let objects =
-            parse_catalog(&source.config, catalog_text(&[ERA_ZERO]).as_bytes()).expect("catalog");
+        let objects = parse_catalog(
+            &source.config.network,
+            &source.config.base_url,
+            catalog_text(&[ERA_ZERO]).as_bytes(),
+        )
+        .expect("catalog");
         let pre_shanghai = Header {
             number: 1,
             ..Header::default()
@@ -2598,7 +3660,10 @@ mod tests {
                 catalog_text(&[ERA_ZERO, "mainnet-00000-a6860fef.ere"]).into_bytes(),
             ),
         ] {
-            assert!(parse_catalog(&config, &catalog).is_err(), "{name}");
+            assert!(
+                parse_catalog(&config.network, &config.base_url, &catalog).is_err(),
+                "{name}"
+            );
         }
     }
 
@@ -2607,8 +3672,12 @@ mod tests {
         let mut config = EraeConfig::public_mainnet().expect("config");
         config.base_url = with_credentials("https://mirror.example/token-hunter3/?key=hunter4");
         let source = EraeSource::new(config).expect("source");
-        let objects =
-            parse_catalog(&source.config, catalog_text(&[ERA_ZERO]).as_bytes()).expect("catalog");
+        let objects = parse_catalog(
+            &source.config.network,
+            &source.config.base_url,
+            catalog_text(&[ERA_ZERO]).as_bytes(),
+        )
+        .expect("catalog");
         let frame = normalize_block(
             &source,
             &objects[0],
@@ -2706,12 +3775,8 @@ mod tests {
         let body = 32 << 20;
         let (origin, served) = loopback_server(vec![
             fixed_response("200 OK", &catalog_text(&[ERA_ZERO])),
-            // The object's HEAD.
-            Exchange {
-                head: "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n"
-                    .to_owned(),
-                body: 0,
-            },
+            // The object's first bytes and its tail, in either order.
+            streamed_response("206 Partial Content", body),
             streamed_response("206 Partial Content", body),
         ]);
         let mut config = EraeConfig::public_mainnet().expect("config");
@@ -2733,11 +3798,137 @@ mod tests {
         };
         assert!(matches!(error, SourceError::Protocol(_)), "{error}");
         let written = served.join().expect("server");
-        assert!(
-            written[2].1 < 16 << 20,
-            "the client read {} bytes for a 16-byte range",
-            written[2].1
+        for (_, read) in &written[1..] {
+            assert!(
+                *read < 16 << 20,
+                "the client read {read} bytes for a short range"
+            );
+        }
+    }
+
+    /// A mirror may list an object as pieces `<file>.0000` on, in order:
+    /// they make one object, and a gap or a whole file beside them is drift.
+    #[test]
+    fn a_catalog_lists_an_object_in_pieces() {
+        let base = Url::parse("https://mirror.example/").expect("URL");
+        let pieces = [".0000", ".0001", ".0002"].map(|suffix| format!("{ERA_ZERO}{suffix}"));
+        let listed = pieces.each_ref().map(String::as_str);
+        let objects =
+            parse_catalog("mainnet", &base, catalog_text(&listed).as_bytes()).expect("catalog");
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0].filename, ERA_ZERO);
+        assert_eq!(objects[0].pieces, 3);
+        assert_eq!(
+            objects[0].piece(2).0.as_str(),
+            format!("https://mirror.example/{ERA_ZERO}.0002")
         );
+        for broken in [
+            vec![listed[0], listed[2]],
+            vec![ERA_ZERO, listed[0]],
+            vec![listed[0], ERA_ZERO],
+            vec![listed[1]],
+        ] {
+            assert!(
+                matches!(
+                    parse_catalog("mainnet", &base, catalog_text(&broken).as_bytes()),
+                    Err(SourceError::SchemaDrift { .. })
+                ),
+                "{broken:?}"
+            );
+        }
+    }
+
+    /// An object a mirror stores in pieces reads as the whole object: its
+    /// size from its first and last piece, a range across pieces from each,
+    /// and its index on open.
+    #[tokio::test]
+    async fn an_object_in_pieces_reads_as_the_whole_object() {
+        let directory = tempfile::tempdir().expect("directory");
+        let object = erae_object(
+            0,
+            &[vec![
+                (COMPRESSED_HEADER, vec![0xab; 100]),
+                (COMPRESSED_BODY, vec![0xcd; 100]),
+            ]],
+        );
+        let names: Vec<String> = object
+            .chunks(64)
+            .enumerate()
+            .map(|(index, piece)| {
+                let name = format!("{ERA_ZERO}.{index:04}");
+                std::fs::write(directory.path().join(&name), piece).expect("write piece");
+                name
+            })
+            .collect();
+        write_catalog(
+            directory.path(),
+            &names.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        let source = file_source(directory.path());
+        let plan = source
+            .plan(&request(range(0, 0), headers_and_bodies()))
+            .await
+            .expect("plan");
+        let _stream = source
+            .open(
+                &plan.chunks[0],
+                budget(1 << 20, 1 << 20),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("the index reads from the pieces");
+        let catalog = source.catalog(None).await.expect("catalog");
+        let length = u64::try_from(object.len()).expect("length");
+        assert_eq!(source.object_size(&catalog[0]).await.expect("size"), length);
+        let cancellation = CancellationToken::new();
+        let read = |start, end| source.read_range(&catalog[0], start, end, &cancellation);
+        assert_eq!(
+            read(60, 140).await.expect("across pieces"),
+            object[60..=140]
+        );
+        assert_eq!(
+            read(length - 16, length - 1).await.expect("the tail"),
+            object[object.len() - 16..]
+        );
+    }
+
+    /// An object's last piece may hold less than the 16 bytes that end it:
+    /// the rest of them is read from the piece before.
+    #[tokio::test]
+    async fn an_object_whose_last_piece_is_shorter_than_its_end_opens() {
+        let directory = tempfile::tempdir().expect("directory");
+        let object = erae_object(
+            0,
+            &[vec![
+                (COMPRESSED_HEADER, vec![0xab; 100]),
+                (COMPRESSED_BODY, vec![0xcd; 100]),
+            ]],
+        );
+        let names: Vec<String> = object
+            .chunks(object.len() - 5)
+            .enumerate()
+            .map(|(index, piece)| {
+                let name = format!("{ERA_ZERO}.{index:04}");
+                std::fs::write(directory.path().join(&name), piece).expect("write piece");
+                name
+            })
+            .collect();
+        assert_eq!(names.len(), 2);
+        write_catalog(
+            directory.path(),
+            &names.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        let source = file_source(directory.path());
+        let plan = source
+            .plan(&request(range(0, 0), headers_and_bodies()))
+            .await
+            .expect("plan");
+        let opened = source.open(
+            &plan.chunks[0],
+            budget(1 << 20, 1 << 20),
+            CancellationToken::new(),
+        );
+        drop(opened.await.expect("the end reads across the pieces"));
     }
 
     #[tokio::test]
@@ -2831,6 +4022,20 @@ mod tests {
         );
     }
 
+    /// A mirror ends at the last block of the newest era its catalog lists.
+    #[tokio::test]
+    async fn a_mirror_ends_with_its_newest_listed_era() {
+        let directory = tempfile::tempdir().expect("directory");
+        write_catalog(directory.path(), &[ERA_ZERO, "mainnet-00001-05c64fc4.erae"]);
+        assert_eq!(
+            file_source(directory.path())
+                .last_block()
+                .await
+                .expect("two eras"),
+            Some(BlockNumber(2 * BLOCKS_PER_FILE - 1))
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_catalog_refreshes_after_a_miss_and_after_its_lifetime() {
         let directory = tempfile::tempdir().expect("directory");
@@ -2902,39 +4107,6 @@ mod tests {
             )
             .await;
         assert!(opened.is_ok(), "{:?}", opened.err());
-    }
-
-    #[tokio::test]
-    async fn pre_byzantium_receipts_and_logs_are_refused_at_plan_time() {
-        let directory = tempfile::tempdir().expect("directory");
-        write_catalog(directory.path(), &[ERA_ZERO, "mainnet-00533-00000000.erae"]);
-        let source = file_source(directory.path());
-        for required in [
-            CapabilitySet::of(Capability::Receipts),
-            CapabilitySet::of(Capability::Logs),
-            headers_and_bodies().with(Capability::Receipts),
-        ] {
-            // Audit M-H6: planning succeeded, and every open then failed.
-            let error = source
-                .plan(&request(range(4_369_999, 4_370_001), required))
-                .await
-                .expect_err("pre-Byzantium receipts");
-            assert!(
-                matches!(&error, SourceError::InvalidPlan(detail) if detail.contains("Byzantium")),
-                "{error}"
-            );
-        }
-        source
-            .plan(&request(range(0, 10), headers_and_bodies()))
-            .await
-            .expect("headers and bodies from genesis");
-        source
-            .plan(&request(
-                range(4_370_000, 4_370_010),
-                CapabilitySet::of(Capability::Receipts),
-            ))
-            .await
-            .expect("receipts from Byzantium");
     }
 
     #[tokio::test(start_paused = true)]
@@ -3025,11 +4197,39 @@ mod tests {
         body: &BlockBody,
         receipts: Option<&[EthereumReceipt]>,
     ) -> (EraeSource, BlockNumber) {
-        let number = 18_000_000_u64.div_ceil(BLOCKS_PER_FILE) * BLOCKS_PER_FILE;
-        let with_bloom = receipts
+        let slim = receipts.map(|receipts| {
+            receipts
+                .iter()
+                .map(|receipt| SlimReceipt {
+                    tx_type: receipt.tx_type,
+                    status: receipt.success.into(),
+                    cumulative_gas_used: receipt.cumulative_gas_used,
+                    logs: receipt.logs.clone(),
+                })
+                .collect::<Vec<_>>()
+        });
+        execution_block_at(
+            directory,
+            18_000_000_u64.div_ceil(BLOCKS_PER_FILE) * BLOCKS_PER_FILE,
+            body,
+            slim.as_deref(),
+        )
+    }
+
+    /// An eraE object of one block `number`, the first of its era, with
+    /// `body` and `receipts` as eraE stores them, its header committing to
+    /// both.
+    fn execution_block_at(
+        directory: &std::path::Path,
+        number: u64,
+        body: &BlockBody,
+        receipts: Option<&[SlimReceipt]>,
+    ) -> (EraeSource, BlockNumber) {
+        let envelopes = receipts
             .unwrap_or_default()
             .iter()
-            .map(alloy_consensus::TxReceipt::with_bloom_ref)
+            .cloned()
+            .map(alloy_consensus::ReceiptEnvelope::from)
             .collect::<Vec<_>>();
         let header = Header {
             number,
@@ -3038,11 +4238,11 @@ mod tests {
             transactions_root: calculate_transaction_root(&body.transactions),
             ommers_hash: body.calculate_ommers_root(),
             withdrawals_root: body.calculate_withdrawals_root(),
-            receipts_root: calculate_receipt_root(&with_bloom),
-            logs_bloom: with_bloom
+            receipts_root: calculate_receipt_root(&envelopes),
+            logs_bloom: envelopes
                 .iter()
                 .fold(alloy_primitives::Bloom::ZERO, |bloom, receipt| {
-                    bloom | receipt.bloom_ref()
+                    bloom | alloy_consensus::TxReceipt::bloom(receipt)
                 }),
             ..Header::default()
         };
@@ -3053,16 +4253,10 @@ mod tests {
             (COMPRESSED_BODY, compress(&alloy_rlp::encode(body))),
         ];
         if let Some(receipts) = receipts {
-            let slim = receipts
-                .iter()
-                .map(|receipt| SlimReceipt {
-                    tx_type: receipt.tx_type,
-                    status: receipt.success.into(),
-                    cumulative_gas_used: receipt.cumulative_gas_used,
-                    logs: receipt.logs.clone(),
-                })
-                .collect::<Vec<_>>();
-            components.push((COMPRESSED_SLIM_RECEIPTS, compress(&alloy_rlp::encode(slim))));
+            components.push((
+                COMPRESSED_SLIM_RECEIPTS,
+                compress(&alloy_rlp::encode(receipts.to_vec())),
+            ));
         }
         let name = format!(
             "mainnet-{:05}-{}.erae",
@@ -3072,6 +4266,166 @@ mod tests {
         std::fs::write(directory.join(&name), erae_object(number, &[components])).expect("object");
         write_catalog(directory, &[&name]);
         (file_source(directory), BlockNumber(number))
+    }
+
+    /// [`KeptIndexes`] in memory.
+    #[derive(Debug, Default)]
+    struct Kept(Mutex<std::collections::HashMap<[u8; 32], Vec<u8>>>);
+
+    impl KeptIndexes for Kept {
+        fn get(&self, key: [u8; 32]) -> Option<Vec<u8>> {
+            self.0.lock().expect("kept").get(&key).cloned()
+        }
+
+        fn keep(&self, key: [u8; 32], bytes: &[u8]) {
+            self.0.lock().expect("kept").insert(key, bytes.to_vec());
+        }
+    }
+
+    /// The reads a source of its own over `directory`, keeping indexes in
+    /// `kept`, asks its mirror for block 0's header.
+    async fn reads_for_a_header(directory: &std::path::Path, kept: &Arc<Kept>) -> u64 {
+        let source = file_source(directory).with_kept_indexes(kept.clone());
+        let plan = source
+            .plan(&request(range(0, 0), CapabilitySet::of(Capability::Header)))
+            .await
+            .expect("plan");
+        let frames = source
+            .open(
+                &plan.chunks[0],
+                budget(4_096, 4_096),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("open")
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("header");
+        assert_eq!(
+            frames[0].header.as_complete().expect("header").rlp,
+            Some(alloy_rlp::encode(Header::default()))
+        );
+        source
+            .acquisition_metrics()
+            .expect("metrics")
+            .physical_reads
+            .expect("reads")
+    }
+
+    /// A mirror of one object: block 0 under a default header.
+    fn one_header_mirror() -> tempfile::TempDir {
+        let directory = tempfile::tempdir().expect("directory");
+        let header = Header::default();
+        let components = vec![
+            (
+                COMPRESSED_HEADER,
+                reth_era::common::compression::snappy_compress(&alloy_rlp::encode(&header))
+                    .expect("header"),
+            ),
+            (COMPRESSED_BODY, vec![0xab; 64]),
+        ];
+        let name = format!(
+            "mainnet-00000-{}.erae",
+            hex::encode(&header.hash_slow().as_slice()[..4])
+        );
+        std::fs::write(directory.path().join(&name), erae_object(0, &[components]))
+            .expect("object");
+        write_catalog(directory.path(), &[&name]);
+        directory
+    }
+
+    /// Opening an object costs a handful of requests and its whole index. A
+    /// source that kept the index, as a node does across restarts, opens the
+    /// object from it: a header of it then costs the catalog and one read.
+    #[tokio::test]
+    async fn an_object_opened_before_opens_again_without_its_mirror() {
+        let mirror = one_header_mirror();
+        let kept = Arc::new(Kept::default());
+
+        let first = reads_for_a_header(mirror.path(), &kept).await;
+        let again = reads_for_a_header(mirror.path(), &kept).await;
+
+        assert!(first > 2, "the first open reads the object's index");
+        assert_eq!(again, 2, "the catalog and the header");
+    }
+
+    /// Kept bytes that changed on disk are not an index: the object is opened
+    /// from its mirror again, and what that read is kept in their place.
+    #[tokio::test]
+    async fn a_kept_index_that_changed_is_read_from_the_mirror_again() {
+        let mirror = one_header_mirror();
+        let kept = Arc::new(Kept::default());
+        let first = reads_for_a_header(mirror.path(), &kept).await;
+        for bytes in kept.0.lock().expect("kept").values_mut() {
+            let middle = bytes.len() / 2;
+            bytes[middle] ^= 1;
+        }
+
+        assert_eq!(reads_for_a_header(mirror.path(), &kept).await, first);
+        assert_eq!(reads_for_a_header(mirror.path(), &kept).await, 2);
+    }
+
+    /// An object in pieces is read across them by their size, which opening
+    /// it learns from two of them: a kept index holds it, so a read across
+    /// three pieces costs three reads.
+    #[tokio::test]
+    async fn an_object_in_pieces_opened_before_reads_without_asking_their_sizes() {
+        let directory = tempfile::tempdir().expect("directory");
+        let object = erae_object(
+            0,
+            &[vec![
+                (COMPRESSED_HEADER, vec![0xab; 100]),
+                (COMPRESSED_BODY, vec![0xcd; 100]),
+            ]],
+        );
+        let names: Vec<String> = object
+            .chunks(64)
+            .enumerate()
+            .map(|(index, piece)| {
+                let name = format!("{ERA_ZERO}.{index:04}");
+                std::fs::write(directory.path().join(&name), piece).expect("write piece");
+                name
+            })
+            .collect();
+        write_catalog(
+            directory.path(),
+            &names.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        let kept = Arc::new(Kept::default());
+        let mirror = directory.path();
+        let opened = |kept: Arc<Kept>| async move {
+            let source = file_source(mirror).with_kept_indexes(kept);
+            let plan = source
+                .plan(&request(range(0, 0), headers_and_bodies()))
+                .await
+                .expect("plan");
+            let _stream = source
+                .open(
+                    &plan.chunks[0],
+                    budget(1 << 20, 1 << 20),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("open");
+            source
+        };
+        opened(kept.clone()).await;
+
+        let source = opened(kept).await;
+        let reads = || {
+            source
+                .acquisition_metrics()
+                .expect("metrics")
+                .physical_reads
+        };
+        assert_eq!(reads(), Some(1), "the catalog");
+        let catalog = source.catalog(None).await.expect("catalog");
+        let read = source
+            .read_range(&catalog[0], 60, 140, &CancellationToken::new())
+            .await
+            .expect("across pieces");
+        assert_eq!(read, object[60..=140]);
+        assert_eq!(reads(), Some(4), "one read of each of three pieces");
     }
 
     #[tokio::test]
@@ -3195,6 +4549,66 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn execution_blocks_keep_the_ommers_frames_drop() {
+        let directory = tempfile::tempdir().expect("directory");
+        let ommer = Header {
+            number: 7,
+            gas_limit: 5_000,
+            ..Header::default()
+        };
+        let body = BlockBody {
+            ommers: vec![ommer.clone()],
+            ..BlockBody::default()
+        };
+        let (source, number) = one_execution_block(directory.path(), &body, None);
+        let blocks = source
+            .execution_blocks(
+                BlockRange::single(number),
+                budget(1 << 20, 1 << 20),
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("blocks");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].header.number, number.0);
+        assert_eq!(blocks[0].body.ommers, vec![ommer]);
+        let beyond = BlockRange::single(BlockNumber(number.0 + 1));
+        assert!(matches!(
+            source
+                .execution_blocks(beyond, budget(1 << 20, 1 << 20), &CancellationToken::new())
+                .await,
+            Err(SourceError::MissingRange(range)) if range == beyond
+        ));
+    }
+
+    /// A block's uncles come as the RLP list its header's ommers hash commits
+    /// to, and a block the source does not hold has none to give.
+    #[tokio::test]
+    async fn ommers_are_the_list_a_header_commits_to() {
+        let directory = tempfile::tempdir().expect("directory");
+        let ommer = Header {
+            number: 7,
+            gas_limit: 5_000,
+            ..Header::default()
+        };
+        let body = BlockBody {
+            ommers: vec![ommer.clone()],
+            ..BlockBody::default()
+        };
+        let (source, number) = one_execution_block(directory.path(), &body, None);
+        let chain = source.descriptor().chain_id;
+        let ommers = |number| source.ommers(chain, number, budget(1 << 20, 1 << 20));
+        assert_eq!(
+            ommers(number).await.expect("ommers"),
+            Some(alloy_rlp::encode(vec![ommer]))
+        );
+        assert_eq!(
+            ommers(BlockNumber(number.0 + 1)).await.expect("beyond"),
+            None
+        );
     }
 
     #[tokio::test]
@@ -3382,6 +4796,67 @@ mod tests {
             })
             .collect::<Vec<_>>();
         (body, receipts)
+    }
+
+    /// Before Byzantium a receipt holds the state root after its
+    /// transaction instead of a status: the receipts verify in that form
+    /// against their header, a block's logs come from them, and a receipt
+    /// keeps its encoding without claiming a status, which its frame holds
+    /// whole all the same.
+    #[tokio::test]
+    async fn receipts_before_byzantium_verify_as_they_are_and_give_their_logs() {
+        let directory = tempfile::tempdir().expect("directory");
+        let (body, receipts) = logged_transactions();
+        let slim = receipts
+            .iter()
+            .enumerate()
+            .map(|(index, receipt)| SlimReceipt {
+                tx_type: receipt.tx_type,
+                status: alloy_consensus::Eip658Value::PostState(
+                    alloy_primitives::B256::repeat_byte(u8::try_from(index).expect("index") + 0x50),
+                ),
+                cumulative_gas_used: receipt.cumulative_gas_used,
+                logs: receipt.logs.clone(),
+            })
+            .collect::<Vec<_>>();
+        let first = 244 * BLOCKS_PER_FILE;
+        let (source, number) = execution_block_at(directory.path(), first, &body, Some(&slim));
+        let request = request(
+            BlockRange::single(number),
+            CapabilitySet::of(Capability::Header)
+                .with(Capability::Transactions)
+                .with(Capability::Receipts)
+                .with(Capability::Logs),
+        );
+        let plan = source.plan(&request).await.expect("plan");
+        let frames = source
+            .open(
+                &plan.chunks[0],
+                budget(1 << 20, 1 << 20),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("open")
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("frames");
+        let logs = frames[0].logs.as_complete().expect("logs");
+        assert_eq!(logs.len(), 2);
+        let receipts = frames[0].receipts.as_complete().expect("receipts");
+        assert_eq!(receipts.len(), 2);
+        assert!(receipts.iter().all(|receipt| receipt.success.is_none()));
+        assert_eq!(
+            frames[0].group_violation(request.required.with_derivable()),
+            None
+        );
+        let decoded = <alloy_consensus::ReceiptEnvelope as alloy_eips::eip2718::Decodable2718>::decode_2718_exact(
+            receipts[1].encoded.as_deref().expect("encoded"),
+        )
+        .expect("decode");
+        assert_eq!(
+            decoded.as_receipt().expect("legacy").status,
+            alloy_consensus::Eip658Value::PostState(alloy_primitives::B256::repeat_byte(0x51))
+        );
     }
 
     fn replace_execution_component(

@@ -4703,6 +4703,7 @@ fn configured_history_candidates(
                     leani_primitives::ChainId(config.chain.chain_id),
                     config.json_rpc_quorum().map_err(anyhow::Error::msg)?,
                     configured.priority,
+                    rpc_withdrawals_rule(config)?,
                 )?)
             }
             crate::config::HistorySourceKind::Archive => {
@@ -4894,6 +4895,7 @@ fn configured_rpc_history_sources(
                         leani_primitives::ChainId(config.chain.chain_id),
                         config.json_rpc_quorum().map_err(anyhow::Error::msg)?,
                         source.priority,
+                        rpc_withdrawals_rule(config)?,
                     )?,
                 ));
             }
@@ -5301,6 +5303,8 @@ fn p2p_probe_config(
         poll_interval: Duration::from_secs(2),
         max_reorg_depth: 64,
         network_telemetry: leani_source_api::NetworkTelemetry::default(),
+        // A probe reads history only.
+        state_peers: false,
     })
 }
 
@@ -5329,7 +5333,9 @@ async fn probe_rpc(
     let (mut verified, mut failed) = (0_u64, 0_u64);
     for number in from_block..=to_block {
         let (block, receipts) = client.block(number).await?;
-        let check = leani_source_rpc::decode_block(&block, &receipts)?.check;
+        let check =
+            leani_source_rpc::decode_block(&block, &receipts, rpc_withdrawals_rule(&config)?)?
+                .check;
         if check.verified() {
             verified += 1;
         } else {
@@ -7678,6 +7684,22 @@ async fn p2p_history_anchor(
     })
 }
 
+/// The withdrawals rule the JSON-RPC sources check blocks by, from the
+/// family of the configured chain.
+///
+/// # Errors
+///
+/// Returns an error for a configured chain the registry does not have.
+fn rpc_withdrawals_rule(config: &Config) -> Result<leani_source_rpc::WithdrawalsRule> {
+    Ok(match config.chain_entry()?.family {
+        leani_chain::Family::Ethereum => leani_source_rpc::WithdrawalsRule::Ethereum,
+        leani_chain::Family::OpStack => leani_source_rpc::WithdrawalsRule::OpStack,
+        leani_chain::Family::Arbitrum | leani_chain::Family::Bsc => {
+            leani_source_rpc::WithdrawalsRule::Other
+        }
+    })
+}
+
 /// Follow the chain entry's sequencer feed for `sequencer_feed` finality,
 /// keeping the hashes it signed across lane restarts.
 fn follow_sequencer_feed(
@@ -7880,6 +7902,7 @@ async fn run_rpc_lanes(
         chain_id,
         quorum.clone(),
         Duration::from_millis(rpc.poll_interval_ms),
+        rpc_withdrawals_rule(config)?,
     )?;
     let anchor = if let Some(signed) = &signed {
         live = live.with_signed_hashes(signed.clone());
@@ -7982,6 +8005,7 @@ async fn run_rpc_lanes(
             ),
             _ => (finalized.number.0, finalized.hash),
         };
+        let withdrawals = rpc_withdrawals_rule(config)?;
         let rpc_history = config
             .sources
             .history
@@ -7998,6 +8022,7 @@ async fn run_rpc_lanes(
                             finalized.number.0,
                             alloy_primitives::B256::from(finalized.hash.0),
                         ),
+                        withdrawals,
                     )
                 } else {
                     leani_source_rpc::RpcHistorySource::new(
@@ -8005,6 +8030,7 @@ async fn run_rpc_lanes(
                         chain_id,
                         quorum.clone(),
                         source.priority,
+                        withdrawals,
                     )
                 };
                 history.map(|history| Arc::new(history) as Arc<dyn leani_source_api::HistorySource>)
@@ -8498,6 +8524,7 @@ async fn run_op_lanes(
             chain_id,
             quorum,
             Duration::from_millis(config.sources.json_rpc.poll_interval_ms),
+            rpc_withdrawals_rule(config)?,
         )?
         .with_signed_hashes(signed);
         if let Some(proven) = proven {

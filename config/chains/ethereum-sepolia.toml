@@ -7,6 +7,7 @@ merge_block = 1735371
 
 [execution]
 dns_tree = "enrtree://AKA3AM6LPBYEUDMVNU3BSVQJ5AD45Y7YPOHJLEF6W26QOE4VTUDPE@all.sepolia.ethdisco.net"
+snap_dns_tree = "enrtree://AKA3AM6LPBYEUDMVNU3BSVQJ5AD45Y7YPOHJLEF6W26QOE4VTUDPE@snap.sepolia.ethdisco.net"
 
 [beacon]
 genesis_time = 1655733600

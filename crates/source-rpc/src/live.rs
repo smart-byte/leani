@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::{
-    FetchMode, PART_BLOCKS, RpcQuorum,
+    FetchMode, PART_BLOCKS, RpcQuorum, WithdrawalsRule,
     feed::SignedHashes,
     frame,
     history::{Label, capabilities, decode_chain, fetch_range},
@@ -45,6 +45,7 @@ pub struct RpcLiveSource {
     descriptor: SourceDescriptor,
     quorum: RpcQuorum,
     poll_interval: Duration,
+    withdrawals: WithdrawalsRule,
     signed: Option<SignedHashes>,
     /// Hashes proven down from a signed block, every few hundred blocks: a
     /// catch-up batch ends at one, so it is checked before it is delivered.
@@ -60,6 +61,7 @@ impl RpcLiveSource {
         chain_id: ChainId,
         quorum: RpcQuorum,
         poll_interval: Duration,
+        withdrawals: WithdrawalsRule,
     ) -> Result<Self, SourceError> {
         Ok(Self {
             descriptor: SourceDescriptor {
@@ -79,6 +81,7 @@ impl RpcLiveSource {
             },
             quorum,
             poll_interval,
+            withdrawals,
             signed: None,
             proven: Arc::default(),
         })
@@ -283,6 +286,7 @@ impl LiveState {
             self.mode,
             Label::Unattested,
             self.source.signed.is_none(),
+            self.source.withdrawals,
         )
         .await?;
         self.check_signed(&frames)?;
@@ -371,7 +375,7 @@ impl LiveState {
         observed: u64,
     ) -> Result<Vec<BlockFrame>, SourceError> {
         let descriptor = &self.source.descriptor;
-        let frames = decode_chain(served)?
+        let frames = decode_chain(served, self.source.withdrawals)?
             .iter()
             .zip(first..)
             .map(|(decoded, number)| {

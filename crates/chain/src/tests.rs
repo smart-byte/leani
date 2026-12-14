@@ -99,14 +99,17 @@ fn execution_and_consensus_glamsterdam_activate_together() {
         };
         assert_eq!(amsterdam, gloas, "{}", chain.name);
     }
-    // Sepolia forked at epoch 353024; Hoodi's fork is not scheduled.
+    // Sepolia forked at epoch 353024; Hoodi forks at epoch 143616.
     let sepolia = ChainRegistry::standard().get("sepolia").unwrap();
     assert_eq!(
         sepolia.beacon().unwrap().fork("gloas").unwrap().epoch,
         353_024
     );
     let hoodi = ChainRegistry::standard().get("hoodi").unwrap();
-    assert!(hoodi.beacon().unwrap().fork("gloas").is_none());
+    assert_eq!(
+        hoodi.beacon().unwrap().fork("gloas").unwrap().epoch,
+        143_616
+    );
 }
 
 #[test]
@@ -144,7 +147,7 @@ fn testnet_schedules_match_their_beacon_apis() {
 #[test]
 fn execution_specs_match_entry_genesis() {
     for chain in ChainRegistry::standard().iter() {
-        if chain.family == Family::Arbitrum {
+        if matches!(chain.family, Family::Bsc | Family::Arbitrum) {
             continue;
         }
         let spec = execution_chain_spec(chain).unwrap();
@@ -287,6 +290,32 @@ fn an_unknown_op_stack_fork_needs_a_release() {
         error.to_string().contains("unknown op-stack fork lagoon"),
         "{error}"
     );
+}
+
+#[test]
+fn bsc_seal_recovers_the_block_validator() {
+    // BSC block 129,148,146 as served over JSON-RPC, re-encoded as RLP.
+    let hex = include_str!("fixtures/bsc-129148146.rlp.hex");
+    let rlp = alloy_primitives::hex::decode(hex.trim()).unwrap();
+    let header: alloy_consensus::Header =
+        alloy_rlp::Decodable::decode(&mut rlp.as_slice()).unwrap();
+    assert_eq!(
+        header.hash_slow(),
+        b256!("6cc81e45bf284d885e07b928e209eaf0c962dcba00ea51bbcff994ead8d22968")
+    );
+    let bsc = ChainRegistry::standard().get("bsc").unwrap();
+    assert_eq!(
+        parlia_seal_signer(&header, bsc.chain_id).unwrap(),
+        header.beneficiary
+    );
+    assert_eq!(
+        header.beneficiary,
+        alloy_primitives::address!("f8de5e61322302b2c6e0a525cc842f10332811bf")
+    );
+    // The seal binds the chain id: another chain recovers another key.
+    assert_ne!(parlia_seal_signer(&header, 97).unwrap(), header.beneficiary);
+    assert!(bsc.cadence().is_err());
+    assert!(execution_chain_spec(&bsc).is_err());
 }
 
 #[test]

@@ -75,10 +75,20 @@ async fn serve(
     let range = request
         .lines()
         .find_map(|line| line.strip_prefix("range: bytes="));
+    let mut ranged = String::new();
     let (status, body, stall) = if let Some(range) = range {
-        let (start, end) = range.split_once('-').expect("range");
-        let start = start.parse::<usize>().expect("start");
-        let end = end.parse::<usize>().expect("end");
+        let (start, end) = range.trim().split_once('-').expect("range");
+        // `-N` asks for the last N bytes.
+        let (start, end) = if start.is_empty() {
+            let last = end.parse::<usize>().expect("suffix").min(object.len());
+            (object.len() - last, object.len() - 1)
+        } else {
+            (
+                start.parse::<usize>().expect("start"),
+                end.parse::<usize>().expect("end"),
+            )
+        };
+        ranged = format!("Content-Range: bytes {start}-{end}/{}\r\n", object.len());
         let layout = index_layout(
             u64::try_from(object.len()).expect("length"),
             &object[object.len() - 16..],
@@ -93,7 +103,7 @@ async fn serve(
         ("200 OK", object.as_slice(), false)
     };
     let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\n{ranged}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream

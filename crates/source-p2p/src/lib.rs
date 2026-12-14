@@ -5,10 +5,12 @@
 //! requests a bounded fixed range, verifies all response commitments, and
 //! converts the result into source-neutral [`BlockFrame`] values.
 
+mod access_lists;
 mod header_rules;
 mod live_head;
 mod live_material;
 mod peer_store;
+mod snap;
 mod wire;
 
 use header_rules::{HeaderRules, HeaderVerdict, blob_gas_matches};
@@ -61,7 +63,7 @@ use leani_source_api::{
     Partitioning, SourceAcquisitionMetrics, SourceBudget, SourceChunk, SourceDescriptor,
     SourceError, SourcePlan, UnattestedUndo,
 };
-use reth_chainspec::{ChainSpec, MAINNET};
+use reth_chainspec::{ChainSpec, EthereumHardforks as _, MAINNET};
 use reth_dns_discovery::{
     DnsDiscoveryConfig, DnsDiscoveryService, Resolver as DnsDiscoveryResolver,
     tree::LinkEntry as DnsDiscoveryLink,
@@ -72,9 +74,10 @@ use reth_network::types::{
     ReputationChangeKind,
 };
 use reth_network::{
-    DisconnectReason, FetchClient, NetworkConfig, NetworkConfigBuilder, NetworkEvent,
-    NetworkEventListenerProvider, NetworkHandle, NetworkManager, PeerRequest, PeerRequestSender,
-    Peers, PeersConfig, SessionsConfig, config::rng_secret_key, events::PeerEvent,
+    DisconnectReason, FetchClient, HelloMessageWithProtocols, NetworkConfig, NetworkConfigBuilder,
+    NetworkEvent, NetworkEventListenerProvider, NetworkHandle, NetworkManager, PeerRequest,
+    PeerRequestSender, Peers, PeersConfig, SessionsConfig, config::rng_secret_key,
+    events::PeerEvent,
 };
 #[cfg(test)]
 use reth_network_p2p::headers::client::HeadersDirection;
@@ -97,11 +100,12 @@ use peer_store::ExecutionPeerStore;
 pub use peer_store::{
     ExecutionPeerStoreError, ExecutionPeerStoreMerge, merge_execution_peer_stores,
 };
+pub use snap::{SnapError, SnapPeers};
 
 /// Immutable Reth release used by this adapter.
-pub const RETH_VERSION: &str = "2.11.0";
+pub const RETH_VERSION: &str = "2.12.1";
 /// Immutable Reth commit used by this adapter.
-pub const RETH_REVISION: &str = "b9abbcc1b982755baa9021e6874e2e58936ca65f";
+pub const RETH_REVISION: &str = "749867fecaafa39bdc1b176976df0cee2c8f8f37";
 const MAX_FIXED_RANGE_BLOCKS: u64 = 64;
 // ETH peers may serve at most 1,024 headers per response. Header-only proof
 // acquisition is small enough to use that protocol limit; body and receipt
@@ -111,6 +115,9 @@ const MAX_HISTORY_HEADER_REQUEST_BLOCKS: u64 = 1_024;
 // bounded source chunks instead of one potentially multi-gigabyte gap. Each
 // open still uses smaller fixed-range ETH requests internally.
 const MAX_HISTORY_OPEN_BLOCKS: u64 = 256;
+/// Chunks of an execution block range that download at once, in order: one
+/// chunk's requests leave the peers idle between them.
+const EXECUTION_CHUNKS_IN_FLIGHT: usize = 16;
 // A history proof keeps the hashes of at least this many blocks from its first
 // (4 MiB). Backfill detours ask for ranges a little above earlier ones and
 // reuse it; a request further up downloads the chain to the anchor again.
@@ -330,6 +337,10 @@ pub struct RethP2pConfig {
     pub max_reorg_depth: usize,
     /// Shared operational status for the persistent P2P manager.
     pub network_telemetry: NetworkTelemetry,
+    /// Offer `snap/1` and `snap/2` on every session, so
+    /// [`RethP2pSource::snap_peers`] can ask peers that serve either for
+    /// recent state. The node's record names neither.
+    pub state_peers: bool,
 }
 
 impl Default for RethP2pConfig {
@@ -367,6 +378,7 @@ impl Default for RethP2pConfig {
             poll_interval: Duration::from_secs(2),
             max_reorg_depth: 64,
             network_telemetry: NetworkTelemetry::default(),
+            state_peers: false,
         }
     }
 }
@@ -484,6 +496,9 @@ pub struct P2pProbeMetrics {
     pub blocks: u64,
     pub transactions: u64,
     pub receipts: u64,
+    /// Blocks whose verified block access list the probe fetched: every
+    /// block from Amsterdam on.
+    pub access_lists: u64,
     pub encoded_frame_bytes: u64,
     pub elapsed_milliseconds: u64,
 }
@@ -1007,6 +1022,7 @@ enum PeerMaterialKind {
     Header,
     Body,
     Receipts,
+    AccessLists,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1211,6 +1227,8 @@ struct PersistentNetwork {
     direct_peers: Arc<DirectPeerPool>,
     peer_store: Arc<ExecutionPeerStore>,
     qualifications: Arc<PeerQualificationPool>,
+    /// The peers with a snap session, across every manager built.
+    snap: SnapPeers,
 }
 
 impl PersistentNetwork {
@@ -1305,6 +1323,7 @@ struct DirectPeerState {
     header: PeerServiceState,
     body: PeerServiceState,
     receipts: PeerServiceState,
+    access_lists: PeerServiceState,
     /// Headers the peer served whose body or receipts no peer served, since
     /// a frame on one of its headers last completed.
     withheld_strikes: u32,
@@ -1321,6 +1340,7 @@ impl DirectPeerState {
             header: PeerServiceState::new(),
             body: PeerServiceState::new(),
             receipts: PeerServiceState::new(),
+            access_lists: PeerServiceState::new(),
             withheld_strikes: 0,
             withheld_until: Instant::now(),
         }
@@ -1331,6 +1351,7 @@ impl DirectPeerState {
             PeerMaterialKind::Header => &self.header,
             PeerMaterialKind::Body => &self.body,
             PeerMaterialKind::Receipts => &self.receipts,
+            PeerMaterialKind::AccessLists => &self.access_lists,
         }
     }
 
@@ -1339,7 +1360,13 @@ impl DirectPeerState {
             PeerMaterialKind::Header => &mut self.header,
             PeerMaterialKind::Body => &mut self.body,
             PeerMaterialKind::Receipts => &mut self.receipts,
+            PeerMaterialKind::AccessLists => &mut self.access_lists,
         }
+    }
+
+    /// Whether the session's eth version can carry `kind`.
+    fn supports(&self, kind: PeerMaterialKind) -> bool {
+        kind != PeerMaterialKind::AccessLists || self.peer.eth_version >= EthVersion::Eth71
     }
 
     /// When the peer's `kind` lane may be asked next. Headers also wait out
@@ -1347,7 +1374,9 @@ impl DirectPeerState {
     fn available_at(&self, kind: PeerMaterialKind) -> Instant {
         match kind {
             PeerMaterialKind::Header => self.header.retry_at.max(self.withheld_until),
-            PeerMaterialKind::Body | PeerMaterialKind::Receipts => self.service(kind).retry_at,
+            PeerMaterialKind::Body | PeerMaterialKind::Receipts | PeerMaterialKind::AccessLists => {
+                self.service(kind).retry_at
+            }
         }
     }
 
@@ -1627,6 +1656,7 @@ impl DirectPeerPool {
             .map(|offset| (start.wrapping_add(offset)) % len)
             .filter(|index| {
                 !excluded.contains(&peers[*index].peer.peer_id)
+                    && peers[*index].supports(kind)
                     && peers[*index].in_flight < per_peer_limit
                     && peers[*index].available_at(kind) <= now
             })
@@ -1697,6 +1727,7 @@ impl DirectPeerPool {
                     .map(|offset| (start.wrapping_add(offset)) % len)
                     .filter(|index| {
                         !excluded.contains(&peers[*index].peer.peer_id)
+                            && peers[*index].supports(kind)
                             && peers[*index].in_flight < per_peer_limit
                             && peers[*index].available_at(kind) <= now
                     })
@@ -1725,14 +1756,15 @@ impl DirectPeerPool {
                         .iter()
                         .filter(|peer| {
                             !excluded.contains(&peer.peer.peer_id)
+                                && peer.supports(kind)
                                 && peer.in_flight < per_peer_limit
                         })
                         .map(|peer| peer.available_at(kind).saturating_duration_since(now))
                         .min(),
-                    !peers.is_empty(),
+                    peers.iter().any(|peer| peer.supports(kind)),
                     peers
                         .iter()
-                        .any(|peer| !excluded.contains(&peer.peer.peer_id)),
+                        .any(|peer| !excluded.contains(&peer.peer.peer_id) && peer.supports(kind)),
                 )
             };
             if has_peers && !has_untried_peers {
@@ -3360,6 +3392,7 @@ where
             material_request_concurrency,
             body_serving_peer_target,
             mut peer_store_flush_requests,
+            snap,
             shutdown,
             handle,
         } = runtime;
@@ -3488,6 +3521,9 @@ where
                             network_telemetry.peer_session_established_from(
                                 peer_candidates.origin(info.peer_id),
                             );
+                            if let Some(snap) = &snap {
+                                snap.add_session(&info.capabilities, &messages.to_session_tx);
+                            }
                             direct_peers.insert(DirectPeer {
                                 peer_id: info.peer_id,
                                 eth_version: info.version,
@@ -3801,6 +3837,8 @@ struct NetworkManagerRuntime {
     body_serving_peer_target: usize,
     peer_store_flush_requests:
         tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<Result<(), String>>>,
+    /// The peers asked for state, when the node asks peers for it.
+    snap: Option<SnapPeers>,
     shutdown: CancellationToken,
     /// Released once the manager has been torn down.
     handle: ManagerHandle,
@@ -4128,6 +4166,14 @@ impl std::fmt::Debug for P2pLiveState {
 }
 
 impl RethP2pSource {
+    /// The peers this source's network opened a snap session with, which
+    /// serve recent state when [`RethP2pConfig::state_peers`] is set; none
+    /// before the network starts.
+    #[must_use]
+    pub fn snap_peers(&self) -> SnapPeers {
+        self.network.snap.clone()
+    }
+
     /// Construct the mainnet P2P source without opening sockets.
     ///
     /// # Errors
@@ -4165,7 +4211,7 @@ impl RethP2pSource {
             .map_err(|error| P2pError::InvalidConfig(error.to_string()))?;
         let header_rules = match chain.family {
             Family::Ethereum => HeaderRules::new(chain_spec.clone(), cadence),
-            Family::OpStack | Family::Arbitrum => HeaderRules::cadence_only(cadence),
+            Family::OpStack | Family::Bsc | Family::Arbitrum => HeaderRules::cadence_only(cadence),
         };
         config.network_telemetry.set_peer_targets(
             config.minimum_peers,
@@ -4180,6 +4226,16 @@ impl RethP2pSource {
             chain.chain_id,
         ));
         let initial_target = genesis_block(&chain_spec);
+        let mut capabilities = CapabilitySet::of(Capability::Header)
+            .with(Capability::Body)
+            .with(Capability::Transactions)
+            .with(Capability::Calldata)
+            .with(Capability::Receipts)
+            .with(Capability::Logs)
+            .with(Capability::Withdrawals);
+        if chain_spec.is_amsterdam_active_at_timestamp(u64::MAX) {
+            capabilities = capabilities.with(Capability::StateDiffs);
+        }
         let network = Arc::new(PersistentNetwork {
             state: tokio::sync::Mutex::new(None),
             next_generation: AtomicU64::new(1),
@@ -4193,6 +4249,7 @@ impl RethP2pSource {
             direct_peers: Arc::new(DirectPeerPool::new(peer_store.clone())),
             peer_store,
             qualifications: Arc::new(PeerQualificationPool::new(initial_target)),
+            snap: SnapPeers::default(),
         });
         Ok(Self {
             descriptor: SourceDescriptor {
@@ -4206,20 +4263,8 @@ impl RethP2pSource {
                 kind: SourceKind::ExecutionP2p,
                 chain_id: ChainId(chain.chain_id),
                 range: None,
-                capabilities: CapabilitySet::of(Capability::Header)
-                    .with(Capability::Body)
-                    .with(Capability::Transactions)
-                    .with(Capability::Calldata)
-                    .with(Capability::Receipts)
-                    .with(Capability::Logs)
-                    .with(Capability::Withdrawals),
-                complete_capabilities: CapabilitySet::of(Capability::Header)
-                    .with(Capability::Body)
-                    .with(Capability::Transactions)
-                    .with(Capability::Calldata)
-                    .with(Capability::Receipts)
-                    .with(Capability::Logs)
-                    .with(Capability::Withdrawals),
+                capabilities,
+                complete_capabilities: capabilities,
                 trust: TrustModel::ProtocolVerified,
                 finality: FinalityModel::Attested,
                 partitioning: Partitioning::FixedBlockSpan(MAX_FIXED_RANGE_BLOCKS),
@@ -4237,6 +4282,22 @@ impl RethP2pSource {
             live_bodies: Arc::default(),
             live_receipts: Arc::default(),
         })
+    }
+
+    /// What a [`RethP2pHistorySource`] over these peers declares: finalized
+    /// history, asked last, of the blocks `range` names, every block when
+    /// `None`.
+    #[must_use]
+    pub fn finalized_history_descriptor(&self, range: Option<BlockRange>) -> SourceDescriptor {
+        let mut descriptor = self.descriptor.clone();
+        descriptor.range = range;
+        descriptor.finality = FinalityModel::Finalized;
+        descriptor.partitioning =
+            Partitioning::SourceDefined("consensus-anchored-suffix".to_owned());
+        descriptor.priority = u16::MAX;
+        descriptor.schema_version =
+            format!("reth-p2p-finalized-history.v4+{RETH_VERSION}.{RETH_REVISION}");
+        descriptor
     }
 
     /// Follow the sync-committee-attested heads a verified finality source
@@ -4265,6 +4326,43 @@ impl RethP2pSource {
     #[must_use]
     pub fn network_status(&self) -> NetworkTelemetrySnapshot {
         self.config.network_telemetry.snapshot()
+    }
+
+    /// How many peers have a session open.
+    #[must_use]
+    pub fn peer_count(&self) -> usize {
+        self.network.direct_peers.snapshot().len()
+    }
+
+    /// Send the signed transaction with EIP-2718 bytes `raw` to every peer
+    /// with a session open, whole, as the protocol has a node send its own.
+    /// Returns how many it went to, none before the network starts. A peer
+    /// acknowledges nothing: only a block shows that the chain took it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for bytes that are no transaction of the chain.
+    pub async fn send_transaction(&self, raw: &[u8]) -> Result<usize, P2pError> {
+        use alloy_eips::eip2718::Decodable2718 as _;
+
+        let mut rest = raw;
+        let transaction = wire::WireTx::decode_2718(&mut rest)
+            .ok()
+            .filter(|_| rest.is_empty())
+            .ok_or_else(|| P2pError::Request {
+                component: "transaction",
+                detail: "the bytes are no signed transaction".to_owned(),
+            })?;
+        let transaction = Arc::new(transaction);
+        let state = self.network.state.lock().await;
+        let Some(handle) = state.as_ref().and_then(|running| running.handle.get()) else {
+            return Ok(0);
+        };
+        let peers = self.network.direct_peers.snapshot();
+        for (peer, _) in &peers {
+            handle.send_transactions(peer.peer_id, vec![transaction.clone()]);
+        }
+        Ok(peers.len())
     }
 
     /// Refresh the local ETH status advertised by an already-started peer
@@ -4815,6 +4913,23 @@ impl RethP2pSource {
                 .peer_config(peers)
                 .sessions_config(sessions)
                 .set_head(advertised_head);
+        // Block access lists travel on eth/71 (EIP-8159) only, which keeps
+        // eth/70's receipts. A chain without them advertises eth/69 and older,
+        // not Reth's default eth/70 and eth/71.
+        let access_lists = self.chain_spec.is_amsterdam_active_at_timestamp(u64::MAX);
+        let versions = EthVersion::ALL_VERSIONS
+            .iter()
+            .copied()
+            .filter(|version| access_lists || *version < EthVersion::Eth70);
+        let hello = HelloMessageWithProtocols::builder(builder.get_peer_id())
+            .protocols(versions.map(Into::into))
+            .build();
+        builder = builder.hello_message(hello);
+        if self.config.state_peers {
+            for protocol in self.network.snap.protocols() {
+                builder = builder.add_rlpx_sub_protocol(protocol);
+            }
+        }
         if !self.chain.execution.discv4 {
             builder = builder.disable_discv4_discovery();
         }
@@ -4861,16 +4976,6 @@ impl RethP2pSource {
             // with it.
             let mut config = builder.build_with_noop_provider(self.chain_spec.clone());
             set_nat(&mut config, self.config.nat.clone());
-            // Reth advertises up to eth/71 by default; the requests here are
-            // built for eth/66 to eth/69.
-            config.hello_message.protocols = [
-                EthVersion::Eth69,
-                EthVersion::Eth68,
-                EthVersion::Eth67,
-                EthVersion::Eth66,
-            ]
-            .map(Into::into)
-            .to_vec();
             match tokio::spawn(async move { Box::pin(config.manager()).await }).await {
                 Ok(built) => built.map_err(|error| error.to_string()),
                 Err(error) => Err(format!("the network manager build stopped: {error}")),
@@ -4928,6 +5033,13 @@ impl RethP2pSource {
                     .execution
                     .dns_tree
                     .iter()
+                    .chain(
+                        self.chain
+                            .execution
+                            .snap_dns_tree
+                            .iter()
+                            .filter(|_| self.config.state_peers),
+                    )
                     .chain(&self.config.bootstrap_dns_tree)
                     .cloned()
                     .collect(),
@@ -4940,6 +5052,7 @@ impl RethP2pSource {
                 material_request_concurrency: self.config.material_request_concurrency,
                 body_serving_peer_target: self.config.body_serving_peer_target,
                 peer_store_flush_requests,
+                snap: self.config.state_peers.then(|| self.network.snap.clone()),
                 shutdown: shutdown.clone(),
                 handle: handle.clone(),
             },
@@ -5207,6 +5320,18 @@ impl RethP2pSource {
                 .await
                 .inspect_err(|error| session.record_error(error))?
         };
+        let frames = self
+            .with_access_lists(
+                session,
+                headers,
+                frames,
+                &request,
+                Priority::High,
+                budget,
+                cancellation,
+            )
+            .await
+            .inspect_err(|error| session.record_error(error))?;
         if let Some(serve) = settle {
             self.complete_header_serve(session, serve).await;
         }
@@ -5452,9 +5577,49 @@ impl RethP2pSource {
     }
 
     /// The frame on `header`, which `header_serve` served for block `next`:
-    /// its body, receipts or logs as `request` needs them.
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    /// its body, receipts, logs or state diffs as `request` needs them.
+    #[allow(clippy::too_many_arguments)]
     async fn frame_for_header(
+        &self,
+        session: &P2pSession,
+        header: Header,
+        header_serve: HeaderServe,
+        next: BlockNumber,
+        request: &DataRequest,
+        budget: SourceBudget,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<BlockFrame>, P2pError> {
+        let Some(frame) = self
+            .frame_material_for_header(
+                session,
+                header.clone(),
+                header_serve,
+                next,
+                request,
+                budget,
+                cancellation,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let mut frames = self
+            .with_access_lists(
+                session,
+                std::slice::from_ref(&header),
+                vec![frame],
+                request,
+                Priority::High,
+                budget,
+                cancellation,
+            )
+            .await
+            .inspect_err(|error| session.record_error(error))?;
+        Ok(frames.pop())
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    async fn frame_material_for_header(
         &self,
         session: &P2pSession,
         header: Header,
@@ -6169,15 +6334,35 @@ impl RethP2pSource {
                     &cancellation,
                 )
                 .await?;
-            telemetry.set_phase(NetworkPhase::Ready);
-            telemetry.clear_error();
-            let frames = normalize_verified(
+            let mut frames = normalize_verified(
                 self.descriptor.chain_id,
                 &headers,
                 &bodies,
                 &receipts,
                 budget,
             )?;
+            if self
+                .descriptor
+                .complete_capabilities
+                .contains(Capability::StateDiffs)
+            {
+                frames = self
+                    .attach_state_diffs(
+                        &session,
+                        &headers,
+                        frames,
+                        Priority::Normal,
+                        budget,
+                        &cancellation,
+                    )
+                    .await?;
+            }
+            telemetry.set_phase(NetworkPhase::Ready);
+            telemetry.clear_error();
+            let access_lists = frames
+                .iter()
+                .filter(|frame| frame.state_diffs.is_present())
+                .count();
             let transactions = bodies.iter().fold(0_u64, |total, body| {
                 total.saturating_add(u64::try_from(body.transactions.len()).unwrap_or(u64::MAX))
             });
@@ -6201,6 +6386,7 @@ impl RethP2pSource {
                     blocks: range.len(),
                     transactions,
                     receipts: receipt_count,
+                    access_lists: u64::try_from(access_lists).unwrap_or(u64::MAX),
                     encoded_frame_bytes,
                     elapsed_milliseconds: u64::try_from(started.elapsed().as_millis())
                         .unwrap_or(u64::MAX),
@@ -7696,14 +7882,7 @@ impl RethP2pHistorySource {
         anchor: P2pHistoryAnchor,
         prefer_shared_live_session: bool,
     ) -> Self {
-        let mut descriptor = source.descriptor.clone();
-        descriptor.range = Some(available);
-        descriptor.finality = FinalityModel::Finalized;
-        descriptor.partitioning =
-            Partitioning::SourceDefined("consensus-anchored-suffix".to_owned());
-        descriptor.priority = u16::MAX;
-        descriptor.schema_version =
-            format!("reth-p2p-finalized-history.v4+{RETH_VERSION}.{RETH_REVISION}");
+        let descriptor = source.finalized_history_descriptor(Some(available));
         Self {
             source,
             descriptor,
@@ -7913,7 +8092,7 @@ impl RethP2pHistorySource {
         result
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn stream_anchored_frames(
         &self,
         session: &mut P2pSession,
@@ -7990,6 +8169,18 @@ impl RethP2pHistorySource {
                     window_budget,
                 )?
             };
+            frames = self
+                .source
+                .with_access_lists(
+                    session,
+                    header_chunk,
+                    frames,
+                    request,
+                    Priority::Normal,
+                    window_budget,
+                    cancellation,
+                )
+                .await?;
             for frame in &mut frames {
                 mark_anchored_history_finalized(frame, &self.anchor.consensus);
                 input_bytes = input_bytes.saturating_add(frame.estimated_heap_bytes());
@@ -8653,6 +8844,121 @@ impl RethP2pHistorySource {
         }
         builder.finish()
     }
+}
+
+impl RethP2pHistorySource {
+    /// The blocks of `range`, for re-executing them, one batch per planned
+    /// chunk in order. Their headers are proven by the chain that links them
+    /// to the finalized anchor, so the whole range shares one header proof,
+    /// and each rebuilt body must match its header's roots. Frames carry no
+    /// ommers: a header that commits to some fails the batch, which leaves
+    /// blocks before the merge to sources that keep them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the planning error of a range outside the source; a batch
+    /// fails with its fetch, verification, or rebuild error.
+    pub async fn execution_blocks(
+        &self,
+        range: BlockRange,
+        budget: SourceBudget,
+        cancellation: CancellationToken,
+    ) -> Result<
+        stream::BoxStream<'static, Result<Vec<reth_ethereum_primitives::Block>, SourceError>>,
+        SourceError,
+    > {
+        let request = DataRequest {
+            chain_id: self.descriptor.chain_id,
+            range,
+            required: CapabilitySet::of(Capability::Header)
+                .with(Capability::Transactions)
+                .with(Capability::Withdrawals),
+            log_fields: leani_primitives::LogFieldSet::NONE,
+            allow_filtered: false,
+            projection: leani_source_api::FieldProjection::default(),
+            filters: leani_source_api::FilterSet::default(),
+            minimum_finality: Finality::Finalized,
+            verification_policy: leani_source_api::VerificationPolicy::CompleteCryptographic,
+            sparse: false,
+        };
+        let plan = self.plan(&request).await?;
+        let source = self.clone();
+        Ok(stream::iter(plan.chunks)
+            .map(move |chunk| {
+                let (source, cancellation) = (source.clone(), cancellation.clone());
+                async move {
+                    let mut frames = source.open(&chunk, budget, cancellation).await?;
+                    let mut blocks = Vec::new();
+                    while let Some(frame) = frames.next().await {
+                        blocks.push(execution_block(frame?)?);
+                    }
+                    Ok(blocks)
+                }
+            })
+            .buffered(EXECUTION_CHUNKS_IN_FLIGHT)
+            .boxed())
+    }
+}
+
+/// The block whose header, transactions and withdrawals `frame` carries.
+fn execution_block(frame: BlockFrame) -> Result<reth_ethereum_primitives::Block, SourceError> {
+    let number = frame.block.number.0;
+    let corrupt = |detail: &str| SourceError::CorruptFrame(format!("block {number}: {detail}"));
+    let header = frame
+        .header
+        .as_present()
+        .and_then(|header| header.rlp.as_deref())
+        .ok_or_else(|| corrupt("no header bytes"))?;
+    let header = <Header as alloy_rlp::Decodable>::decode(&mut &header[..])
+        .map_err(|error| corrupt(&error.to_string()))?;
+    let Material::Complete(transactions) = frame.transactions else {
+        return Err(corrupt("incomplete transactions"));
+    };
+    let transactions = transactions
+        .into_iter()
+        .map(|transaction| {
+            let encoded = transaction
+                .encoded
+                .ok_or_else(|| corrupt("a transaction without its bytes"))?;
+            <reth_ethereum_primitives::TransactionSigned as alloy_eips::Decodable2718>::decode_2718(
+                &mut encoded.as_slice(),
+            )
+            .map_err(|error| corrupt(&error.to_string()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let Material::Complete(withdrawals) = frame.withdrawals else {
+        return Err(corrupt("incomplete withdrawals"));
+    };
+    let withdrawals = header.withdrawals_root.map(|_| {
+        alloy_eips::eip4895::Withdrawals::new(
+            withdrawals
+                .into_iter()
+                .map(|withdrawal| alloy_eips::eip4895::Withdrawal {
+                    index: withdrawal.index,
+                    validator_index: withdrawal.validator_index,
+                    address: AlloyAddress::from(withdrawal.address.0),
+                    amount: withdrawal.amount_gwei,
+                })
+                .collect(),
+        )
+    });
+    let body = reth_ethereum_primitives::BlockBody {
+        transactions,
+        ommers: Vec::new(),
+        withdrawals,
+    };
+    if calculate_transaction_root(&body.transactions) != header.transactions_root {
+        return Err(corrupt("transactions do not match the header's root"));
+    }
+    if body.calculate_ommers_root() != header.ommers_hash {
+        return Err(corrupt(
+            "the header commits to ommers, which frames do not carry",
+        ));
+    }
+    if body.calculate_withdrawals_root() != header.withdrawals_root {
+        return Err(corrupt("withdrawals do not match the header's root"));
+    }
+    Ok(reth_ethereum_primitives::Block { header, body })
 }
 
 #[async_trait]
@@ -10582,7 +10888,7 @@ async fn request_direct_receipts(
         });
     }
     match peer.eth_version {
-        EthVersion::Eth70 => {
+        EthVersion::Eth70 | EthVersion::Eth71 => {
             request_direct_receipts70(peer, headers, hashes, bodies, timeout, cancellation).await
         }
         EthVersion::Eth69 => {
@@ -11836,19 +12142,26 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The requested material other than state diffs, which every material path
+/// adds afterwards from block access lists.
+fn block_material(request: &DataRequest) -> CapabilitySet {
+    request.required.without(Capability::StateDiffs)
+}
+
 fn header_only_request(request: &DataRequest) -> bool {
-    request.required == CapabilitySet::of(Capability::Header)
+    let required = block_material(request);
+    required == CapabilitySet::NONE || required == CapabilitySet::of(Capability::Header)
 }
 
 fn header_and_body_only_request(request: &DataRequest) -> bool {
-    request.required == CapabilitySet::of(Capability::Header).with(Capability::Body)
+    block_material(request) == CapabilitySet::of(Capability::Header).with(Capability::Body)
 }
 
 /// History requests that read no receipt field and no withdrawal skip
 /// receipts. Live lanes keep the exact block-summary shape.
 fn history_body_only_request(request: &DataRequest) -> bool {
     let body_groups = TRANSACTION_GROUPS.with(Capability::BlockSize);
-    let required = request.required.with_derivable();
+    let required = block_material(request).with_derivable();
     required.intersection(body_groups) != CapabilitySet::NONE
         && body_groups
             .with(Capability::Header)
@@ -11866,7 +12179,6 @@ fn sparse_log_scope(request: &DataRequest) -> Option<&FilterScope> {
             Capability::Withdrawals,
             Capability::BlobSidecars,
             Capability::Traces,
-            Capability::StateDiffs,
             Capability::Mempool,
             Capability::Senders,
             Capability::BlobFields,
@@ -12002,7 +12314,9 @@ fn normalize_block(
         let sender = if preliminary_transaction_match
             && (senders_requested || scope.is_some_and(|scope| !scope.senders.is_empty()))
         {
-            Some(transaction.recover_signer().map_err(|error| {
+            // Blocks before Homestead hold high-`s` signatures, which EIP-2
+            // refuses only from Homestead on.
+            Some(transaction.recover_signer_unchecked().map_err(|error| {
                 P2pError::InvalidResponse(format!(
                     "cannot recover sender for {transaction_hash}: {error}"
                 ))
@@ -12308,8 +12622,11 @@ mod tests {
         constants::EMPTY_OMMER_ROOT_HASH,
         proofs::{calculate_receipt_root, calculate_transaction_root},
     };
+    use alloy_primitives::{Bytes, keccak256};
+    use leani_primitives::StateDiff;
 
     use super::*;
+    use crate::access_lists::{attach_access_lists, verified_access_lists};
 
     fn mainnet_dns_tree() -> String {
         leani_chain::ethereum_mainnet()
@@ -12471,6 +12788,160 @@ mod tests {
             ),
             "{error:?}"
         );
+    }
+
+    /// A transaction of a block before Homestead may carry a high-`s`
+    /// signature, which EIP-2 refuses only from Homestead on: its sender is
+    /// recovered as the chain recovered it.
+    #[test]
+    fn a_high_s_signature_before_homestead_names_its_sender() {
+        use alloy_consensus::{Signed, TxLegacy};
+
+        let signed = |signature| {
+            reth_ethereum_primitives::TransactionSigned::Legacy(Signed::new_unhashed(
+                TxLegacy::default(),
+                signature,
+            ))
+        };
+        let low = alloy_primitives::Signature::test_signature();
+        let sender = signed(low).recover_signer().expect("signer");
+        let order = U256::from_str_radix(
+            "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",
+            16,
+        )
+        .expect("the curve's order");
+        let high = signed(alloy_primitives::Signature::new(
+            low.r(),
+            order - low.s(),
+            !low.v(),
+        ));
+        assert!(high.recover_signer().is_err(), "EIP-2 refuses it");
+        let header = Header {
+            number: 1,
+            transactions_root: calculate_transaction_root(std::slice::from_ref(&high)),
+            ommers_hash: EMPTY_OMMER_ROOT_HASH,
+            ..Default::default()
+        };
+        let body = BlockBody {
+            transactions: vec![wire::WireTx::Ethereum(high)],
+            ommers: Vec::new(),
+            withdrawals: None,
+        };
+        let request = DataRequest {
+            chain_id: ChainId(1),
+            range: BlockRange::single(BlockNumber(1)),
+            required: CapabilitySet::of(Capability::Header)
+                .with(Capability::Transactions)
+                .with(Capability::Senders),
+            allow_filtered: false,
+            projection: leani_source_api::FieldProjection::default(),
+            log_fields: leani_primitives::LogFieldSet::NONE,
+            filters: leani_source_api::FilterSet::default(),
+            minimum_finality: Finality::Finalized,
+            verification_policy: leani_source_api::VerificationPolicy::CompleteCryptographic,
+            sparse: false,
+        };
+        let frame =
+            normalize_block(ChainId(1), &header, &body, None, 0, Some(&request)).expect("frame");
+        let transactions = frame.transactions.as_complete().expect("transactions");
+        assert_eq!(transactions[0].from, Some(address(sender)));
+    }
+
+    #[test]
+    fn execution_blocks_rebuild_what_frames_carry() {
+        use alloy_consensus::{
+            EthereumTxEnvelope, Signed, TxEip1559, TxEip4844, TxEip7702, TxLegacy,
+            proofs::calculate_withdrawals_root,
+        };
+        use alloy_eips::eip4895::{Withdrawal as AlloyWithdrawal, Withdrawals};
+
+        let signature = alloy_primitives::Signature::test_signature();
+        let transactions: Vec<reth_ethereum_primitives::TransactionSigned> = vec![
+            EthereumTxEnvelope::Legacy(Signed::new_unhashed(TxLegacy::default(), signature)),
+            EthereumTxEnvelope::Eip1559(Signed::new_unhashed(
+                TxEip1559 {
+                    chain_id: 1,
+                    input: Bytes::from_static(&[0xa9, 0x05, 0x9c, 0xbb]),
+                    ..TxEip1559::default()
+                },
+                signature,
+            )),
+            EthereumTxEnvelope::Eip4844(Signed::new_unhashed(
+                TxEip4844 {
+                    chain_id: 1,
+                    blob_versioned_hashes: vec![B256::repeat_byte(0x01)],
+                    ..TxEip4844::default()
+                },
+                signature,
+            )),
+            EthereumTxEnvelope::Eip7702(Signed::new_unhashed(TxEip7702::default(), signature)),
+        ];
+        let withdrawals = vec![AlloyWithdrawal {
+            index: 7,
+            validator_index: 9,
+            address: AlloyAddress::repeat_byte(0x44),
+            amount: 32_000_000_000,
+        }];
+        let header = Header {
+            number: 20_000_000,
+            base_fee_per_gas: Some(7),
+            transactions_root: calculate_transaction_root(&transactions),
+            withdrawals_root: Some(calculate_withdrawals_root(&withdrawals)),
+            ommers_hash: EMPTY_OMMER_ROOT_HASH,
+            ..Default::default()
+        };
+        let block = reth_ethereum_primitives::Block {
+            header: header.clone(),
+            body: reth_ethereum_primitives::BlockBody {
+                transactions: transactions.clone(),
+                ommers: Vec::new(),
+                withdrawals: Some(Withdrawals::new(withdrawals)),
+            },
+        };
+        let wire = BlockBody {
+            transactions: transactions
+                .into_iter()
+                .map(wire::WireTx::Ethereum)
+                .collect(),
+            ommers: Vec::new(),
+            withdrawals: block.body.withdrawals.clone(),
+        };
+        let range = BlockRange::single(BlockNumber(header.number));
+        let request = DataRequest {
+            chain_id: ChainId(1),
+            range,
+            required: CapabilitySet::of(Capability::Header)
+                .with(Capability::Transactions)
+                .with(Capability::Withdrawals),
+            allow_filtered: false,
+            projection: leani_source_api::FieldProjection::default(),
+            log_fields: leani_primitives::LogFieldSet::NONE,
+            filters: leani_source_api::FilterSet::default(),
+            minimum_finality: Finality::Finalized,
+            verification_policy: leani_source_api::VerificationPolicy::CompleteCryptographic,
+            sparse: false,
+        };
+        let frame = |header: &Header, body: &BlockBody| {
+            normalize_block(ChainId(1), header, body, None, 0, Some(&request)).expect("frame")
+        };
+        assert_eq!(
+            execution_block(frame(&header, &wire)).expect("rebuilt"),
+            block
+        );
+
+        // Blocks before the merge pay rewards to ommers that frames drop.
+        let with_ommers = Header {
+            ommers_hash: B256::repeat_byte(0x02),
+            ..header.clone()
+        };
+        let error = execution_block(frame(&with_ommers, &wire)).expect_err("ommers");
+        assert!(error.to_string().contains("ommers"), "{error}");
+        let mut missing = frame(&header, &wire);
+        if let Material::Complete(transactions) = &mut missing.transactions {
+            transactions.pop();
+        }
+        let error = execution_block(missing).expect_err("a dropped transaction");
+        assert!(error.to_string().contains("transactions"), "{error}");
     }
 
     #[test]
@@ -13443,6 +13914,36 @@ mod tests {
         );
     }
 
+    /// Each built-in Ethereum chain names its `snap` peers' tree beside its
+    /// tree of all peers, signed by the same key.
+    #[test]
+    fn ethereum_chains_name_a_signed_tree_of_snap_peers() {
+        for chain in [
+            leani_chain::ethereum_mainnet(),
+            leani_chain::ChainRegistry::standard()
+                .get("sepolia")
+                .expect("Sepolia"),
+            leani_chain::ChainRegistry::standard()
+                .get("hoodi")
+                .expect("Hoodi"),
+        ] {
+            let all = chain
+                .execution
+                .dns_tree
+                .clone()
+                .expect("a tree of all peers");
+            let snap = chain
+                .execution
+                .snap_dns_tree
+                .clone()
+                .expect("a tree of snap peers");
+            assert!(validate_bootstrap_dns_tree(&snap).is_ok(), "{snap}");
+            let key = |tree: &str| tree.split_once('@').map(|(key, _)| key.to_owned());
+            assert_eq!(key(&all), key(&snap));
+            assert!(snap.contains("@snap."), "{snap}");
+        }
+    }
+
     #[test]
     fn authenticated_bootstrap_tree_configuration_is_strict() {
         assert!(validate_bootstrap_dns_tree(&mainnet_dns_tree()).is_ok());
@@ -14350,6 +14851,7 @@ mod tests {
             qualifications: Arc::new(PeerQualificationPool::new(
                 RethP2pSource::mainnet_genesis_block(),
             )),
+            snap: SnapPeers::default(),
         };
         let peer_id = B512::from([0x35; 64]);
         let (sender, _receiver) = tokio::sync::mpsc::channel(1);
@@ -16454,6 +16956,7 @@ mod tests {
             qualifications: Arc::new(PeerQualificationPool::new(
                 RethP2pSource::mainnet_genesis_block(),
             )),
+            snap: SnapPeers::default(),
         };
         let (liar, silent) = (B512::from([0xe1; 64]), B512::from([0xe2; 64]));
         let mut receivers = Vec::new();
@@ -17462,5 +17965,217 @@ mod tests {
         // An anchored one does both.
         assert!(settle_header_serve(&pool, serve(true)));
         assert_eq!(withheld_strike(&pool, peer_id).0, 0);
+    }
+
+    fn access_list(byte: u8) -> (Bytes, B256) {
+        let list = vec![leani_primitives::alloy::eip7928::AccountChanges::new(
+            AlloyAddress::repeat_byte(byte),
+        )];
+        let raw = Bytes::from(alloy_rlp::encode(&list));
+        let hash = keccak256(&raw);
+        (raw, hash)
+    }
+
+    fn access_list_header(number: u64, block_access_list_hash: Option<B256>) -> Header {
+        Header {
+            number,
+            block_access_list_hash,
+            ..Header::default()
+        }
+    }
+
+    fn access_list_request(required: CapabilitySet) -> DataRequest {
+        DataRequest {
+            chain_id: ChainId(11_155_111),
+            range: BlockRange::single(BlockNumber(1)),
+            required,
+            allow_filtered: false,
+            projection: leani_source_api::FieldProjection::default(),
+            log_fields: leani_primitives::LogFieldSet::NONE,
+            filters: leani_source_api::FilterSet::default(),
+            minimum_finality: Finality::Attested,
+            verification_policy: leani_source_api::VerificationPolicy::CompleteCryptographic,
+            sparse: false,
+        }
+    }
+
+    #[test]
+    fn access_lists_must_hash_to_their_headers() {
+        let (first, first_hash) = access_list(0x11);
+        let (second, second_hash) = access_list(0x22);
+        let headers = [
+            access_list_header(1, Some(first_hash)),
+            access_list_header(2, Some(second_hash)),
+        ];
+        let verified =
+            verified_access_lists(&headers, vec![Some(first.clone()), Some(second.clone())])
+                .expect("verified lists");
+        assert_eq!(verified.len(), 2);
+        assert_eq!(verified[1][0].address, Address::new([0x22; 20]));
+        // A peer without the second list still serves the first.
+        let prefix = verified_access_lists(&headers, vec![Some(first.clone()), None])
+            .expect("served prefix");
+        assert_eq!(prefix.len(), 1);
+        let unavailable = verified_access_lists(&headers, vec![None, Some(second.clone())])
+            .expect_err("nothing served");
+        assert!(matches!(
+            unavailable,
+            P2pError::IncompleteResponse { returned: 0, .. }
+        ));
+        assert_eq!(
+            classify_response_failure(&unavailable, ExpectationTrust::Verified),
+            ResponseFault::Disagreement
+        );
+        let swapped =
+            verified_access_lists(&headers, vec![Some(second)]).expect_err("another block's list");
+        assert_eq!(
+            classify_response_failure(&swapped, ExpectationTrust::Verified),
+            ResponseFault::Invalid
+        );
+        assert!(matches!(
+            verified_access_lists(&headers[..1], vec![Some(first), None]),
+            Err(P2pError::InvalidResponse(_))
+        ));
+        // Committed bytes this build cannot decode are no fault of the peer.
+        let undecodable = Bytes::from_static(&[0xc1, 0x80]);
+        let header = access_list_header(3, Some(keccak256(&undecodable)));
+        let drift = verified_access_lists(&[header], vec![Some(undecodable)])
+            .expect_err("undecodable list");
+        assert!(matches!(
+            drift,
+            P2pError::Source(SourceError::SchemaDrift { .. })
+        ));
+        assert_eq!(
+            classify_response_failure(&drift, ExpectationTrust::Verified),
+            ResponseFault::Disagreement
+        );
+    }
+
+    #[test]
+    fn access_lists_fill_the_state_diffs_of_their_frames() {
+        let (raw, hash) = access_list(0x33);
+        let headers = [
+            access_list_header(1, None),
+            access_list_header(2, Some(hash)),
+        ];
+        let budget = SourceBudget {
+            max_input_bytes: 1_000_000,
+            max_frame_bytes: 1_000_000,
+            max_frames: 2,
+            max_buffered_frames: 2,
+            max_in_flight_requests: 1,
+            temporary_disk_bytes: 0,
+            max_resident_bytes: 1_000_000,
+        };
+        let mut frames =
+            normalize_verified_headers(ChainId(11_155_111), &headers, budget).expect("frames");
+        let hashes = headers.iter().map(Sealable::hash_slow).collect::<Vec<_>>();
+        let lists = vec![
+            None,
+            Some(StateDiff::from_block_access_list(&raw).expect("split")),
+        ];
+        assert!(matches!(
+            attach_access_lists(&mut frames, &hashes[..1], lists.clone()),
+            Err(P2pError::InvalidResponse(_))
+        ));
+        attach_access_lists(&mut frames, &hashes, lists).expect("attached");
+        // Before Amsterdam a block has no access list to supply.
+        assert_eq!(
+            frames[0].state_diffs,
+            Material::Missing(MissingReason::Unsupported)
+        );
+        assert!(
+            frames[1]
+                .capabilities()
+                .complete
+                .contains(Capability::StateDiffs)
+        );
+        assert_eq!(
+            frames[1].provenance[0].projection,
+            ["header", "state_diffs"]
+        );
+    }
+
+    #[tokio::test]
+    async fn access_lists_are_asked_of_eth71_sessions_only() {
+        let pool = direct_peer_pool();
+        let mut receivers = Vec::new();
+        let (old, new) = (B512::from([0xa1; 64]), B512::from([0xa2; 64]));
+        for (peer_id, eth_version) in [(old, EthVersion::Eth69), (new, EthVersion::Eth71)] {
+            let (sender, receiver) = tokio::sync::mpsc::channel(1);
+            receivers.push(receiver);
+            pool.insert(DirectPeer {
+                peer_id,
+                eth_version,
+                messages: PeerRequestSender::new(peer_id, sender),
+                advertised: None,
+            });
+        }
+        for _ in 0..4 {
+            let lease = pool
+                .try_acquire_excluding(PeerMaterialKind::AccessLists, 4, &HashSet::new(), None)
+                .expect("the eth/71 session");
+            assert_eq!(lease.peer.peer_id, new);
+        }
+        // Without an eth/71 session a request waits for one.
+        pool.remove(new);
+        let error = pool
+            .acquire(
+                PeerMaterialKind::AccessLists,
+                4,
+                Duration::from_millis(50),
+                &CancellationToken::new(),
+            )
+            .await
+            .expect_err("no eth/71 session");
+        assert!(matches!(error, P2pError::Timeout { .. }));
+        let lease = pool
+            .try_acquire_excluding(PeerMaterialKind::Receipts, 4, &HashSet::new(), None)
+            .expect("receipts from eth/69");
+        assert_eq!(lease.peer.peer_id, old);
+        drop(receivers);
+    }
+
+    #[test]
+    fn state_diffs_ride_along_every_material_path() {
+        let diffs = CapabilitySet::of(Capability::StateDiffs);
+        assert!(header_only_request(&access_list_request(diffs)));
+        assert!(header_only_request(&access_list_request(
+            diffs.with(Capability::Header)
+        )));
+        assert!(header_and_body_only_request(&access_list_request(
+            diffs.with(Capability::Header).with(Capability::Body)
+        )));
+        assert!(history_body_only_request(&access_list_request(
+            diffs.with(Capability::Calldata)
+        )));
+        let mut logs = access_list_request(diffs.with(Capability::Logs));
+        logs.allow_filtered = true;
+        logs.filters.scope.addresses = vec![Address::new([0x44; 20])];
+        assert!(sparse_log_scope(&logs).is_some());
+    }
+
+    #[test]
+    fn only_chains_with_amsterdam_offer_state_diffs() {
+        let sepolia = leani_chain::ChainRegistry::standard()
+            .get("sepolia")
+            .expect("sepolia is built in");
+        let source = RethP2pSource::new(sepolia, RethP2pConfig::default()).expect("valid source");
+        assert!(
+            source
+                .descriptor
+                .complete_capabilities
+                .contains(Capability::StateDiffs)
+        );
+        let mainnet = RethP2pSource::mainnet(RethP2pConfig::default()).expect("valid source");
+        assert_eq!(
+            mainnet
+                .descriptor
+                .complete_capabilities
+                .contains(Capability::StateDiffs),
+            mainnet
+                .chain_spec
+                .is_amsterdam_active_at_timestamp(u64::MAX)
+        );
     }
 }

@@ -167,7 +167,7 @@ mod live;
 mod nitro;
 mod websocket;
 
-pub use decode::{BlockCheck, Check, DecodedBlock, decode_block, frame};
+pub use decode::{BlockCheck, Check, DecodedBlock, WithdrawalsRule, decode_block, frame};
 pub use finality::RpcFinalitySource;
 pub use history::RpcHistorySource;
 pub use live::RpcLiveSource;
@@ -494,6 +494,16 @@ impl RpcClient {
         method: &'static str,
         body: &Value,
     ) -> Result<T, RpcError> {
+        self.post_within(method, body, MAX_RESPONSE_BYTES).await
+    }
+
+    /// [`Self::post`], reading at most `max_bytes` of the response.
+    async fn post_within<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &'static str,
+        body: &Value,
+        max_bytes: usize,
+    ) -> Result<T, RpcError> {
         // An endpoint's URL may carry an API key: errors leave it out.
         let failed = |error: reqwest::Error| RpcError::Request {
             method,
@@ -527,7 +537,7 @@ impl RpcClient {
                 continue;
             }
             let response = response.error_for_status().map_err(failed)?;
-            return read_json(response, MAX_RESPONSE_BYTES)
+            return read_json(response, max_bytes)
                 .await
                 .map_err(|detail| RpcError::Request { method, detail });
         }
@@ -538,17 +548,108 @@ impl RpcClient {
     }
 
     async fn call(&self, method: &'static str, params: Value) -> Result<Value, RpcError> {
+        self.call_within(method, params, MAX_RESPONSE_BYTES).await
+    }
+
+    /// [`Self::call`], reading at most `max_bytes` of the response.
+    async fn call_within(
+        &self,
+        method: &'static str,
+        params: Value,
+        max_bytes: usize,
+    ) -> Result<Value, RpcError> {
         let failed = |detail: String| RpcError::Request { method, detail };
         let response: Value = self
-            .post(
+            .post_within(
                 method,
                 &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+                max_bytes,
             )
             .await?;
         match response.get("result") {
             Some(result) if !result.is_null() => Ok(result.clone()),
             _ => Err(failed(response["error"].to_string())),
         }
+    }
+
+    /// Hand the signed transaction `raw` to the endpoint, which answers with
+    /// its hash, or refuses it with a JSON-RPC error object, kept as is.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the endpoint does not answer, or answers with
+    /// neither a hash nor an error object.
+    pub async fn send_raw_transaction(&self, raw: &[u8]) -> Result<Result<B256, Value>, RpcError> {
+        const METHOD: &str = "eth_sendRawTransaction";
+        // A hash, or an error object.
+        const MAX_ANSWER_BYTES: usize = 64 * 1_024;
+        let response: Value = self
+            .post_within(
+                METHOD,
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": METHOD,
+                    "params": [alloy_primitives::hex::encode_prefixed(raw)],
+                }),
+                MAX_ANSWER_BYTES,
+            )
+            .await?;
+        if let Some(error) = response.get("error").filter(|error| error.is_object()) {
+            return Ok(Err(error.clone()));
+        }
+        response
+            .get("result")
+            .and_then(Value::as_str)
+            .and_then(|hash| hash.parse().ok())
+            .map(Ok)
+            .ok_or_else(|| RpcError::Malformed(format!("{METHOD} answered {response}")))
+    }
+
+    /// The endpoint's unverified `eth_getProof` of `address` and `slots` at
+    /// the block `block_hash`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the endpoint does not answer, or answers with
+    /// more than a proof of the account and the slots takes.
+    pub async fn proof(
+        &self,
+        address: alloy_primitives::Address,
+        slots: &[B256],
+        block_hash: B256,
+    ) -> Result<Value, RpcError> {
+        // A trie path is 64 nodes of 532 bytes at most, 68 KiB in hex: 128
+        // KiB for the account's path, for each slot's and for the rest.
+        const PATH_BYTES: usize = 128 * 1_024;
+        self.call_within(
+            "eth_getProof",
+            serde_json::json!([address, slots, {"blockHash": block_hash}]),
+            PATH_BYTES * (2 + slots.len()),
+        )
+        .await
+    }
+
+    /// The endpoint's unverified `eth_getCode` of `address` at the block
+    /// `block_hash`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the endpoint does not answer or the code is not
+    /// hexadecimal.
+    pub async fn code(
+        &self,
+        address: alloy_primitives::Address,
+        block_hash: B256,
+    ) -> Result<Vec<u8>, RpcError> {
+        let code = self
+            .call(
+                "eth_getCode",
+                serde_json::json!([address, {"blockHash": block_hash}]),
+            )
+            .await?;
+        alloy_primitives::hex::decode(code.as_str().unwrap_or_default().trim_start_matches("0x"))
+            .map_err(|error| RpcError::Malformed(error.to_string()))
     }
 
     /// # Errors
@@ -1117,7 +1218,8 @@ impl RpcQuorum {
             let low = top.saturating_sub(PROOF_WINDOW - 1).max(from);
             let headers = self.blocks(low, top, FetchMode::Header).await?;
             for (block, _) in headers.iter().rev() {
-                let decoded = decode_block(block, &Value::Null)?;
+                // Only the header is read here, so the withdrawals rule does not apply.
+                let decoded = decode_block(block, &Value::Null, WithdrawalsRule::Other)?;
                 let number = decoded.header.number;
                 if decoded.check.header != Check::Verified || decoded.hash != expected {
                     return Err(RpcError::Unverified(format!(
@@ -1196,13 +1298,15 @@ impl RpcQuorum {
     pub async fn proven_ref(&self, hash: B256) -> Result<leani_primitives::BlockRef, RpcError> {
         let mut refused = Vec::new();
         for client in &self.clients {
+            // Only the header is read here, so the withdrawals rule does not apply.
+
             let served = client
                 .call(
                     "eth_getBlockByHash",
                     serde_json::json!([format!("{hash:#x}"), false]),
                 )
                 .await
-                .and_then(|block| decode_block(&block, &Value::Null));
+                .and_then(|block| decode_block(&block, &Value::Null, WithdrawalsRule::Other));
             match served {
                 Ok(decoded) if decoded.check.header == Check::Verified && decoded.hash == hash => {
                     return Ok(leani_primitives::BlockRef {
@@ -1470,6 +1574,23 @@ mod tests {
         format!("http://{address}/").parse().unwrap()
     }
 
+    /// A proof's answer is read within what its account and slots can take:
+    /// an endpoint cannot make the node hold megabytes for a small request.
+    #[tokio::test]
+    async fn a_proof_answer_larger_than_its_slots_need_is_refused() {
+        let address = alloy_primitives::Address::with_last_byte(1);
+        let answering = async |bytes: usize| {
+            let url = serving(vec![(1, Value::from("f".repeat(bytes)))], Duration::ZERO).await;
+            RpcClient::new(url, 1_000)
+                .unwrap()
+                .proof(address, &[B256::ZERO], B256::ZERO)
+                .await
+        };
+        assert!(answering(64 * 1_024).await.is_ok());
+        let error = answering(2 * 1_024 * 1_024).await.unwrap_err().to_string();
+        assert!(error.contains("bytes"), "{error}");
+    }
+
     #[tokio::test]
     async fn response_bodies_past_the_limit_are_refused() {
         let url = endpoint(vec![(1, B256::ZERO)]).await;
@@ -1627,6 +1748,7 @@ mod tests {
             leani_primitives::ChainId(1),
             pool,
             Duration::from_millis(10),
+            WithdrawalsRule::Other,
         )
         .unwrap();
         let block = |number: u64, hash: B256| leani_primitives::BlockRef {
@@ -1686,6 +1808,7 @@ mod tests {
             leani_primitives::ChainId(1),
             pool,
             Duration::from_secs(5),
+            WithdrawalsRule::Other,
         )
         .unwrap();
         let (request, budget) = (live_request(), live_budget());
@@ -1775,17 +1898,23 @@ mod tests {
             parent_hash: leani_primitives::BlockHash::new(hashes[6].0),
             timestamp: 0,
         });
-        RpcLiveSource::new("rpc", leani_primitives::ChainId(1), pool, poll_interval)
-            .unwrap()
-            .with_signed_hashes(signed.clone())
-            .subscribe(
-                request,
-                start,
-                live_budget(),
-                tokio_util::sync::CancellationToken::new(),
-            )
-            .await
-            .unwrap()
+        RpcLiveSource::new(
+            "rpc",
+            leani_primitives::ChainId(1),
+            pool,
+            poll_interval,
+            WithdrawalsRule::Other,
+        )
+        .unwrap()
+        .with_signed_hashes(signed.clone())
+        .subscribe(
+            request,
+            start,
+            live_budget(),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap()
     }
 
     #[tokio::test]
@@ -2320,9 +2449,15 @@ mod tests {
         use leani_source_api::HistorySource as _;
 
         let pool = RpcQuorum::new(vec![endpoint], 1, 1_000).unwrap();
-        let source =
-            RpcHistorySource::anchored("rpc", leani_primitives::ChainId(1), pool, 1, anchor)
-                .unwrap();
+        let source = RpcHistorySource::anchored(
+            "rpc",
+            leani_primitives::ChainId(1),
+            pool,
+            1,
+            anchor,
+            WithdrawalsRule::Other,
+        )
+        .unwrap();
         let request = leani_source_api::DataRequest {
             chain_id: leani_primitives::ChainId(1),
             range: leani_primitives::BlockRange::new(

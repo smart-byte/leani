@@ -8,6 +8,29 @@ record, and documented RPC contracts.
 
 ### Added
 
+- Consensus P2P finality (`finality.kind = "consensus_p2p"`) takes the
+  network's light-client gossip: a finalized block or an attested head a peer
+  gossips is verified and used at once, and a slot is asked of peers only
+  while gossip has not brought its head. The topics of a fork are joined an
+  epoch before it activates, and those of the fork before left two epochs
+  after. The node keeps discovering and dialing peers while fewer than eight
+  are connected, and drops one that does not speak the light-client
+  protocols.
+- Consensus P2P finality takes `finality.endpoints` too: when no peer serves
+  the checkpoint's bootstrap, it comes from a Beacon API endpoint and is
+  verified against the checkpoint, and while peers fail a finality probe the
+  node follows the endpoints, asking peers first again on the next. A node
+  whose subscriptions keep ending before they bring an update follows the
+  endpoints the same way, and a backfill's P2P history verifies finality from
+  them when peers fail the probe: Sepolia's peers serve no light-client data
+  since its Gloas fork.
+- A node that proves state from execution peers asks them over `snap/2`
+  (EIP-8189) as well as `snap/1`, whichever is newer of what a peer speaks.
+  Both are offered on sessions only: the node's record names neither, so
+  DNS lists of snap servers never list it.
+- An eraE mirror may store an era file as pieces, `<file>.0000` on, which
+  its catalog lists with their SHA-256 in place of the file, so a CDN that
+  caches files only up to a size caches recent eras too.
 - Experimental: a reducer whose chain state read cannot be answered now is
   tried again instead of failing its processor. Such a read, of a proof no
   peer gave within a few seconds, a block not attested or covered by no
@@ -45,6 +68,30 @@ record, and documented RPC contracts.
   the archive instead of from that block's header. A sampling interval that
   would make one frame hold more block hashes than the frame budget fails with
   a budget error.
+- Experimental: from Amsterdam, P2P sources supply `StateDiffs`: each block's EIP-7928
+  block access list, fetched over eth/71 and accepted only when it hashes to
+  the verified header's `block_access_list_hash`, one diff per account
+  (`eip7928.account-changes.v1`). On chains that schedule Amsterdam the node
+  advertises eth/70 and eth/71, and P2P history backfills lists as far back
+  as peers keep them. `leani source probe p2p` fetches them too.
+- `leani erae export --out <folder>` writes eraE files for complete, finalized
+  post-merge eras from execution P2P and adds each to the folder's
+  `checksums_sha256.txt`, so the folder serves blocks after the public
+  mirror's last one, 24,518,655, as an `era_e` endpoint. Each block is proven
+  from the configured verified finality and checked against its header before
+  its era is written; an exported era 2992 is byte-identical to the public
+  mirror's file. Eras 2993 to 2995 took about a minute each at 130 blocks per
+  second, after the header chain was proven back from the finalized head. A
+  run continues after the folder's last era. It exports any merged Ethereum
+  chain, from the era of its merge block, in files named as the chain's mirror
+  names them, the eras after Amsterdam included.
+- A BSC chain entry (`bsc-mainnet`) and its Parlia seal check: the validator
+  that sealed a header is recovered from it, BSC's per-block trust anchor. BSC
+  execution P2P is not wired yet (it needs BSC's status extension and fork
+  schedule).
+- The Hoodi chain entry schedules Glamsterdam: Gloas at epoch 143,616
+  (2026-12-15 19:12:24 UTC) on the consensus side and Amsterdam at the same
+  time on the execution side, as the network's configuration does.
 
 ### Changed
 
@@ -82,6 +129,25 @@ record, and documented RPC contracts.
 - Execution P2P and eraE history use Reth 2.12.1. Calls and archive replay
   use evm2 1.0.0. The execution handshake advertises eth/70 and eth/71
   only on chains whose fork schedule includes Amsterdam.
+- The first read of an eraE object opens it in two steps of requests sent
+  at once, its tail with its first bytes and then the record types of its
+  first block, where it sent about nine requests one after another. A
+  mirror that answers no range named by its end is asked for the size
+  first, as before.
+- Consensus P2P finality asks peers for finality every minute instead of
+  every 12 seconds, a poll for a slot's head takes at most 1.4 seconds, and
+  failed polls reconnect only once no connected peer is left or three failed
+  in a row, so gossip is no longer interrupted by a slow peer or a
+  rediscovery.
+- eraE history sources read the configured chain's public mirror instead of
+  refusing chains other than Mainnet.
+- EraE serves receipts and logs before Byzantium (block 4,370,000), which
+  plans used to refuse: such a receipt carries the state root after its
+  transaction instead of a status, and is checked in that form against its
+  header's receipts root. Its `success` is empty and its frame whole all the
+  same, so a processor that asks for receipts reads these blocks and must
+  take an empty `success` there; `eth_getTransactionReceipt` answers with the
+  `root` as other clients do.
 - A history backfill runs a processor's map once per block instead of once
   per finality level, three times; it maps a block's other finalities only
   when the block was already applied with a different delta. A 1,024-block
@@ -196,6 +262,38 @@ record, and documented RPC contracts.
   dispatched on its own could replace a published image. A tag that holds
   another image now stops it before the first push, and a retry keeps the
   tags that already hold the release's images.
+- A JSON-RPC source refuses a block whose transaction `from` differs from the
+  sender its signature recovers to, instead of passing the endpoint's sender
+  on as checked. A pre-Byzantium receipt from a JSON-RPC source reports no
+  status instead of success.
+- A JSON-RPC source checks a block's withdrawals against its header and
+  refuses a block whose withdrawals are missing or do not match. Ethereum
+  blocks used to report no withdrawals as complete, and OP Stack blocks that
+  list withdrawals are refused.
+- Beacon API finality refuses a verified anchor at a later slot that names
+  a lower block, or another hash for the same block, than the anchor
+  before it, and endpoints whose anchors at different slots name different
+  chains do not count as agreeing. Only anchors at the same slot were
+  compared before.
+- A transaction of a block before Homestead with a high-`s` signature, which
+  EIP-2 refuses only from Homestead on, names its sender: the JSON-RPC
+  transaction getters, the eraE and P2P sources' sender filters and
+  execution-RPC history refused it as unrecoverable.
+- Checkpoint providers that answer a moment apart, one before and one after
+  finality moves on, are asked again, up to three times 12 seconds apart,
+  instead of failing the quorum at start; two roots at one slot still fail
+  it at once.
+- Receipts on a chain the blobs processor does not index, such as Sepolia,
+  price blob gas from the chain's own fork schedule: JSON-RPC failed every
+  receipt there with `blob_gas_price_schedule_unavailable`.
+- `finality-anchor.json` never takes a verified anchor that contradicts the
+  one it holds from the same checkpoint, such as a later slot naming a lower
+  block or another hash for the same block, so a restart never bootstraps
+  from a contradicting anchor.
+- A backfill's P2P fallback anchors on chains past Gloas: execution peers
+  number the block a light-client header names by hash alone, as they do for a
+  running node. It stopped with "no execution peers are configured to number
+  it".
 
 ### Security
 

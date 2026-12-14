@@ -10,9 +10,11 @@ use url::Url;
 
 mod beacon;
 mod op_stack;
+mod parlia;
 
 pub use beacon::{BeaconFork, BeaconNetwork, SLOTS_PER_EPOCH};
 pub use op_stack::OpStackNetwork;
+pub use parlia::seal_signer as parlia_seal_signer;
 
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum ChainError {
@@ -29,6 +31,7 @@ pub enum ChainError {
 pub enum Family {
     Ethereum,
     OpStack,
+    Bsc,
     Arbitrum,
 }
 
@@ -38,6 +41,7 @@ impl Family {
         match self {
             Self::Ethereum => "ethereum",
             Self::OpStack => "op-stack",
+            Self::Bsc => "bsc",
             Self::Arbitrum => "arbitrum",
         }
     }
@@ -151,6 +155,10 @@ pub struct ExecutionNetwork {
     /// key in the URL; what peers serve is verified independently.
     #[serde(default)]
     pub dns_tree: Option<String>,
+    /// EIP-1459 tree of the execution peers that serve `snap`, which a node
+    /// that proves state from peers reads besides [`Self::dns_tree`].
+    #[serde(default)]
+    pub snap_dns_tree: Option<String>,
     /// `enode://` URLs. Empty means the execution chain spec's built-ins.
     #[serde(default)]
     pub bootnodes: Vec<String>,
@@ -298,7 +306,7 @@ impl Chain {
         let (beacon_config, registry) = match entry.family {
             Family::Ethereum => (upstream, None),
             Family::OpStack => (None, upstream),
-            Family::Arbitrum => (None, None),
+            Family::Bsc | Family::Arbitrum => (None, None),
         };
         let op_stack = match (entry.op_stack, registry) {
             (Some(op_stack), Some(registry)) => Some(OpStackNetwork::from_registry(
@@ -491,6 +499,10 @@ const BUILT_IN: &[(&str, Option<&str>)] = &[
         Some(include_str!("../../../config/chains/op/mode.toml")),
     ),
     (
+        include_str!("../../../config/chains/bsc-mainnet.toml"),
+        None,
+    ),
+    (
         include_str!("../../../config/chains/arbitrum-one.toml"),
         None,
     ),
@@ -605,6 +617,10 @@ pub fn execution_chain_spec(chain: &Chain) -> Result<Arc<reth_chainspec::ChainSp
         (Family::OpStack, Some(op_stack)) => Ok(Arc::new(op_stack_chain_spec(chain, op_stack))),
         (Family::OpStack, None) => Err(ChainError::Unsupported(format!(
             "{} has no op-stack schedule",
+            chain.name
+        ))),
+        (Family::Bsc, _) => Err(ChainError::Unsupported(format!(
+            "{} execution P2P needs BSC's status extension and fork schedule",
             chain.name
         ))),
         (Family::Arbitrum, _) => Err(ChainError::Unsupported(format!(

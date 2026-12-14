@@ -1,7 +1,7 @@
 //! A block served over JSON-RPC, re-encoded and checked against its own
 //! header hash, transactions root, and receipts root.
 
-use alloy_consensus::{Header, ReceiptWithBloom};
+use alloy_consensus::{Header, ReceiptWithBloom, TxEnvelope, transaction::SignerRecoverable};
 use alloy_consensus_any::{AnyHeader, AnyReceiptEnvelope};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256};
@@ -26,6 +26,18 @@ pub enum Check {
     Unchecked(String),
 }
 
+/// How a chain family commits its withdrawals to the header, which decides
+/// how a block's withdrawals are checked.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WithdrawalsRule {
+    /// The header's withdrawals root is the trie root of the block's list.
+    Ethereum,
+    /// An OP Stack chain, whose list stays empty.
+    OpStack,
+    /// Any other family, whose withdrawals are not checked.
+    Other,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BlockCheck {
     pub number: u64,
@@ -33,6 +45,7 @@ pub struct BlockCheck {
     pub header: Check,
     pub transactions_root: Check,
     pub receipts_root: Check,
+    pub withdrawals: Check,
 }
 
 impl BlockCheck {
@@ -53,6 +66,7 @@ pub struct DecodedBlock {
     pub check: BlockCheck,
     /// `None` when only transaction hashes were fetched.
     transactions: Option<Vec<(Value, Option<Vec<u8>>)>>,
+    withdrawals: Vec<leani_primitives::Withdrawal>,
     /// `None` when receipts were not fetched. Each receipt comes with the
     /// bytes its block's receipts root hashed.
     receipts: Option<Vec<(AnyReceiptEnvelope, Value, Vec<u8>)>>,
@@ -270,6 +284,25 @@ fn call_target(tx: &Value, field: &str) -> Result<TxKind, RpcError> {
     })
 }
 
+/// The endpoint's sender of a signed transaction must be the signer its
+/// signature recovers to. A transaction without a `from` field has nothing
+/// to check.
+fn check_sender(tx: &Value, envelope: &TxEnvelope) -> Result<(), RpcError> {
+    if tx["from"].is_null() {
+        return Ok(());
+    }
+    let served: Address = parsed(tx, "from")?;
+    let signer = envelope.recover_signer().map_err(|error| {
+        RpcError::Unverified(format!("transaction signature does not recover: {error}"))
+    })?;
+    if served != signer {
+        return Err(RpcError::Unverified(format!(
+            "transaction is served from {served:#x} but its signature recovers {signer:#x}"
+        )));
+    }
+    Ok(())
+}
+
 fn transaction_type(tx: &Value) -> Result<u8, RpcError> {
     let ty = optional_quantity(tx, "type")?.unwrap_or_default();
     u8::try_from(ty).map_err(|_| RpcError::Malformed("transaction type exceeds a byte".to_owned()))
@@ -278,11 +311,17 @@ fn transaction_type(tx: &Value) -> Result<u8, RpcError> {
 /// Decode a block served by `eth_getBlockByNumber(number, true)` and the
 /// receipts `eth_getBlockReceipts` served for it, and check both.
 ///
+/// The withdrawals are checked by the rule of the block's chain family.
+///
 /// # Errors
 ///
 /// Returns an error for a response that is not a block or receipt list.
 #[allow(clippy::too_many_lines)]
-pub fn decode_block(block: &Value, receipts: &Value) -> Result<DecodedBlock, RpcError> {
+pub fn decode_block(
+    block: &Value,
+    receipts: &Value,
+    withdrawals_rule: WithdrawalsRule,
+) -> Result<DecodedBlock, RpcError> {
     let rpc_header: alloy_rpc_types_eth::Header<AnyHeader> = serde_json::from_value(block.clone())
         .map_err(|error| RpcError::Malformed(error.to_string()))?;
     let header: Header = rpc_header.inner.clone().into_header_with_defaults();
@@ -297,9 +336,18 @@ pub fn decode_block(block: &Value, receipts: &Value) -> Result<DecodedBlock, Rpc
             let ty = transaction_type(tx)?;
             let encoded = match rollup_transaction(ty, tx)? {
                 Some(bytes) => Some(bytes),
-                None => serde_json::from_value::<alloy_rpc_types_eth::Transaction>(tx.clone())
-                    .ok()
-                    .map(|transaction| transaction.inner.into_inner().encoded_2718()),
+                None => {
+                    match serde_json::from_value::<alloy_rpc_types_eth::Transaction>(tx.clone())
+                        .ok()
+                    {
+                        Some(transaction) => {
+                            let envelope = transaction.inner.into_inner();
+                            check_sender(tx, &envelope)?;
+                            Some(envelope.encoded_2718())
+                        }
+                        None => None,
+                    }
+                }
             };
             // A transaction that cannot be encoded cannot be checked, and
             // then nothing the block serves is.
@@ -326,6 +374,7 @@ pub fn decode_block(block: &Value, receipts: &Value) -> Result<DecodedBlock, Rpc
         )
     };
     let served_transactions = served.len();
+    let (withdrawals, withdrawals_check) = block_withdrawals(block, &header, withdrawals_rule)?;
 
     if receipts.is_null() {
         return Ok(DecodedBlock {
@@ -335,11 +384,13 @@ pub fn decode_block(block: &Value, receipts: &Value) -> Result<DecodedBlock, Rpc
                 header: check(header.hash_slow() == hash),
                 transactions_root,
                 receipts_root: Check::Unchecked("receipts not fetched".to_owned()),
+                withdrawals: withdrawals_check,
             },
             size_bytes: optional_quantity(block, "size")?.and_then(|size| u64::try_from(size).ok()),
             header,
             hash,
             transactions,
+            withdrawals,
             receipts: None,
         });
     }
@@ -409,6 +460,7 @@ pub fn decode_block(block: &Value, receipts: &Value) -> Result<DecodedBlock, Rpc
             hash,
             header: check(header.hash_slow() == hash),
             transactions_root,
+            withdrawals: withdrawals_check,
             receipts_root: check(
                 counts_match && blooms_hold && receipts_root == header.receipts_root,
             ),
@@ -417,6 +469,7 @@ pub fn decode_block(block: &Value, receipts: &Value) -> Result<DecodedBlock, Rpc
         header,
         hash,
         transactions,
+        withdrawals,
         receipts: Some(
             receipts
                 .into_iter()
@@ -425,6 +478,73 @@ pub fn decode_block(block: &Value, receipts: &Value) -> Result<DecodedBlock, Rpc
                 .collect(),
         ),
     })
+}
+
+/// A block's withdrawals and their check against the header's withdrawals
+/// root, by the chain family's rule.
+fn block_withdrawals(
+    block: &Value,
+    header: &Header,
+    rule: WithdrawalsRule,
+) -> Result<(Vec<leani_primitives::Withdrawal>, Check), RpcError> {
+    let served = match &block["withdrawals"] {
+        Value::Null => None,
+        Value::Array(list) => Some(list),
+        _ => return Err(RpcError::Malformed("withdrawals are not a list".to_owned())),
+    };
+    Ok(match rule {
+        WithdrawalsRule::Ethereum => match header.withdrawals_root {
+            None => (
+                Vec::new(),
+                Check::Unchecked("blocks before Shanghai commit to no withdrawals".to_owned()),
+            ),
+            Some(root) => match served {
+                None => (Vec::new(), Check::Mismatch),
+                Some(list) => {
+                    let parsed = list.iter().map(withdrawal).collect::<Result<Vec<_>, _>>()?;
+                    let check =
+                        check(alloy_consensus::proofs::calculate_withdrawals_root(&parsed) == root);
+                    let withdrawals = parsed
+                        .into_iter()
+                        .map(|withdrawal| leani_primitives::Withdrawal {
+                            index: withdrawal.index,
+                            validator_index: withdrawal.validator_index,
+                            address: address(withdrawal.address),
+                            amount_gwei: withdrawal.amount,
+                        })
+                        .collect();
+                    (withdrawals, check)
+                }
+            },
+        },
+        // OP Stack withdrawals are always empty. From Isthmus the header's root
+        // is the storage root of the L2-to-L1 message passer, which a block cannot check.
+        WithdrawalsRule::OpStack => match served {
+            Some(list) if !list.is_empty() => (Vec::new(), Check::Mismatch),
+            _ => (
+                Vec::new(),
+                Check::Unchecked("the OP Stack withdrawals root is a storage root".to_owned()),
+            ),
+        },
+        WithdrawalsRule::Other => (
+            Vec::new(),
+            Check::Unchecked("this chain family does not check withdrawals".to_owned()),
+        ),
+    })
+}
+
+fn withdrawal(json: &Value) -> Result<alloy_eips::eip4895::Withdrawal, RpcError> {
+    Ok(alloy_eips::eip4895::Withdrawal {
+        index: u64_quantity(json, "index")?,
+        validator_index: u64_quantity(json, "validatorIndex")?,
+        address: parsed(json, "address")?,
+        amount: u64_quantity(json, "amount")?,
+    })
+}
+
+fn u64_quantity(value: &Value, field: &str) -> Result<u64, RpcError> {
+    u64::try_from(quantity(value, field)?)
+        .map_err(|_| RpcError::Malformed(format!("{field} exceeds 64 bits")))
 }
 
 /// A receipt's EIP-2718 bytes. An op-stack deposit receipt's also hold its
@@ -475,8 +595,9 @@ fn material<T>(value: T, requested: bool) -> Material<T> {
     }
 }
 
-/// The frame of a checked block. Transaction senders are the endpoint's;
-/// the transactions root covers them only through each signature.
+/// The frame of a checked block. A signed transaction's sender was checked
+/// against its signature by `decode_block`; the other senders are part of
+/// the bytes the transactions root covers.
 ///
 /// # Errors
 ///
@@ -493,6 +614,7 @@ pub fn frame(
     if decoded.check.header != Check::Verified
         || decoded.check.receipts_root == Check::Mismatch
         || decoded.check.transactions_root == Check::Mismatch
+        || decoded.check.withdrawals == Check::Mismatch
     {
         return Err(RpcError::Unverified(format!("{:?}", decoded.check)));
     }
@@ -601,7 +723,7 @@ pub fn frame(
             transaction_type: receipt.r#type,
             transaction_index: index,
             encoded: Some(encoded.clone()),
-            success: Some(receipt.inner.receipt.status.coerce_status()),
+            success: receipt.inner.receipt.status.as_eip658(),
             gas_used: Some(cumulative.saturating_sub(previous_gas)),
             effective_gas_price: optional_quantity(receipt_json, "effectiveGasPrice")?.map(amount),
             blob_gas_used: optional_quantity(receipt_json, "blobGasUsed")?
@@ -619,6 +741,13 @@ pub fn frame(
         Check::Verified | Check::Mismatch => VerificationCheck::VERIFIED,
     };
     let receipts_root = match &decoded.check.receipts_root {
+        Check::Unchecked(reason) => VerificationCheck {
+            status: leani_primitives::CheckStatus::NotChecked,
+            detail: Some(reason.clone()),
+        },
+        Check::Verified | Check::Mismatch => VerificationCheck::VERIFIED,
+    };
+    let withdrawals_root = match &decoded.check.withdrawals {
         Check::Unchecked(reason) => VerificationCheck {
             status: leani_primitives::CheckStatus::NotChecked,
             detail: Some(reason.clone()),
@@ -664,7 +793,10 @@ pub fn frame(
         ),
         receipts: material(receipts, fetched(has_receipts, Capability::Receipts)),
         logs: material(logs, fetched(has_receipts, Capability::Logs)),
-        withdrawals: material(Vec::new(), requested(request, Capability::Withdrawals)),
+        withdrawals: material(
+            decoded.withdrawals.clone(),
+            requested(request, Capability::Withdrawals),
+        ),
         blob_sidecars: Material::Missing(MissingReason::NotRequested),
         traces: Material::Missing(MissingReason::Unsupported),
         state_diffs: Material::Missing(MissingReason::Unsupported),
@@ -691,7 +823,7 @@ pub fn frame(
             parent_continuity: VerificationCheck::VERIFIED,
             transactions_root,
             receipts_root,
-            withdrawals_root: VerificationCheck::NOT_CHECKED,
+            withdrawals_root,
             dataset_checksum: VerificationCheck::NOT_CHECKED,
             consensus_anchor: None,
         },
@@ -701,6 +833,8 @@ pub fn frame(
 
 #[cfg(test)]
 mod tests {
+    use alloy_consensus::Eip658Value;
+
     use super::*;
 
     fn sample() -> Value {
@@ -710,12 +844,22 @@ mod tests {
     #[test]
     fn served_nitro_blocks_check_against_their_roots() {
         let sample = sample();
-        let decoded = decode_block(&sample["block"], &sample["receipts"]).unwrap();
+        let decoded = decode_block(
+            &sample["block"],
+            &sample["receipts"],
+            WithdrawalsRule::Other,
+        )
+        .unwrap();
         assert!(decoded.check.verified(), "{:?}", decoded.check);
 
         let mut tampered = sample.clone();
         tampered["receipts"][0]["cumulativeGasUsed"] = Value::from("0x1");
-        let decoded = decode_block(&tampered["block"], &tampered["receipts"]).unwrap();
+        let decoded = decode_block(
+            &tampered["block"],
+            &tampered["receipts"],
+            WithdrawalsRule::Other,
+        )
+        .unwrap();
         assert_eq!(decoded.check.receipts_root, Check::Mismatch);
         let source = SourceId::new("json-rpc").unwrap();
         assert!(
@@ -738,11 +882,21 @@ mod tests {
         let sample: Value =
             serde_json::from_str(include_str!("fixtures/arbitrum-one-retryable-block.json"))
                 .unwrap();
-        let decoded = decode_block(&sample["block"], &sample["receipts"]).unwrap();
+        let decoded = decode_block(
+            &sample["block"],
+            &sample["receipts"],
+            WithdrawalsRule::Other,
+        )
+        .unwrap();
         assert!(decoded.check.verified(), "{:?}", decoded.check);
         let mut changed = sample.clone();
         changed["block"]["transactions"][1]["maxSubmissionFee"] = Value::from("0x1");
-        let decoded = decode_block(&changed["block"], &changed["receipts"]).unwrap();
+        let decoded = decode_block(
+            &changed["block"],
+            &changed["receipts"],
+            WithdrawalsRule::Other,
+        )
+        .unwrap();
         assert_eq!(decoded.check.transactions_root, Check::Mismatch);
     }
 
@@ -750,14 +904,26 @@ mod tests {
     fn a_transaction_that_cannot_be_checked_refuses_the_block() {
         let mut sample = sample();
         sample["block"]["transactions"][0]["type"] = Value::from("0x6f");
-        assert!(decode_block(&sample["block"], &sample["receipts"]).is_err());
+        assert!(
+            decode_block(
+                &sample["block"],
+                &sample["receipts"],
+                WithdrawalsRule::Other
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn transaction_hashes_come_from_the_checked_bytes() {
         let source = SourceId::new("json-rpc").unwrap();
         let framed = |sample: &Value| {
-            let decoded = decode_block(&sample["block"], &sample["receipts"]).unwrap();
+            let decoded = decode_block(
+                &sample["block"],
+                &sample["receipts"],
+                WithdrawalsRule::Other,
+            )
+            .unwrap();
             frame(
                 &decoded,
                 ChainId(4663),
@@ -788,19 +954,87 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_sender_of_a_signed_transaction_refuses_the_block() {
+        let sample: Value =
+            serde_json::from_str(include_str!("fixtures/unichain-block.json")).unwrap();
+        let decoded = decode_block(
+            &sample["block"],
+            &sample["receipts"],
+            WithdrawalsRule::OpStack,
+        )
+        .unwrap();
+        assert!(decoded.check.verified(), "{:?}", decoded.check);
+
+        // Index 1 is a signed legacy transaction: its signature fixes the sender.
+        let mut forged = sample.clone();
+        forged["block"]["transactions"][1]["from"] =
+            Value::from(format!("{:#x}", Address::repeat_byte(9)));
+        assert!(
+            decode_block(
+                &forged["block"],
+                &forged["receipts"],
+                WithdrawalsRule::OpStack
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_pre_byzantium_receipt_has_no_status() {
+        let sample = sample();
+        let mut decoded = decode_block(
+            &sample["block"],
+            &sample["receipts"],
+            WithdrawalsRule::Other,
+        )
+        .unwrap();
+        let (receipt, _, _) = &mut decoded.receipts.as_mut().unwrap()[0];
+        receipt.inner.receipt.status = Eip658Value::PostState(B256::repeat_byte(1));
+        let source = SourceId::new("json-rpc").unwrap();
+        let frame = frame(
+            &decoded,
+            ChainId(4663),
+            &source,
+            Finality::Unattested,
+            0,
+            None,
+        )
+        .unwrap();
+        let Material::Complete(receipts) = &frame.receipts else {
+            panic!("complete receipts");
+        };
+        assert_eq!(receipts[0].success, None);
+    }
+
+    #[test]
     fn served_op_stack_blocks_check_against_their_roots() {
         let sample: Value =
             serde_json::from_str(include_str!("fixtures/unichain-block.json")).unwrap();
-        let decoded = decode_block(&sample["block"], &sample["receipts"]).unwrap();
+        let decoded = decode_block(
+            &sample["block"],
+            &sample["receipts"],
+            WithdrawalsRule::OpStack,
+        )
+        .unwrap();
         assert!(decoded.check.verified(), "{:?}", decoded.check);
 
         let mut minted = sample.clone();
         minted["block"]["transactions"][0]["mint"] = Value::from("0x1");
-        let decoded = decode_block(&minted["block"], &minted["receipts"]).unwrap();
+        let decoded = decode_block(
+            &minted["block"],
+            &minted["receipts"],
+            WithdrawalsRule::OpStack,
+        )
+        .unwrap();
         assert_eq!(decoded.check.transactions_root, Check::Mismatch);
         let mut renumbered = sample;
         renumbered["receipts"][0]["depositNonce"] = Value::from("0x1");
-        let decoded = decode_block(&renumbered["block"], &renumbered["receipts"]).unwrap();
+        let decoded = decode_block(
+            &renumbered["block"],
+            &renumbered["receipts"],
+            WithdrawalsRule::OpStack,
+        )
+        .unwrap();
         assert_eq!(decoded.check.receipts_root, Check::Mismatch);
     }
 
@@ -808,14 +1042,24 @@ mod tests {
     fn regolith_receipts_roots_leave_deposit_nonces_out() {
         let sample: Value =
             serde_json::from_str(include_str!("fixtures/op-mainnet-regolith-block.json")).unwrap();
-        let decoded = decode_block(&sample["block"], &sample["receipts"]).unwrap();
+        let decoded = decode_block(
+            &sample["block"],
+            &sample["receipts"],
+            WithdrawalsRule::OpStack,
+        )
+        .unwrap();
         assert!(decoded.check.verified(), "{:?}", decoded.check);
     }
 
     #[test]
     fn checked_blocks_become_complete_frames() {
         let sample = sample();
-        let decoded = decode_block(&sample["block"], &sample["receipts"]).unwrap();
+        let decoded = decode_block(
+            &sample["block"],
+            &sample["receipts"],
+            WithdrawalsRule::Other,
+        )
+        .unwrap();
         let source = SourceId::new("json-rpc").unwrap();
         let frame = frame(
             &decoded,
@@ -845,6 +1089,151 @@ mod tests {
             Some(address(alloy_primitives::address!(
                 "a4b000000000000000000073657175656e636572"
             )))
+        );
+    }
+
+    fn unichain() -> Value {
+        serde_json::from_str(include_str!("fixtures/unichain-block.json")).unwrap()
+    }
+
+    fn withdrawal_list() -> Vec<alloy_eips::eip4895::Withdrawal> {
+        vec![
+            alloy_eips::eip4895::Withdrawal {
+                index: 7,
+                validator_index: 42,
+                address: Address::repeat_byte(3),
+                amount: 1_000_000,
+            },
+            alloy_eips::eip4895::Withdrawal {
+                index: 8,
+                validator_index: 43,
+                address: Address::repeat_byte(4),
+                amount: 5,
+            },
+        ]
+    }
+
+    /// The unichain block with `list` as its withdrawals. The withdrawals
+    /// root is the list's trie root, and the hash is the one the header
+    /// then has, so the block checks against its own header.
+    fn with_withdrawals(list: &[alloy_eips::eip4895::Withdrawal]) -> Value {
+        let mut block = unichain();
+        block["block"]["withdrawals"] = Value::Array(
+            list.iter()
+                .map(|withdrawal| {
+                    serde_json::json!({
+                        "index": format!("{:#x}", withdrawal.index),
+                        "validatorIndex": format!("{:#x}", withdrawal.validator_index),
+                        "address": format!("{:#x}", withdrawal.address),
+                        "amount": format!("{:#x}", withdrawal.amount),
+                    })
+                })
+                .collect(),
+        );
+        let root = alloy_consensus::proofs::calculate_withdrawals_root(list);
+        block["block"]["withdrawalsRoot"] = Value::from(format!("{root:#x}"));
+        let header = decode_block(
+            &block["block"],
+            &block["receipts"],
+            WithdrawalsRule::Ethereum,
+        )
+        .unwrap()
+        .header;
+        block["block"]["hash"] = Value::from(format!("{:#x}", header.hash_slow()));
+        block
+    }
+
+    fn framed(block: &Value, rule: WithdrawalsRule) -> Result<BlockFrame, RpcError> {
+        let decoded = decode_block(&block["block"], &block["receipts"], rule)?;
+        let source = SourceId::new("json-rpc").unwrap();
+        frame(&decoded, ChainId(1), &source, Finality::Unattested, 0, None)
+    }
+
+    #[test]
+    fn ethereum_withdrawals_decode_to_the_list_their_root_commits_to() {
+        let block = with_withdrawals(&withdrawal_list());
+        let frame = framed(&block, WithdrawalsRule::Ethereum).unwrap();
+        let Material::Complete(withdrawals) = &frame.withdrawals else {
+            panic!("complete withdrawals");
+        };
+        assert_eq!(withdrawals.len(), 2);
+        assert_eq!(withdrawals[0].index, 7);
+        assert_eq!(withdrawals[0].validator_index, 42);
+        assert_eq!(withdrawals[0].amount_gwei, 1_000_000);
+        assert_eq!(withdrawals[1].amount_gwei, 5);
+        assert_eq!(
+            frame.verification.withdrawals_root,
+            VerificationCheck::VERIFIED
+        );
+    }
+
+    #[test]
+    fn a_tampered_withdrawal_refuses_the_ethereum_block() {
+        let mut block = with_withdrawals(&withdrawal_list());
+        block["block"]["withdrawals"][0]["amount"] = Value::from("0x2");
+        let decoded = decode_block(
+            &block["block"],
+            &block["receipts"],
+            WithdrawalsRule::Ethereum,
+        )
+        .unwrap();
+        assert_eq!(decoded.check.withdrawals, Check::Mismatch);
+        assert!(framed(&block, WithdrawalsRule::Ethereum).is_err());
+    }
+
+    #[test]
+    fn an_ethereum_block_with_a_root_and_no_withdrawals_is_refused() {
+        let mut block = with_withdrawals(&withdrawal_list());
+        block["block"]
+            .as_object_mut()
+            .unwrap()
+            .remove("withdrawals");
+        let decoded = decode_block(
+            &block["block"],
+            &block["receipts"],
+            WithdrawalsRule::Ethereum,
+        )
+        .unwrap();
+        assert_eq!(decoded.check.withdrawals, Check::Mismatch);
+        assert!(framed(&block, WithdrawalsRule::Ethereum).is_err());
+    }
+
+    #[test]
+    fn an_ethereum_block_without_a_withdrawals_root_has_no_withdrawals() {
+        let frame = framed(&sample(), WithdrawalsRule::Ethereum).unwrap();
+        let Material::Complete(withdrawals) = &frame.withdrawals else {
+            panic!("complete withdrawals");
+        };
+        assert!(withdrawals.is_empty());
+        assert_eq!(
+            frame.verification.withdrawals_root.status,
+            leani_primitives::CheckStatus::NotChecked
+        );
+    }
+
+    #[test]
+    fn an_op_stack_block_with_withdrawals_is_refused() {
+        let block = with_withdrawals(&withdrawal_list());
+        let decoded = decode_block(
+            &block["block"],
+            &block["receipts"],
+            WithdrawalsRule::OpStack,
+        )
+        .unwrap();
+        assert_eq!(decoded.check.withdrawals, Check::Mismatch);
+        assert!(framed(&block, WithdrawalsRule::OpStack).is_err());
+    }
+
+    #[test]
+    fn an_op_stack_block_has_no_withdrawals_and_no_list_root_check() {
+        let frame = framed(&unichain(), WithdrawalsRule::OpStack).unwrap();
+        let Material::Complete(withdrawals) = &frame.withdrawals else {
+            panic!("complete withdrawals");
+        };
+        assert!(withdrawals.is_empty());
+        assert_eq!(
+            frame.verification.withdrawals_root.status,
+            leani_primitives::CheckStatus::NotChecked
         );
     }
 }

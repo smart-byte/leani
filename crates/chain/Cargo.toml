@@ -14,7 +14,8 @@ workspace = true
 
 [dependencies]
 alloy-consensus.workspace = true
-alloy-primitives.workspace = true
+alloy-primitives = { workspace = true, features = ["k256"] }
+alloy-rlp.workspace = true
 reth-chainspec.workspace = true
 reth-primitives-traits.workspace = true
 serde.workspace = true

@@ -1,10 +1,7 @@
 //! Normalize projected material after checking the complete execution
 //! commitments. Filtered material records a verified predicate over those inputs.
 
-use alloy_consensus::{
-    Block, EthereumReceipt, Header, Transaction as _, TxReceipt as _,
-    transaction::SignerRecoverable,
-};
+use alloy_consensus::{Block, Header, Transaction as _, transaction::SignerRecoverable};
 use alloy_eips::Encodable2718;
 use alloy_primitives::U256;
 use leani_primitives::{
@@ -73,7 +70,7 @@ pub(super) fn normalize_block(
     object: &CatalogObject,
     header: &Header,
     body: Option<&BlockBody>,
-    receipts: Option<&[EthereumReceipt]>,
+    receipts: Option<&[reth_era::ere::types::execution::SlimReceipt]>,
     observed_at_unix_ms: u64,
     parent_checked: bool,
     projection: &EraeProjection,
@@ -137,7 +134,9 @@ pub(super) fn normalize_block(
                     .ok_or_else(|| {
                         SourceError::CorruptFrame("eraE sender requires a body".to_owned())
                     })?
-                    .recover_signer()
+                    // Blocks before Homestead hold high-`s` signatures,
+                    // which EIP-2 refuses only from Homestead on.
+                    .recover_signer_unchecked()
                     .map_err(|error| SourceError::CorruptFrame(error.to_string()))?,
             )
         } else {
@@ -228,8 +227,10 @@ pub(super) fn normalize_block(
                     transaction_hash: TransactionHash::new(transaction.tx_hash().0),
                     transaction_type: receipt.tx_type as u8,
                     transaction_index,
-                    encoded: Some(receipt.with_bloom_ref().encoded_2718()),
-                    success: Some(receipt.success),
+                    encoded: Some(
+                        alloy_consensus::ReceiptEnvelope::from(receipt.clone()).encoded_2718(),
+                    ),
+                    success: receipt.status.as_eip658(),
                     gas_used: Some(gas_used),
                     effective_gas_price: Some(quantity(U256::from(
                         transaction.effective_gas_price(header.base_fee_per_gas),
