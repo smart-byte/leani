@@ -803,9 +803,9 @@ setting, write a configuration for `leani serve`.")]
   leani archive publish --corpus /srv/leani/corpus --periods /srv/leani/periods \\
     --key-file ./publisher.key --out /srv/upload
 
-Upload `--out` first, keeping the files of the release before, then the
-corpus's `release.json` and `release.json.sig` once enough signers have
-signed it.")]
+Once enough signers have signed the release, use `leani archive upload` to
+publish the files and switch the signed head. Keep the files named by the
+previous release.")]
     Publish {
         /// The archive's root, its corpus directory.
         #[arg(long)]
@@ -835,11 +835,12 @@ signed it.")]
         jobs: NonZeroUsize,
     },
     /// Upload what `leani archive publish` laid out in `--dir` to an
-    /// S3-compatible bucket, such as Cloudflare R2, then the corpus's
-    /// `release.json` and its signature last, so a node reads a release only
-    /// once every file it names is there. A file the bucket holds at its size
-    /// is kept: a published name holds the root or digest of its bytes. The
-    /// access key comes from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
+    /// S3-compatible bucket with conditional writes, such as Cloudflare R2.
+    /// Once every file is there, switch the signed head. Allow a minute
+    /// on each side of a head change for caches to refresh. A file the
+    /// bucket holds at its size is kept because its name includes the
+    /// root or digest of its bytes. Read the credentials from
+    /// `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
     #[command(after_help = "Examples:
   leani archive upload --dir /srv/upload --release /srv/leani/corpus \\
     --to https://<account-id>.r2.cloudflarestorage.com/leani-archive/v1/ethereum-sepolia/")]
@@ -847,8 +848,8 @@ signed it.")]
         /// The directory `leani archive publish --out` laid out.
         #[arg(long)]
         dir: PathBuf,
-        /// The corpus directory holding the signed `release.json`, uploaded
-        /// last; without it, no release is written.
+        /// The corpus directory holding the signed `release.json`.
+        /// Omit this to upload the data files alone.
         #[arg(long)]
         release: Option<PathBuf>,
         /// The bucket and key prefix as a path-style S3 URL: the endpoint,

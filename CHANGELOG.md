@@ -194,8 +194,8 @@ record, and documented RPC contracts.
   logs) at once, against a node's default of 8.
 - Experimental: `leani archive upload` sends what `leani archive publish
   --out` laid out to an S3-compatible bucket, such as Cloudflare R2, named
-  by a path-style URL, then the corpus's `release.json` and its signature
-  last, so a node reads a release only once every file it names is there.
+  by a path-style URL. It switches the signed head once every file the
+  release names is there.
   Files the bucket holds at their size are kept, and a request the bucket
   drops or fails, an upload or a lookup, is made up to three times. A file
   that still fails does not end the upload of the others, up to eight such
@@ -867,8 +867,10 @@ record, and documented RPC contracts.
 ### Fixed
 
 - Archive publishers check the previous head, chain and sequence and use
-  conditional writes for releases, signatures and the eraE catalog. Following
-  refreshes a missing signature or a changed set of signers between eras.
+  conditional writes for releases, signatures and the eraE catalog. A switch
+  keeps both heads signed for a minute on each side of the change so caches
+  can refresh. A follower finishes interrupted switches, refuses another
+  writer's advance and repairs missing signatures between eras.
 - Readers validate the signature threshold when reopening a cached archive release.
 - `eth_simulateV1` skips the unrelated account reads that preceded a
   simulation on a remote archive, even for an empty block.

@@ -326,6 +326,7 @@ impl Publish {
             tracing::error!("a file failed verify: nothing was uploaded");
             return Ok(Exit::Failure);
         }
+        upload::finish_switch(&self.bucket, dir, &self.key_file).await?;
         release_held(dir, periods.as_deref(), logs.as_deref(), locator.as_deref())?;
         let release_path = dir.join(leani_archive::RELEASE);
         sign_held(&self.key_file, std::slice::from_ref(&release_path))?;
