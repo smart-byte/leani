@@ -24,6 +24,21 @@ record, and documented RPC contracts.
   endpoints the same way, and a backfill's P2P history verifies finality from
   them when peers fail the probe: Sepolia's peers serve no light-client data
   since its Gloas fork.
+- An archive release can publish its locator of transaction and block hashes
+  (`leani archive release`, `publish` and `verify --locator`, the corpus's own
+  `locator` by default when publishing), and a node reading a remote archive
+  without a locator of its own finds a historical transaction by hash through
+  it, one range read per segment. A locator is split by era into the whole
+  years, the whole periods of the newest year and the newest period, so a
+  release that adds an era uploads that period's buckets again, not the whole
+  locator. A release names the locator only once it places every era the
+  release names. A node checks each range it reads of a published bucket
+  against chunk hashes the release's locator manifest commits to, so bytes a
+  server changed fail the lookup instead of hiding a transaction, and a lookup
+  that finds more than 64 entries of one key fails. `leani archive release`
+  and a publishing `generate` refuse a locator with a bucket that is cut short
+  or out of order, and `verify --locator` checks each bucket's length and
+  order and its segment's hashes.
 - A node that proves state from execution peers asks them over `snap/2`
   (EIP-8189) as well as `snap/1`, whichever is newer of what a peer speaks.
   Both are offered on sessions only: the node's record names neither, so
@@ -40,6 +55,15 @@ record, and documented RPC contracts.
 - An eraE mirror may store an era file as pieces, `<file>.0000` on, which
   its catalog lists with their SHA-256 in place of the file, so a CDN that
   caches files only up to a size caches recent eras too.
+- Experimental: an archive can start at a base instead of genesis, such as the
+  last year of a chain, so it is generated, uploaded and rebuilt from the base
+  on. Once `leani archive generate corpus --base` has started a corpus at a
+  base its periods list, the steps after the corpus, `leani archive release`,
+  `verify` and `--publish-to` take it from the corpus's first era. Bases of
+  later years are built on it, its release names the genesis of the built-in
+  chain its chain ID names, and a node reads it, later bases included.
+  Etherscan-style account lists and Otterscan's creator and transaction
+  searches on such an archive begin at its first block.
 - Experimental: a logs corpus answers `eth_getLogs` for named contracts from
   each contract's logs per era, grouped by first topic, instead of every
   block's receipts, over up to 10,000 blocks a query where any other query
@@ -50,6 +74,45 @@ record, and documented RPC contracts.
   `[archive] remote` reads the one a server publishes in `logs/`. A node whose
   JSON-RPC has no other source of history refuses at startup a remote release
   without a logs corpus.
+- Experimental: a node reading a remote archive keeps the blocks finalized
+  after its release's head as a tail, in `archive/tail` in its data directory,
+  built from the block access lists execution peers send, so it reads state
+  between its release and the newest finalized block. A newer release moves
+  the tail onto its head; one whose blocks or changes differ from the tail's
+  is refused, and the node keeps the release it reads. The tail follows the
+  node's verified Beacon API or consensus P2P finality, so a node with another
+  finality source does not extend it, and after a restart it waits for the
+  first finalized block that finality verifies. Before the chain's Amsterdam
+  fork it waits for the fork without asking peers for access lists.
+- Experimental: `[archive.local] max_disk` keeps what reads fetched from a
+  remote archive on disk, in `archive/` in the data directory, least
+  recently used first out past that size; each range is checked against its
+  file's root again when read. `leani archive serve --max-disk` sets it, 20
+  GiB by default, and a remote logs corpus shares it. A file of at most 64
+  MiB, as an era's filters are, that a node fetched a megabyte of in ranges
+  is fetched whole in the background, one file at a time, and read from
+  that copy after; whole files take at most half the size. What the node's
+  eraE source read to open a file is kept there too, so a block of an era
+  the node opened before, in this run or an earlier one, costs no opening
+  again.
+- Experimental: a node whose configuration names `[archive.remote]`, as one
+  that runs processors or a backfill on a published archive does, keeps the
+  index bundles the server lists in its data directory, as `leani archive
+  serve` does: it downloads them when it first starts and with each release
+  that lists others. `index = false` under `[archive.remote]` does without
+  them, and a directory `[archive] index` names is read instead.
+- Experimental: a node reading a remote archive tries each range request up to
+  three times and keeps 256 in flight, and up to 1,024 while more of them
+  bring more answers a second. It speaks HTTP/2 to a server that offers it,
+  over one connection for every 16 requests in flight, since one connection
+  carries about 10 MB a second of range answers whatever the line, and
+  HTTP/1.1 to any other. A walk asks for the filter chunks of the files it
+  will cross while no thread waits for each, and what memory answers is read
+  with no thread at all. `eth_call`s of distinct holders' USDC balances at
+  block 26,540,000 of the published Mainnet archive, asked of a fresh node:
+  250 to 370 first calls a second over 64 connections, bound by the network,
+  and 2,750 to 3,000 a second asked a second time over 32 connections; on a 1
+  Gbit/s line, 3,350 first calls a second over 256 connections.
 - Experimental: a reducer whose chain state read cannot be answered now is
   tried again instead of failing its processor. Such a read, of a proof no
   peer gave within a few seconds, a block not attested or covered by no
@@ -166,6 +229,26 @@ record, and documented RPC contracts.
   and once a year without their era files. A read that finds a segment or a
   key index of its release gone, as after a newer release replaced it, reads
   the eras by their filters instead.
+- Experimental: a remote archive is read through its signed `release.json`,
+  one generation naming its chain, head and the digest of each manifest, each
+  published under its digest: `[archive.remote] threshold` (and `archive serve
+  --threshold`) sets how many of `signers` must have signed it, a node checks
+  every manifest against it before reading any, keeps the newest release by
+  chain and trust in `archive/releases.json`, refuses an older one or another
+  of the same sequence, and warns about one older than 30 days. A running node
+  reads the release again every ten minutes and reads a newer one once its
+  archive and logs open, refusing one that ends before the head it read or
+  names another block there. `leani archive release` writes the release over a
+  corpus's anchored whole eras, keeping the last one when nothing it names
+  changed, and `leani archive sign` signs it. A read ends its walk only at a
+  base the periods listing names as checked, and history frames of blocks an
+  archive holds count only under the hash its signed files give each block, so
+  an eraE mirror cannot change a block under signed state. A node that reads a
+  release while its publisher is replacing it, so that the signature is of the
+  release before, reads both once more. A manifest that lists more than 1,024
+  index bundles or one over 4 GiB, a locator of more than three segments, an
+  era file without blocks, and a range answered with other bytes than asked
+  are refused.
 - A BSC chain entry (`bsc-mainnet`) and its Parlia seal check: the validator
   that sealed a header is recovered from it, BSC's per-block trust anchor. BSC
   execution P2P is not wired yet (it needs BSC's status extension and fork
@@ -176,6 +259,11 @@ record, and documented RPC contracts.
 
 ### Changed
 
+- Archive lookups reuse the decoded index and the list of eras that
+  contain each requested address or storage key. Both share the
+  configured record cache budget.
+- Concurrent archive reads share verified filter hashes from the same
+  open file, reducing temporary memory use when a job starts.
 - Historical materializations and subscriptions stop reducing a batch
   when the next block would exceed the remaining delivery budget. They
   retry the prefix that fit and use observed delivery bytes to size the
@@ -193,6 +281,10 @@ record, and documented RPC contracts.
   measured JSON event sizes when building subscription batches.
 - Historical jobs that read chain state start with smaller commit batches
   and adjust their size as the time spent holding the writer changes.
+- Limited field history queries stop decoding data units in each archive
+  file once they have enough changes, even for frequently written slots.
+- Concurrent archive reads of the same byte range share a download even
+  when the node has no disk cache.
 - The build toolchain moves to Rust 1.100.0. Rebuilding the bundled Wasm
   processors changes their BLAKE3 hashes. When replacing an installed module,
   update its configured hash pin and rebuild its processor instance.
@@ -276,6 +368,14 @@ record, and documented RPC contracts.
   idempotency key was reused. Existing streams keep their IDs. Rust callers
   should read `stream_id` from `create_backfill_delivery_stream` instead of
   using the removed `backfill_delivery_stream_id` helper.
+- Archive readers sharing a range can join during the cache write and
+  still receive its bytes. Surviving readers share a replacement even
+  after repeated cancellations. An origin error reaches the waiting
+  readers once and leaves the next request free to retry. Invalidated
+  downloads cannot put rejected bytes back in the disk cache.
+- Archive readers reject a signed release whose log or period files
+  disagree with the state corpus at a shared ending height, or whose
+  manifests contradict the previous finalized head.
 - A reduction keeps its archive release through the final block hash
   check. Reads past the archive head that wait for the node to start
   its proof reader now return a retryable error at the read deadline.
@@ -318,6 +418,8 @@ record, and documented RPC contracts.
 - Delivery streams wake when a backfill fails or is cancelled, even
   when it has no more records. A delivery committed during a page read
   can be sent without waiting for a heartbeat.
+- Concurrent state lookups share the first open of a cold era. A reader
+  with a short deadline can stop waiting for another lookup to open it.
 - A paused history subscription wakes delivery maintenance even when
   the live stream is still running. Eligible acknowledged records can
   be pruned before their normal replay age.
@@ -325,6 +427,8 @@ record, and documented RPC contracts.
   transaction can now commit a prefix and resume after acknowledgement.
   Acknowledged records only count against storage limits, even while
   the node retains them for replay.
+- Readers waiting for the same archive range share one retry if the
+  first request fails or its caller stops.
 - Backfills can publish several progress boundaries in a single history
   transaction to honor the subscription's event, block and uncompressed
   JSON byte limits. A block that cannot fit fails before committing
@@ -333,6 +437,12 @@ record, and documented RPC contracts.
   delivery limits now lets the consumer acknowledge earlier batches before
   reporting the error. Reconnecting with tighter bounds no longer traps
   the consumer in a replay loop.
+- Archive reads ahead validate the returned byte range before caching it.
+  A server answering with the right length at the wrong offset can no
+  longer populate the cache with another range's bytes. The returned
+  interval must also fit any file size the server reports.
+- Repeating an archived storage read can use the cached word without
+  fetching the contract's entire storage.
 - A reducer using chain state refuses to commit when the state provider
   reports a different hash for the block it is reducing. A conflict
   aborts the whole historical batch before subscribers see any changes.
