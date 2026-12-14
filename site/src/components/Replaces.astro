@@ -1,12 +1,12 @@
 ---
-import { BLOBS_MONEY_URL } from '../config';
+import { ARCHIVE_URL, BLOBS_MONEY_URL } from '../config';
 
 const rows = [
   {
     instead: 'a metered RPC',
     title: 'JSON-RPC',
-    text: 'From your own node: blocks, transactions, receipts, logs, and subscriptions. Point viem at it.',
-    href: '/docs/guides/json-rpc/',
+    text: 'Read balances and storage, run contract calls and trace transactions. Point viem at your local RPC.',
+    href: ARCHIVE_URL,
   },
   {
     instead: 'a hosted indexer',
@@ -25,10 +25,9 @@ const rows = [
 <section id="replaces" class="wrap section" aria-labelledby="replaces-h">
   <h2 id="replaces-h"><span class="mono"># </span>What it replaces</h2>
   <p class="lede">
-    Your app needs a small slice of the chain: its contracts’ events, some
-    balances, the newest blocks. Leani gets that slice from public sources
-    on your own machine, so you stop renting it per request. We built it
-    for <a href={BLOBS_MONEY_URL}>blobs.money</a>, which paid a metered RPC
+    Use JSON-RPC for individual queries. When your app needs every change
+    over a range, an indexer can read logs and call contracts as it goes.
+    Both use the same archive. We built the indexer for <a href={BLOBS_MONEY_URL}>blobs.money</a>, which paid a metered RPC
     for millions of calls to fetch history that public datasets serve for free.
   </p>
   <div class="swap">
@@ -50,8 +49,8 @@ const rows = [
     </dl>
   </div>
   <p class="foot">
-    You pay for the machine it runs on, not per request. leani keeps no EVM
-    state, so keep a provider for <code>eth_call</code> and balances.
+    You pay for the machine, storage and bandwidth. See how to
+    <a href="/docs/guides/contract-calls/#pair-swaps-with-the-pools-state">pair swaps with the pool’s state</a>.
   </p>
 </section>
 
@@ -90,7 +89,6 @@ const rows = [
   .more { font-size: 0.8rem; margin-left: 0.35rem; }
   .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .foot { color: var(--ink-dim); max-width: 46rem; margin-top: 1.6rem; text-wrap: pretty; }
-  .foot code { font-family: var(--font-mono); font-size: 0.85em; color: var(--ink); }
   @media (max-width: 960px) {
     .swap { --rented: 12.5rem; --gap: 3rem; }
     dd { grid-template-columns: 1fr; }

@@ -96,7 +96,7 @@ For `eth_getLogs` with `blockHash` and state reads by hash, the archive can
 verify the locator's candidate against the full block hash in the corpus.
 A log source that covers the filter is still required.
 
-| Method | EVM-free support | Default behavior | Caveat |
+| Method | Support | Data source or default behavior | Caveat |
 |---|---|---|---|
 | `web3_clientVersion` | Exact | Local | — |
 | `net_version` | Exact | Local | — |

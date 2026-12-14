@@ -1,16 +1,14 @@
 ---
 name: leani
-description: Runs, queries, and extends leani (leani.dev), a self-hosted Ethereum indexing node and CLI. It follows Mainnet blocks over P2P with no API key, backfills historical ranges, and turns blocks, transactions, and logs into application data through processors, served over a local HTTP API, TypeScript SDK, and JSON-RPC subset. Use this skill whenever a task mentions leani, the `leani` command, a leani.toml, leani.dev, or @smart-byte/leani-sdk, or asks to answer a question from live or historical Ethereum data without a hosted RPC provider. Covers choosing a built-in processor and writing your own processor, as Wasm or native Rust, when none fits, which is the normal way to get data the built-ins do not provide.
+description: Runs, queries, and extends leani (leani.dev), a self-hosted Ethereum archive RPC and indexer. It serves historical contract state on demand, follows Mainnet with a light client and turns blocks, transactions, logs and state into application data through processors. Use this skill whenever a task mentions leani, the `leani` command, a leani.toml, leani.dev, or @smart-byte/leani-sdk, or asks to answer a question from live or historical Ethereum data without a hosted RPC provider. Covers choosing a built-in processor and writing your own processor, as Wasm or native Rust, when none fits, which is the normal way to get data the built-ins do not provide.
 license: MIT
 ---
 
 # Leani
 
-Leani is an Ethereum Mainnet indexing node you run yourself. It verifies
-consensus with a light client, reads execution data from P2P peers or public
-datasets, runs *processors* that turn blocks into application data, and keeps
-only their results. One binary provides the CLI, the node (`leani serve`), a
-native HTTP API with streaming, and a JSON-RPC subset.
+Run Leani as a Mainnet JSON-RPC endpoint (`leani archive serve`) or
+index application data with processors (`leani serve`). A configured
+indexer can use archive data too.
 
 The binary carries this guide for its own release: `leani guide` prints it and
 `leani guide processors` prints the processor reference. A skill copy can be
@@ -19,8 +17,16 @@ installed one. Binaries before 0.1.0-rc.7 have no `guide` command.
 
 ## Answer a question with leani
 
-A question about Ethereum data becomes a processor: it reads each block and
-keeps only the result the question needs. Work in this order:
+For a balance, a contract call, a trace or a local fork, start with
+[archive mode](https://leani.dev/docs/guides/archive-mode/) (experimental).
+`leani archive serve` listens at `http://127.0.0.1:8545`. It reads signed
+historical state on demand and runs calls locally. For live reads the light
+client needs a trusted checkpoint. Ask the user before accepting it.
+Use `--no-live` for historical reads alone. Check `leani_archiveStatus`
+for coverage and `leani_getCapabilities` for live readiness and methods.
+
+For a stream, an aggregate or a result to query again, use a processor.
+It reads each block and keeps only the result the question needs.
 
 1. **Use a built-in processor if one fits.** They cover block summaries,
    decoded contract events (`evm-events`), ERC-20 balances, transactions
@@ -51,14 +57,9 @@ keeps only the result the question needs. Work in this order:
 3. **Backfill the range, serve, and query.** Check coverage before you report
    a number.
 
-By default Leani keeps no EVM state, so it refuses `eth_call`,
-`eth_getBalance`, `eth_getCode`, `eth_getStorageAt`, `eth_estimateGas`, and
-traces unless a processor above, a proof endpoint, or archive mode answers
-them. Archive mode (experimental) answers historical state reads, `eth_call`,
-and traces from a published archive: see
-[archive mode](https://leani.dev/docs/guides/archive-mode/). Use an execution
-provider for the rest. Derived balances and prices are processor
-outputs with a documented scope, not a replacement for arbitrary state.
+An indexer alone can lack the state for a given call. Inspect the running
+node’s capabilities and coverage. Distinguish balances inferred from events
+from a direct `balanceOf` call at the requested block.
 
 ## Rules for running the CLI
 

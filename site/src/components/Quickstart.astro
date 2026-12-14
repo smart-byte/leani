@@ -159,8 +159,7 @@ const firstRows = session.rows.slice(0, 6);
 
   .install { display: flex; align-items: center; flex-wrap: wrap; gap: 0.4rem 1rem; margin-top: 0.5rem; padding: 0.6rem 0.6rem 0.6rem 1.1rem; background: var(--panel); border: 1px solid var(--panel-edge); border-radius: 10px; font-size: 0.85rem; }
   .install-label { color: var(--ink-dim); font-size: 0.7rem; letter-spacing: 0.08em; text-transform: uppercase; }
-  /* Grow but never shrink, so a narrow strip wraps instead of overlapping the copy button. */
-  .install .command { flex: 1 0 auto; white-space: pre; }
+  .install .command { flex: 1 0 auto; max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
   .install-more { font-size: 0.75rem; white-space: nowrap; }
   .tabs { display: flex; gap: 0.4rem; flex-wrap: wrap; margin-top: 0.6rem; margin-bottom: 0.75rem; }
   .tabs [role='tab'] {

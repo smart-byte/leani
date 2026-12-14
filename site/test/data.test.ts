@@ -170,3 +170,15 @@ describe('canned data', () => {
     ]);
   });
 });
+
+test('the archive balance stays at the most recent change through the selected block', async () => {
+  const { balances, first, last, sample } = await import('../src/lib/archive-balance');
+  expect(balances).toHaveLength(last - first + 1);
+  expect(balances[sample - first]).toMatchObject({ block: 26622095, changed: 26622092, value: '8,594,877.233818' });
+  expect(balances[26622097 - first]).toMatchObject({ changed: 26622097, value: '8,713,109.887289' });
+  for (const [i, row] of balances.entries()) {
+    expect(row.block).toBe(first + i);
+    expect(row.changed).toBeLessThanOrEqual(row.block);
+    if (row.block !== row.changed) expect(row.value).toBe(balances[i - 1].value);
+  }
+});

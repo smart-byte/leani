@@ -14,10 +14,13 @@ import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
 import PipelineSteps from '@docs/components/PipelineSteps.astro';
 import Diagram from '@docs/components/docs/Diagram.astro';
 
-Leani is an application-specific Ethereum indexing node. It does not synchronize
-Ethereum's execution state and then ask what your application needs. It declares
-the processor's material requirements first, obtains only sources capable of
-satisfying them, and retains only the products selected by lifecycle policy.
+Leani can answer a single Ethereum JSON-RPC request or index a range of
+blocks. [Archive mode](/docs/guides/archive-mode/) looks up the state each
+request needs and executes contract calls on your machine. The same state
+is available to [processors](/docs/guides/contract-calls/).
+
+For indexing, each processor declares what it needs. Leani obtains those
+inputs from capable sources and retains the results you select.
 
 <PipelineSteps />
 

@@ -10,7 +10,7 @@ const steps = [
 const inside = [
   ['Processors do the work', `${processorReference.processors.length} built in, or your own in Rust or Wasm.`, '/inside/#processors'],
   ['Storage is a policy', 'A million blocks fit in 9.5 MB when your database keeps the results.', '/inside/#storage'],
-  ['An exact RPC subset', 'Which methods a node answers, and which it refuses.', '/inside/#rpc'],
+  ['RPC trade-offs', 'Which reads need archive files, live peers or proofs.', '/inside/#rpc'],
 ] as const;
 
 const BLOCK = 12, FLOOR = 40;
@@ -22,7 +22,7 @@ const KEPT = new Set([3, 9]);
 ---
 <section id="how" class="section" aria-labelledby="how-h">
   <div class="wrap">
-    <h2 id="how-h"><span class="mono"># </span>How it works</h2>
+    <h2 id="how-h"><span class="mono"># </span>How indexing works</h2>
     <p class="lede">
       History and the live chain take the same four steps and meet without a
       gap. <a class="more" href="/docs/concepts/how-leani-works/">How leani works</a>
