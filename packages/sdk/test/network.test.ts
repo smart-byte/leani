@@ -400,12 +400,14 @@ describe("silent streams", () => {
   test("a failed lease renewal ends the session at once", async () => {
     // Audit M-D2: the renewal loop stopped at its first failure, which the
     // iterator noticed only when another record arrived.
+    let attempts = 0;
     const server = await listen(
       liveLane(
         (_connection, response) => {
-          response.write(liveHello({ leaseTtlMs: "150", heartbeatIntervalMs: "60000" }));
+          response.write(liveHello({ leaseTtlMs: "900", heartbeatIntervalMs: "60000" }));
         },
-        (response) =>
+        (response) => {
+          attempts += 1;
           json(response, 409, {
             error: {
               code: "consumer_session_lost",
@@ -413,7 +415,8 @@ describe("silent streams", () => {
               retryable: false,
               requestId: "req-2",
             },
-          }),
+          });
+        },
       ),
     );
     const session = await createBackfillSubscriptionClient({
@@ -428,23 +431,31 @@ describe("silent streams", () => {
     } catch (error) {
       caught = error;
     }
-    expect(caught).toMatchObject({ name: "LeaniError", code: "consumer_session_lost" });
-    // The first renewal, 50 ms in, ends the session.
+    expect(caught).toMatchObject({
+      name: "LeaniError",
+      code: "consumer_session_lost",
+      requestId: "req-2",
+      retryable: false,
+    });
+    expect(attempts).toBe(1);
     expect(Date.now() - started).toBeLessThan(1_000);
   });
 
   test("a transient renewal failure is retried while the lease holds", async () => {
     // Review: one failed renewal ended a healthy session.
     let renewals = 0;
+    let stream: ServerResponse;
     const server = await listen(
       liveLane(
         (_connection, response) => {
-          response.write(liveHello({ leaseTtlMs: "300", heartbeatIntervalMs: "60000" }));
-          setTimeout(() => response.write(liveBatch(3)), 600);
+          stream = response;
+          response.write(liveHello({ leaseTtlMs: "900", heartbeatIntervalMs: "60000" }));
         },
         (response) => {
           renewals += 1;
           json(response, renewals <= 2 ? 503 : 200, renewals <= 2 ? busy : {});
+          // Two retries and three successful renewals span the original lease.
+          if (renewals === 5) stream.write(liveBatch(3));
         },
       ),
     );
@@ -452,23 +463,19 @@ describe("silent streams", () => {
       baseUrl: server.url,
     }).streamLive("prices", "destination");
     try {
-      for await (const record of session) {
-        if (record.type === "batch") {
-          expect(record.fromBlock).toBe(3);
-          break;
-        }
-      }
+      const next = await session[Symbol.asyncIterator]().next();
+      expect(next.value).toMatchObject({ type: "batch", fromBlock: 3 });
     } finally {
       await session.close();
     }
-    expect(renewals).toBeGreaterThanOrEqual(3);
+    expect(renewals).toBeGreaterThanOrEqual(5);
   });
 
   test("a renewal that keeps failing ends the session before the lease lapses", async () => {
     const server = await listen(
       liveLane(
         (_connection, response) => {
-          response.write(liveHello({ leaseTtlMs: "300", heartbeatIntervalMs: "60000" }));
+          response.write(liveHello({ leaseTtlMs: "600", heartbeatIntervalMs: "60000" }));
         },
         (response) => json(response, 503, busy),
       ),
@@ -485,8 +492,62 @@ describe("silent streams", () => {
     } catch (error) {
       caught = error;
     }
-    expect(caught).toMatchObject({ name: "LeaniError", code: "busy", retryable: true });
+    expect(caught).toMatchObject({
+      name: "LeaniError",
+      code: "busy",
+      retryable: true,
+      requestId: "req-3",
+    });
     expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
+  test("a renewal timeout preserves the last retryable node error", async () => {
+    let attempts = 0;
+    const server = await listen(
+      liveLane(
+        (_connection, response) => {
+          response.write(liveHello({ leaseTtlMs: "600" }));
+        },
+        (response) => {
+          if (++attempts === 1) json(response, 503, busy);
+          // The second renewal gets no response before the lease ends.
+        },
+      ),
+    );
+    const session = await createBackfillSubscriptionClient({
+      baseUrl: server.url,
+    }).streamLive("prices", "destination");
+    await expect(session[Symbol.asyncIterator]().next()).rejects.toMatchObject({
+      name: "LeaniError",
+      code: "busy",
+      requestId: "req-3",
+      retryable: true,
+    });
+    expect(attempts).toBe(2);
+  });
+
+  test("a late renewal timer makes no request after the lease expires", async () => {
+    let attempts = 0;
+    const server = await listen(
+      liveLane(
+        (_connection, response) => {
+          response.write(liveHello({ leaseTtlMs: "1" }));
+        },
+        (response) => json(response, 503, busy),
+      ),
+    );
+    const session = await createBackfillSubscriptionClient({
+      baseUrl: server.url,
+      fetch: async (url, init) => {
+        if (init?.method === "POST") attempts += 1;
+        return fetch(url, init);
+      },
+    }).streamLive("prices", "destination");
+    await expect(session[Symbol.asyncIterator]().next()).rejects.toMatchObject({
+      name: "TransportError",
+      retryable: true,
+    });
+    expect(attempts).toBe(0);
   });
 
   test("a stream without a hello fails after the request deadline", async () => {
@@ -721,7 +782,7 @@ describe("redirects", () => {
   }
 
   test("a cross-origin redirect is refused, not followed", async () => {
-    // Audit SDK-2: following it sent the node's credentials to another origin.
+    // Following it sent the node's credentials to another origin.
     const { node, target } = await redirectingNode();
     const error = await createLeaniClient({ baseUrl: node.url, token: "node-secret" })
       .status()
@@ -809,7 +870,7 @@ describe("abort listeners", () => {
   }
 
   test("sessions, renewals, and subscriptions leave no listeners behind", async () => {
-    // Audit SDK-1: each renewal delay, and each session that failed to
+    // Each renewal delay, and each session that failed to
     // open, left an abort listener on a long-lived signal.
     const tracker = trackAbortListeners();
     try {
@@ -822,23 +883,36 @@ describe("abort listeners", () => {
       }
       expect(tracker.active(caller.signal)).toBe(0);
 
+      let stream: ServerResponse;
+      let renewals = 0;
       const server = await listen(
-        liveLane((_connection, response) => {
-          response.write(liveHello({ leaseTtlMs: "150", heartbeatIntervalMs: "60000" }));
-        }),
+        liveLane(
+          (_connection, response) => {
+            stream = response;
+            response.write(liveHello({ leaseTtlMs: "600", heartbeatIntervalMs: "60000" }));
+          },
+          (response) => {
+            json(response, 200, {});
+            renewals += 1;
+            if (renewals === 8) stream.write(liveBatch(1));
+          },
+        ),
       );
       const session = await createBackfillSubscriptionClient({
         baseUrl: server.url,
       }).streamLive("prices", "destination");
-      // About eight renewals, one every 50 ms.
-      await Bun.sleep(420);
-      const renewals = server.requests.filter(
-        (request) => request.method === "POST" && request.url.endsWith("/lease"),
-      ).length;
-      expect(renewals).toBeGreaterThanOrEqual(5);
-      // The stream read and the next renewal delay, not one per renewal.
-      expect(tracker.active()).toBeLessThanOrEqual(2);
-      await session.close();
+      try {
+        const next = await session[Symbol.asyncIterator]().next();
+        expect(next.value).toMatchObject({ type: "batch", fromBlock: 1 });
+        const posts = server.requests.filter(
+          (request) => request.method === "POST" && request.url.endsWith("/lease"),
+        );
+        expect(posts.length).toBeGreaterThanOrEqual(8);
+        // Only the stream and the current renewal may still hold listeners.
+        expect(tracker.active()).toBeLessThanOrEqual(2);
+      } finally {
+        await session.close();
+      }
 
       const sse = await listen((_request, response) => {
         response.writeHead(200, { "content-type": "text/event-stream" });

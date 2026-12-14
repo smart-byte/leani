@@ -105,7 +105,8 @@ export interface NodeStatus {
   chainId: number;
   uptimeSeconds: number;
   databaseBytes: number;
-  processor: ProcessorSummary;
+  /** The node's first processor; absent on a node that only serves an archive. */
+  processor?: ProcessorSummary;
   processors: ProcessorSummary[];
   readiness: Readiness;
 }
