@@ -11046,26 +11046,64 @@ mod tests {
         }
     }
 
+    /// The first stream cannot deliver a frame until the second one is open.
+    struct PipelinedChunks {
+        source: ScriptedHistorySource,
+        first: BlockRange,
+        second_opened: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl HistorySource for PipelinedChunks {
+        fn descriptor(&self) -> &SourceDescriptor {
+            self.source.descriptor()
+        }
+
+        async fn plan(
+            &self,
+            request: &DataRequest,
+        ) -> Result<leani_source_api::SourcePlan, SourceError> {
+            self.source.plan(request).await
+        }
+
+        async fn open(
+            &self,
+            chunk: &SourceChunk,
+            budget: SourceBudget,
+            cancellation: CancellationToken,
+        ) -> Result<leani_source_api::BlockFrameStream, SourceError> {
+            let frames = self.source.open(chunk, budget, cancellation).await?;
+            if chunk.range != self.first {
+                self.second_opened.notify_one();
+                return Ok(frames);
+            }
+            let second_opened = self.second_opened.clone();
+            Ok(futures::stream::once(async move {
+                second_opened.notified().await;
+                frames
+            })
+            .flatten()
+            .boxed())
+        }
+    }
+
     #[tokio::test]
     async fn coordinated_history_opens_later_chunks_before_processing_the_first() {
         let range = BlockRange::new(BlockNumber(1), BlockNumber(4)).expect("range");
         let all_frames = frames(range);
         let first_range = BlockRange::new(BlockNumber(1), BlockNumber(2)).expect("first range");
         let second_range = BlockRange::new(BlockNumber(3), BlockNumber(4)).expect("second range");
-        let source = Arc::new(ScriptedHistorySource::new(
+        let source = ScriptedHistorySource::new(
             fixture_source_descriptor("pipelined-history", range),
             vec![
                 ScriptedChunk {
                     range: first_range,
                     schema_version: "fixture-v1".to_owned(),
                     estimated_bytes: None,
-                    steps: std::iter::once(HistoryStep::Delay(Duration::from_millis(250)))
-                        .chain(
-                            all_frames[..2]
-                                .iter()
-                                .cloned()
-                                .map(|frame| HistoryStep::Frame(Box::new(frame))),
-                        )
+                    steps: all_frames[..2]
+                        .iter()
+                        .cloned()
+                        .map(|frame| HistoryStep::Frame(Box::new(frame)))
                         .collect(),
                 },
                 ScriptedChunk {
@@ -11079,7 +11117,12 @@ mod tests {
                         .collect(),
                 },
             ],
-        ));
+        );
+        let source = Arc::new(PipelinedChunks {
+            source,
+            first: first_range,
+            second_opened: Arc::default(),
+        });
         let pipeline_budget =
             HistoricalPipelineBudget::new(2, 2, 4 * 1_024 * 1_024).expect("pipeline budget");
         let coordinator = HistoricalMaterialCoordinator::new_with_pipeline_budget(
@@ -11115,16 +11158,14 @@ mod tests {
         .expect("job");
         let mut budget = default_source_budget();
         budget.max_in_flight_requests = 2;
-        let run =
-            tokio::spawn(async move { runtime.run(job, budget, CancellationToken::new()).await });
-        tokio::time::timeout(Duration::from_millis(100), async {
-            while source.open_calls() < 2 {
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-        })
+        let report = tokio::time::timeout(
+            Duration::from_secs(10),
+            runtime.run(job, budget, CancellationToken::new()),
+        )
         .await
-        .expect("both physical chunks should open while the first is delayed");
-        let report = run.await.expect("runtime task").expect("backfill");
+        .expect("the second chunk must open before the first delivers a frame")
+        .expect("backfill");
+        assert_eq!(source.source.open_calls(), 2);
         assert_eq!(report.frames_committed, 4);
     }
 
