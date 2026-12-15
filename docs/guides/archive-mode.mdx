@@ -1,6 +1,6 @@
 ---
 title: Run your own Ethereum archive RPC
-description: Connect a wallet, Anvil or rotki to Leani. Read historical balances and contract state, estimate gas and trace transactions with a local JSON-RPC endpoint.
+description: Connect a wallet, Anvil, rotki or Otterscan to a local Ethereum JSON-RPC endpoint. Read past balances and contract state, estimate gas and trace transactions.
 section: guides
 order: 21
 audience:
@@ -18,19 +18,35 @@ using the revision that matches these docs.
 leani archive serve
 ```
 
-Leani starts an Ethereum Mainnet JSON-RPC endpoint at
+Leani starts an unmetered Ethereum Mainnet JSON-RPC endpoint at
 `http://127.0.0.1:8545`. On first use, check and approve the proposed
 checkpoint. The light client uses it to follow consensus. You can now
-[connect a wallet](#connect-a-wallet), [fork Mainnet](#fork-mainnet-with-anvil)
-or [connect rotki](#connect-rotki).
+[connect a wallet](#connect-a-wallet), [fork Mainnet](#fork-mainnet-with-anvil),
+[connect rotki](#connect-rotki) or [enable Otterscan](#connect-otterscan).
 
-On first start, Leani downloads index files before it opens the RPC port.
-If you only need past blocks, you can skip that download and start
-without connecting to live peers.
+There are no API keys, per-call fees or monthly quotas. Your hardware and
+bandwidth determine throughput. Individual requests have
+[size and range limits](/docs/reference/ethereum-json-rpc/#transport-rules-and-limits).
+For a job across millions of blocks, [use the indexer](/#indexing).
+
+## Start with an empty directory
+
+You can start without a local copy of Ethereum. By default, Leani downloads
+index files before opening the RPC port. For a first historical query, run
+this command instead to skip the upfront download and live peer discovery.
 
 ```sh
 leani archive serve --no-live --no-index
 ```
+
+On an Apple M3 Max, the first [historical USDC balance](#read-a-past-balance)
+arrived **2.8 seconds** after starting this command. That was the median of
+five starts with empty data directories and the public Mainnet archive.
+We polled `eth_chainId` until the RPC responded, then called `balanceOf`.
+The five totals ranged from 2.4 to 3.1 seconds. After repeating the call,
+files in each data directory totaled 15 MB. The cache grows as you query
+more data. Timing depends on the network, contract and block. Live startup
+can take minutes.
 
 `--no-index` fetches individual indexes as needed. This starts faster,
 but the first call to a contract can take more network trips. Keep the
@@ -118,6 +134,32 @@ historical balances, contract calls and receipts. rotki uses separate explorer
 services to discover transactions for an address. Adding a custom node
 does not redirect those requests. See [the account API](#answer-etherscans-account-api) for
 clients with a configurable explorer URL.
+
+## Connect Otterscan
+
+Run [Otterscan](https://docs.otterscan.io/) locally to explore blocks,
+transactions and contracts. Start Leani with the optional explorer methods
+enabled. If you already have a server on port 8545, restart it with the flag.
+
+```sh
+leani archive serve --otterscan
+```
+
+Set `erigonURL` in [Otterscan’s configuration](https://github.com/otterscan/otterscan/blob/develop/public/config.json)
+to `http://127.0.0.1:8545`. Open the explorer on the same machine over
+loopback. For a different browser origin, allow only its exact origin with
+`--allow-origin`. Check the connection with Foundry.
+
+```sh
+cast rpc ots_getApiLevel --rpc-url http://127.0.0.1:8545
+cast rpc ots_getBlockDetails 26622095 --rpc-url http://127.0.0.1:8545
+```
+
+Expect API level `8` and a block containing 376 transactions. The
+[explorer methods](/docs/reference/ethereum-json-rpc/) cover archived blocks.
+Address searches can miss calls that left the account unchanged.
+The [Etherscan-style account API](#answer-etherscans-account-api) is a
+separate option.
 
 ## How the archive works
 

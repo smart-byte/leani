@@ -63,8 +63,6 @@ a:hover { text-decoration-thickness: 2px; }
   display: inline-block; padding: 0.7rem 1.4rem; border-radius: 6px;
   font-family: var(--font-mono); font-size: 0.95rem; text-decoration: none;
 }
-.btn-primary { background: var(--accent); color: #06130c; }
-.btn-primary:hover { filter: brightness(1.1); }
 .btn-ghost { border: 1px solid var(--panel-edge); color: var(--ink); }
 .btn-ghost:hover { border-color: var(--accent-dim); }
 
