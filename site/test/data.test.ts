@@ -173,23 +173,40 @@ describe('canned data', () => {
 
 test('the indexer adds events over a range and takes the balance at its last block', async () => {
   const { ranges, start } = await import('../src/lib/indexer-swaps');
-  const { formatUsdc } = await import('../src/lib/archive-balance');
+  const { balanceWindow } = await import('../src/lib/archive-balance');
   expect(start).toBe(26625011);
   expect(ranges).toHaveLength(24);
   expect(ranges[0]).toMatchObject({ blocks: 299, swaps: 219, end: 26625309 });
   expect(ranges.at(-1)).toMatchObject({ blocks: 7181, swaps: 7282, end: 26632191 });
-  expect(formatUsdc(ranges.at(-1)!.balance)).toBe('7,879,976.342965');
+  expect(balanceWindow(24).balances.at(-1)!.value).toBe('7,879,976.342965');
   for (const [i, row] of ranges.entries()) {
     expect(row.hours).toBe(i + 1);
     expect(row.end - start + 1).toBe(row.blocks);
     expect(row.blocks).toBeGreaterThan(ranges[i - 1]?.blocks ?? 0);
     expect(row.swaps).toBe((ranges[i - 1]?.swaps ?? 0) + row.events);
-    expect(Number.isSafeInteger(row.balance)).toBe(true);
+    const { first, last, sample, balances } = balanceWindow(row.hours);
+    expect(last).toBe(row.end);
+    expect(sample).toBe(last);
+    expect(first).toBe(last - 16);
+    expect(balances).toHaveLength(17);
+    expect(row.changes[0][0]).toBeLessThanOrEqual(first);
+    for (const [j, [block, raw]] of row.changes.entries()) {
+      expect(Number.isSafeInteger(raw)).toBe(true);
+      expect(block).toBeLessThanOrEqual(last);
+      if (j) expect(block).toBeGreaterThan(row.changes[j - 1][0]);
+    }
+    for (const [j, point] of balances.entries()) {
+      expect(point.block).toBe(first + j);
+      expect(point.changed).toBeLessThanOrEqual(point.block);
+      if (j && point.changed !== point.block) expect(point.value).toBe(balances[j - 1].value);
+      expect(Number.isFinite(point.y)).toBe(true);
+    }
   }
 });
 
 test('the archive balance stays at the most recent change through the selected block', async () => {
-  const { balances, first, last, sample } = await import('../src/lib/archive-balance');
+  const { balanceWindow } = await import('../src/lib/archive-balance');
+  const { balances, first, last, sample } = balanceWindow(24, 'guide');
   expect(balances).toHaveLength(last - first + 1);
   expect(balances[sample - first]).toMatchObject({ block: 26622095, changed: 26622092, value: '8,594,877.233818' });
   expect(balances[26622097 - first]).toMatchObject({ changed: 26622097, value: '8,713,109.887289' });
@@ -198,4 +215,16 @@ test('the archive balance stays at the most recent change through the selected b
     expect(row.changed).toBeLessThanOrEqual(row.block);
     if (row.block !== row.changed) expect(row.value).toBe(balances[i - 1].value);
   }
+});
+
+test('pinning an RPC window keeps it independent of the indexed range', async () => {
+  const { balanceWindow } = await import('../src/lib/archive-balance');
+  expect(balanceWindow(1, '12')).toEqual(balanceWindow(24, '12'));
+  expect(balanceWindow(24, '12')).toEqual(balanceWindow(12, 'auto'));
+  expect(balanceWindow(12, 'auto').balances.at(-1)).toMatchObject({
+    block: 26628598, changed: 26628598, value: '8,326,055.383682',
+  });
+  expect(balanceWindow(1, 'auto').balances.at(-1)).toMatchObject({
+    block: 26625309, value: '8,470,585.217732',
+  });
 });

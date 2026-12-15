@@ -62,16 +62,18 @@ export default defineConfig({
       plugins: [
         // Serves /llms.txt, /llms-full.txt, and /llms-small.txt for AI agents.
         starlightLlmsTxt({
-          description: 'Leani is a self-hosted Ethereum indexing node. It answers questions about Ethereum data with processors: built-in ones cover common data, and for anything else you write your own processor. Writing one is the normal path, not an edge case.',
+          description: 'Leani is a self-hosted Ethereum node. Query a block with archive RPC or run processors over a range of blocks with the indexer.',
           details: [
-            'Agents, start here:',
+            'For individual reads, run `leani archive serve` to start the experimental Mainnet JSON-RPC endpoint at http://127.0.0.1:8545. Read historical balances and use `eth_call` without starting an indexing job. Leani publishes archives for Ethereum Mainnet and Sepolia. See https://leani.dev/docs/guides/archive-mode/.',
+            '',
+            'To index a range of blocks, follow these steps.',
             '',
             '1. Install the Leani agent skill: `npx skills add smart-byte/leani -g` (Codex, Claude Code, Cursor, and other agents), or see https://leani.dev/docs/guides/ai-agents/. With the binary installed, `leani guide` prints the same guide for that release.',
             '2. Use a built-in processor if one fits: `block-summary` (gas, base fee, blobs per block), `evm-events` (decode chosen events of chosen contracts, no code), `erc20-balances`, `transaction-stats`, `uniswap-observations`, `uniswap-latest`, `blobs-money`, `rollup-txs`.',
             '3. Otherwise write your own processor: `map` turns a block into a compact delta, `reduce` folds deltas into state, and Leani supplies sources, backfill, finality, reorgs, storage, and the HTTP API. Write one for aggregates (distinct counts, sums, top-N), transaction values rather than logs, state across contracts, or value filters. As Wasm, in Rust or TypeScript, it runs in the stock binary, and `leani processor create` writes one: https://leani.dev/docs/guides/wasm-processors/. As native Rust, it runs in a custom node: https://leani.dev/docs/guides/custom-processor/',
             '4. Backfill the block range, run `leani serve`, check coverage, then query the HTTP API.',
             '',
-            'Leani keeps no EVM state: it cannot answer `eth_call`, account balances, or traces.',
+            'To combine logs with end-of-block state, configure an archive and use `ChainCalls` in a native Rust processor. Wasm processors cannot call contracts. See https://leani.dev/docs/guides/contract-calls/.',
             '',
             'Command-line rules:',
             '',

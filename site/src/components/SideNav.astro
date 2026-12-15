@@ -1,20 +1,20 @@
 ---
 interface Props { items?: [string, string][]; label?: string }
 
-const defaultItems: [string, string][] = [
-  ['#archive', 'archive RPC'],
-  ['#indexing', 'indexer'],
-  ['#demos', 'in production'],
+const sections: [string, string][] = [
   ['#how', 'how it works'],
+  ['#demos', 'in production'],
   ['#rollups', 'finality'],
   ['#quickstart', 'quickstart'],
 ];
 
-const { items = defaultItems, label = 'Sections' } = Astro.props;
+const { items, label = 'Sections' } = Astro.props;
+const rail = items ?? [['#products', 'pool replay'], ...sections];
+const menu = items ?? [['#indexing', 'indexer'], ['#archive', 'archive RPC'], ...sections];
 ---
 <nav class="sidenav mono over-hero" aria-label={label}>
   <ul>
-    {items.map(([href, label]) => (
+    {rail.map(([href, label]) => (
       <li><a href={href} data-target={href.slice(1)}>{label}</a></li>
     ))}
   </ul>
@@ -23,7 +23,7 @@ const { items = defaultItems, label = 'Sections' } = Astro.props;
 <details class="mobilenav mono">
   <summary aria-label={`${label} menu`}>≡</summary>
   <ul>
-    {items.map(([href, label]) => (
+    {menu.map(([href, label]) => (
       <li><a href={href}>{label}</a></li>
     ))}
   </ul>

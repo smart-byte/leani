@@ -51,14 +51,19 @@ test('the landing page offers an archive RPC walkthrough and shows state calls',
   expect(component('Hero')).toContain('href="#indexing"');
   expect(component('SideNav')).toContain("'#archive'");
   expect(component('SideNav')).toContain("'#indexing'");
-  expect(component('Archive')).toContain('type="range"');
-  expect(component('Archive')).toContain('--block <span data-height>{sample}</span>');
-  expect(component('Archive')).toContain('your wallet signed');
-  expect(component('Archive')).toContain('--allow-origin');
-  expect(component('Archive')).toContain('Mainnet and Sepolia');
-  expect(component('Archive')).toContain('--otterscan');
-  expect(component('Indexer')).toContain("href: '/docs/guides/json-rpc/'");
-  expect(component('Indexer')).toContain('id="index-hours"');
+  const details = component('ProductDetails');
+  expect(details).toContain('your wallet signed');
+  expect(details).toContain('--allow-origin');
+  expect(details).toContain('Mainnet and Sepolia');
+  expect(details).toContain('--otterscan');
+  expect(details).toContain("href: '/docs/guides/json-rpc/'");
+  const replay = component('PoolReplay');
+  expect(replay.match(/type="range"/g)).toHaveLength(2);
+  expect(replay).toContain('--block <span data-height>{sample}</span>');
+  expect(replay).toContain('id="index-hours"');
+  expect(replay).toContain('id="archive-block"');
+  expect(replay).toContain('value="auto"');
+  expect(replay).toContain('value="guide"');
 });
 
 test('preview builds do not offer a stable install for an unreleased RPC command', () => {
@@ -66,4 +71,12 @@ test('preview builds do not offer a stable install for an unreleased RPC command
   expect(hero).toContain("buildMetadata.mode === 'preview'");
   expect(hero).toContain("preview ? [ARCHIVE_COMMAND]");
   expect(hero).toContain('#build-from-source');
+});
+
+test('llms.txt directs agents to the archive and processor call guides', () => {
+  const config = readFileSync(new URL('../astro.config.mjs', import.meta.url), 'utf8');
+  expect(config).toContain('leani archive serve');
+  expect(config).toContain('/docs/guides/archive-mode/');
+  expect(config).toContain('/docs/guides/contract-calls/');
+  expect(config).not.toContain('cannot answer `eth_call`');
 });

@@ -1,4 +1,5 @@
 ---
+import BlockIcon from './BlockIcon.astro';
 import ChainList from './ChainList.astro';
 import EngineWorld from './EngineWorld.astro';
 import { ARCHIVE_COMMAND, ARCHIVE_URL, HOMEBREW_INSTALL, INSTALL_URL, LIMITATIONS_URL } from '../config';
@@ -21,18 +22,12 @@ const fastStart = `${ARCHIVE_URL}#start-with-an-empty-directory`;
       </p>
       <div class="cta">
         <a href="#archive">
-          <svg viewBox="0 0 74 28" aria-hidden="true">
-            {[0, 1, 2, 3, 4, 5].map(i => <rect x={1 + i * 12} y="9" width="9" height="10" rx="1.5" class:list={{ lit: i === 3 }} />)}
-            <path d="M37 3h9l-4.5 4z" />
-          </svg>
+          <BlockIcon mode="archive" />
           <span><b>Archive RPC</b>JSON-RPC at any block</span>
           <span class="jump" aria-hidden="true">↓</span>
         </a>
         <a href="#indexing">
-          <svg viewBox="0 0 74 28" aria-hidden="true">
-            {[0, 1, 2, 3, 4, 5].map(i => <rect x={1 + i * 12} y="9" width="9" height="10" rx="1.5" class:list={{ lit: i < 5 }} />)}
-            <path d="M1 22v3h57v-3" fill="none" stroke="currentColor" />
-          </svg>
+          <BlockIcon mode="indexing" />
           <span><b>Indexer</b>Process millions of blocks</span>
           <span class="jump" aria-hidden="true">↓</span>
         </a>
@@ -67,7 +62,12 @@ const fastStart = `${ARCHIVE_URL}#start-with-an-empty-directory`;
         <button type="button" class="chains" popovertarget="hero-chains" style="anchor-name: --hero-chains">
           <b>Index Ethereum + {ROLLUP_COUNT} rollups</b><span>OP Mainnet, Base, Arbitrum One, and more</span>
         </button>
-        <ChainList id="hero-chains" />
+        <ChainList id="hero-chains">
+          <p class="archive-coverage">
+            Leani’s public archives support full state access and <code>eth_call</code> only on{' '}
+            <strong>Ethereum Mainnet and Sepolia</strong>.
+          </p>
+        </ChainList>
       </li>
       <li><a href="/inside/#storage"><b>1M blocks → 9.5 MB</b><span>Peak node files for a blob index with external storage ↗</span></a></li>
       <li><b>MIT-licensed</b><span>Rust library and standalone node</span></li>
@@ -82,15 +82,16 @@ const fastStart = `${ARCHIVE_URL}#start-with-an-empty-directory`;
   h1 { font-size: clamp(2.4rem, 6vw, 4.2rem); max-width: 18ch; margin-top: 0.9rem; }
   .sub { color: var(--ink-dim); font-size: 1.15rem; max-width: 52ch; margin-top: 1.1rem; text-wrap: pretty; }
   .sub a { color: var(--ink); text-underline-offset: 0.2em; }
-  .cta { margin-top: 1.25rem; max-width: 24rem; border-top: 1px solid var(--panel-edge); }
+  .cta {
+    --block-icon-width: 4.65rem; --block-icon-height: auto; --block-outline: #42604f;
+    margin-top: 1.25rem; max-width: 24rem; border-top: 1px solid var(--panel-edge);
+  }
   .cta a {
     display: flex; align-items: center; gap: 1rem; padding: 0.75rem 0;
     border-bottom: 1px solid var(--panel-edge); text-decoration: none; font-size: 0.91rem; color: var(--ink-dim);
   }
   .cta b { display: block; color: var(--ink); font-size: 1.1rem; font-weight: 600; }
-  .cta svg { width: 4.65rem; flex: none; fill: currentColor; }
-  .cta rect:not(.lit) { fill: var(--panel-edge); stroke: #42604f; }
-  .cta svg, .jump, .cta a:hover b, .cta a:focus-visible b { color: var(--accent); }
+  .jump, .cta a:hover b, .cta a:focus-visible b { color: var(--accent); }
   .cta a:hover, .cta a:focus-visible { color: var(--ink); border-bottom-color: var(--accent-dim); }
   .jump { margin-left: auto; font-size: 1.4rem; }
 
@@ -136,6 +137,8 @@ const fastStart = `${ARCHIVE_URL}#start-with-an-empty-directory`;
   .chains { display: block; width: 100%; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: help; }
   .chains b { text-decoration: underline dotted color-mix(in srgb, var(--accent) 55%, transparent); text-underline-offset: 0.3em; }
   .chains:hover b { text-decoration-style: solid; }
+  .archive-coverage { border-top: 1px solid var(--panel-edge); margin-top: 0.75rem; padding-top: 0.75rem; }
+  .archive-coverage strong { color: var(--accent); font-weight: 600; }
 
   @media (max-width: 760px) {
     .stage { height: 24rem; }
@@ -150,7 +153,7 @@ const fastStart = `${ARCHIVE_URL}#start-with-an-empty-directory`;
     .command { font-size: 0.76rem; }
     .line { white-space: normal; overflow-wrap: anywhere; line-height: 1.4; }
     .cta a { gap: 0.65rem; font-size: 0.84rem; }
-    .cta svg { width: 3.65rem; }
+    .cta { --block-icon-width: 3.65rem; }
   }
   @media (max-width: 460px) {
     .stats { gap: 1.2rem 0.8rem; }

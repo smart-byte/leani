@@ -18,10 +18,12 @@ record, and documented RPC contracts.
 - `leani archive verify-signatures` authenticates a small file against
   explicit signers without fetching an archive. With `--network` it also
   checks the release format, chain ID and genesis hash.
-- The homepage compares an archive RPC call at one block with indexing a
-  range. Explore a Mainnet pool's balance and a day of swaps. The archive
-  guide covers fast historical startup, live proofs, signed history and
-  connecting wallets, Anvil, rotki and Otterscan.
+- The homepage pairs a day of Uniswap swaps with the pool's USDC balance.
+  Inspect the last 17 blocks of a selected range or choose an independent
+  archive RPC window. The archive guide covers fast historical startup,
+  live proofs, signed history and connecting wallets, Anvil, rotki and
+  Otterscan. The indexing tooltip identifies the two networks covered by
+  Leani's public state archives.
 - Consensus P2P finality (`finality.kind = "consensus_p2p"`) takes the
   network's light-client gossip: a finalized block or an attested head a peer
   gossips is verified and used at once, and a slot is asked of peers only
@@ -201,8 +203,8 @@ record, and documented RPC contracts.
   logs) at once, against a node's default of 8.
 - Experimental: `leani archive upload` sends what `leani archive publish
   --out` laid out to an S3-compatible bucket, such as Cloudflare R2, named
-  by a path-style URL. It switches the signed head once every file the
-  release names is there.
+  by a path-style URL, then the corpus's `release.json` and its signature
+  last, so a node reads a release only once every file it names is there.
   Files the bucket holds at their size are kept, and a request the bucket
   drops or fails, an upload or a lookup, is made up to three times. A file
   that still fails does not end the upload of the others, up to eight such
@@ -883,6 +885,8 @@ record, and documented RPC contracts.
   its recorded switch before the next export, refuses another writer's
   advance and repairs missing signatures between eras.
 - Readers validate the signature threshold when reopening a cached archive release.
+- The site's `llms.txt` now explains how to query historical state with
+  archive RPC and call contracts from native indexing processors.
 - `eth_simulateV1` skips the unrelated account reads that preceded a
   simulation on a remote archive, even for an empty block.
 - Archive state read failures keep file paths and origin diagnostics out of
