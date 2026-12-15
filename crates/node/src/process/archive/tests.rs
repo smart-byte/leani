@@ -28,7 +28,7 @@ use super::{
     chain_state::ArchiveChainState,
     generate::{
         GENERATE_LOCK, Publish, Run, bases_to_build, follow, generate_all, index_listed,
-        locator_from, logs_from, pruned, replay_logs, utc_year,
+        locator_ranges, logs_from, pruned, replay_logs, utc_year,
     },
     indexes::{addresses, index_addresses, keys},
     logs::{in_order, pinned_log_block},
@@ -108,6 +108,12 @@ pub(in crate::process) fn header_rlp(number: u64, state_root: BlockHash) -> Vec<
 /// Block `number`'s hash in a corpus whose state roots are zero.
 pub(in crate::process) fn hash(number: u64) -> BlockHash {
     BlockHash::new(alloy_primitives::keccak256(header_rlp(number, BlockHash::ZERO)).0)
+}
+
+fn located_blocks(first: u64, last: u64) -> Vec<(u64, B256, Vec<B256>)> {
+    (first..=last)
+        .map(|number| (number, B256::from(hash(number).0), Vec::new()))
+        .collect()
 }
 
 /// The head of a base whose last block is `listed`'s, in a corpus with
@@ -1885,7 +1891,7 @@ async fn publish_releases_only_what_verifies_and_lays_out_the_server() {
     };
     // A release names a locator that places every era it names.
     let first = read_corpus(&corpus).expect("manifest").files[0].clone();
-    add(&[(first.last_block, first.last_hash, Vec::new())]);
+    add(&located_blocks(first.first_block, last.last_block - 1));
     add(&[(last.last_block, last.last_hash, vec![located])]);
     let key = directory.path().join("publisher.key");
     fs::write(&key, alloy_primitives::hex::encode([0x42; 32])).expect("key");
@@ -2245,7 +2251,7 @@ fn verify_finds_a_changed_byte_in_a_record_no_read_touches() {
     assert!(matches!(verified(), Exit::Failure));
 }
 
-/// A release names the archive's locator only once it places the last
+/// A release names the archive's locator only once it places every
 /// block of every era the release names: a locator that lacks an era
 /// would answer that era's hashes as unknown. It keeps the locator the
 /// release before names while nothing else changed, unless that one's
@@ -2270,12 +2276,10 @@ fn a_release_names_only_a_locator_that_places_every_era() {
         .expect("anchor");
     drop(writer);
     let locator = corpus.join("locator");
-    let add = |file: &ManifestFile| {
+    let add = |first: u64, last: u64| {
         let opened = leani_archive::Locator::open(&locator);
         let mut adding = opened.adding(1 << 20).expect("adding");
-        adding
-            .add(&[(file.last_block, file.last_hash, Vec::new())])
-            .expect("add");
+        adding.add(&located_blocks(first, last)).expect("add");
         adding.finish().expect("finish");
     };
     let released = || {
@@ -2283,9 +2287,13 @@ fn a_release_names_only_a_locator_that_places_every_era() {
         let bytes = fs::read(corpus.join(leani_archive::RELEASE)).expect("release");
         leani_archive::Release::parse(&bytes).expect("parse")
     };
-    add(&manifest.files[1]);
+    let (first, second) = (&manifest.files[0], &manifest.files[1]);
+    add(second.first_block, second.last_block);
     assert_eq!(released().locator, None, "the locator lacks era 0");
-    add(&manifest.files[0]);
+    add(first.first_block, first.first_block);
+    add(first.first_block + 2, first.last_block);
+    assert_eq!(released().locator, None, "an interior block is missing");
+    add(first.first_block + 1, first.first_block + 1);
     let current = released().locator.expect("the locator places every era");
 
     let held = |name: &str| locator.join(Path::new(name).file_name().expect("name"));
@@ -2399,9 +2407,7 @@ fn a_release_refuses_an_anchor_of_another_hash_than_its_block() {
     assert!(release(&corpus, None, None, None).is_err());
 }
 
-/// The logs and locator steps fill what their files lack from the eraE
-/// mirror only where the mirror holds it: a mirror that starts after
-/// the first era they lack leaves them to a mirror that holds it.
+/// A local export can start with a catalog entry for an absent file.
 #[tokio::test]
 async fn steps_from_the_erae_mirror_leave_what_it_starts_after() {
     let directory = tempfile::tempdir().expect("tempdir");
@@ -2429,6 +2435,41 @@ async fn steps_from_the_erae_mirror_leave_what_it_starts_after() {
     let stepped = run.mirrored_steps().await;
     assert!(matches!(stepped, Ok(Exit::Success)), "{stepped:?}");
     assert!(!dir.join("logs").exists() && !dir.join("locator").exists());
+}
+
+#[tokio::test]
+async fn a_missing_early_era_does_not_hide_a_later_locator_gap() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let dir = corpus(directory.path(), 2);
+    let mirror = directory.path().join("erae");
+    fs::create_dir(&mirror).expect("mirror");
+    let name = leani_source_erae::export::era_filename("mainnet", 1, hash(2 * BLOCKS_PER_ERA - 1));
+    fs::write(mirror.join(&name), b"truncated").expect("era");
+    fs::write(
+        mirror.join(leani_source_erae::CATALOG_FILE),
+        format!("{}  {name}\n", "42".repeat(32)),
+    )
+    .expect("catalog");
+    let run = Run {
+        dir,
+        state: directory.path().join("state"),
+        to_block: None,
+        endpoint: Some(Url::from_directory_path(&mirror).expect("url")),
+        exports: None,
+        config: directory.path().join("leani.toml"),
+        chain: leani_chain::ChainRegistry::standard()
+            .get("mainnet")
+            .expect("chain"),
+        publish: None,
+    };
+    let error = run
+        .mirrored_steps()
+        .await
+        .expect_err("the second era is corrupt");
+    assert!(
+        format!("{error:#}").contains("read blocks 8192"),
+        "{error:#}"
+    );
 }
 
 /// `leani archive verify` checks an era's reads file with its era: it
@@ -3077,10 +3118,16 @@ fn every_step_goes_on_from_what_it_finds() {
     write_logs(whole.first_block, whole.last_block);
     write_logs(partial.first_block, partial.last_block - 5);
     assert_eq!(logs_from(&corpus, &logs).expect("logs"), Some(3));
+    let missing = |eras: &[u64]| {
+        locator_ranges(&manifest.files, &locator, &eras.iter().copied().collect()).expect("locator")
+    };
+    assert_eq!(missing(&[0, 1, 2, 3]), [(0, last)]);
     assert_eq!(
-        locator_from(&corpus, &locator).expect("locator"),
-        Some((0, last))
+        missing(&[0, 2, 3]),
+        [(0, manifest.files[0].last_block), (whole.first_block, last)]
     );
+    assert_eq!(missing(&[2]), [(whole.first_block, whole.last_block)]);
+    assert!(missing(&[]).is_empty());
     let opened = leani_archive::Locator::open(&locator);
     let mut adding = opened.adding(1 << 20).expect("adding");
     for file in &manifest.files[..2] {
@@ -3089,19 +3136,16 @@ fn every_step_goes_on_from_what_it_finds() {
             .expect("add");
     }
     adding.finish().expect("finish");
-    assert_eq!(
-        locator_from(&corpus, &locator).expect("locator"),
-        Some((manifest.files[2].first_block, last))
-    );
+    assert_eq!(missing(&[0, 1, 2, 3]), [(whole.first_block, last)]);
     let mut adding = opened.adding(1 << 20).expect("adding");
     adding
         .add(&[(partial.last_block, partial.last_hash, Vec::new())])
         .expect("add");
     adding.finish().expect("finish");
     assert_eq!(
-        locator_from(&corpus, &locator).expect("locator"),
-        Some((manifest.files[2].first_block, last)),
-        "an era the replay added after one eraE has yet to add"
+        missing(&[0, 1, 2, 3]),
+        [(whole.first_block, whole.last_block)],
+        "skip the partial era replay already added after the gap"
     );
     let out = directory.path().join("periods");
     assert_eq!(bases_to_build(&corpus, &out).expect("bases"), [1]);

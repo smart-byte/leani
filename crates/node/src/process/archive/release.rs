@@ -368,7 +368,28 @@ fn released_locator(
     directory: &Path,
     files: &[ManifestFile],
 ) -> Result<Option<leani_archive::ReleasePart>> {
-    let manifest = leani_archive::Locator::open(directory).manifest()?;
+    // Replay can start inside an era. Its last hash alone cannot attest
+    // to the earlier blocks.
+    let first = files.first().context("no whole era")?.first_block;
+    let words = usize::try_from(BLOCKS_PER_ERA / 64)?;
+    let mut missing = vec![u64::MAX; files.len() * words];
+    let manifest = leani_archive::Locator::open(directory).manifest_with_blocks(|block| {
+        if let Some(index) = block.checked_sub(first)
+            && let Ok(at) = usize::try_from(index / 64)
+            && let Some(word) = missing.get_mut(at)
+        {
+            *word &= !(1 << (index % 64));
+        }
+    })?;
+    if let Some((index, word)) = missing.iter().enumerate().find(|(_, word)| **word != 0) {
+        let block = first + index as u64 * 64 + u64::from(word.trailing_zeros());
+        warn!(
+            era = block / BLOCKS_PER_ERA,
+            block,
+            "release omits the locator because a block is missing. Rebuild its era with `archive generate locator`"
+        );
+        return Ok(None);
+    }
     if let Some(file) = unlocated(files, directory)? {
         warn!(
             era = file.first_block / BLOCKS_PER_ERA,

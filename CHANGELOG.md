@@ -875,6 +875,9 @@ record, and documented RPC contracts.
 
 ### Fixed
 
+- Archive generation fills locator gaps covered by the eraE mirror even
+  when it lacks earlier eras. A release omits the locator if any block
+  height is missing, including gaps inside an era.
 - Archive publishers reject bucket URLs containing user information, a
   query or a fragment before the destination is logged or saved.
 - Archive publishers check the previous head, chain and sequence and use

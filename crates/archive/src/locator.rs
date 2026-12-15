@@ -361,17 +361,19 @@ fn entry(
     Ok(entry)
 }
 
-/// The era of an entry's block.
-fn era_of(entry: &[u8; ENTRY_BYTES]) -> u64 {
+fn block_of(entry: &[u8; ENTRY_BYTES]) -> u64 {
     u64::from(u32::from_le_bytes(
         entry[8..12].try_into().unwrap_or_default(),
-    )) / BLOCKS_PER_ERA
+    ))
+}
+
+/// The era of an entry's block.
+fn era_of(entry: &[u8; ENTRY_BYTES]) -> u64 {
+    block_of(entry) / BLOCKS_PER_ERA
 }
 
 fn located(entry: &[u8; ENTRY_BYTES]) -> Located {
-    let block = u64::from(u32::from_le_bytes(
-        entry[8..12].try_into().unwrap_or_default(),
-    ));
+    let block = block_of(entry);
     let position = u16::from_le_bytes(entry[12..14].try_into().unwrap_or_default());
     match u16::from_le_bytes(entry[14..].try_into().unwrap_or_default()) {
         BLOCK => Located::Block { block },
@@ -612,6 +614,19 @@ impl Locator {
     /// repeated is named by its segment and bucket, and no hashes file is
     /// written for any segment.
     pub fn manifest(&self) -> Result<LocatorManifest, ArchiveError> {
+        self.manifest_with_blocks(|_| {})
+    }
+
+    /// Like [`Self::manifest`], visiting the height of each block entry
+    /// in bucket order during validation. Heights may repeat across hashes.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::manifest`]. Discard the visited heights on error.
+    pub fn manifest_with_blocks(
+        &self,
+        mut visit: impl FnMut(u64),
+    ) -> Result<LocatorManifest, ArchiveError> {
         let directory = self.directory()?;
         if directory.join(ADDING).exists() {
             return Err(ArchiveError::Invalid(format!(
@@ -631,7 +646,7 @@ impl Locator {
                         let path = bucket_path(&segment.path, bucket);
                         let bytes = fs::read(&path).map_err(|error| io(&path, error))?;
                         check_length(&name, bucket, bytes.len() as u64)?;
-                        check_order(&name, bucket, &mut None, &bytes)?;
+                        check_order(&name, bucket, &mut None, &bytes, &mut visit)?;
                         let digest = leani_retro_bal::digest(&bytes);
                         let (groups, bucket_chunks) = bucket_hashes(&bytes);
                         roots.push(leani_retro_bal::digest(&groups));
@@ -752,7 +767,7 @@ fn verify_segment(directory: &Path, name: &str) -> Result<(), ArchiveError> {
             let read = &mut buffer[..take];
             file.read_exact(read).map_err(|error| io(&path, error))?;
             remaining -= take as u64;
-            check_order(name, bucket, &mut last, read)?;
+            check_order(name, bucket, &mut last, read, &mut |_| {})?;
             if let Some(hashes) = hashes.as_mut() {
                 let (group, chunk_hashes) = bucket_hashes(read);
                 let held = same_at(hashes, groups_at, &group)
@@ -797,6 +812,7 @@ fn check_order(
     bucket: usize,
     last: &mut Option<[u8; ENTRY_BYTES]>,
     entries: &[u8],
+    visit: &mut impl FnMut(u64),
 ) -> Result<(), ArchiveError> {
     for entry in entries.as_chunks::<ENTRY_BYTES>().0 {
         if last.is_some_and(|last| last >= *entry) {
@@ -805,6 +821,9 @@ fn check_order(
                 bucket,
                 "has entries out of order or repeated",
             ));
+        }
+        if entry[14..] == BLOCK.to_le_bytes() {
+            visit(block_of(entry));
         }
         *last = Some(*entry);
     }

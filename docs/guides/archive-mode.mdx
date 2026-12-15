@@ -509,6 +509,14 @@ eraE mirror:
 leani archive generate locator --out /srv/leani/locator --from-block 0 --to-block 24518655 --erae-endpoint file:///srv/erae/
 ```
 
+When a mirror covers separate ranges, `leani archive generate` can add
+later eras while earlier ones are still missing. A release includes the
+locator only when it has an entry for every block height and finds the
+last block of each era by hash. If a replay started partway through an
+era, run the command above for that whole era using a mirror that has
+it. Repeating a range merges duplicate entries. The locator stores
+positions, so the node still needs the block data to answer a lookup.
+
 The locator is split by era into at most three segments of 256 buckets
 each: the whole years before the newest era's, the whole periods of 32 eras
 of its year, and its own period. An era added rewrites the last segment
@@ -900,6 +908,11 @@ separately. Use `archive verify` for the underlying data.
 
 The key in `--key-file` signs every generation. A co-signature covers only
 the exact bytes of one release. Plan a rotation before the next era closes.
+Readers verify signatures locally. A release cannot change the addresses
+they trust. If you distribute a binary with a replacement default, let
+readers upgrade while both signatures are available on the same release.
+Readers still using the old address alone cannot follow the next release
+signed only by its replacement.
 
 1. Pause the writer. Record the current release, its signatures, chain,
    sequence and head hash outside the publishing host.
