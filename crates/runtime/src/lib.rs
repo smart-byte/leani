@@ -11046,15 +11046,16 @@ mod tests {
         }
     }
 
-    /// The first stream cannot deliver a frame until the second one is open.
-    struct PipelinedChunks {
+    /// Hold the first stream until another chunk opens or the job is cancelled.
+    struct GatedChunks {
         source: ScriptedHistorySource,
         first: BlockRange,
+        first_polled: Arc<Notify>,
         second_opened: Arc<Notify>,
     }
 
     #[async_trait]
-    impl HistorySource for PipelinedChunks {
+    impl HistorySource for GatedChunks {
         fn descriptor(&self) -> &SourceDescriptor {
             self.source.descriptor()
         }
@@ -11072,14 +11073,22 @@ mod tests {
             budget: SourceBudget,
             cancellation: CancellationToken,
         ) -> Result<leani_source_api::BlockFrameStream, SourceError> {
-            let frames = self.source.open(chunk, budget, cancellation).await?;
+            let frames = self
+                .source
+                .open(chunk, budget, cancellation.clone())
+                .await?;
             if chunk.range != self.first {
                 self.second_opened.notify_one();
                 return Ok(frames);
             }
+            let first_polled = self.first_polled.clone();
             let second_opened = self.second_opened.clone();
             Ok(futures::stream::once(async move {
-                second_opened.notified().await;
+                first_polled.notify_one();
+                tokio::select! {
+                    () = second_opened.notified() => {}
+                    () = cancellation.cancelled() => {}
+                }
                 frames
             })
             .flatten()
@@ -11118,9 +11127,10 @@ mod tests {
                 },
             ],
         );
-        let source = Arc::new(PipelinedChunks {
+        let source = Arc::new(GatedChunks {
             source,
             first: first_range,
+            first_polled: Arc::default(),
             second_opened: Arc::default(),
         });
         let pipeline_budget =
@@ -16430,25 +16440,15 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
     async fn process_interruption_keeps_historical_job_resumable_after_reopen() {
         let range = BlockRange::new(BlockNumber(1), BlockNumber(3)).expect("range");
         let descriptor = fixture_source_descriptor("interruptible-history", range);
-        let delayed_source = Arc::new(ScriptedHistorySource::new(
-            descriptor.clone(),
-            vec![ScriptedChunk {
-                range,
-                schema_version: descriptor.schema_version.clone(),
-                estimated_bytes: None,
-                steps: std::iter::once(HistoryStep::Delay(Duration::from_secs(30)))
-                    .chain(
-                        frames(range)
-                            .into_iter()
-                            .map(|frame| HistoryStep::Frame(Box::new(frame))),
-                    )
-                    .collect(),
-            }],
-        ));
+        let delayed_source = Arc::new(GatedChunks {
+            source: ScriptedHistorySource::from_frames(descriptor.clone(), frames(range)),
+            first: range,
+            first_polled: Arc::default(),
+            second_opened: Arc::default(),
+        });
         let processor = Arc::new(BlockLocalCounter::default());
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("node.sqlite");
@@ -16483,18 +16483,15 @@ mod tests {
                 .run(interrupted_job, default_source_budget(), task_cancellation)
                 .await
         });
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while delayed_source.open_calls() == 0 {
-                tokio::task::yield_now().await;
-            }
+        let interrupted = tokio::time::timeout(Duration::from_secs(10), async {
+            delayed_source.first_polled.notified().await;
+            cancellation.cancel();
+            task.await.expect("runtime task")
         })
         .await
-        .expect("historical source opened");
-        cancellation.cancel();
-        assert!(matches!(
-            task.await.expect("runtime task"),
-            Err(RuntimeError::Cancelled)
-        ));
+        .expect("interrupt the job while waiting for its first frame");
+        assert!(matches!(interrupted, Err(RuntimeError::Cancelled)));
+        assert_eq!(delayed_source.source.open_calls(), 1);
         assert_eq!(
             store
                 .job(&job.id)
