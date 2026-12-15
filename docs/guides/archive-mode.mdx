@@ -843,6 +843,13 @@ reader incompatible versions.
 The writer refuses a malformed previous release, a chain or genesis change,
 a lower head, a different hash at the same height and different release
 bytes at the same or a lower sequence. An identical release is accepted.
+Both `archive upload --release` and a follower lock the writable corpus and
+record a head change in `.publishing-release.json` before updating the
+origin. After an interruption, keep this file and the signed release
+together. Repeat the command with the same release and destination. The
+writer clears the file after it confirms the release and its signatures.
+While the file exists, generating a replacement release is refused.
+
 A follower also checks the origin against its last successful receipt in
 `.uploaded-release.json`. It can finish its own pending switch on restart,
 even when the next era is ready. If the origin has advanced independently,
@@ -859,9 +866,9 @@ so later runs send only what is missing. A directory that uploaded to another
 bucket is refused.
 
 While a `generate` runs on an archive, `leani archive release`, `sign`,
-`publish` and `generate locator` on the same directory wait up to half a
-second for its lock, then fail with `another archive generate runs` and the
-directory.
+`publish`, `upload --release` and `generate locator` on the same directory
+wait up to half a second for its lock, then fail with
+`another archive generate runs` and the directory.
 
 ### Check a release offline
 

@@ -568,6 +568,7 @@ pub(super) async fn upload(
 ) -> Result<(usize, usize)> {
     use futures::StreamExt as _;
 
+    let _lock = release.map(super::generate::lock_archive).transpose()?;
     let files = files_under(directory)?;
     if let Some(name) = files.iter().map(|(name, _)| name.as_str()).find(|name| {
         *name == leani_archive::RELEASE
@@ -724,6 +725,69 @@ fn transition_signatures(
     Ok(combined)
 }
 
+/// A switch can outlive a process, a signer or a manual upload with no
+/// follow receipt. Keep the prior bytes until the last signature is trimmed.
+pub(super) const PENDING: &str = ".publishing-release.json";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pending {
+    version: u8,
+    destination: alloy_primitives::B256,
+    candidate: alloy_primitives::B256,
+    previous: Option<String>,
+}
+
+impl Pending {
+    fn open(corpus: &Path, bucket: &Bucket, candidate: &[u8]) -> Result<Option<Self>> {
+        let path = corpus.join(PENDING);
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        // A JSON string can encode one input byte in six bytes.
+        let bytes = read_pointer(&path, leani_archive::RELEASE_LIMIT * 6 + 512)?;
+        let plan: Self = serde_json::from_slice(&bytes).context("invalid pending release")?;
+        ensure!(
+            plan.version == 1
+                && plan.destination == leani_retro_bal::digest(bucket.url().as_bytes())
+                && plan.candidate == leani_retro_bal::digest(candidate),
+            "finish the pending publication with the same bucket and release first"
+        );
+        if let Some(prior) = &plan.previous {
+            ensure!(
+                prior.len() <= leani_archive::RELEASE_LIMIT,
+                "oversized pending release"
+            );
+            check_sequence(prior.as_bytes(), candidate)?;
+        }
+        Ok(Some(plan))
+    }
+
+    fn begin(
+        corpus: &Path,
+        bucket: &Bucket,
+        candidate: &[u8],
+        previous: Option<&[u8]>,
+    ) -> Result<()> {
+        let value = Self {
+            version: 1,
+            destination: leani_retro_bal::digest(bucket.url().as_bytes()),
+            candidate: leani_retro_bal::digest(candidate),
+            previous: previous
+                .map(std::str::from_utf8)
+                .transpose()?
+                .map(str::to_owned),
+        };
+        super::release::replace_synced(&corpus.join(PENDING), &serde_json::to_vec(&value)?)?;
+        fs::File::open(corpus)?.sync_all()?;
+        Ok(())
+    }
+
+    fn previous(&self) -> Option<&[u8]> {
+        self.previous.as_deref().map(str::as_bytes)
+    }
+}
+
 /// A later era may be ready by the time a writer restarts. Finish its
 /// interrupted switch before generating a release that would overwrite the
 /// only local copy of the pending head. Our signature at the origin means
@@ -732,11 +796,16 @@ pub(super) async fn finish_switch(bucket: &Bucket, corpus: &Path, key: &Path) ->
     use leani_archive::{RELEASE_LIMIT, SIGNATURE_LIMIT};
 
     let receipt = corpus.join(RECEIPT);
-    if !receipt.try_exists()? {
+    let path = corpus.join(leani_archive::RELEASE);
+    if !receipt.try_exists()? && !corpus.join(PENDING).try_exists()? {
         return Ok(());
     }
-    let path = corpus.join(leani_archive::RELEASE);
     let release = read_pointer(&path, RELEASE_LIMIT)?;
+    if Pending::open(corpus, bucket, &release)?.is_some() {
+        super::sign::sign_held(key, &[path])?;
+        put_release(bucket, corpus, true).await?;
+        return Ok(());
+    }
     let previous = read_pointer(&receipt, RELEASE_LIMIT)?;
     if release == previous {
         return Ok(());
@@ -758,19 +827,9 @@ pub(super) async fn finish_switch(bucket: &Bucket, corpus: &Path, key: &Path) ->
     Ok(())
 }
 
-/// Write the two mutable objects and confirm their contents at the origin.
-/// A follow run also checks its last receipt and skips unchanged objects.
-/// Returns the number of writes and the previous indexes when safe to prune.
-async fn put_release(
-    bucket: &Bucket,
-    corpus: &Path,
-    follow: bool,
-) -> Result<(usize, Option<BTreeSet<String>>)> {
-    use leani_archive::{RELEASE_LIMIT, SIGNATURE_LIMIT};
-
+fn checked_release(path: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
     let [release, signature] = release_names();
-    let bytes = read_pointer(&corpus.join(&release), RELEASE_LIMIT)?;
-    let signatures = read_pointer(&corpus.join(&signature), SIGNATURE_LIMIT)?;
+    let (bytes, signatures) = super::sign::signed_file(path)?;
     leani_archive::Release::parse(&bytes)
         .map_err(|reason| anyhow::anyhow!("invalid {release}: {reason}"))?;
     let lines = std::str::from_utf8(&signatures).context("invalid signature file")?;
@@ -783,11 +842,33 @@ async fn put_release(
             && lines.all(|line| !leani_archive::manifest_signers(&bytes, line).is_empty()),
         "{signature} must contain only signatures of {release}: sign the release again"
     );
+    Ok((bytes, signatures))
+}
+
+/// Write the two mutable objects and confirm their contents at the origin.
+/// A follow run also checks its last receipt and skips unchanged objects.
+/// Returns the number of writes and the previous indexes when safe to prune.
+async fn put_release(
+    bucket: &Bucket,
+    corpus: &Path,
+    follow: bool,
+) -> Result<(usize, Option<BTreeSet<String>>)> {
+    use leani_archive::{RELEASE_LIMIT, SIGNATURE_LIMIT};
+
+    let [release, signature] = release_names();
+    let (bytes, signatures) = checked_release(&corpus.join(&release))?;
 
     let mut signed = bucket.version(&signature, SIGNATURE_LIMIT as u64).await?;
     let held = bucket.version(&release, RELEASE_LIMIT as u64).await?;
     let current = held.as_ref().map(|object| object.bytes.as_slice());
     let unchanged = current == Some(&bytes);
+    let pending = Pending::open(corpus, bucket, &bytes)?;
+    if let Some(plan) = &pending {
+        ensure!(
+            unchanged || current == plan.previous(),
+            "the bucket no longer holds either side of the pending release"
+        );
+    }
     let receipt = corpus.join(RECEIPT);
     let last = if follow && receipt.try_exists()? {
         Some(read_pointer(&receipt, RELEASE_LIMIT)?)
@@ -815,9 +896,18 @@ async fn put_release(
         None
     };
 
-    // If the head switched before a crash, the receipt still identifies the older signatures.
-    let prior = if unchanged { last.as_deref() } else { current };
+    let prior = if unchanged {
+        pending
+            .as_ref()
+            .and_then(Pending::previous)
+            .or(last.as_deref())
+    } else {
+        current
+    };
     let both = transition_signatures(&bytes, &signatures, prior, signed.as_ref())?;
+    if !unchanged && pending.is_none() {
+        Pending::begin(corpus, bucket, &bytes, current)?;
+    }
     let mut written = 0;
     if !follow || signed.as_ref().is_none_or(|object| object.bytes != both) {
         bucket
@@ -852,6 +942,13 @@ async fn put_release(
     }
     if follow && last.as_deref() != Some(&bytes) {
         super::release::replace_synced(&receipt, &bytes)?;
+    }
+    if !unchanged || pending.is_some() {
+        // Persist the receipt before forgetting which switch made it.
+        let directory = fs::File::open(corpus)?;
+        directory.sync_all()?;
+        fs::remove_file(corpus.join(PENDING))?;
+        directory.sync_all()?;
     }
     Ok((written, previous))
 }
@@ -1983,6 +2080,106 @@ pub(super) mod tests {
                 next.0
             );
         }
+    }
+
+    /// Interrupt a real switch between two PUTs, leaving the archive and
+    /// bucket exactly as the next invocation will find them.
+    async fn interrupt_switch(dir: &Path, follow: bool, switched: bool) -> (Bucket, Objects, Puts) {
+        let key = "leani-archive/v1/ethereum-sepolia/release.json";
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let notify = Arc::clone(&arrived);
+        let (endpoint, objects, puts) = observed_bucket(None, move |name, _| {
+            if (name == key) == switched {
+                notify.notify_one();
+            }
+        })
+        .await;
+        let mut bucket = sepolia(&endpoint);
+        bucket.pointer_lifetime = std::time::Duration::from_millis(100);
+        let previous = signed_release(4, 1);
+        objects.lock().expect("objects").extend([
+            (key.to_owned(), previous.0),
+            (format!("{key}.sig"), previous.1.into_bytes()),
+        ]);
+        write_release(dir, &signed_release(5, 1));
+        tokio::select! {
+            biased;
+            () = arrived.notified() => {}
+            result = put_release(&bucket, dir, follow) => panic!("no interruption: {result:?}"),
+            () = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("switch timed out"),
+        }
+        let expected = signed_release(if switched { 5 } else { 4 }, 1);
+        assert_eq!(objects.lock().expect("objects")[key], expected.0);
+        puts.lock().expect("puts").clear();
+        (sepolia(&endpoint), objects, puts)
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_first_switch_needs_no_previous_receipt_to_finish() {
+        let key = "leani-archive/v1/ethereum-sepolia/release.json";
+        for follow in [false, true] {
+            let dir = tempfile::tempdir().expect("directory");
+            let (bucket, objects, _) = interrupt_switch(dir.path(), follow, true).await;
+            put_release(&bucket, dir.path(), follow)
+                .await
+                .expect("finish");
+            let next = signed_release(5, 1);
+            let held = objects.lock().expect("objects");
+            assert_eq!(held[key], next.0);
+            assert_eq!(
+                held[&format!("{key}.sig")],
+                format!("{}\n", next.1).as_bytes()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_change_or_lost_sidecar_cannot_discard_a_pending_head() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let key = "leani-archive/v1/ethereum-sepolia/release.json";
+        for (switched, lost) in [(false, false), (true, false), (true, true)] {
+            let dir = tempfile::tempdir().expect("directory");
+            let path = dir.path();
+            let receipt = path.join(RECEIPT);
+            fs::write(&receipt, signed_release(4, 1).0).expect("receipt");
+            let (bucket, objects, _) = interrupt_switch(path, true, switched).await;
+            if lost {
+                objects
+                    .lock()
+                    .expect("objects")
+                    .remove(&format!("{key}.sig"));
+            }
+            let private = path.join("signing.key");
+            fs::write(&private, alloy_primitives::hex::encode([9; 32])).expect("rotate");
+            fs::set_permissions(&private, fs::Permissions::from_mode(0o600)).expect("mode");
+            finish_switch(&bucket, path, &private)
+                .await
+                .expect("resume");
+            let next = signed_release(5, 1);
+            assert_eq!(fs::read(&receipt).expect("receipt"), next.0);
+            let held = objects.lock().expect("objects");
+            assert_eq!(held[key], next.0);
+            let signatures = std::str::from_utf8(&held[&format!("{key}.sig")]).expect("utf-8");
+            let (new, _) = leani_archive::sign_manifest(&next.0, &[9; 32]).expect("signer");
+            assert!(leani_archive::manifest_signers(&next.0, signatures).contains(&new));
+        }
+    }
+
+    #[tokio::test]
+    async fn another_candidate_cannot_claim_an_interrupted_switch() {
+        let dir = tempfile::tempdir().expect("directory");
+        let (bucket, _, puts) = interrupt_switch(dir.path(), true, false).await;
+        write_release(dir.path(), &signed_release(6, 1));
+        assert!(put_release(&bucket, dir.path(), true).await.is_err());
+        assert!(puts.lock().expect("puts").is_empty());
+        write_release(dir.path(), &signed_release(5, 1));
+        let (other, _, writes) = bucket_with_race(None).await;
+        assert!(
+            put_release(&sepolia(&other), dir.path(), true)
+                .await
+                .is_err()
+        );
+        assert!(writes.lock().expect("puts").is_empty());
     }
 
     #[tokio::test]

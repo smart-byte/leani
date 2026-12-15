@@ -5275,7 +5275,7 @@
                 "id": "release",
                 "long": "release",
                 "short": null,
-                "help": "The corpus directory holding the signed `release.json`. Omit this to upload the data files alone",
+                "help": "The writable corpus directory holding the signed `release.json`. A head change records a pending switch here. After an interruption, retry with the same release and destination. Omit this option to upload the data files alone",
                 "required": false,
                 "action": "Set",
                 "defaultValues": [],

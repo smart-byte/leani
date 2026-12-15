@@ -57,6 +57,10 @@ pub(super) fn release_held(
 ) -> Result<Exit> {
     use leani_archive::{PartKind, Release, ReleaseHead};
 
+    anyhow::ensure!(
+        !corpus.join(super::upload::PENDING).try_exists()?,
+        "finish the pending publication before creating another release"
+    );
     let mut manifest = read_corpus(corpus)?;
     let whole = whole_eras(&manifest)?.to_vec();
     let head = whole
