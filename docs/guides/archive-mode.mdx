@@ -68,11 +68,24 @@ is `1`. For an extension that sends an Origin header, start Leani
 with `--allow-origin` and that extension's exact origin. See
 [origin settings](#serve-a-remote-archive-with-one-command).
 
-Keep live following on. Check `leani_getCapabilities` for `liveReady`
-before relying on the latest balance or fee estimate. Recent state can
-come from peer proofs that Leani checks against a verified state root.
-Peers see the hashed keys requested. An optional proof endpoint sees
-the addresses and slots it proves.
+Keep live following on. Before using a wallet, check that the head is
+fresh and try a balance read. For example, with Foundry you can check
+the ETH held by the WETH contract.
+
+```sh
+cast rpc eth_syncing --rpc-url http://127.0.0.1:8545
+cast balance 0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2 --rpc-url http://127.0.0.1:8545
+```
+
+Wait for the first command to return `false`. A node can report
+`liveReady: true` while its head is stale. Even with a fresh head,
+the second command can take longer or fail if peers cannot yet supply a
+proof. Retry a missing proof as peers connect. Treat an unavailable
+balance as unknown.
+
+Leani checks recent state proofs against a verified state root. Peers
+see the hashed keys requested. An optional proof endpoint sees the
+addresses and slots it proves.
 
 Your wallet keeps the keys and signs transactions. By default Leani
 broadcasts a signed transaction to public peers. Set `--relay` to choose

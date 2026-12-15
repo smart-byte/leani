@@ -79,9 +79,13 @@ finalized height and the archive head, independently of raw-frame pruning.
 See [finality levels](/docs/concepts/coverage-finality-and-reorgs/#finality-levels-and-publish-modes).
 A node that knows no block
 reports `0x0`, as a fresh Ethereum client does; `eth_blockNumber` never
-fails for want of a head. A reported head can lag the network, while
-disconnected or on a historical-only node; consult `eth_syncing`, which
-reports `liveReady: false` then, before treating it as the network tip.
+fails for want of a head. Check `eth_syncing` before treating the reported
+head as the network tip. It returns `false` when the node is live and its
+canonical head is fresh. Otherwise it returns an object. Read
+`leani.reason` for `canonical_head_unknown`, `live_head_not_anchored` or
+`head_stale`. The last can occur with `leani.liveReady` still true.
+Neither readiness nor freshness guarantees that a peer can provide a
+particular state proof.
 
 For a number/range request outside the recent window, the router selects the
 lowest-priority viable `HistorySource`, enforces finality/trust and hard
@@ -106,7 +110,7 @@ A log source that covers the filter is still required.
 | `web3_sha3` | Exact | Local | Keccak-256 of the given bytes |
 | `eth_chainId` | Exact | Local | — |
 | `eth_blockNumber` | Exact for the known canonical chain | Canonical tip or finalized coverage | `0x0` before any block is known; never an unfinalized processor cursor |
-| `eth_syncing` | Exact for this node | Canonical head and live readiness | A disconnected or historical-only node does not claim live readiness |
+| `eth_syncing` | Exact for this node | Canonical head, live readiness and freshness | A historical-only node always returns a progress object |
 | `eth_getBlockByNumber` | Exact with body source | Recent/on-demand | Historical latency depends on backend |
 | `eth_getBlockByHash` | Exact with locator | Recent; optional index | Hash-to-chunk lookup otherwise expensive |
 | `eth_getBlockTransactionCount*` | Exact with body | Recent/on-demand | — |
