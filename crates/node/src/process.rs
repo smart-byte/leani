@@ -4415,6 +4415,7 @@ async fn monitor_mainnet_e2e(
             options.from_block,
             options.minimum_follow_blocks,
             options.max_head_age_seconds,
+            SystemTime::now(),
         )
         .await?;
         if let Some(observation) = observation {
@@ -4436,16 +4437,12 @@ async fn mainnet_e2e_observation(
     from_block: u64,
     minimum_follow_blocks: u64,
     max_head_age_seconds: u64,
+    now: SystemTime,
 ) -> Result<Option<MainnetE2eObservation>> {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     use leani_primitives::{BlockNumber, BlockRange};
     use leani_store_sqlite::HotColdHandoffState;
 
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    let now = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let mut latest_block = u64::MAX;
     let mut greatest_age = 0_u64;
     for processor in processors {
@@ -14046,11 +14043,6 @@ mod tests {
 
     #[tokio::test]
     async fn mainnet_e2e_observation_requires_verified_continuous_fresh_head() {
-        use std::{
-            sync::Arc,
-            time::{SystemTime, UNIX_EPOCH},
-        };
-
         use leani_primitives::{BlockNumber, BlockRange, ChainId, ProcessorCursor};
         use leani_store_sqlite::{SqliteStore, StoreConfig};
 
@@ -14061,15 +14053,10 @@ mod tests {
         .await
         .expect("store");
         let processor = Arc::new(BlockLocalCounter::default());
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
         let mut parent = leani_primitives::BlockHash::ZERO;
         let mut frames = Vec::new();
         for number in 0..=4 {
-            let mut frame = fixture_frame(number, parent);
-            frame.block.timestamp = now.saturating_sub(1);
+            let frame = fixture_frame(number, parent);
             parent = frame.block.hash;
             store
                 .store_recent_frame(&frame)
@@ -14107,12 +14094,15 @@ mod tests {
             .await
             .expect("verified handoff");
         let processors: Vec<Arc<dyn Processor>> = vec![processor];
-        let observation = mainnet_e2e_observation(&store, &processors, ChainId(1), 0, 2, 60)
-            .await
-            .expect("observation")
-            .expect("converged");
+        let observe = |age| {
+            let now = UNIX_EPOCH + Duration::from_secs(frames[4].block.timestamp + age);
+            mainnet_e2e_observation(&store, &processors, ChainId(1), 0, 2, 60, now)
+        };
+        let observation = observe(1).await.expect("observation").expect("converged");
         assert_eq!(observation.latest_block, 4);
-        assert!(observation.latest_block_age_seconds <= 2);
+        assert_eq!(observation.latest_block_age_seconds, 1);
+        assert!(observe(60).await.expect("at the limit").is_some());
+        assert!(observe(61).await.expect("past the limit").is_none());
     }
 
     #[tokio::test]
