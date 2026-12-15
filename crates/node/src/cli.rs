@@ -848,8 +848,10 @@ previous release.")]
         /// The directory `leani archive publish --out` laid out.
         #[arg(long)]
         dir: PathBuf,
-        /// The corpus directory holding the signed `release.json`.
-        /// Omit this to upload the data files alone.
+        /// The writable corpus directory holding the signed `release.json`.
+        /// A head change records a pending switch here. After an interruption,
+        /// retry with the same release and destination. Omit this option to
+        /// upload the data files alone.
         #[arg(long)]
         release: Option<PathBuf>,
         /// The bucket and key prefix as a path-style S3 URL: the endpoint,

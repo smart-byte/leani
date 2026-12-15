@@ -873,8 +873,9 @@ record, and documented RPC contracts.
 - Archive publishers check the previous head, chain and sequence and use
   conditional writes for releases, signatures and the eraE catalog. A switch
   keeps both heads signed for a minute on each side of the change so caches
-  can refresh. A follower finishes interrupted switches, refuses another
-  writer's advance and repairs missing signatures between eras.
+  can refresh. Both `archive upload --release` and followers resume interrupted
+  switches from a record in the writable corpus directory. A follower refuses
+  another writer's advance and repairs missing signatures between eras.
 - Readers validate the signature threshold when reopening a cached archive release.
 - `eth_simulateV1` skips the unrelated account reads that preceded a
   simulation on a remote archive, even for an empty block.
