@@ -138,17 +138,34 @@ clients with a configurable explorer URL.
 ## Connect Otterscan
 
 Run [Otterscan](https://docs.otterscan.io/) locally to explore blocks,
-transactions and contracts. Start Leani with the optional explorer methods
-enabled. If you already have a server on port 8545, restart it with the flag.
+transactions and contracts. This example starts at the latest archived
+block. If you already run Leani on port 8545, restart it with `--otterscan`
+to enable the explorer methods.
 
 ```sh
-leani archive serve --otterscan
+leani archive serve --no-live --no-index --otterscan
 ```
 
-Set `erigonURL` in [Otterscan’s configuration](https://github.com/otterscan/otterscan/blob/develop/public/config.json)
-to `http://127.0.0.1:8545`. Open the explorer on the same machine over
-loopback. For a different browser origin, allow only its exact origin with
-`--allow-origin`. Check the connection with Foundry.
+In another terminal, run [Otterscan’s Docker image](https://docs.otterscan.io/install/dockerhub).
+The browser calls Leani directly, so use the RPC URL as seen from the browser.
+
+```sh
+docker run --rm -p 127.0.0.1:5100:80 \
+  -e ERIGON_URL=http://127.0.0.1:8545 otterscan/otterscan:v2.11.0
+```
+
+Open `http://127.0.0.1:5100/block/26622095` on the same machine. Select
+**376 transactions** to inspect the transactions in this block.
+If you serve the static files yourself, set `erigonURL` in
+[`config.json`](https://raw.githubusercontent.com/otterscan/otterscan/v2.11.0/public/config.json)
+to `http://127.0.0.1:8545`. For a browser origin outside loopback, allow
+only its exact origin with `--allow-origin`.
+
+Otterscan can still contact external services such as Sourcify and Kleros
+for metadata. Review its [external data sources](https://docs.otterscan.io/config/options/external-data-sources)
+if you want to keep lookups local.
+
+You can also check the connection with Foundry.
 
 ```sh
 cast rpc ots_getApiLevel --rpc-url http://127.0.0.1:8545
