@@ -63,9 +63,18 @@ impl Bucket {
     ///
     /// # Errors
     ///
-    /// Returns an error for a `to` that names no bucket or is plain `http`
-    /// off loopback, and when the HTTP client cannot be built.
+    /// Returns an error if `to` has credentials, a query or a fragment,
+    /// names no bucket, uses plain HTTP off loopback or the HTTP client
+    /// cannot be built.
     pub(super) fn new(to: &Url, region: String, key_id: String, secret: String) -> Result<Self> {
+        // The destination is logged and stored in the upload ledger.
+        ensure!(
+            to.username().is_empty()
+                && to.password().is_none()
+                && to.query().is_none()
+                && to.fragment().is_none(),
+            "bucket URL must not contain credentials, a query or a fragment"
+        );
         let loopback = to.host().is_some_and(|host| match host {
             url::Host::Domain(name) => name == "localhost",
             url::Host::Ipv4(address) => address.is_loopback(),
@@ -73,14 +82,12 @@ impl Bucket {
         });
         ensure!(
             to.scheme() == "https" || (to.scheme() == "http" && loopback),
-            "{to} is no https:// URL of a bucket"
+            "bucket URL must use HTTPS except on loopback"
         );
         let mut parts = to.path().split('/').filter(|part| !part.is_empty());
         let name = parts
             .next()
-            .with_context(|| {
-                format!("{to} names no bucket: the endpoint, then /<bucket>/<prefix>/")
-            })?
+            .context("bucket URL must include /<bucket>/<prefix>/ after the endpoint")?
             .to_owned();
         let mut prefix = parts.collect::<Vec<_>>().join("/");
         if !prefix.is_empty() {
@@ -88,8 +95,6 @@ impl Bucket {
         }
         let mut endpoint = to.clone();
         endpoint.set_path("/");
-        endpoint.set_query(None);
-        endpoint.set_fragment(None);
         // A redirect would carry the bucket's files and signed requests to
         // another address.
         let client = reqwest::Client::builder()
@@ -1480,6 +1485,28 @@ pub(super) mod tests {
     /// The signature of AWS's documented example request (GET of
     /// `test.txt` with a range, in `us-east-1`). The access key ID is not
     /// signed, so a neutral one stands in for the example's.
+    #[test]
+    fn bucket_urls_never_copy_credentials_to_receipts_or_diagnostics() {
+        let base = Url::parse("https://example.invalid/bucket").expect("url");
+        let mut user = base.clone();
+        user.set_username("hidden").expect("username");
+        let mut password = base.clone();
+        password.set_password(Some("hidden")).expect("password");
+        for to in [
+            user,
+            password,
+            base.join("?token=hidden").expect("query"),
+            base.join("#hidden").expect("fragment"),
+            Url::parse("http://example.invalid/bucket?hidden").expect("http"),
+        ] {
+            let result = Bucket::new(&to, "auto".into(), "key".into(), "secret".into());
+            let Err(error) = result else {
+                panic!("unsafe bucket URL was accepted");
+            };
+            assert!(!format!("{error:#}").contains("hidden"));
+        }
+    }
+
     #[test]
     fn requests_are_signed_as_aws_signs_its_example() {
         let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";

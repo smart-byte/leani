@@ -873,6 +873,8 @@ record, and documented RPC contracts.
 
 ### Fixed
 
+- Archive publishers reject bucket URLs containing user information, a
+  query or a fragment before the destination is logged or saved.
 - Archive publishers check the previous head, chain and sequence and use
   conditional writes for releases, signatures and the eraE catalog. A switch
   keeps both heads signed for a minute on each side of the change so caches
