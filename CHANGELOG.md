@@ -8,6 +8,9 @@ record, and documented RPC contracts.
 
 ### Added
 
+- Operators can prepare an archive signer rotation offline with
+  `scripts/archive-rotation`. It checks an independently approved release
+  and its manifests before producing both sets of signatures for a handoff.
 - `leani archive repair-signatures` conditionally replaces the signatures
   of an unchanged release after a writer is lost during a switch. It checks
   both objects against saved copies and requires explicit trusted signers.
