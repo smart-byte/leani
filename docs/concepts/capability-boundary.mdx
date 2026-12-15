@@ -56,9 +56,11 @@ and still lack the material for a particular request.
    start if you only need a few calls. Cold reads can then take extra
    network trips. [Pin frequently used contracts](/docs/guides/archive-mode/#make-reads-faster)
    to keep more of their data on disk.
-3. Keep signing in your wallet. Leani can send signed transactions to public
-   peers or a configured relay. Pending filters cover transactions sent
-   through this node. There is no global mempool view.
+3. [Check the live head and try a balance read](/docs/guides/archive-mode/#connect-a-wallet).
+   A fresh head can arrive before peers can serve state proofs. Your wallet
+   signs transactions. Leani can send them to public peers or a configured
+   relay. Pending filters cover transactions sent through this node.
+   There is no global mempool view.
 4. Check proof and trace requirements. Archive files contain no Merkle trie.
    `eth_getProof` needs a provable, retained block. Only the documented tracers
    run. A missing input produces an error, never a synthetic zero balance.
