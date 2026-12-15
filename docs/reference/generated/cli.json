@@ -5562,6 +5562,143 @@
             "subcommands": []
           },
           {
+            "name": "repair-signatures",
+            "about": "Replace only the signatures of an unchanged release at the origin. Stop all writers first. Use this only to recover from an abandoned switch after verifying the release and the previous signatures. Allow a minute for cached copies of an older head to expire",
+            "usage": "Usage: leani archive repair-signatures [OPTIONS] --release <RELEASE> --previous-signatures <FILE> --network <NETWORK> --signer <ADDRESS> --to <TO>",
+            "arguments": [
+              {
+                "id": "release",
+                "long": "release",
+                "short": null,
+                "help": "Writable directory with the approved release.json and its replacement .sig",
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "previous_signatures",
+                "long": "previous-signatures",
+                "short": null,
+                "help": "Saved copy of the exact release.json.sig bytes currently at the origin",
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "network",
+                "long": "network",
+                "short": null,
+                "help": "Network of the approved release, such as mainnet or sepolia",
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "signers",
+                "long": "signer",
+                "short": null,
+                "help": "Trusted Ethereum address. Repeat for multiple signers",
+                "required": true,
+                "action": "Append",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "threshold",
+                "long": "threshold",
+                "short": null,
+                "help": "Number of distinct trusted signatures required",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "1"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "to",
+                "long": "to",
+                "short": null,
+                "help": "Bucket and prefix as a path-style S3 URL",
+                "required": true,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "region",
+                "long": "region",
+                "short": null,
+                "help": "Region requests are signed for. R2 takes `auto`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "auto"
+                ],
+                "possibleValues": []
+              },
+              {
+                "id": "config",
+                "long": "config",
+                "short": null,
+                "help": "Path to the versioned TOML configuration",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "log_format",
+                "long": "log-format",
+                "short": null,
+                "help": "Log rendering format",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "pretty"
+                ],
+                "possibleValues": [
+                  "pretty",
+                  "json"
+                ]
+              },
+              {
+                "id": "log_filter",
+                "long": "log-filter",
+                "short": null,
+                "help": "Tracing filter, e.g. `info,leani=debug`",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "help",
+                "long": "help",
+                "short": "h",
+                "help": "Print help (see more with '--help')",
+                "required": false,
+                "action": "Help",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
+                "id": "version",
+                "long": "version",
+                "short": "V",
+                "help": "Print version",
+                "required": false,
+                "action": "Version",
+                "defaultValues": [],
+                "possibleValues": []
+              }
+            ],
+            "subcommands": []
+          },
+          {
             "name": "proofs",
             "about": "Check a corpus's blocks against the zkVM proofs Ethproofs publishes: a zkVM counts for a block when its verifier accepts a proof of the block hash the corpus holds",
             "usage": "Usage: leani archive proofs [OPTIONS] --corpus <CORPUS> --from-block <FROM_BLOCK> --to-block <TO_BLOCK>",
@@ -6437,6 +6574,13 @@
                 "name": "verify-signatures",
                 "about": "Check a local file and its adjacent .sig against explicit signers. With --network, also check the release format, chain and genesis. This reads no archive data and does not check freshness",
                 "usage": "Usage: leani archive help verify-signatures",
+                "arguments": [],
+                "subcommands": []
+              },
+              {
+                "name": "repair-signatures",
+                "about": "Replace only the signatures of an unchanged release at the origin. Stop all writers first. Use this only to recover from an abandoned switch after verifying the release and the previous signatures. Allow a minute for cached copies of an older head to expire",
+                "usage": "Usage: leani archive help repair-signatures",
                 "arguments": [],
                 "subcommands": []
               },
@@ -8950,6 +9094,13 @@
                 "name": "verify-signatures",
                 "about": "Check a local file and its adjacent .sig against explicit signers. With --network, also check the release format, chain and genesis. This reads no archive data and does not check freshness",
                 "usage": "Usage: leani help archive verify-signatures",
+                "arguments": [],
+                "subcommands": []
+              },
+              {
+                "name": "repair-signatures",
+                "about": "Replace only the signatures of an unchanged release at the origin. Stop all writers first. Use this only to recover from an abandoned switch after verifying the release and the previous signatures. Allow a minute for cached copies of an older head to expire",
+                "usage": "Usage: leani help archive repair-signatures",
                 "arguments": [],
                 "subcommands": []
               },

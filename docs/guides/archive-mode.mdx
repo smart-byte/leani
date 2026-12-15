@@ -925,6 +925,36 @@ from the origin leaves existing copies valid. Every reader must withdraw
 trust in the old key, including clients using a built-in default. Those
 clients need an explicit override or a binary with an updated default.
 
+### Recover an abandoned signature switch
+
+Normally, restart the original upload or follower with its pending record.
+If that writer and its record are lost, the bucket may still hold signatures
+for two different releases. A new writer refuses to discard them.
+
+Stop every writer and revoke the old writer's access. Check the release at
+the storage origin against the independently approved head and its manifests.
+Save the exact `release.json.sig` from the origin as `observed.sig`. Keep that
+evidence separate. In a clean, writable directory named `approved`, place
+the unchanged, approved `release.json` and only its replacement signatures.
+Use the same bucket credentials as for `archive upload`.
+
+```sh
+leani archive verify-signatures --network mainnet --signer "$NEW" \
+  ./approved/release.json
+leani archive repair-signatures --network mainnet --signer "$NEW" \
+  --release ./approved --previous-signatures ./observed.sig --to "$BUCKET"
+```
+
+For multiple signers, repeat `--signer` and set `--threshold` on both commands.
+The repair refuses any unlisted replacement signer. It checks both objects
+against the saved copies, waits a minute for cached heads to expire, checks
+the release again and replaces only the signature file using its original
+ETag. A different head or conflicting signature file requires another
+investigation. Conditional writes on one object cannot exclude another
+writer on the other object. After the repair, verify both files at the origin
+and public mirror before restoring access. The command leaves the local
+receipt and any publisher state untouched.
+
 ## Answer `eth_getLogs` from a logs corpus
 
 Without one, `eth_getLogs` reads every block's receipts, about 125 KB a
