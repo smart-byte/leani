@@ -848,17 +848,22 @@ bytes at the same or a lower sequence. An identical release is accepted.
 Both `archive upload --release` and a follower lock the writable corpus and
 record a head change in `.publishing-release.json` before updating the
 origin. After an interruption, keep this file and the signed release
-together. Repeat the command with the same release and destination. The
-writer clears the file after it confirms the release and its signatures.
-While the file exists, generating a replacement release is refused.
+together. Resume with the same command, network, directory, release and
+destination. A manual upload cannot take over a follower's switch, or vice
+versa. The writer clears the file after it confirms the release and its
+signatures. While the file exists, generating a replacement release is
+refused.
 
 A follower also checks the origin against its last successful receipt in
-`.uploaded-release.json`. It can finish its own pending switch on restart,
-even when the next era is ready. If the origin has advanced independently,
-a different switch is in progress or the receipt no longer matches either
-side of the switch, stop. Check the origin and the writer's directory
-against an independently recorded head. Restore missing files from a
-verified copy before resuming. Keep the receipt with the archive.
+`.uploaded-release.json`. On restart, it finishes a recorded switch before
+exporting the next era. The files for that switch are already in the
+bucket, so a failed export cannot strand it.
+
+If the origin has advanced independently, a different switch is in progress
+or the receipt no longer matches either side of the switch, stop. Check the
+origin and the writer's directory against an independently recorded head.
+Restore missing files from a verified copy before resuming. Keep the receipt
+with the archive.
 
 An address or key index that a release replaces stays in the
 bucket through the next publish, so a node still on the previous release can

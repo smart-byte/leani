@@ -577,6 +577,15 @@ pub(super) async fn upload(
     use futures::StreamExt as _;
 
     let _lock = release.map(super::generate::lock_archive).transpose()?;
+    if let Some(corpus) = release
+        && corpus.join(PENDING).try_exists()?
+    {
+        let bytes = read_pointer(
+            &corpus.join(leani_archive::RELEASE),
+            leani_archive::RELEASE_LIMIT,
+        )?;
+        Pending::open(corpus, bucket, &bytes, false)?;
+    }
     let files = files_under(directory)?;
     if let Some(name) = files.iter().map(|(name, _)| name.as_str()).find(|name| {
         *name == leani_archive::RELEASE
@@ -743,11 +752,17 @@ struct Pending {
     version: u8,
     destination: alloy_primitives::B256,
     candidate: alloy_primitives::B256,
+    follow: bool,
     previous: Option<String>,
 }
 
 impl Pending {
-    fn open(corpus: &Path, bucket: &Bucket, candidate: &[u8]) -> Result<Option<Self>> {
+    fn open(
+        corpus: &Path,
+        bucket: &Bucket,
+        candidate: &[u8],
+        follow: bool,
+    ) -> Result<Option<Self>> {
         let path = corpus.join(PENDING);
         if !path.try_exists()? {
             return Ok(None);
@@ -757,9 +772,10 @@ impl Pending {
         let plan: Self = serde_json::from_slice(&bytes).context("invalid pending release")?;
         ensure!(
             plan.version == 1
+                && plan.follow == follow
                 && plan.destination == leani_retro_bal::digest(bucket.url().as_bytes())
                 && plan.candidate == leani_retro_bal::digest(candidate),
-            "finish the pending publication with the same bucket and release first"
+            "resume the pending publication with the same command, bucket and release first"
         );
         if let Some(prior) = &plan.previous {
             ensure!(
@@ -776,11 +792,13 @@ impl Pending {
         bucket: &Bucket,
         candidate: &[u8],
         previous: Option<&[u8]>,
+        follow: bool,
     ) -> Result<()> {
         let value = Self {
             version: 1,
             destination: leani_retro_bal::digest(bucket.url().as_bytes()),
             candidate: leani_retro_bal::digest(candidate),
+            follow,
             previous: previous
                 .map(std::str::from_utf8)
                 .transpose()?
@@ -809,7 +827,7 @@ pub(super) async fn finish_switch(bucket: &Bucket, corpus: &Path, key: &Path) ->
         return Ok(());
     }
     let release = read_pointer(&path, RELEASE_LIMIT)?;
-    if Pending::open(corpus, bucket, &release)?.is_some() {
+    if Pending::open(corpus, bucket, &release, true)?.is_some() {
         super::sign::sign_held(key, &[path])?;
         put_release(bucket, corpus, true).await?;
         return Ok(());
@@ -914,7 +932,7 @@ async fn put_release(
     let held = bucket.version(&release, RELEASE_LIMIT as u64).await?;
     let current = held.as_ref().map(|object| object.bytes.as_slice());
     let unchanged = current == Some(&bytes);
-    let pending = Pending::open(corpus, bucket, &bytes)?;
+    let pending = Pending::open(corpus, bucket, &bytes, follow)?;
     if let Some(plan) = &pending {
         ensure!(
             unchanged || current == plan.previous(),
@@ -958,7 +976,7 @@ async fn put_release(
     };
     let both = transition_signatures(&bytes, &signatures, prior, signed.as_ref())?;
     if !unchanged && pending.is_none() {
-        Pending::begin(corpus, bucket, &bytes, current)?;
+        Pending::begin(corpus, bucket, &bytes, current, follow)?;
     }
     let mut written = 0;
     if !follow || signed.as_ref().is_none_or(|object| object.bytes != both) {
@@ -1482,9 +1500,6 @@ pub(super) mod tests {
 
     use super::*;
 
-    /// The signature of AWS's documented example request (GET of
-    /// `test.txt` with a range, in `us-east-1`). The access key ID is not
-    /// signed, so a neutral one stands in for the example's.
     #[test]
     fn bucket_urls_never_copy_credentials_to_receipts_or_diagnostics() {
         let base = Url::parse("https://example.invalid/bucket").expect("url");
@@ -1507,6 +1522,9 @@ pub(super) mod tests {
         }
     }
 
+    /// The signature of AWS's documented example request (GET of
+    /// `test.txt` with a range, in `us-east-1`). The access key ID is not
+    /// signed, so a neutral one stands in for the example's.
     #[test]
     fn requests_are_signed_as_aws_signs_its_example() {
         let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -1926,7 +1944,10 @@ pub(super) mod tests {
         let release = leani_archive::Release {
             format: leani_archive::RELEASE_FORMAT.to_owned(),
             chain_id: 11_155_111,
-            genesis_hash: alloy_primitives::B256::ZERO,
+            genesis_hash: leani_chain::ChainRegistry::standard()
+                .get("sepolia")
+                .expect("chain")
+                .genesis_hash,
             sequence,
             created,
             head: leani_archive::ReleaseHead {
@@ -2097,13 +2118,7 @@ pub(super) mod tests {
     }
 
     fn replacement() -> (Vec<u8>, String, leani_archive::Trust) {
-        let (bytes, _) = signed_release(4, 1);
-        let mut release = leani_archive::Release::parse(&bytes).expect("release");
-        release.genesis_hash = leani_chain::ChainRegistry::standard()
-            .get("sepolia")
-            .expect("chain")
-            .genesis_hash;
-        let head = serde_json::to_vec(&release).expect("head");
+        let (head, _) = signed_release(4, 1);
         let (address, new) = leani_archive::sign_manifest(&head, &[0x43; 32]).expect("new");
         let trust = leani_archive::Trust {
             signers: vec![address],
@@ -2328,6 +2343,69 @@ pub(super) mod tests {
             let signatures = std::str::from_utf8(&held[&format!("{key}.sig")]).expect("utf-8");
             let (new, _) = leani_archive::sign_manifest(&next.0, &[9; 32]).expect("signer");
             assert!(leani_archive::manifest_signers(&next.0, signatures).contains(&new));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pending_switch_must_resume_with_its_original_receipt_policy() {
+        for follow in [true, false] {
+            let dir = tempfile::tempdir().expect("directory");
+            let (bucket, _, puts) = interrupt_switch(dir.path(), follow, true).await;
+            assert!(put_release(&bucket, dir.path(), !follow).await.is_err());
+            assert!(puts.lock().expect("puts").is_empty());
+            assert!(dir.path().join(PENDING).exists());
+            put_release(&bucket, dir.path(), follow)
+                .await
+                .expect("resume");
+            assert_eq!(dir.path().join(RECEIPT).exists(), follow);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pending_switch_finishes_even_when_the_next_export_fails() {
+        use super::super::generate::{Publish, Run};
+        use std::os::unix::fs::PermissionsExt as _;
+        for switched in [false, true] {
+            let dir = tempfile::tempdir().expect("directory");
+            let path = dir.path();
+            let receipt = path.join(RECEIPT);
+            fs::write(&receipt, signed_release(4, 1).0).expect("receipt");
+            let (bucket, objects, puts) = interrupt_switch(path, true, switched).await;
+            let key_file = path.join("signing.key");
+            fs::write(&key_file, alloy_primitives::hex::encode([0x42; 32])).expect("key");
+            fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600)).expect("mode");
+            let config = path.join("bad.toml");
+            fs::write(&config, b"[").expect("invalid config");
+            let registry = leani_chain::ChainRegistry::standard();
+            let mut run = Run {
+                dir: path.to_owned(),
+                state: path.join("state"),
+                to_block: None,
+                endpoint: None,
+                exports: Some(path.join("mirror")),
+                config,
+                chain: registry.get("mainnet").expect("mainnet"),
+                publish: Some(Publish {
+                    bucket,
+                    key_file,
+                    long_runs: Vec::new(),
+                }),
+            };
+            assert!(run.pass().await.is_err());
+            assert!(puts.lock().expect("puts").is_empty());
+            run.chain = registry.get("sepolia").expect("sepolia");
+            let error = run.pass().await.expect_err("bad export configuration");
+            let next = signed_release(5, 1);
+            assert_eq!(fs::read(&receipt).expect("receipt"), next.0);
+            assert!(!path.join(PENDING).exists());
+            assert!(error.to_string().contains("load configuration"));
+            let key = "leani-archive/v1/ethereum-sepolia/release.json";
+            let held = objects.lock().expect("objects");
+            assert_eq!(held[key], next.0);
+            assert_eq!(
+                held[&format!("{key}.sig")],
+                format!("{}\n", next.1).as_bytes()
+            );
         }
     }
 

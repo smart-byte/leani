@@ -201,14 +201,14 @@ pub(super) async fn generate_all(generate: GenerateArchive, config: &Path) -> Re
         state,
         to_block: generate.to_block,
         endpoint: generate.erae_endpoint,
-        exports: exports.clone(),
+        exports,
         config: config.to_owned(),
         chain: leani_chain::ChainRegistry::standard().get(&generate.network)?,
         publish,
     };
-    let Some(mirror) = exports else {
+    if run.exports.is_none() {
         return run.pass().await;
-    };
+    }
     // Held for the whole follow: once a signal handler is registered, the
     // default action no longer ends the process.
     let mut signals = crate::process::shutdown::ShutdownSignals::new()?;
@@ -220,12 +220,7 @@ pub(super) async fn generate_all(generate: GenerateArchive, config: &Path) -> Re
         }
     }));
     Ok(follow(generate.every, &stop, || async {
-        let passed =
-            match Box::pin(crate::process::erae_export::run(&run.config, &mirror, None)).await {
-                Ok(Exit::Success) => run.pass().await,
-                exported => exported,
-            };
-        match passed {
+        match run.pass().await {
             Ok(Exit::Success) => info!(dir = %run.dir.display(), "the archive is current"),
             Ok(_) => warn!("a run of every step failed: trying again on the next"),
             Err(error) => warn!(
@@ -379,9 +374,26 @@ impl Publish {
 }
 
 impl Run {
-    /// Run every step once, then publish what they wrote when the run
-    /// publishes.
+    /// Finish a recorded switch before exporting and generating the next
+    /// release. A failed step leaves the new work unpublished.
     pub(super) async fn pass(&self) -> Result<Exit> {
+        if let Some(publish) = &self.publish
+            && self.dir.join(upload::PENDING).try_exists()?
+        {
+            // The journal is written only after the release's files are in the
+            // bucket. An unavailable source must not strand that handoff.
+            let path = self.dir.join(leani_archive::RELEASE);
+            let bytes = super::release::read_pointer(&path, leani_archive::RELEASE_LIMIT)?;
+            super::sign::network_release(&self.chain.name, &bytes)?;
+            upload::finish_switch(&publish.bucket, &self.dir, &publish.key_file).await?;
+        }
+        if let Some(mirror) = &self.exports {
+            let exported =
+                Box::pin(crate::process::erae_export::run(&self.config, mirror, None)).await?;
+            if !matches!(exported, Exit::Success) {
+                return Ok(exported);
+            }
+        }
         let ran = self.steps().await?;
         match &self.publish {
             Some(publish) if matches!(ran, Exit::Success) => {
