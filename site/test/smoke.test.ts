@@ -48,13 +48,17 @@ test('the landing page offers an archive RPC walkthrough and shows state calls',
   expect(component('Boundary')).toContain('eth_call');
   expect(component('Boundary')).toContain('eth_sendRawTransaction');
   expect(component('Hero')).toContain('href="#archive"');
+  expect(component('Hero')).toContain('href="#indexing"');
   expect(component('SideNav')).toContain("'#archive'");
+  expect(component('SideNav')).toContain("'#indexing'");
   expect(component('Archive')).toContain('type="range"');
   expect(component('Archive')).toContain('--block <span data-height>{sample}</span>');
   expect(component('Archive')).toContain('your wallet signed');
   expect(component('Archive')).toContain('--allow-origin');
   expect(component('Archive')).toContain('Mainnet and Sepolia');
-  expect(component('Replaces')).toContain("href: '/docs/guides/json-rpc/'");
+  expect(component('Archive')).toContain('--otterscan');
+  expect(component('Indexer')).toContain("href: '/docs/guides/json-rpc/'");
+  expect(component('Indexer')).toContain('id="index-hours"');
 });
 
 test('preview builds do not offer a stable install for an unreleased RPC command', () => {

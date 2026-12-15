@@ -14,18 +14,22 @@ sidebar:
 
 import { Card, CardGrid } from '@astrojs/starlight/components';
 
-Leani serves Ethereum JSON-RPC and indexes onchain data on your machine.
-Use the archive to look up contract state at a block. Use the indexer to
-process a range of blocks and follow the chain live.
+Start with an empty directory. Leani reads Ethereum history on demand,
+without an API key, a monthly request quota or an initial full-node sync.
+Use **archive RPC** to ask how much a pool held at one block. Use **the
+indexer** to process every swap over millions of blocks and follow new
+ones live. You can [combine both](/docs/guides/contract-calls/#pair-swaps-with-the-pools-state)
+to read contract state as you index.
 
 <CardGrid>
   <Card title="Run an archive RPC" icon="rocket">
     Start [`leani archive serve`](/docs/guides/archive-mode/) on port 8545.
     [Connect a wallet](/docs/guides/archive-mode/#connect-a-wallet),
-    [fork Mainnet in Anvil](/docs/guides/archive-mode/#fork-mainnet-with-anvil)
-    or [set up rotki](/docs/guides/archive-mode/#connect-rotki).
+    [fork Mainnet in Anvil](/docs/guides/archive-mode/#fork-mainnet-with-anvil),
+    [set up rotki](/docs/guides/archive-mode/#connect-rotki) or
+    [enable Otterscan](/docs/guides/archive-mode/#connect-otterscan).
   </Card>
-  <Card title="Start indexing" icon="rocket">
+  <Card title="Start indexing" icon="list-format">
     [Install Leani](/docs/getting-started/install/), then
     [follow an Ethereum block](/docs/getting-started/) or
     [index contract events](/docs/getting-started/bounded-mainnet/).

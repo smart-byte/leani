@@ -171,6 +171,23 @@ describe('canned data', () => {
   });
 });
 
+test('the indexer adds events over a range and takes the balance at its last block', async () => {
+  const { ranges, start } = await import('../src/lib/indexer-swaps');
+  const { formatUsdc } = await import('../src/lib/archive-balance');
+  expect(start).toBe(26625011);
+  expect(ranges).toHaveLength(24);
+  expect(ranges[0]).toMatchObject({ blocks: 299, swaps: 219, end: 26625309 });
+  expect(ranges.at(-1)).toMatchObject({ blocks: 7181, swaps: 7282, end: 26632191 });
+  expect(formatUsdc(ranges.at(-1)!.balance)).toBe('7,879,976.342965');
+  for (const [i, row] of ranges.entries()) {
+    expect(row.hours).toBe(i + 1);
+    expect(row.end - start + 1).toBe(row.blocks);
+    expect(row.blocks).toBeGreaterThan(ranges[i - 1]?.blocks ?? 0);
+    expect(row.swaps).toBe((ranges[i - 1]?.swaps ?? 0) + row.events);
+    expect(Number.isSafeInteger(row.balance)).toBe(true);
+  }
+});
+
 test('the archive balance stays at the most recent change through the selected block', async () => {
   const { balances, first, last, sample } = await import('../src/lib/archive-balance');
   expect(balances).toHaveLength(last - first + 1);

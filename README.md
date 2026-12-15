@@ -5,10 +5,15 @@
   </picture>
 </h1>
 
-Leani is a self-hosted Ethereum archive RPC and indexer. Read historical
-contract state, connect a wallet, or index events with their end-of-block
-state. Leani follows Ethereum live and also supports indexing rollups.
-Use JSON-RPC, HTTP or the TypeScript SDK without a metered RPC account.
+Leani is a self-hosted Ethereum archive RPC and indexer. Start with an
+empty directory. Leani fetches history on demand, without an API key,
+a monthly call quota or an initial full-node sync.
+
+- **Archive RPC** serves Ethereum JSON-RPC to your existing apps. Ask
+  for a balance, call a contract at a past block or fork Mainnet.
+- **Indexing** processes a block range, from a few blocks to the entire
+  history of Mainnet. Stream the results into your database and follow
+  new blocks live. Processors can read contract state along the way.
 
 Status: release candidate (`v0.2.0-rc.3`). Read the
 [known limitations](docs/operations/preview-limitations.md) before deploying.
@@ -32,6 +37,10 @@ skill for Codex, Claude Code, Cursor, and others.
 
 ## Run an Ethereum RPC
 
+If `leani archive serve --help` reports an unknown command, [build from
+source](docs/getting-started/install.mdx#build-from-source) at the revision
+that matches this README.
+
 ```bash
 leani archive serve
 ```
@@ -40,7 +49,7 @@ Connect to `http://127.0.0.1:8545`. Leani reads historical state on demand
 from a signed archive and executes calls locally. For live Mainnet access,
 approve a checkpoint for the beacon light client. Use `--no-live` to read
 only through the archive head. Archive mode is experimental. See the
-[wallet, Anvil and rotki examples](https://leani.dev/docs/guides/archive-mode/)
+[wallet, Anvil, rotki and Otterscan examples](https://leani.dev/docs/guides/archive-mode/)
 and [RPC trade-offs](https://leani.dev/docs/concepts/capability-boundary/).
 
 ## Follow the chain

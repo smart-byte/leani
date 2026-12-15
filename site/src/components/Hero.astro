@@ -1,36 +1,41 @@
 ---
 import ChainList from './ChainList.astro';
 import EngineWorld from './EngineWorld.astro';
-import { ARCHIVE_COMMAND, HOMEBREW_INSTALL, INSTALL_URL, LIMITATIONS_URL } from '../config';
+import { ARCHIVE_COMMAND, ARCHIVE_URL, HOMEBREW_INSTALL, INSTALL_URL, LIMITATIONS_URL } from '../config';
 import buildMetadata from '../generated/build-metadata.json';
 import { ROLLUP_COUNT } from '../lib/chains';
 
-// Measured or registry-backed facts; the storage figure is the externalized
-// profile's evidence row in data/costs.json, footnoted there as workload-specific.
-// A third entry is the id of the chain list the fact opens.
-const stats = [
-  ['0 API keys', 'public datasets and peer-to-peer'],
-  [`Index Ethereum + ${ROLLUP_COUNT} rollups`, 'OP Mainnet, Base, Arbitrum One, and more', 'hero-chains'],
-  ['1M blocks → 9.5 MB', 'indexer footprint with output in your database'],
-  ['MIT-licensed', 'Rust library and standalone node'],
-];
 const preview = buildMetadata.mode === 'preview';
 const channel = preview ? 'Preview build' : buildMetadata.releaseCandidate ? 'Release candidate' : 'Stable release';
 const commands = preview ? [ARCHIVE_COMMAND] : [HOMEBREW_INSTALL, ARCHIVE_COMMAND];
+const fastStart = `${ARCHIVE_URL}#start-with-an-empty-directory`;
 ---
 <section class="hero">
   <div class="wrap body">
     <div class="intro">
       <a class="eyebrow mono" href={LIMITATIONS_URL}>{channel}</a>
-      <h1>Your own Ethereum RPC and indexer.</h1>
+      <h1>Ethereum RPC and indexing. <span class="accent">Unmetered.</span></h1>
       <p class="sub">
-        Connect your wallet, fork Mainnet or index every swap with the
-        pool’s balance at that block. Leani reads history on demand and
-        follows Ethereum live, with no per-request bill.
+        Start with no chain data on disk. <a href={fastStart}>Query Mainnet history in seconds</a>
+        {' '}or index every block from genesis. Run it locally without an API key or monthly quota.
       </p>
       <div class="cta">
-        <a class="btn btn-primary" href="#archive">Archive RPC</a>
-        <a class="btn btn-ghost" href="#quickstart">Start indexing</a>
+        <a href="#archive">
+          <svg viewBox="0 0 74 28" aria-hidden="true">
+            {[0, 1, 2, 3, 4, 5].map(i => <rect x={1 + i * 12} y="9" width="9" height="10" rx="1.5" class:list={{ lit: i === 3 }} />)}
+            <path d="M37 3h9l-4.5 4z" />
+          </svg>
+          <span><b>Archive RPC</b>JSON-RPC at any block</span>
+          <span class="jump" aria-hidden="true">↓</span>
+        </a>
+        <a href="#indexing">
+          <svg viewBox="0 0 74 28" aria-hidden="true">
+            {[0, 1, 2, 3, 4, 5].map(i => <rect x={1 + i * 12} y="9" width="9" height="10" rx="1.5" class:list={{ lit: i < 5 }} />)}
+            <path d="M1 22v3h57v-3" fill="none" stroke="currentColor" />
+          </svg>
+          <span><b>Indexer</b>Process millions of blocks</span>
+          <span class="jump" aria-hidden="true">↓</span>
+        </a>
       </div>
     </div>
 
@@ -50,21 +55,22 @@ const commands = preview ? [ARCHIVE_COMMAND] : [HOMEBREW_INSTALL, ARCHIVE_COMMAN
         </button>
       </div>
       <p class="note mono">
-        Approve a checkpoint on first run.{' '}
+        Live sync can take minutes.<br />Approve a checkpoint on first run.{' '}
         <a href={INSTALL_URL + (preview ? '#build-from-source' : '#published-releases')} data-umami-event="outbound" data-umami-event-place="hero" data-umami-event-to="install docs">{preview ? 'Build from source →' : 'Other platforms →'}</a>
         <span class="copied" role="status" aria-live="polite"></span>
       </p>
     </div>
 
     <ul class="stats mono" aria-label="Measured facts">
-      {stats.map(([value, label, list]) => list ? (
-        <li>
-          <button type="button" class="chains" popovertarget={list} style={`anchor-name: --${list}`}><b>{value}</b><span>{label}</span></button>
-          <ChainList id={list} />
-        </li>
-      ) : (
-        <li><b>{value}</b><span>{label}</span></li>
-      ))}
+      <li><a href={fastStart}><b>2.8 s to first balance</b><span>History only · how we measured ↗</span></a></li>
+      <li>
+        <button type="button" class="chains" popovertarget="hero-chains" style="anchor-name: --hero-chains">
+          <b>Index Ethereum + {ROLLUP_COUNT} rollups</b><span>OP Mainnet, Base, Arbitrum One, and more</span>
+        </button>
+        <ChainList id="hero-chains" />
+      </li>
+      <li><a href="/inside/#storage"><b>1M blocks → 9.5 MB</b><span>Peak node files for a blob index with external storage ↗</span></a></li>
+      <li><b>MIT-licensed</b><span>Rust library and standalone node</span></li>
     </ul>
   </div>
 </section>
@@ -74,8 +80,19 @@ const commands = preview ? [ARCHIVE_COMMAND] : [HOMEBREW_INSTALL, ARCHIVE_COMMAN
   .body { display: flex; flex-direction: column; align-items: flex-start; padding-top: 3.5rem; padding-bottom: 3rem; }
   .intro, .run, .stats { position: relative; z-index: 2; min-width: 0; }
   h1 { font-size: clamp(2.4rem, 6vw, 4.2rem); max-width: 18ch; margin-top: 0.9rem; }
-  .sub { color: var(--ink-dim); font-size: 1.15rem; max-width: 52ch; margin-top: 1.1rem; }
-  .cta { display: flex; gap: 0.9rem; margin-top: 1.7rem; flex-wrap: wrap; }
+  .sub { color: var(--ink-dim); font-size: 1.15rem; max-width: 52ch; margin-top: 1.1rem; text-wrap: pretty; }
+  .sub a { color: var(--ink); text-underline-offset: 0.2em; }
+  .cta { margin-top: 1.25rem; max-width: 24rem; border-top: 1px solid var(--panel-edge); }
+  .cta a {
+    display: flex; align-items: center; gap: 1rem; padding: 0.75rem 0;
+    border-bottom: 1px solid var(--panel-edge); text-decoration: none; font-size: 0.91rem; color: var(--ink-dim);
+  }
+  .cta b { display: block; color: var(--ink); font-size: 1.1rem; font-weight: 600; }
+  .cta svg { width: 4.65rem; flex: none; fill: currentColor; }
+  .cta rect:not(.lit) { fill: var(--panel-edge); stroke: #42604f; }
+  .cta svg, .jump, .cta a:hover b, .cta a:focus-visible b { color: var(--accent); }
+  .cta a:hover, .cta a:focus-visible { color: var(--ink); border-bottom-color: var(--accent-dim); }
+  .jump { margin-left: auto; font-size: 1.4rem; }
 
   .stage {
     position: relative; z-index: 0; align-self: stretch; height: 30rem; margin: 1.5rem -1.25rem 0;
@@ -114,6 +131,8 @@ const commands = preview ? [ARCHIVE_COMMAND] : [HOMEBREW_INSTALL, ARCHIVE_COMMAN
   }
   .stats b { display: block; color: var(--accent); font-size: 0.95rem; }
   .stats span { display: block; color: var(--ink-dim); font-size: 0.76rem; margin-top: 0.15rem; }
+  .stats a { text-decoration: none; }
+  .stats a:hover b { text-decoration: underline; text-underline-offset: 0.2em; }
   .chains { display: block; width: 100%; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: help; }
   .chains b { text-decoration: underline dotted color-mix(in srgb, var(--accent) 55%, transparent); text-underline-offset: 0.3em; }
   .chains:hover b { text-decoration-style: solid; }
@@ -124,18 +143,24 @@ const commands = preview ? [ARCHIVE_COMMAND] : [HOMEBREW_INSTALL, ARCHIVE_COMMAN
     .stats { grid-template-columns: 1fr 1fr; }
   }
   @media (max-width: 600px) {
+    .body { padding-top: 2rem; }
+    .sub { font-size: 1.05rem; }
     .stage { height: 18.5rem; margin-top: 0.5rem; }
     .camera { --stage-scale: 0.45; }
     .command { font-size: 0.76rem; }
     .line { white-space: normal; overflow-wrap: anywhere; line-height: 1.4; }
-    .cta { gap: 0.625rem; }
-    .cta .btn { padding-inline: 1rem; font-size: 0.88rem; }
+    .cta a { gap: 0.65rem; font-size: 0.84rem; }
+    .cta svg { width: 3.65rem; }
   }
-  @media (max-width: 460px) { .stats { grid-template-columns: 1fr; } }
+  @media (max-width: 460px) {
+    .stats { gap: 1.2rem 0.8rem; }
+    .stats b { font-size: 0.85rem; }
+  }
+  @media (max-width: 369px) { .camera { --stage-scale: 0.36; } }
 
   /* Wide screens: the engine fills the right of the first screen behind the
      copy, a scrim keeps the copy readable, and the stats sit on the fold. */
-  @media (min-width: 1180px) {
+  @media (min-width: 960px) {
     .hero::before {
       --wrap-left: max(1.25rem, calc((100% - var(--max-width)) / 2 + 1.25rem));
       content: ''; position: absolute; inset: 0; z-index: 1; pointer-events: none;
@@ -147,17 +172,21 @@ const commands = preview ? [ARCHIVE_COMMAND] : [HOMEBREW_INSTALL, ARCHIVE_COMMAN
     .body { min-height: clamp(44rem, calc(100svh - 3.5rem), 60rem); padding-bottom: 2.25rem; }
     .intro { max-width: 30rem; }
     h1 { font-size: 3.5rem; line-height: 1.07; letter-spacing: -0.02em; max-width: 13ch; margin-top: 1.1rem; }
-    .sub { font-size: 1.02rem; max-width: 36ch; }
+    .sub { font-size: 1.04rem; max-width: 41ch; }
     .stage {
-      --stage-x: 255px;
+      --stage-x: 214px;
       position: absolute; inset: 0; height: auto; margin: 0; mask-image: none;
       background:
         radial-gradient(ellipse 38% 46% at calc(50% + var(--stage-x)) 47%, #17402a70, transparent 72%),
         radial-gradient(ellipse 70% 62% at calc(50% + var(--stage-x) + 30px) 54%, #0f2419, transparent 75%);
     }
-    .camera { --stage-scale: 0.9; left: calc(50% + var(--stage-x)); top: 47%; }
+    .camera { --stage-scale: 0.66; left: calc(50% + var(--stage-x)); top: 47%; }
     .run { margin-top: 1.5rem; margin-bottom: 1.75rem; }
     .stats { margin-top: auto; }
+  }
+  @media (min-width: 1180px) {
+    .stage { --stage-x: 255px; }
+    .camera { --stage-scale: 0.9; }
   }
   @media (min-width: 1360px) {
     .stage { --stage-x: 300px; }

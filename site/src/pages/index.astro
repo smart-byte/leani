@@ -1,9 +1,10 @@
 ---
+import '../styles/pool-demo.css';
 import Base from '../layouts/Base.astro';
 import Header from '../components/Header.astro';
 import Hero from '../components/Hero.astro';
 import Archive from '../components/Archive.astro';
-import Replaces from '../components/Replaces.astro';
+import Indexer from '../components/Indexer.astro';
 import HowItWorks from '../components/HowItWorks.astro';
 import Rollups from '../components/Rollups.astro';
 import BuiltWith from '../components/BuiltWith.astro';
@@ -12,14 +13,14 @@ import Footer from '../components/Footer.astro';
 import SideNav from '../components/SideNav.astro';
 ---
 <Base
-  title="leani — Ethereum archive RPC and indexer"
-  description="Run an Ethereum archive RPC and indexer on your own machine. Query historical contract state, connect a wallet, fork Mainnet in Anvil and stream indexed events without an API key."
+  title="leani — Unmetered Ethereum RPC and indexing"
+  description="Run an unmetered Ethereum Mainnet RPC or index millions of blocks from an empty directory. Read history on demand without an API key or a full-node sync."
 >
   <Header slot="before-main" />
   <SideNav />
   <Hero />
   <Archive />
-  <Replaces />
+  <Indexer />
   <BuiltWith />
   <HowItWorks />
   <Rollups />

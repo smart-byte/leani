@@ -21,11 +21,13 @@ const low = Math.min(...changes.map(([, raw]) => raw));
 const high = Math.max(...changes.map(([, raw]) => raw));
 const amount = new Intl.NumberFormat('en-US', { minimumFractionDigits: 6, maximumFractionDigits: 6 });
 
+export const formatUsdc = (millionths: number) => amount.format(millionths / 1e6);
+
 export const balances = Array.from({ length: last - first + 1 }, (_, i) => {
   const block = first + i;
   const [changed, raw] = changes.findLast(([at]) => at <= block)!;
   return {
-    block, changed, value: amount.format(raw / 1e6),
+    block, changed, value: formatUsdc(raw),
     x: (i + 0.5) * pitch, y: Math.round(14 + (high - raw) / (high - low) * 102),
   };
 });
