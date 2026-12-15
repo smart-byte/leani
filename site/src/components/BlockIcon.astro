@@ -1,0 +1,18 @@
+---
+interface Props { mode: 'archive' | 'indexing' }
+
+const point = Astro.props.mode === 'archive';
+---
+<svg viewBox="0 0 74 28" aria-hidden="true">
+  {[0, 1, 2, 3, 4, 5].map(i => (
+    <rect x={1 + i * 12} y="9" width="9" height="10" rx="1.5" class:list={{ lit: point ? i === 3 : i < 5 }} />
+  ))}
+  {point
+    ? <path d="M37 3h9l-4.5 4z" />
+    : <path d="M1 22v3h57v-3" fill="none" stroke="currentColor" />}
+</svg>
+
+<style>
+  svg { width: var(--block-icon-width, 63px); height: var(--block-icon-height, 26px); flex: none; color: var(--accent); fill: currentColor; }
+  rect:not(.lit) { fill: var(--panel-edge); stroke: var(--block-outline, none); }
+</style>
