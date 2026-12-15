@@ -20,16 +20,29 @@ Leani starts an Ethereum Mainnet JSON-RPC endpoint at
 `http://127.0.0.1:8545`. On first use, check and approve the proposed
 checkpoint. The light client uses it to follow consensus. You can now
 [connect a wallet](#connect-a-wallet), [fork Mainnet](#fork-mainnet-with-anvil)
-or [connect rotki](#connect-rotki). For a historical-only node, use
-`leani archive serve --no-live`. It still fetches data over the network.
+or [connect rotki](#connect-rotki).
+
+On first start, Leani downloads index files before it opens the RPC port.
+If you only need past blocks, you can skip that download and start
+without connecting to live peers.
+
+```sh
+leani archive serve --no-live --no-index
+```
+
+`--no-index` fetches individual indexes as needed. This starts faster,
+but the first call to a contract can take more network trips. Keep the
+default indexes for repeated reads. With `--no-live`, the latest block
+is the archive head, which can be behind Mainnet. Omit `--no-live` when
+connecting a wallet.
 
 Leani reads parts of signed files that record when values changed.
 For a past balance, it finds the last change at or before your block.
 For a contract call, it loads the code and storage the call touches and
-runs the EVM locally. A cold read can take several network trips.
-The publisher supplies historical state. The live light client checks
-consensus from your checkpoint. [Review the trade-offs](/docs/concepts/capability-boundary/)
-before replacing a production endpoint.
+runs the EVM locally. The publisher supplies historical state. The light
+client checks consensus from your checkpoint.
+[Review the trade-offs](/docs/concepts/capability-boundary/) before replacing
+a production endpoint.
 
 ## Read a past balance
 

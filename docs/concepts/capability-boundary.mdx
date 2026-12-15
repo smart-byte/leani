@@ -51,9 +51,11 @@ and still lack the material for a particular request.
    for the archive range. Test the oldest block, busiest log query and most
    complex call your application needs. On the native API inspect
    `/v1/capabilities`, processor status and collection coverage.
-2. Budget for bandwidth and cold reads. A new contract can need multiple
-   round trips. [Pin frequently used contracts](/docs/guides/archive-mode/#make-reads-faster)
-   to spend more disk space up front.
+2. Choose when to download indexes. The default fetches them before RPC
+   starts. [Use `--no-index`](/docs/guides/archive-mode/) for a quicker
+   start if you only need a few calls. Cold reads can then take extra
+   network trips. [Pin frequently used contracts](/docs/guides/archive-mode/#make-reads-faster)
+   to keep more of their data on disk.
 3. Keep signing in your wallet. Leani can send signed transactions to public
    peers or a configured relay. Pending filters cover transactions sent
    through this node. There is no global mempool view.
