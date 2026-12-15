@@ -493,6 +493,39 @@ impl EraeSource {
             .min())
     }
 
+    /// The catalog's era numbers in ascending order, excluding local files
+    /// absent from a rolling export. For split files only the first piece
+    /// is probed. Reads still check the object and all requested pieces.
+    ///
+    /// # Errors
+    ///
+    /// Returns catalog errors and errors inspecting a local mirror.
+    pub async fn available_eras(&self) -> Result<BTreeSet<u64>, SourceError> {
+        let catalog = self.catalog(Some(CATALOG_TTL)).await?;
+        tokio::task::spawn_blocking(move || {
+            let mut eras = BTreeSet::new();
+            for object in catalog.iter() {
+                if object.locator.scheme() == "file" {
+                    let path = if object.pieces == 0 {
+                        file_path(&object.locator, &object.label)?
+                    } else {
+                        let (url, label) = object.piece(0);
+                        file_path(&url, &label)?
+                    };
+                    if !path.try_exists().map_err(|error| {
+                        SourceError::Unavailable(format!("{}: {error}", object.label))
+                    })? {
+                        continue;
+                    }
+                }
+                eras.insert(object.advertised_range.start().0 / BLOCKS_PER_FILE);
+            }
+            Ok(eras)
+        })
+        .await
+        .map_err(|error| SourceError::Unavailable(error.to_string()))?
+    }
+
     /// Read and verify a finite range through the same planner and sparse
     /// streaming path used by backfills and on-demand RPC.
     ///
@@ -4033,6 +4066,27 @@ mod tests {
                 .await
                 .expect("two eras"),
             Some(BlockNumber(2 * BLOCKS_PER_FILE - 1))
+        );
+    }
+
+    #[tokio::test]
+    async fn available_eras_skip_holes_and_retired_local_files() {
+        let directory = tempfile::tempdir().expect("directory");
+        let mirror = directory.path();
+        let retired = "mainnet-00001-05c64fc4.erae";
+        let piece = "mainnet-00003-1234abcd.erae.0000";
+        write_catalog(mirror, &[ERA_ZERO, retired, piece]);
+        std::fs::write(mirror.join(ERA_ZERO), []).expect("whole file");
+        std::fs::write(mirror.join(piece), []).expect("first piece");
+        let source = file_source(mirror);
+        assert_eq!(
+            source.available_eras().await.expect("eras"),
+            BTreeSet::from([0, 3])
+        );
+        std::fs::write(mirror.join(retired), []).expect("restore file");
+        assert_eq!(
+            source.available_eras().await.expect("eras"),
+            BTreeSet::from([0, 1, 3])
         );
     }
 

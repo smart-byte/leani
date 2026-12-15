@@ -512,16 +512,13 @@ impl Run {
         } = self;
         let (logs_dir, locator_dir) = (dir.join("logs"), dir.join("locator"));
         let source = EraeSource::new(crate::process::erae_config_for(chain, endpoint.as_ref())?)?;
-        let mirrored = source.last_block().await?.map(|block| block.0);
-        // A mirror that starts after what a step lacks leaves it to a mirror
-        // that holds it.
-        let first_mirrored = source.first_block().await?.map(|block| block.0);
-        let reaches = |block: u64| first_mirrored.is_some_and(|first| first <= block);
+        let mirrored = source.available_eras().await?;
+        // Logs are a contiguous corpus. The locator can fill disjoint runs.
         if let Some(from_era) = logs_from(dir, &logs_dir)?
-            && reaches(from_era * BLOCKS_PER_ERA)
-            && let Some(to_era) = mirrored
-                .map(|last| last / BLOCKS_PER_ERA)
-                .filter(|to_era| from_era <= *to_era)
+            && let Some(&last) = mirrored.last()
+            && let Some(to_era) = (from_era..=last)
+                .take_while(|era| mirrored.contains(era))
+                .last()
         {
             let logs = logs(
                 dir,
@@ -537,12 +534,8 @@ impl Run {
                 return Ok(logs);
             }
         }
-        if let Some((from_block, to_block)) = locator_from(dir, &locator_dir)?
-            && reaches(from_block)
-            && let Some(to_block) = mirrored
-                .map(|last| last.min(to_block))
-                .filter(|to_block| from_block <= *to_block)
-        {
+        let manifest = read_corpus(dir)?;
+        for (from_block, to_block) in locator_ranges(&manifest.files, &locator_dir, &mirrored)? {
             let located = locator(
                 &locator_dir,
                 from_block,
@@ -753,32 +746,46 @@ pub(super) fn replay_logs(dir: &Path, head: Option<u64>) -> Result<Option<PathBu
     Ok(reaches.then_some(logs))
 }
 
-/// The blocks of the corpus in `corpus` the locator in `locator` lacks,
-/// from the first era whose last block it does not find to the corpus's
-/// last block, `None` when it finds every era's: the replay adds the eras it
-/// executes, which may follow eras eraE has yet to add.
-pub(super) fn locator_from(corpus: &Path, locator: &Path) -> Result<Option<(u64, u64)>> {
-    let manifest = read_corpus(corpus)?;
-    let Some(last) = manifest.files.last() else {
-        return Ok(None);
-    };
-    Ok(unlocated(&manifest.files, locator)?.map(|file| (file.first_block, last.last_block)))
+/// Inclusive runs whose last hashes the locator lacks and whose eras the
+/// mirror has. Replay may already have added the blocks after a gap.
+pub(super) fn locator_ranges(
+    files: &[ManifestFile],
+    directory: &Path,
+    mirrored: &BTreeSet<u64>,
+) -> Result<Vec<(u64, u64)>> {
+    let locator = leani_archive::Locator::open(directory);
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for file in files {
+        if !mirrored.contains(&(file.first_block / BLOCKS_PER_ERA)) || places_end(&locator, file)? {
+            continue;
+        }
+        if let Some((_, end)) = ranges.last_mut()
+            && end.checked_add(1) == Some(file.first_block)
+        {
+            *end = file.last_block;
+        } else {
+            ranges.push((file.first_block, file.last_block));
+        }
+    }
+    Ok(ranges)
 }
 
-/// The first of `files` whose last block the locator in `locator` does not
-/// place: the locator adds whole eras, so it holds every era before it.
+fn places_end(locator: &leani_archive::Locator, file: &ManifestFile) -> Result<bool> {
+    Ok(locator
+        .locate(&file.last_hash)?
+        .contains(&leani_archive::Located::Block {
+            block: file.last_block,
+        }))
+}
+
+/// The first era whose last block the locator does not place by hash.
 pub(super) fn unlocated<'a>(
     files: &'a [ManifestFile],
     locator: &Path,
 ) -> Result<Option<&'a ManifestFile>> {
     let locator = leani_archive::Locator::open(locator);
     for file in files {
-        if !locator
-            .locate(&file.last_hash)?
-            .contains(&leani_archive::Located::Block {
-                block: file.last_block,
-            })
-        {
+        if !places_end(&locator, file)? {
             return Ok(Some(file));
         }
     }
