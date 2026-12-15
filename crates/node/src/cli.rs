@@ -650,6 +650,17 @@ pub enum SubscribeFinalitySource {
     P2p,
 }
 
+/// Explicit trust for offline signature checks and operator repairs.
+#[derive(Clone, Debug, Args)]
+pub struct ArchiveSigners {
+    /// Trusted Ethereum address. Repeat for multiple signers.
+    #[arg(long = "signer", value_name = "ADDRESS", required = true)]
+    pub signers: Vec<alloy_primitives::Address>,
+    /// Number of distinct trusted signatures required.
+    #[arg(long, default_value_t = 1)]
+    pub threshold: usize,
+}
+
 #[derive(Clone, Debug, Subcommand)]
 pub enum ArchiveCommand {
     /// Serve an archive a web server publishes, configured by these flags
@@ -891,15 +902,37 @@ hex and must be readable by its owner alone.")]
     VerifySignatures {
         /// A file of up to 64 KiB with a detached signature file of up to 4 KiB.
         file: PathBuf,
-        /// Trusted Ethereum address. Repeat for multiple signers.
-        #[arg(long = "signer", value_name = "ADDRESS", required = true)]
-        signers: Vec<alloy_primitives::Address>,
-        /// Number of distinct trusted signatures required.
-        #[arg(long, default_value_t = 1)]
-        threshold: usize,
+        #[command(flatten)]
+        trust: ArchiveSigners,
         /// Require a release for this network, such as mainnet or sepolia.
         #[arg(long)]
         network: Option<String>,
+    },
+    /// Replace only the signatures of an unchanged release at the origin.
+    /// Stop all writers first. Use this only to recover from an abandoned
+    /// switch after verifying the release and the previous signatures.
+    /// Allow a minute for cached copies of an older head to expire.
+    #[command(after_help = "Example:
+  leani archive repair-signatures --network mainnet --signer 0x... \\
+    --release ./approved --previous-signatures ./observed.sig --to https://example.org/bucket/prefix/")]
+    RepairSignatures {
+        /// Writable directory with the approved release.json and its replacement .sig.
+        #[arg(long)]
+        release: PathBuf,
+        /// Saved copy of the exact release.json.sig bytes currently at the origin.
+        #[arg(long, value_name = "FILE")]
+        previous_signatures: PathBuf,
+        /// Network of the approved release, such as mainnet or sepolia.
+        #[arg(long)]
+        network: String,
+        #[command(flatten)]
+        trust: ArchiveSigners,
+        /// Bucket and prefix as a path-style S3 URL.
+        #[arg(long)]
+        to: url::Url,
+        /// Region requests are signed for. R2 takes `auto`.
+        #[arg(long, default_value = "auto")]
+        region: String,
     },
     /// Check a corpus's blocks against the zkVM proofs Ethproofs publishes:
     /// a zkVM counts for a block when its verifier accepts a proof of the

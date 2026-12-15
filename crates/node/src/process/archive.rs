@@ -41,6 +41,15 @@ pub(super) use serve::{held_bundles, managed_index, prune_bundles, releases_path
 #[cfg(test)]
 pub(super) mod tests;
 
+impl From<crate::cli::ArchiveSigners> for leani_archive::Trust {
+    fn from(args: crate::cli::ArchiveSigners) -> Self {
+        Self {
+            signers: args.signers,
+            threshold: args.threshold,
+        }
+    }
+}
+
 /// Open files a node serving an archive keeps: every era file of Mainnet
 /// and its sidecar, and its periods, and the logs eras its logs corpus keeps
 /// open, each with its sidecar.
@@ -139,14 +148,29 @@ pub(super) async fn run(
         ArchiveCommand::Sign { key_file, files } => sign(&key_file, &files),
         ArchiveCommand::VerifySignatures {
             file,
-            signers,
-            threshold,
+            trust,
             network,
-        } => sign::verify_signatures(
-            &file,
-            &leani_archive::Trust { signers, threshold },
-            network.as_deref(),
-        ),
+        } => sign::verify_signatures(&file, &trust.into(), network.as_deref()),
+        ArchiveCommand::RepairSignatures {
+            release,
+            previous_signatures,
+            network,
+            trust,
+            to,
+            region,
+        } => {
+            let bucket = upload::Bucket::from_env(&to, region)?;
+            upload::repair_signatures(
+                &bucket,
+                &release,
+                &previous_signatures,
+                &trust.into(),
+                &network,
+            )
+            .await?;
+            info!("confirmed the replacement signatures at the origin");
+            Ok(Exit::Success)
+        }
         ArchiveCommand::CheckLists { corpus, era } => {
             super::archive_lists::run(config, &corpus, era).await
         }

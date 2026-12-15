@@ -303,8 +303,11 @@ impl Bucket {
         let read = self
             .version(key, expected.len() as u64)
             .await?
-            .with_context(|| format!("{key} is missing after upload"))?;
-        ensure!(read.bytes == expected, "{key} changed during publication");
+            .with_context(|| format!("{key} is missing at the origin"))?;
+        ensure!(
+            read.bytes == expected,
+            "{key} does not match the expected bytes"
+        );
         Ok(read)
     }
 
@@ -843,6 +846,50 @@ fn checked_release(path: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
         "{signature} must contain only signatures of {release}: sign the release again"
     );
     Ok((bytes, signatures))
+}
+
+/// Replace only the signatures of an unchanged release after the prior
+/// writer has been fenced. Refuse a different origin, sidecar or signer set.
+pub(super) async fn repair_signatures(
+    bucket: &Bucket,
+    corpus: &Path,
+    previous: &Path,
+    trust: &leani_archive::Trust,
+    network: &str,
+) -> Result<()> {
+    let _lock = super::generate::lock_archive(corpus)?;
+    ensure!(
+        !corpus.join(PENDING).try_exists()?,
+        "resume the pending publication before repairing signatures"
+    );
+    let [release, signature] = release_names();
+    let (bytes, signatures) = checked_release(&corpus.join(&release))?;
+    trust
+        .verify_signatures(&bytes, &signatures)
+        .map_err(anyhow::Error::msg)?;
+    super::sign::network_release(network, &bytes)?;
+    let lines = std::str::from_utf8(&signatures)?;
+    ensure!(
+        leani_archive::manifest_signers(&bytes, lines)
+            .iter()
+            .all(|who| trust.signers.contains(who)),
+        "a replacement signature is from an unlisted signer"
+    );
+
+    let observed = read_pointer(previous, leani_archive::SIGNATURE_LIMIT)?;
+    let held = bucket.confirm(&signature, &observed).await?;
+    bucket.confirm(&release, &bytes).await?;
+    if signatures != observed {
+        // A cache may still hold the previous head from an abandoned switch.
+        tokio::time::sleep(bucket.pointer_lifetime).await;
+        bucket.confirm(&release, &bytes).await?;
+        bucket
+            .replace(&signature, Some(&held), signatures.clone())
+            .await?;
+        bucket.confirm(&release, &bytes).await?;
+        bucket.confirm(&signature, &signatures).await?;
+    }
+    Ok(())
 }
 
 /// Write the two mutable objects and confirm their contents at the origin.
@@ -2020,6 +2067,98 @@ pub(super) mod tests {
                 overlap
             );
         }
+    }
+
+    fn replacement() -> (Vec<u8>, String, leani_archive::Trust) {
+        let (bytes, _) = signed_release(4, 1);
+        let mut release = leani_archive::Release::parse(&bytes).expect("release");
+        release.genesis_hash = leani_chain::ChainRegistry::standard()
+            .get("sepolia")
+            .expect("chain")
+            .genesis_hash;
+        let head = serde_json::to_vec(&release).expect("head");
+        let (address, new) = leani_archive::sign_manifest(&head, &[0x43; 32]).expect("new");
+        let trust = leani_archive::Trust {
+            signers: vec![address],
+            threshold: 1,
+        };
+        (head, new, trust)
+    }
+
+    #[tokio::test]
+    async fn a_lost_writer_can_be_replaced_without_republishing_the_head() {
+        let key = "leani-archive/v1/ethereum-sepolia/release.json";
+        let (endpoint, objects, puts) = bucket().await;
+        let dir = tempfile::tempdir().expect("directory");
+        let (head, new, trust) = replacement();
+        let (_, old) = leani_archive::sign_manifest(&head, &[0x42; 32]).expect("old");
+        let pending = signed_release(5, 1).1;
+        let previous = dir.path().join("observed.sig");
+        let overlap = format!("{old}\n{pending}\n").into_bytes();
+        fs::write(&previous, &overlap).expect("save");
+        objects.lock().expect("objects").extend([
+            (key.to_owned(), head.clone()),
+            (format!("{key}.sig"), overlap),
+        ]);
+        write_release(dir.path(), &(head.clone(), new.clone()));
+        let bucket = sepolia(&endpoint);
+        assert!(put_release(&bucket, dir.path(), false).await.is_err());
+        assert!(puts.lock().expect("puts").is_empty());
+        repair_signatures(&bucket, dir.path(), &previous, &trust, "sepolia")
+            .await
+            .expect("repair");
+        let objects = objects.lock().expect("objects");
+        assert_eq!(objects[key], head);
+        assert_eq!(
+            objects[&format!("{key}.sig")],
+            format!("{new}\n").as_bytes()
+        );
+        assert_eq!(*puts.lock().expect("puts"), [format!("{key}.sig")]);
+        assert!(!dir.path().join(RECEIPT).exists());
+        assert!(!dir.path().join(PENDING).exists());
+    }
+
+    #[tokio::test]
+    async fn a_signature_repair_refuses_stale_evidence_or_an_untrusted_replacement() {
+        let key = "leani-archive/v1/ethereum-sepolia/release.json";
+        let signature = "leani-archive/v1/ethereum-sepolia/release.json.sig";
+        let (endpoint, objects, puts) =
+            bucket_with_race(Some((signature, b"other".to_vec()))).await;
+        let bucket = sepolia(&endpoint);
+        let dir = tempfile::tempdir().expect("directory");
+        let (head, new, trust) = replacement();
+        let previous = dir.path().join("observed.sig");
+        write_release(dir.path(), &(head.clone(), new.clone()));
+        fs::write(&previous, b"old").expect("save");
+        objects.lock().expect("objects").extend([
+            (key.to_owned(), signed_release(3, 1).0),
+            (signature.to_owned(), b"old".to_vec()),
+        ]);
+        let repair = || repair_signatures(&bucket, dir.path(), &previous, &trust, "sepolia");
+        assert!(repair().await.is_err());
+        objects
+            .lock()
+            .expect("objects")
+            .insert(key.to_owned(), head.clone());
+        fs::write(&previous, b"stale").expect("stale");
+        assert!(repair().await.is_err());
+        fs::write(&previous, b"old").expect("save");
+        assert!(
+            repair_signatures(&bucket, dir.path(), &previous, &trust, "mainnet")
+                .await
+                .is_err()
+        );
+        let (_, other) = leani_archive::sign_manifest(&head, &[0x42; 32]).expect("old");
+        write_release(dir.path(), &(head.clone(), other.clone()));
+        assert!(repair().await.is_err());
+        write_release(dir.path(), &(head.clone(), format!("{new}\n{other}")));
+        assert!(repair().await.is_err());
+        write_release(dir.path(), &(head.clone(), new));
+        assert_eq!(objects.lock().expect("objects")[signature], b"old");
+        assert!(repair().await.is_err());
+        assert_eq!(objects.lock().expect("objects")[signature], b"other");
+        assert_eq!(objects.lock().expect("objects")[key], head);
+        assert!(puts.lock().expect("puts").is_empty());
     }
 
     #[tokio::test]

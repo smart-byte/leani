@@ -8,6 +8,9 @@ record, and documented RPC contracts.
 
 ### Added
 
+- `leani archive repair-signatures` conditionally replaces the signatures
+  of an unchanged release after a writer is lost during a switch. It checks
+  both objects against saved copies and requires explicit trusted signers.
 - `leani archive serve --release-checkpoint FILE` checks a signed release
   and its manifests against the heads read by this node for the same chain
   before serving requests. This preserves rollback protection through a

@@ -123,6 +123,17 @@ pub(super) fn signed_file(file: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
     ))
 }
 
+/// Parse an authenticated release, checking both the chain ID and its genesis.
+pub(super) fn network_release(network: &str, bytes: &[u8]) -> Result<leani_archive::Release> {
+    let chain = leani_chain::ChainRegistry::standard().get(network)?;
+    leani_archive::Expected {
+        chain_id: chain.chain_id,
+        genesis_hash: Some(chain.genesis_hash),
+    }
+    .parse_release(bytes)
+    .map_err(anyhow::Error::msg)
+}
+
 /// Check a local signed file without opening the corpus. A named network
 /// additionally requires a release bound to that network's genesis.
 pub(super) fn verify_signatures(
@@ -135,13 +146,7 @@ pub(super) fn verify_signatures(
         .verify_signatures(&bytes, &signatures)
         .map_err(anyhow::Error::msg)?;
     if let Some(network) = network {
-        let chain = leani_chain::ChainRegistry::standard().get(network)?;
-        let release = leani_archive::Expected {
-            chain_id: chain.chain_id,
-            genesis_hash: Some(chain.genesis_hash),
-        }
-        .parse_release(&bytes)
-        .map_err(anyhow::Error::msg)?;
+        let release = network_release(network, &bytes)?;
         info!(network, sequence = release.sequence, block = release.head.block, hash = %release.head.hash, "verified release signatures");
     } else {
         info!(file = %file.display(), "verified signatures");
