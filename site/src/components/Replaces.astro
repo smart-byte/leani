@@ -1,12 +1,12 @@
 ---
-import { ARCHIVE_URL, BLOBS_MONEY_URL } from '../config';
+import { BLOBS_MONEY_URL } from '../config';
 
 const rows = [
   {
     instead: 'a metered RPC',
     title: 'JSON-RPC',
     text: 'Read balances and storage, run contract calls and trace transactions. Point viem at your local RPC.',
-    href: ARCHIVE_URL,
+    href: '/docs/guides/json-rpc/',
   },
   {
     instead: 'a hosted indexer',
@@ -27,7 +27,8 @@ const rows = [
   <p class="lede">
     Use JSON-RPC for individual queries. When your app needs every change
     over a range, an indexer can read logs and call contracts as it goes.
-    Both use the same archive. We built the indexer for <a href={BLOBS_MONEY_URL}>blobs.money</a>, which paid a metered RPC
+    Both can read the same archive. Test your app’s calls before retiring your current RPC.
+    We built the indexer for <a href={BLOBS_MONEY_URL}>blobs.money</a>, which paid a metered RPC
     for millions of calls to fetch history that public datasets serve for free.
   </p>
   <div class="swap">

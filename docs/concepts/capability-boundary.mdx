@@ -17,6 +17,10 @@ queryable result or deliver changes as blocks arrive. You can combine them.
 For example, an indexer can read every Uniswap swap and call the pool at
 the end of each block, including blocks with no trade.
 
+Leani publishes archives for Ethereum Mainnet and Sepolia. Indexing support
+for a rollup does not imply a public archive for it. Other supported EVM chains
+need [a separate archive and signer](/docs/guides/archive-mode/#serve-a-remote-archive-with-one-command).
+
 ## Over JSON-RPC
 
 <Boundary />

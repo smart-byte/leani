@@ -10,18 +10,18 @@ import { ROLLUP_COUNT } from '../lib/chains';
 // A third entry is the id of the chain list the fact opens.
 const stats = [
   ['0 API keys', 'public datasets and peer-to-peer'],
-  [`Ethereum + ${ROLLUP_COUNT} rollups`, 'OP Mainnet, Base, Arbitrum One, and more', 'hero-chains'],
+  [`Index Ethereum + ${ROLLUP_COUNT} rollups`, 'OP Mainnet, Base, Arbitrum One, and more', 'hero-chains'],
   ['1M blocks → 9.5 MB', 'indexer footprint with output in your database'],
   ['MIT-licensed', 'Rust library and standalone node'],
 ];
-// Install, then run: the card's button copies both lines, which a shell runs
-// in order; clicking a line copies just that command.
-const commands = [HOMEBREW_INSTALL, ARCHIVE_COMMAND];
+const preview = buildMetadata.mode === 'preview';
+const channel = preview ? 'Preview build' : buildMetadata.releaseCandidate ? 'Release candidate' : 'Stable release';
+const commands = preview ? [ARCHIVE_COMMAND] : [HOMEBREW_INSTALL, ARCHIVE_COMMAND];
 ---
 <section class="hero">
   <div class="wrap body">
     <div class="intro">
-      <a class="eyebrow mono" href={LIMITATIONS_URL}>{buildMetadata.releaseCandidate ? 'Release candidate' : 'Stable release'}</a>
+      <a class="eyebrow mono" href={LIMITATIONS_URL}>{channel}</a>
       <h1>Your own Ethereum RPC and indexer.</h1>
       <p class="sub">
         Connect your wallet, fork Mainnet or index every swap with the
@@ -45,11 +45,15 @@ const commands = [HOMEBREW_INSTALL, ARCHIVE_COMMAND];
         <code>{commands.map((line) => (
           <button type="button" class="line" data-copy-value={line} aria-label={`Copy ${line}`} data-umami-event="copy" data-umami-event-place="hero" data-umami-event-item={line}><span class="prompt">$</span>{line}</button>
         ))}</code>
-        <button type="button" class="copy-button" data-copy-value={commands.join('\n')} aria-label="Copy install and run commands" data-umami-event="copy" data-umami-event-place="hero" data-umami-event-item="install and run">
+        <button type="button" class="copy-button" data-copy-value={commands.join('\n')} aria-label={preview ? 'Copy archive command' : 'Copy install and run commands'} data-umami-event="copy" data-umami-event-place="hero" data-umami-event-item="install and run">
           <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.6"/><path d="M10.5 3.2V3A1.5 1.5 0 0 0 9 1.5H3.5A1.5 1.5 0 0 0 2 3v5.5A1.5 1.5 0 0 0 3.5 10h.3"/></svg>
         </button>
       </div>
-      <p class="note mono">Approve a checkpoint on first run. <a href={`${INSTALL_URL}#published-releases`} data-umami-event="outbound" data-umami-event-place="hero" data-umami-event-to="install docs">Other platforms →</a> <span class="copied" role="status" aria-live="polite"></span></p>
+      <p class="note mono">
+        Approve a checkpoint on first run.{' '}
+        <a href={INSTALL_URL + (preview ? '#build-from-source' : '#published-releases')} data-umami-event="outbound" data-umami-event-place="hero" data-umami-event-to="install docs">{preview ? 'Build from source →' : 'Other platforms →'}</a>
+        <span class="copied" role="status" aria-live="polite"></span>
+      </p>
     </div>
 
     <ul class="stats mono" aria-label="Measured facts">
