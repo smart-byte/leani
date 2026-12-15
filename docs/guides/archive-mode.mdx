@@ -810,8 +810,10 @@ leani --config /srv/leani/follow.toml archive generate \
   --publish-to https://<endpoint>/<bucket>/<prefix>/ --key-file ./publisher.key
 ```
 
-`--publish-to` takes a path-style URL: the endpoint, then the bucket, then an
-optional prefix. An `http://` URL is accepted only for a loopback host. The
+Use a path-style URL with the endpoint, bucket and optional prefix for
+`--publish-to` and `--to`. The destination goes into logs and the upload
+ledger. Keep secrets out of the path. Leani refuses credentials, queries
+and fragments in bucket URLs. HTTP is accepted only on loopback. The
 access key comes from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, which
 must be set when the command starts, and `--region` (`auto` by default) is
 the region its requests are signed for. `--key-file` holds the key that signs
