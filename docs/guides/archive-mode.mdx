@@ -10,7 +10,9 @@ status: preview
 ---
 
 **Experimental.** [Install Leani](/docs/getting-started/install/), then run
-one command in a terminal and leave it running.
+the command below in a terminal and leave it running. If `leani archive serve --help`
+reports an unknown command, [build from source](/docs/getting-started/install/#build-from-source)
+using the revision that matches these docs.
 
 ```sh
 leani archive serve
@@ -313,8 +315,9 @@ cast call 0xb27308f9F90D607463bb33eA1BeBb41C27CE5AB6 \
   500 1000000000000000000 0
 ```
 
-For anything else, such as a hash locator or files on local disk, write a
-configuration for `leani serve`.
+When a signed release includes a hash locator, `leani archive serve` uses it
+automatically to look up transactions and blocks by hash. To supply your own
+locator or read archive files from disk, configure `leani serve`.
 
 ## Configure it
 
@@ -848,11 +851,11 @@ and `key_index_unit`.
 
 ## Answer Etherscan's account API
 
-Tools that find an address's transactions through Etherscan, such as rotki,
-can ask the node's JSON-RPC listener instead when enabled with
-`--account-api` (`rpc.account_api = true`): on a node with an archive,
-`GET /api` and `GET /v2/api` answer in Etherscan's format, and `chainid`,
-when given, must be the node's.
+For tools that let you change their explorer URL, start the archive node with
+`--account-api` (`rpc.account_api = true`). The JSON-RPC listener then answers
+`GET /api` and `GET /v2/api` in Etherscan's format. If the request includes
+`chainid`, it must match the node's chain. Setting a [custom RPC in rotki](#connect-rotki)
+leaves its explorer requests unchanged.
 
 | `module` | `action` | Answer |
 |---|---|---|

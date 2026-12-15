@@ -52,4 +52,14 @@ test('the landing page offers an archive RPC walkthrough and shows state calls',
   expect(component('Archive')).toContain('type="range"');
   expect(component('Archive')).toContain('--block <span data-height>{sample}</span>');
   expect(component('Archive')).toContain('your wallet signed');
+  expect(component('Archive')).toContain('--allow-origin');
+  expect(component('Archive')).toContain('Mainnet and Sepolia');
+  expect(component('Replaces')).toContain("href: '/docs/guides/json-rpc/'");
+});
+
+test('preview builds do not offer a stable install for an unreleased RPC command', () => {
+  const hero = readFileSync(new URL('../src/components/Hero.astro', import.meta.url), 'utf8');
+  expect(hero).toContain("buildMetadata.mode === 'preview'");
+  expect(hero).toContain("preview ? [ARCHIVE_COMMAND]");
+  expect(hero).toContain('#build-from-source');
 });

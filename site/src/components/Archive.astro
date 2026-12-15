@@ -10,7 +10,7 @@ const height = (block: number) => block.toLocaleString('en-US');
   <div class="wrap">
     <h2 id="archive-h"><span class="mono"># </span>Archive RPC on your machine</h2>
     <p class="lede">
-      Run <code>{ARCHIVE_COMMAND}</code> and point your app at <code>http://127.0.0.1:8545</code>.
+      Run <code>{ARCHIVE_COMMAND}</code> to start a Mainnet RPC at <code>http://127.0.0.1:8545</code>.
       You can ask what a contract held years ago without syncing a full archive node.
     </p>
 
@@ -18,10 +18,10 @@ const height = (block: number) => block.toLocaleString('en-US');
       <div class="explanation">
         <h3>Historical reads</h3>
         <p>
-          The archive records what changed at each block. Leani checks the
-          publisher’s signature, fetches the pieces it needs and runs the
-          contract locally. Each value comes from its last change at or
-          before the block you picked.
+          You trust a publisher to record what changed at each block. Leani
+          checks its signature and fetches just the pieces it needs. It finds
+          the last change to each value at or before your block and runs
+          the contract on your machine.
         </p>
         <h3>Live reads</h3>
         <p>
@@ -76,7 +76,8 @@ const height = (block: number) => block.toLocaleString('en-US');
     <dl class="uses">
       <div>
         <dt><a href={`${ARCHIVE_URL}#connect-a-wallet`}>Wallets <span>↗</span></a></dt>
-        <dd>Check balances, estimate gas and broadcast a transaction your wallet signed.</dd>
+        <dd>Check balances, estimate gas and broadcast a transaction your wallet signed.
+          If your extension sends an origin, name it with <code>--allow-origin</code>.</dd>
       </div>
       <div>
         <dt><a href={`${ARCHIVE_URL}#fork-mainnet-with-anvil`}>Anvil <span>↗</span></a></dt>
@@ -84,10 +85,11 @@ const height = (block: number) => block.toLocaleString('en-US');
       </div>
       <div>
         <dt><a href={`${ARCHIVE_URL}#connect-rotki`}>rotki <span>↗</span></a></dt>
-        <dd>Read past balances and receipts locally. Address discovery still uses an explorer.</dd>
+        <dd>Read past balances and receipts locally. Finding your transactions still uses an explorer.</dd>
       </div>
     </dl>
-    <p class="limits">Archive mode is experimental. <a href="/inside/#rpc">See RPC coverage and trade-offs →</a></p>
+    <p class="limits">Leani publishes archives for Ethereum Mainnet and Sepolia. Archive mode is experimental.{' '}
+      <a href="/inside/#rpc">See RPC coverage and trade-offs →</a></p>
   </div>
 </section>
 
@@ -160,6 +162,7 @@ const height = (block: number) => block.toLocaleString('en-US');
   dt a:hover { text-decoration: underline; }
   dt span { color: var(--accent); }
   dd { margin: 0.4rem 0 0; color: var(--ink-dim); }
+  dd code { white-space: nowrap; }
   .limits { font-size: 0.94rem; margin-top: 1.1rem; }
   @media (max-width: 820px) {
     .walkthrough { grid-template-columns: minmax(0, 1fr); margin: 2rem 0; }
