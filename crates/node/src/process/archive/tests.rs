@@ -38,7 +38,7 @@ use super::{
     release::release,
     serve::{archive_node_config, progress_line, prune_bundles, server_bundles},
     sign::{publish, sign},
-    verify::{verify, verify_against},
+    verify::{verify, verify_against, verify_except},
 };
 use crate::{
     cli::{ArchiveCommand, GenerateArchive, PERIOD_ERAS},
@@ -2533,6 +2533,59 @@ fn verify_checks_an_eras_reads_file_with_it() {
     assert!(matches!(verified(), Exit::Failure), "a changed byte");
 }
 
+/// A publish checks an entry again until the bucket holds each of its
+/// files: an era that went up before its sidecar is checked with it.
+#[test]
+fn verify_checks_an_entry_until_each_of_its_files_went_up() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let corpus = corpus(directory.path(), 2);
+    let era = read_corpus(&corpus).expect("manifest").files[0].clone();
+    let sidecar = era.sidecar.as_ref().expect("sidecar");
+    fs::write(corpus.join(&sidecar.name), b"torn").expect("spoil");
+    let verified = |uploaded: &[&str]| {
+        let uploaded = uploaded.iter().map(|name| (*name).to_owned()).collect();
+        verify_except(
+            &corpus,
+            None,
+            None,
+            None,
+            NonZeroUsize::MIN,
+            None,
+            &uploaded,
+        )
+        .expect("verify")
+    };
+    assert!(
+        matches!(verified(&[&era.name]), Exit::Failure),
+        "the sidecar is yet to go up"
+    );
+    assert!(
+        matches!(verified(&[&era.name, &sidecar.name]), Exit::Success),
+        "both went up"
+    );
+}
+
+/// A period is checked against the eras it was compacted from while their
+/// files are here: one that outlives eras a prune took is checked by its
+/// own records.
+#[test]
+fn verify_checks_a_period_whose_eras_a_prune_took() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let corpus = corpus(directory.path(), 4);
+    let out = directory.path().join("periods");
+    periods(&corpus, &out, 2, 0, NonZeroUsize::MIN).expect("periods");
+    let era = read_corpus(&corpus).expect("manifest").files[1].clone();
+    for name in era.names() {
+        fs::remove_file(corpus.join(name)).expect("remove");
+    }
+    let noted: Vec<&str> = era.names().collect();
+    fs::write(corpus.join(".pruned"), noted.join("\n")).expect("pruned");
+    assert!(matches!(
+        verify(&corpus, Some(&out), None, None, NonZeroUsize::MIN, None).expect("verify"),
+        Exit::Success
+    ));
+}
+
 /// `leani archive verify` refuses a corpus whose eras do not chain: an
 /// era whose first block's parent is not the last block of the era
 /// before, though each era hashes to its listing.
@@ -4428,10 +4481,6 @@ fn archive_serve_runs_the_chain_it_names() {
     );
 }
 
-/// `leani archive serve` follows the chain by default, with state past
-/// the archive's last block from execution peers first and only from the
-/// endpoints it names; `--no-live` follows none, and refuses what only
-/// following needs.
 /// `leani archive serve` of another archive with `flags`, as the command
 /// line parses it.
 fn serve(flags: &[&str]) -> Result<Box<crate::cli::ServeArchive>, clap::Error> {
@@ -4482,6 +4531,10 @@ fn archive_serve_allows_the_origins_it_is_given() {
     );
 }
 
+/// `leani archive serve` follows the chain by default, with state past
+/// the archive's last block from execution peers first and only from the
+/// endpoints it names; `--no-live` follows none, and refuses what only
+/// following needs.
 #[test]
 fn archive_serve_follows_the_chain_unless_told_not_to() {
     let urls = |urls: &[Url]| urls.iter().map(Url::to_string).collect::<Vec<_>>();

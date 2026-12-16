@@ -12,12 +12,12 @@ use tracing::{info, warn};
 use super::read_corpus;
 use crate::process::Exit;
 
-/// Write the logs of eras `from_era` through `to_era`, read from eraE, to
-/// the logs corpus in `out`.
 /// Eras a logs corpus is written for at once by default: each is held in
 /// memory until its file is written.
 const LOGS_JOBS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
+/// Write the logs of eras `from_era` through `to_era`, read from eraE, to
+/// the logs corpus in `out`.
 pub(super) async fn logs(
     corpus: &Path,
     out: &Path,

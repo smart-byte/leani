@@ -330,9 +330,7 @@ pub struct Releases {
 struct ReadRelease {
     sequence: u64,
     digest: B256,
-    /// Absent from records written before heads were.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    head: Option<ReleaseHead>,
+    head: ReleaseHead,
 }
 
 /// Bytes a node's file of read releases may take.
@@ -398,7 +396,7 @@ impl Releases {
     ) -> Result<Option<ReleaseHead>, ArchiveError> {
         let read = self.read.lock().unwrap_or_else(PoisonError::into_inner);
         refused(&read, key, release, digest)?;
-        Ok(read.get(key).and_then(|item| item.head))
+        Ok(read.get(key).map(|item| item.head))
     }
 
     /// One operator can rotate the signer set of an archive, but the
@@ -411,9 +409,7 @@ impl Releases {
         let read = self.read.lock().unwrap_or_else(PoisonError::into_inner);
         for (key, previous) in read.iter().filter(|(key, _)| key.starts_with(&prefix)) {
             refused(&read, key, &verified.release, verified.digest)?;
-            if let Some(head) = previous.head {
-                verified.check_previous_head(head)?;
-            }
+            verified.check_previous_head(previous.head)?;
         }
         Ok(())
     }
@@ -500,8 +496,8 @@ impl Releases {
     ) -> Result<(), ArchiveError> {
         let mut read = self.read.lock().unwrap_or_else(PoisonError::into_inner);
         refused(&read, key, release, digest)?;
-        if let Some(head) = read.get(key).and_then(|item| item.head) {
-            check(head)?;
+        if let Some(newest) = read.get(key) {
+            check(newest.head)?;
         }
         let mut next = read.clone();
         next.insert(
@@ -509,7 +505,7 @@ impl Releases {
             ReadRelease {
                 sequence: release.sequence,
                 digest,
-                head: Some(release.head),
+                head: release.head,
             },
         );
         let invalid = |error: std::io::Error| {
@@ -541,24 +537,22 @@ fn refused(
     digest: B256,
 ) -> Result<(), ArchiveError> {
     let sequence = release.sequence;
-    if let Some(head) = read.get(key).and_then(|newest| newest.head) {
-        release.head.check_previous(head)?;
+    if let Some(newest) = read.get(key) {
+        release.head.check_previous(newest.head)?;
     }
-    {
-        match read.get(key) {
-            Some(newest) if sequence < newest.sequence => Err(ArchiveError::Invalid(format!(
-                "the release is of sequence {sequence}, older than the {} this node read: \
-                 the server hands an older generation back",
-                newest.sequence
-            ))),
-            Some(newest) if sequence == newest.sequence && digest != newest.digest => {
-                Err(ArchiveError::Invalid(format!(
-                    "the release of sequence {sequence} is not the one this node read of it: \
-                     its signers signed two"
-                )))
-            }
-            _ => Ok(()),
+    match read.get(key) {
+        Some(newest) if sequence < newest.sequence => Err(ArchiveError::Invalid(format!(
+            "the release is of sequence {sequence}, older than the {} this node read: \
+             the server hands an older generation back",
+            newest.sequence
+        ))),
+        Some(newest) if sequence == newest.sequence && digest != newest.digest => {
+            Err(ArchiveError::Invalid(format!(
+                "the release of sequence {sequence} is not the one this node read of it: \
+                 its signers signed two"
+            )))
         }
+        _ => Ok(()),
     }
 }
 

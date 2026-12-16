@@ -1098,22 +1098,17 @@ impl Uploaded {
     /// Note that the bucket no longer holds `name`: the file is written
     /// again without it and takes the old one's place.
     fn forget(&mut self, name: &str) -> Result<()> {
-        use std::io::Write as _;
-
         if !self.names.contains(name) {
             return Ok(());
         }
         let text = fs::read_to_string(&self.path)
             .with_context(|| format!("read {}", self.path.display()))?;
-        let partial = self.path.with_extension("partial");
-        let mut kept =
-            fs::File::create(&partial).with_context(|| format!("write {}", partial.display()))?;
-        for line in text.lines().filter(|line| *line != name) {
-            writeln!(kept, "{line}")?;
-        }
-        kept.sync_data()?;
-        fs::rename(&partial, &self.path)
-            .with_context(|| format!("write {}", self.path.display()))?;
+        let kept: String = text
+            .lines()
+            .filter(|line| *line != name)
+            .flat_map(|line| [line, "\n"])
+            .collect();
+        super::release::replace_synced(&self.path, kept.as_bytes())?;
         self.file = fs::OpenOptions::new()
             .append(true)
             .open(&self.path)
@@ -1219,28 +1214,7 @@ pub(super) async fn upload_release(
             if let Some(digest) = locator_digest(&name) {
                 ensure_digest(&name, &path, digest).await?;
             }
-            let size = tokio::fs::metadata(&path)
-                .await
-                .with_context(|| format!("read {}", path.display()))?
-                .len();
-            let parts = if size > piece {
-                (0..size.div_ceil(piece))
-                    .map(|n| {
-                        let start = n * piece;
-                        (
-                            leani_archive::piece_name(&name, n),
-                            start..size.min(start + piece),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            } else {
-                vec![(name.clone(), 0..size)]
-            };
-            for (key, range) in parts {
-                if bucket.size(&key).await? != Some(range.end - range.start) {
-                    bucket.put(&key, &path, range).await?;
-                }
-            }
+            put_pieces(bucket, &name, &path, piece).await?;
             Ok::<_, anyhow::Error>(name)
         }),
         jobs,
@@ -1263,14 +1237,41 @@ pub(super) async fn upload_release(
     Ok((count + written, held.len(), written > 0))
 }
 
+/// Put the file at `path` under `key` in `bucket`, as its pieces when above
+/// `piece` bytes, each only where the bucket lacks it at its size; the
+/// file's size.
+async fn put_pieces(bucket: &Bucket, key: &str, path: &Path, piece: u64) -> Result<u64> {
+    let size = tokio::fs::metadata(path)
+        .await
+        .with_context(|| format!("read {}", path.display()))?
+        .len();
+    let parts = if size > piece {
+        (0..size.div_ceil(piece))
+            .map(|n| {
+                let start = n * piece;
+                (
+                    leani_archive::piece_name(key, n),
+                    start..size.min(start + piece),
+                )
+            })
+            .collect()
+    } else {
+        vec![(key.to_owned(), 0..size)]
+    };
+    for (key, range) in parts {
+        if bucket.size(&key).await? != Some(range.end - range.start) {
+            bucket.put(&key, path, range).await?;
+        }
+    }
+    Ok(size)
+}
+
 /// The digest a locator file's published `name` carries:
 /// `locator/<segment>/<bucket>-<digest>.loc`, or `hashes-<digest>.loc` for a
-/// segment's hashes. `None` for another name. Mirrors `locator_bucket` in
-/// `leani_archive`, which is private.
+/// segment's hashes. `None` for another name.
 fn locator_digest(name: &str) -> Option<&str> {
-    let (_, file) = name.strip_prefix("locator/")?.split_once('/')?;
-    let (bucket, digest) = file.strip_suffix(".loc")?.split_once('-')?;
-    (bucket.len() == 2 || bucket == "hashes").then_some(digest)
+    let (_, _, digest) = leani_archive::locator_bucket(name.strip_prefix("locator/")?)?;
+    Some(digest)
 }
 
 /// Refuse a file at `path` whose bytes are not the ones the published `name`
@@ -1420,29 +1421,7 @@ async fn put_erae(
         "{} is not the file its catalog names",
         path.display()
     );
-    let size = tokio::fs::metadata(&path)
-        .await
-        .with_context(|| format!("read {}", path.display()))?
-        .len();
-    let parts = if size > piece {
-        (0..size.div_ceil(piece))
-            .map(|n| {
-                let start = n * piece;
-                (
-                    leani_archive::piece_name(&file.filename, n),
-                    start..size.min(start + piece),
-                )
-            })
-            .collect()
-    } else {
-        vec![(file.filename.clone(), 0..size)]
-    };
-    for (name, range) in parts {
-        let key = format!("{ERAE}{name}");
-        if bucket.size(&key).await? != Some(range.end - range.start) {
-            bucket.put(&key, &path, range).await?;
-        }
-    }
+    let size = put_pieces(bucket, &format!("{ERAE}{}", file.filename), &path, piece).await?;
     Ok(if size > piece {
         leani_source_erae::CatalogFile {
             sha256: pieces,

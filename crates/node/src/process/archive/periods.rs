@@ -27,8 +27,6 @@ use super::{
 };
 use crate::process::Exit;
 
-/// The periods and bases `directory`'s `periods.json` lists whose files are
-/// there, by name, and its address index if that is there.
 /// The files a periods directory lists and still holds, by name, its address
 /// index's segments, its key indexes by their first block, and the bases
 /// listed as root-checked.
@@ -39,6 +37,8 @@ pub(super) type Listed = (
     BTreeSet<String>,
 );
 
+/// What `directory`'s `periods.json` lists, a pruned file counting as held;
+/// nothing for a directory without one.
 pub(super) fn listed_periods(directory: &Path) -> Result<Listed> {
     if !directory.join(PERIODS_MANIFEST).exists() {
         return Ok((
