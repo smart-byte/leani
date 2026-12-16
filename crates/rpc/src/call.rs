@@ -839,6 +839,8 @@ fn access_list<D: DatabaseRef>(
                     "execution reverted: {}",
                     crate::hex_bytes(&result.output)
                 ));
+            } else if !result.is_success() {
+                answer["error"] = Value::String(format!("execution halted: {:?}", result.stop));
             }
             return Ok(answer);
         }
@@ -1341,13 +1343,14 @@ async fn fetch(
         }
     }
     for number in misses.block_hashes {
-        // The EVM asks only for the 256 blocks below the call's.
+        // A call asks only for the 256 blocks below its own, a simulated
+        // block for the call's too: the one it builds on.
         let hash = state
             .store
             .canonical_block(state.config.chain_id, BlockNumber(number))
             .await
             .map_err(|error| RpcError::store(&error))?
-            .filter(|_| number < block.number.0)
+            .filter(|_| number <= block.number.0)
             .map(|(block, _)| B256::from(block.hash))
             .ok_or_else(|| RpcError::data_unavailable_reason("block_hash_unavailable"))?;
         known.block_hashes.insert(number, hash);

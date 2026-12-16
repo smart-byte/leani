@@ -177,76 +177,6 @@ struct SentTransaction {
     position: u64,
 }
 
-#[cfg(test)]
-#[tokio::test]
-async fn a_pending_filter_pages_sent_transactions_even_as_more_arrive() {
-    use alloy_consensus::{SignableTransaction as _, TxLegacy};
-    use alloy_primitives::{Signature, U256};
-    use serde_json::json;
-
-    let (state, _store, _directory) = crate::tests::test_state_and_store().await;
-    let record = |nonce| {
-        let signature = Signature::new(U256::from(1), U256::from(1), false);
-        let tx = TxEnvelope::Legacy(
-            TxLegacy {
-                nonce,
-                ..TxLegacy::default()
-            }
-            .into_signed(signature),
-        );
-        let hash = *tx.tx_hash();
-        state
-            .config
-            .transaction_relays
-            .record(Recovered::new_unchecked(tx, Address::ZERO));
-        hash
-    };
-    record(0);
-    let id = crate::filters::new_sent_filter(&state, None).expect("pending filter");
-    let poll = |budget| crate::filters::changes(&state, Some(json!([id])), budget);
-    let first = record(1);
-    let second = record(2);
-    assert!(poll(69).await.expect_err("too small").over_budget);
-    assert_eq!(poll(70).await.expect("one"), json!([first]));
-    let third = record(3);
-    assert_eq!(poll(70).await.expect("two"), json!([second]));
-    assert_eq!(poll(70).await.expect("three"), json!([third]));
-    assert_eq!(poll(70).await.expect("caught up"), json!([]));
-}
-
-#[cfg(test)]
-#[tokio::test]
-async fn a_transaction_recorded_during_a_filter_poll_is_delivered_once() {
-    use alloy_consensus::{SignableTransaction as _, TxLegacy};
-    use alloy_primitives::{Signature, U256};
-    use serde_json::json;
-
-    let (state, _store, _directory) = crate::tests::test_state_and_store().await;
-    let id = crate::filters::new_sent_filter(&state, None).expect("pending filter");
-    let changes = || crate::filters::changes(&state, Some(json!([id])), 70);
-    let mut poll = std::pin::pin!(changes());
-    let first = futures::poll!(&mut poll);
-    let signature = Signature::new(U256::from(1), U256::from(1), false);
-    let transaction = TxEnvelope::Legacy(TxLegacy::default().into_signed(signature));
-    let hash = *transaction.tx_hash();
-    state
-        .config
-        .transaction_relays
-        .record(Recovered::new_unchecked(transaction, Address::ZERO));
-    let first = match first {
-        std::task::Poll::Ready(result) => result,
-        std::task::Poll::Pending => poll.await,
-    }
-    .expect("first");
-    let second = changes().await.expect("second");
-    let hashes: Vec<_> = [first, second]
-        .into_iter()
-        .flat_map(|page| page.as_array().expect("page").clone())
-        .collect();
-    assert_eq!(hashes, vec![json!(hash)]);
-    assert_eq!(changes().await.expect("caught up"), json!([]));
-}
-
 impl Sent {
     fn pending(&self) -> std::sync::MutexGuard<'_, RecentSent> {
         let mut sent = self
@@ -528,5 +458,78 @@ impl RpcError {
                 .cloned(),
             over_budget: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_pending_filter_pages_sent_transactions_even_as_more_arrive() {
+        use alloy_consensus::{SignableTransaction as _, TxLegacy};
+        use alloy_primitives::{Signature, U256};
+        use serde_json::json;
+
+        let (state, _store, _directory) = crate::tests::test_state_and_store().await;
+        let record = |nonce| {
+            let signature = Signature::new(U256::from(1), U256::from(1), false);
+            let tx = TxEnvelope::Legacy(
+                TxLegacy {
+                    nonce,
+                    ..TxLegacy::default()
+                }
+                .into_signed(signature),
+            );
+            let hash = *tx.tx_hash();
+            state
+                .config
+                .transaction_relays
+                .record(Recovered::new_unchecked(tx, Address::ZERO));
+            hash
+        };
+        record(0);
+        let id = crate::filters::new_sent_filter(&state, None).expect("pending filter");
+        let poll = |budget| crate::filters::changes(&state, Some(json!([id])), budget);
+        let first = record(1);
+        let second = record(2);
+        assert!(poll(69).await.expect_err("too small").over_budget);
+        assert_eq!(poll(70).await.expect("one"), json!([first]));
+        let third = record(3);
+        assert_eq!(poll(70).await.expect("two"), json!([second]));
+        assert_eq!(poll(70).await.expect("three"), json!([third]));
+        assert_eq!(poll(70).await.expect("caught up"), json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_transaction_recorded_during_a_filter_poll_is_delivered_once() {
+        use alloy_consensus::{SignableTransaction as _, TxLegacy};
+        use alloy_primitives::{Signature, U256};
+        use serde_json::json;
+
+        let (state, _store, _directory) = crate::tests::test_state_and_store().await;
+        let id = crate::filters::new_sent_filter(&state, None).expect("pending filter");
+        let changes = || crate::filters::changes(&state, Some(json!([id])), 70);
+        let mut poll = std::pin::pin!(changes());
+        let first = futures::poll!(&mut poll);
+        let signature = Signature::new(U256::from(1), U256::from(1), false);
+        let transaction = TxEnvelope::Legacy(TxLegacy::default().into_signed(signature));
+        let hash = *transaction.tx_hash();
+        state
+            .config
+            .transaction_relays
+            .record(Recovered::new_unchecked(transaction, Address::ZERO));
+        let first = match first {
+            std::task::Poll::Ready(result) => result,
+            std::task::Poll::Pending => poll.await,
+        }
+        .expect("first");
+        let second = changes().await.expect("second");
+        let hashes: Vec<_> = [first, second]
+            .into_iter()
+            .flat_map(|page| page.as_array().expect("page").clone())
+            .collect();
+        assert_eq!(hashes, vec![json!(hash)]);
+        assert_eq!(changes().await.expect("caught up"), json!([]));
     }
 }
