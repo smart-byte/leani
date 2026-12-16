@@ -124,10 +124,6 @@ fn open(path: &std::path::Path, root: &[u8; 32]) -> File {
     .expect("opens")
 }
 
-/// An era file reads back the groups and headers it was written with, its
-/// busy key split into fragments joined again; its content root recomputes
-/// from its records; its sidecar holds every key in its filter and every
-/// holder's slots in its owner index, by ordinal.
 /// A file whose first read of a given range comes back spoiled, as a stale
 /// cache can serve it; a read after that is the file's.
 #[derive(Debug)]
@@ -193,8 +189,6 @@ fn a_record_spoiled_in_the_opening_read_is_read_from_the_file() {
     );
 }
 
-/// A filter chunk that comes back spoiled is read again within the same
-/// lookup, not reported corrupt while the file itself is whole.
 /// Positions that end before they start name no unit.
 #[test]
 fn positions_ending_before_they_start_name_no_unit() {
@@ -215,6 +209,8 @@ fn positions_ending_before_they_start_name_no_unit() {
     );
 }
 
+/// A filter chunk that comes back spoiled is read again within the same
+/// lookup, not reported corrupt while the file itself is whole.
 #[test]
 fn a_spoiled_filter_chunk_is_read_again() {
     let directory = tempfile::tempdir().expect("tempdir");
@@ -984,6 +980,10 @@ fn a_record_past_its_file_is_refused_as_corrupt() {
     );
 }
 
+/// An era file reads back the groups and headers it was written with, its
+/// busy key split into fragments joined again; its content root recomputes
+/// from its records; its sidecar holds every key in its filter and every
+/// holder's slots in its owner index, by ordinal.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn an_era_file_and_its_sidecar_read_back() {
@@ -2142,8 +2142,6 @@ fn eras_compact_into_a_base_and_a_period() {
     }
 }
 
-/// A file's consecutive key units come with one read, each checked as a
-/// unit read alone is; a run with a gap between its units is refused.
 /// A contract's storage reaches the writer in pieces of bounded size, and
 /// a base of it holds the contract whole.
 #[test]
@@ -2319,6 +2317,8 @@ impl crate::RangeRead for Reads {
     }
 }
 
+/// A file's consecutive key units come with one read, each checked as a
+/// unit read alone is; a run with a gap between its units is refused.
 #[test]
 fn consecutive_units_come_with_one_read() {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};

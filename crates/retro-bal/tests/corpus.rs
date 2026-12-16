@@ -1481,7 +1481,6 @@ fn an_empty_accounts_existence_reads_back_from_eras_periods_and_bases() {
     assert_eq!(last(&base, &kept), [word(1)]);
 }
 
-/// A file cut short ends in no footer, so it is refused, not misread.
 /// An address index lists the eras that hold each address, by its own
 /// changes or by slots attributed to it, names the era files it was built
 /// from, and lists nothing for an address no era holds.
@@ -1551,6 +1550,7 @@ fn an_address_index_lists_the_eras_holding_each_address() {
     assert!(!index.covers(&[roots[0], roots[2], roots[1]]));
 }
 
+/// A file cut short ends in no footer, so it is refused, not misread.
 #[test]
 fn a_truncated_era_file_is_refused() {
     let directory = tempfile::tempdir().expect("tempdir");

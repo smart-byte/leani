@@ -1048,7 +1048,7 @@ pub(crate) fn write_record(
     let limit = if FILTER_BLOCKS.contains(&kind) {
         u32::MAX as usize - RECORD_HEADER_BYTES
     } else {
-        MAX_RECORD_BYTES
+        MAX_RECORD_BYTES - RECORD_HEADER_BYTES
     };
     if payload.len() > limit {
         return Err(std::io::Error::other(format!(
@@ -1096,6 +1096,19 @@ pub(crate) fn write_atomically<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A record is written up to the size a reader takes whole, its header
+    /// counted.
+    #[test]
+    fn a_record_larger_than_a_reader_takes_is_not_written() {
+        let payload = vec![0; MAX_RECORD_BYTES - RECORD_HEADER_BYTES + 1];
+        let mut written = std::io::sink();
+        assert_eq!(
+            write_record(&mut written, VERSION, &payload[1..]).expect("the largest"),
+            MAX_RECORD_BYTES as u64
+        );
+        write_record(&mut written, VERSION, &payload).expect_err("a byte more");
+    }
 
     fn bundle(index: u64, bytes: u64) -> ManifestBundle {
         let hash = digest(&index.to_be_bytes());
