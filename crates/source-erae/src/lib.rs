@@ -462,37 +462,6 @@ impl EraeSource {
             .saturating_add(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
     }
 
-    /// The last block of the newest era the mirror's catalog lists: where a
-    /// step that reads every era's blocks from the mirror stops.
-    ///
-    /// # Errors
-    ///
-    /// Returns the errors of fetching or parsing the catalog, an empty one
-    /// among them.
-    pub async fn last_block(&self) -> Result<Option<BlockNumber>, SourceError> {
-        Ok(self
-            .catalog(Some(CATALOG_TTL))
-            .await?
-            .iter()
-            .map(|object| object.advertised_range.end())
-            .max())
-    }
-
-    /// The first block of the oldest era the mirror's catalog lists: a
-    /// mirror an export continues may start long after the merge.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::last_block`].
-    pub async fn first_block(&self) -> Result<Option<BlockNumber>, SourceError> {
-        Ok(self
-            .catalog(Some(CATALOG_TTL))
-            .await?
-            .iter()
-            .map(|object| object.advertised_range.start())
-            .min())
-    }
-
     /// The catalog's era numbers in ascending order, excluding local files
     /// absent from a rolling export. For split files only the first piece
     /// is probed. Reads still check the object and all requested pieces.
@@ -2285,8 +2254,7 @@ impl CatalogFile {
 ///
 /// # Errors
 ///
-/// Returns [`SourceError::SchemaDrift`] for a catalog that is not one, and
-/// for one that lists an era in pieces.
+/// Returns [`SourceError::SchemaDrift`] for a catalog that is not one.
 pub fn catalog_files(network: &str, catalog: &[u8]) -> Result<Vec<CatalogFile>, SourceError> {
     if catalog.iter().all(u8::is_ascii_whitespace) {
         return Ok(Vec::new());
@@ -2476,8 +2444,6 @@ fn e2store_record(extent: &[u8]) -> Result<([u8; 2], &[u8]), SourceError> {
     Ok(([header[0], header[1]], payload))
 }
 
-/// Locate the dynamic block index from the object's size and its final 16
-/// bytes, which hold the component count and the block count.
 /// The first byte of what [`Opened::to_bytes`] writes: bytes of another
 /// layout take another.
 const KEPT_INDEX_VERSION: u8 = 1;
@@ -2604,6 +2570,8 @@ fn object_index(
     Ok(object_index)
 }
 
+/// Locate the dynamic block index from the object's size and its final 16
+/// bytes, which hold the component count and the block count.
 fn index_layout(file_size: u64, trailer: &[u8]) -> Result<IndexLayout, SourceError> {
     if file_size < 32 {
         return Err(SourceError::CorruptFrame(
@@ -4052,20 +4020,6 @@ mod tests {
                 }
             ),
             "{error}"
-        );
-    }
-
-    /// A mirror ends at the last block of the newest era its catalog lists.
-    #[tokio::test]
-    async fn a_mirror_ends_with_its_newest_listed_era() {
-        let directory = tempfile::tempdir().expect("directory");
-        write_catalog(directory.path(), &[ERA_ZERO, "mainnet-00001-05c64fc4.erae"]);
-        assert_eq!(
-            file_source(directory.path())
-                .last_block()
-                .await
-                .expect("two eras"),
-            Some(BlockNumber(2 * BLOCKS_PER_FILE - 1))
         );
     }
 
