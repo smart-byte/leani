@@ -538,7 +538,7 @@ which keeps each key's changes together per era. USDC's total supply, slot
 11, from block 13,000,000:
 
 ```json
-{"method": "leani_getStorageHistory",
+{"jsonrpc": "2.0", "id": 1, "method": "leani_getStorageHistory",
  "params": ["0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "0x0b", "0xc65d40", "latest"]}
 ```
 
@@ -675,7 +675,7 @@ The steps also run one at a time, as `leani archive verify`, `release` and
 each keeps the others' lines:
 
 ```sh
-leani archive sign --key-file ./cosigner.key /srv/pub/release.json
+leani archive sign --key-file ./cosigner.key /srv/leani/corpus/release.json
 ```
 
 Upload the files in `--out` first and keep everything named by the previous
@@ -688,7 +688,7 @@ then reads the release and its head block as a node does, trusting the local
 release's signers:
 
 ```sh
-leani archive verify --corpus /srv/pub --periods /srv/pub/periods --logs /srv/pub/logs \
+leani archive verify --corpus /srv/leani/corpus --periods /srv/leani/periods \
   --against https://data.example.org/archive/
 ```
 

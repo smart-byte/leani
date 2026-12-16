@@ -3196,7 +3196,7 @@ mod tests {
         .await
         .expect("projection");
         assert_eq!(metrics.rows_selected, 4);
-        // Object_store fetched up to ten ranges at once.
+        // object_store alone fetches up to ten ranges at once.
         assert_eq!(
             store.peak_in_flight.load(Ordering::SeqCst),
             1,
@@ -3356,7 +3356,7 @@ mod tests {
             },
         )
         .await;
-        // The footer of one version decoded the pages of
+        // The footer of one version must not decode the pages of
         // another.
         let Err(error) = result else {
             panic!(
@@ -3448,7 +3448,7 @@ mod tests {
             )])
             .expect("batch")
         };
-        // 32 characters of text were taken for a raw hash.
+        // 32 characters of text are no raw hash.
         assert!(required_hash(&text("0123456789abcdef0123456789abcdef"), "value", 0).is_err());
         assert_eq!(
             required_hash(&text(&format!("0x{}", "ab".repeat(32))), "value", 0).expect("hex hash"),
@@ -3766,8 +3766,8 @@ mod tests {
             selected_indices(&project_block_42(&complete, &recipient(0x99)).expect("no match"))
                 .is_empty()
         );
-        // The published object lacked a matching row,
-        // and the block passed as one whose other rows did not match.
+        // An object that lacks a matching row must not pass as a block
+        // whose other rows do not match.
         let missing_match = complete.slice(0, 2);
         for filters in [recipient(0x33), recipient(0x99), FilterSet::default()] {
             assert!(
@@ -4493,7 +4493,7 @@ mod tests {
             block_42_log_frames(&block_42_log_rows(&[0, 1, 2]), &filters, 1).expect("every log");
             block_42_log_frames(&block_42_log_rows(&[]), &filters, 1)
                 .expect("a block without logs");
-            // An omitted log row passed unnoticed.
+            // An omitted log row leaves a gap in the log indices.
             for gap in [&[0, 2][..], &[1, 2]] {
                 assert!(
                     matches!(
@@ -4875,9 +4875,9 @@ mod tests {
 
     #[test]
     fn a_blob_without_its_execution_row_is_an_incomplete_range() {
-        // Xatu lacked the execution rows
-        // of 24,695,859–24,695,890. Calling that corrupt failed the job on
-        // Xatu instead of trying the next source.
+        // Xatu can lack execution rows, as for 24,695,859–24,695,890. An
+        // incomplete range sends the job to the next source; a corrupt
+        // one would fail it.
         let withdrawals = dencun_slot_withdrawals(dencun_withdrawals(16));
         assert!(matches!(
             dencun_blob_frames_with(&withdrawals, false),

@@ -298,11 +298,6 @@ pub struct RpcConfig {
     /// relays the method is refused. Clone the config when serving multiple
     /// listeners, so they see the same sent transactions.
     pub transaction_relays: TransactionRelays,
-    /// On a node that follows its chain, how old the newest block may be
-    /// for `latest` to name it; past it, a read at `latest` is refused as
-    /// retryable and `eth_syncing` reports the node behind, so a wallet
-    /// never takes a head that stopped for the chain's. `None` on a node
-    /// that follows no chain, whose newest block is its last.
     /// Serve Otterscan / Erigon explorer JSON-RPC methods (`ots_*` and
     /// `erigon_getHeaderByNumber`). Disabled by default.
     pub otterscan: bool,
@@ -310,6 +305,11 @@ pub struct RpcConfig {
     /// `GET /v2/api`) on the JSON-RPC HTTP listener when an archive is
     /// configured. Disabled by default.
     pub account_api: bool,
+    /// On a node that follows its chain, how old the newest block may be
+    /// for `latest` to name it; past it, a read at `latest` is refused as
+    /// retryable and `eth_syncing` reports the node behind, so a wallet
+    /// never takes a head that stopped for the chain's. `None` on a node
+    /// that follows no chain, whose newest block is its last.
     pub max_head_age: Option<Duration>,
 }
 

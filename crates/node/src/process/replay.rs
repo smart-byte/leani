@@ -85,6 +85,18 @@ pub(super) struct ReplayOptions {
     pub chain: std::sync::Arc<leani_chain::Chain>,
 }
 
+/// `state` without a trailing separator, and the directory next to it
+/// that a base import fills: the finished state takes `state`'s place by a
+/// rename, which needs both under one parent.
+fn staged(state: &Path) -> Result<(PathBuf, PathBuf)> {
+    let name = state
+        .file_name()
+        .with_context(|| format!("{} names no directory", state.display()))?;
+    let mut importing = name.to_owned();
+    importing.push(".importing");
+    Ok((state.with_file_name(name), state.with_file_name(importing)))
+}
+
 /// Fill a new state at `state` from the base at `base`, and return the entry
 /// that lists the base with its root in the `periods.json` next to it. The
 /// state fills a directory beside it named after it, moved into place once
@@ -137,9 +149,8 @@ fn import_base(base: &Path, state: &Path, chain_id: u64) -> Result<leani_retro_b
         );
         return Ok(continued);
     }
-    let mut importing = state.as_os_str().to_owned();
-    importing.push(".importing");
-    let importing = PathBuf::from(importing);
+    let (state, importing) = staged(state)?;
+    let state = state.as_path();
     if importing.exists() {
         ensure!(
             leani_state_replay::FlatState::holds_state(&importing),
@@ -1273,6 +1284,18 @@ impl StatsWriter {
 
 #[cfg(test)]
 mod tests {
+    /// A trailing separator names the same state directory, not one whose
+    /// import is staged inside it.
+    #[test]
+    fn a_base_import_is_staged_next_to_its_state() {
+        for state in ["./state", "./state/"] {
+            let (state, importing) = super::staged(std::path::Path::new(state)).expect("staged");
+            assert_eq!(state, std::path::Path::new("./state"));
+            assert_eq!(importing, std::path::Path::new("./state.importing"));
+        }
+        assert!(super::staged(std::path::Path::new("/")).is_err());
+    }
+
     use leani_primitives::{
         Preimages, StateDiff,
         alloy::eip7928::{AccountChanges, BlockAccessIndex, SlotChanges, StorageChange},

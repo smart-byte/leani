@@ -98,8 +98,9 @@ pub(crate) fn pin_params(method: &str, params: &mut Value, fork_block: u64) {
         | "eth_getBalance"
         | "eth_getCode"
         | "eth_getTransactionCount"
-        | "eth_getAccountInfo" => (Some(1), true),
-        "eth_feeHistory" | "ots_hasCode" => (Some(1), false),
+        | "eth_getAccountInfo"
+        | "ots_hasCode" => (Some(1), true),
+        "eth_feeHistory" => (Some(1), false),
         "eth_getStorageAt" => (Some(2), true),
         "eth_getProof" => (Some(2), false),
         _ => (None, false),
@@ -107,7 +108,12 @@ pub(crate) fn pin_params(method: &str, params: &mut Value, fork_block: u64) {
 
     if let Some(idx) = block_idx {
         if let Some(slot) = arr.get_mut(idx) {
-            pin_tag(slot, &hex);
+            // A simulation alone takes null for the latest block.
+            if method == "eth_simulateV1" && slot.is_null() {
+                *slot = Value::String(hex);
+            } else {
+                pin_tag(slot, &hex);
+            }
         } else if fill_if_omitted && arr.len() == idx {
             arr.push(Value::String(hex));
         }
@@ -165,6 +171,20 @@ mod tests {
         let mut diffs = json!(["0x1", "safe", "latest"]);
         pin_params("leani_getContractDiffs", &mut diffs, 42);
         assert_eq!(diffs, json!(["0x1", "0x2a", "0x2a"]));
+    }
+
+    #[test]
+    fn pins_a_code_check_without_a_block_and_a_simulation_at_null() {
+        let mut has_code = json!(["0x1"]);
+        pin_params("ots_hasCode", &mut has_code, 42);
+        assert_eq!(has_code, json!(["0x1", "0x2a"]));
+        let mut simulation = json!([{}, null]);
+        pin_params("eth_simulateV1", &mut simulation, 42);
+        assert_eq!(simulation[1], json!("0x2a"));
+        // Null names no block to the other methods, which refuse it.
+        let mut call = json!([{}, null]);
+        pin_params("eth_call", &mut call, 42);
+        assert_eq!(call[1], json!(null));
     }
 
     #[test]

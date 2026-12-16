@@ -362,7 +362,7 @@ record, and documented RPC contracts.
 - Experimental: reducers read the archive's state after any block through
   `ReducerTransaction::chain_state` when the node has `[archive]`, in `serve`
   and in standalone backfills, which open the archive on a reducer's first
-  read, and `leani_evm::ChainCalls` runs calls on it from genesis on, loading
+  read, and `leani_evm::ChainCalls` runs calls on it from Spurious Dragon on, loading
   each account, slot and block hash a call reads, a round's keys at once, and
   first what the call read when it last ran. The example
   `examples/chain-calls` runs configured calls after every block, or after the

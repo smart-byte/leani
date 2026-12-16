@@ -974,7 +974,12 @@ impl Locator {
             ))
         })?;
         let runs = directory.join(RUNS);
-        if let Ok(sealed) = fs::read(runs.join(SEALED)) {
+        let sealed = match fs::read(runs.join(SEALED)) {
+            Ok(sealed) => Some(sealed),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(io(&runs, error)),
+        };
+        if let Some(sealed) = sealed {
             let malformed = || ArchiveError::Invalid(format!("{} is malformed", runs.display()));
             let field = |at: usize| {
                 sealed
@@ -1460,6 +1465,18 @@ mod tests {
             );
         }
         assert_eq!(on_disk(), 2);
+    }
+
+    /// A seal that cannot be read is no missing seal: the runs it may
+    /// commit stay.
+    #[test]
+    fn an_unreadable_seal_keeps_the_runs() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let locator = Locator::open(directory.path());
+        let sealed = directory.path().join(RUNS).join(SEALED);
+        std::fs::create_dir_all(&sealed).expect("a seal that reads as an error");
+        assert!(locator.adding(1 << 20).is_err());
+        assert!(sealed.exists());
     }
 
     /// A segment written and not yet in use, a half-written one, and an

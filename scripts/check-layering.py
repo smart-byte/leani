@@ -24,6 +24,8 @@ INDEXER = [
     "leani-runtime",
     "leani-processor-*",
     "leani-store-*",
+    "leani-source-archive",
+    "leani-source-erae",
     "leani-source-xatu",
     "leani-source-aws",
     "leani-source-p2p",

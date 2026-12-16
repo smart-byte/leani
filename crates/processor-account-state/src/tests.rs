@@ -329,6 +329,34 @@ async fn filtered_lists_must_keep_every_account_the_configuration_names() {
 }
 
 #[tokio::test]
+async fn every_account_reads_sampled_lists_that_leave_no_account_out() {
+    let sampling = Some(Sampling::Blocks(5));
+    let processor = AccountStateProcessor::new(AccountStateConfig {
+        start_block: BlockNumber(1),
+        all_accounts: true,
+        sampling,
+        ..AccountStateConfig::default()
+    })
+    .expect("processor");
+    let mut frame = frame(4, &[changes(0x44)]);
+    let Material::Complete(diffs) = frame.state_diffs else {
+        unreachable!("built complete")
+    };
+    frame.state_diffs = Material::Filtered {
+        value: diffs,
+        scope: FilterScope {
+            sampling,
+            ..FilterScope::default()
+        },
+        completeness: Completeness::DatasetDeclared,
+    };
+    processor
+        .map(&frame)
+        .await
+        .expect("a sampled list of every account");
+}
+
+#[tokio::test]
 async fn blocks_before_amsterdam_and_empty_configs_are_refused() {
     assert!(AccountStateProcessor::new(AccountStateConfig::default()).is_err());
     let processor = AccountStateProcessor::new(AccountStateConfig {
@@ -853,8 +881,8 @@ impl Xorshift {
     }
 }
 
-/// The two-level keys as the table held them before written slots were
-/// marked against them: every key, sorted, each owned by an owner.
+/// A reference for the two-level keys: every key, sorted, each owned by
+/// an owner.
 struct ReferenceKeys(Vec<(U256, Address)>);
 
 impl ReferenceKeys {

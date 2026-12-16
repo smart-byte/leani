@@ -46,8 +46,8 @@ pub use release::{
     PartKind, RELEASE, RELEASE_FORMAT, Release, ReleaseHead, ReleasePart, Releases, VerifiedRelease,
 };
 pub use remote::{
-    Expected, HttpFile, Layout, LocalCopies, PIECE_BYTES, RELEASE_LIMIT, SIGNATURE_LIMIT,
-    SIGNATURE_SUFFIX, Trust, compare_served, locator_bucket, manifest_signers, open_remote,
+    Expected, Layout, LocalCopies, PIECE_BYTES, RELEASE_LIMIT, SIGNATURE_LIMIT, SIGNATURE_SUFFIX,
+    Trust, compare_served, holds_secret, locator_bucket, manifest_signers, open_remote,
     open_remote_locator, open_remote_logs, piece_name, published, read_kept_release,
     read_newer_release, read_release, sign_manifest, stage,
 };

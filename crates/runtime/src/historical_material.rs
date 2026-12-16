@@ -230,6 +230,9 @@ impl HistoricalMaterialStartupPermit {
     }
 
     pub(crate) fn arrive(&self) -> HistoricalMaterialStartupGate {
+        // A job that reads past the coordinator registers no demand, and the
+        // rest of the batch must not wait for it to plan.
+        let _ = self.arrive_planning();
         if !self.arrived.swap(true, Ordering::AcqRel)
             && self
                 .batch

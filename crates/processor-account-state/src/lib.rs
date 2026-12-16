@@ -522,11 +522,17 @@ impl AccountStateProcessor {
 
     /// The block's access list, once the requirement validated the frame: a
     /// filtered list then keeps every change of each account the
-    /// configuration names, which is not enough for `all_accounts`.
+    /// configuration names, which is enough for `all_accounts` only when
+    /// the list leaves no account or slot out, as a sampled one does.
     fn diffs<'a>(&self, block: &'a BlockFrame) -> Result<&'a [StateDiff], ProcessorError> {
         match &block.state_diffs {
             Material::Complete(diffs) => Ok(diffs),
-            Material::Filtered { value, .. } if !self.config.all_accounts => Ok(value),
+            Material::Filtered { value, scope, .. }
+                if !self.config.all_accounts
+                    || (scope.addresses.is_empty() && scope.slots.is_empty()) =>
+            {
+                Ok(value)
+            }
             _ => Err(ProcessorError::Input(
                 "account state needs each block's access list, whole for all_accounts".to_owned(),
             )),
