@@ -189,8 +189,8 @@ record, and documented RPC contracts.
   node on an archive a web server publishes, the chain's on
   `https://archive.leani.dev/v1/`, whose publisher's releases it trusts,
   unless `--remote URL` names another and `--signer ADDRESS` who signs its
-  releases, with no configuration file: JSON-RPC and the Etherscan-style `/api` on
-  `127.0.0.1:8545`, a 20 GiB disk cache of fetched ranges and of the blocks
+  releases, with no configuration file: JSON-RPC on `127.0.0.1:8545`, the
+  Etherscan-style `/api` beside it with `--account-api`, a 20 GiB disk cache of fetched ranges and of the blocks
   its history sources sent, and the server's
   index bundles, downloaded on the first start and with each newer release
   the ones it lacks unless `--no-index`, with a progress bar on a terminal. Flags set the data directory, the disk it may
@@ -227,7 +227,7 @@ record, and documented RPC contracts.
   it. It refuses, as `leani archive publish` does, a locator file that changed
   after the release named it and a release whose sequence is not above the
   bucket's, and stores the release and its signature with `Cache-Control:
-  public, max-age=60` and the files a digest names as `immutable`. `archive
+  public, max-age=60, must-revalidate` and the files a digest names as `immutable`. `archive
   release`, `sign`, `publish` and `generate locator` wait for a running
   `generate` of the same archive.
 - Experimental: an archive can start at a base instead of genesis, such as the

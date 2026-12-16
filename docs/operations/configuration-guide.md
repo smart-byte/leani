@@ -1552,12 +1552,23 @@ A node needs `corpus`, `remote`, or both. `[archive.remote]` has these keys:
   server lists in its data directory, fetching each release's once. `false`
   fetches none.
 
-`[archive.local]` has one key:
+`[archive.local]` keys:
 
 - `max_disk`: size, required and above zero, such as `"20GiB"`. The disk for
   what reads fetched from the remote archive and the blocks history sources
   sent, kept in `archive/` in the data directory. Past it, the least recently
   used ranges go first.
+- `pin_presets`: list of strings, default empty. Built-in protocol presets,
+  such as `"defi"`, `"uniswap-v3"`, `"aave-v3"`, `"lido"` or `"tokens"`, whose
+  contracts the node pins: it fetches their state ahead of reads and keeps it
+  while unpinned ranges can go instead.
+- `pin_contracts`: list of addresses, default empty. Contracts or accounts
+  pinned the same way.
+- `pin_window`: `"full"` (default), `"3y"`, `"2y"`, `"1y"`, `"90d"`, `"30d"` or
+  `"latest"`. How far back pins reach. A shorter window still pins the newest
+  base at or before it.
+- `pin_logs`: boolean, default `true`. Whether pins fetch the pinned
+  contracts' logs with their state.
 
 ```toml
 [archive]
