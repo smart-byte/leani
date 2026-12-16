@@ -479,8 +479,6 @@ impl File {
         Ok(groups)
     }
 
-    /// The records of the lean unit at `at`, read, checked and parsed,
-    /// their slots with their preimages.
     /// The records of a lean unit's checked `payload`, as
     /// [`Self::records`] reads it.
     pub(crate) fn lean_records_of(&self, payload: &[u8]) -> Result<Vec<LeanRecord>, CorpusError> {
@@ -663,40 +661,20 @@ impl File {
     /// The era's first parent and per block its hash, timestamp and state
     /// root.
     pub(crate) fn headers(&self) -> Result<([u8; 32], Vec<Header>), CorpusError> {
-        let index = self.record(self.section(HEADER_INDEX)?, HEADER_INDEX)?;
-        let mut reader = Strict::new(&index);
-        let truncated = || self.invalid("its header index is truncated");
-        let first = reader.u64().ok_or_else(truncated)?;
-        let count = reader.u64().ok_or_else(truncated)?;
-        let parent = reader.array().ok_or_else(truncated)?;
-        if first != self.footer.first_block
-            || count != self.footer.blocks
-            || parent != self.footer.first_parent
-        {
-            return Err(self.invalid("its header index disagrees with its footer"));
-        }
+        let (parent, chunks) = self.header_index()?;
         let blocks = super::write::HEADER_CHUNK_BLOCKS;
+        let count = self.footer.blocks;
         let mut headers = Vec::with_capacity(usize::try_from(count).unwrap_or(0).min(1 << 16));
-        while !reader.done() {
-            let at = Location::decode(&mut reader).ok_or_else(truncated)?;
-            let chunk = self.record(at, HEADER_CHUNK)?;
-            if chunk.len() % HEADER_BYTES != 0 {
-                return Err(self.invalid("a header chunk holds part of a header"));
-            }
+        for at in chunks {
+            let chunk = self.header_chunk(at)?;
             // Reads find a block's header by its chunk: each but the last
             // holds as many blocks.
-            if !headers.len().is_multiple_of(blocks) || chunk.len() / HEADER_BYTES > blocks {
+            if !headers.len().is_multiple_of(blocks) || chunk.len() > blocks {
                 return Err(self.invalid(&format!(
                     "its header chunks do not hold {blocks} blocks each, the last aside"
                 )));
             }
-            for header in chunk.as_chunks::<HEADER_BYTES>().0 {
-                headers.push((
-                    header[..32].try_into().unwrap_or_default(),
-                    u64::from_le_bytes(header[32..40].try_into().unwrap_or_default()),
-                    header[40..].try_into().unwrap_or_default(),
-                ));
-            }
+            headers.extend(chunk);
         }
         if headers.len() as u64 != count {
             return Err(self.invalid("its header chunks hold another count of blocks"));
@@ -741,35 +719,7 @@ impl File {
         &self,
         mut each: impl FnMut(Group) -> Result<(), CorpusError>,
     ) -> Result<(), CorpusError> {
-        let mut pending: Option<Group> = None;
-        for unit in self.key_units()? {
-            for (group, continuation) in self.groups_of(&self.decoded(unit.at, KEY_UNIT)?)? {
-                if continuation {
-                    let open = pending.as_mut().filter(|open| open.key == group.key);
-                    let open = open.ok_or_else(|| self.invalid("a fragment continues no key"))?;
-                    if open.changes.last().map(|change| change.offset)
-                        >= group.changes.first().map(|change| change.offset)
-                    {
-                        return Err(
-                            self.invalid("a fragment starts before its key's previous one ends")
-                        );
-                    }
-                    open.changes.extend(group.changes);
-                    continue;
-                }
-                if let Some(done) = pending.take() {
-                    if done.key >= group.key {
-                        return Err(self.invalid("its keys are out of order"));
-                    }
-                    each(done)?;
-                }
-                pending = Some(group);
-            }
-        }
-        if let Some(done) = pending {
-            each(done)?;
-        }
-        Ok(())
+        self.groups()?.try_for_each(|group| each(group?))
     }
 
     /// Every key's group in key order as [`Self::for_each_group`] reads them,
@@ -1132,7 +1082,8 @@ impl File {
         self.record(at, kind).map(Arc::new)
     }
 
-    /// [`Self::may_hold`], the chunk hashes and the chunk kept in `cache`.
+    /// Whether the filter in `blocks` may hold `item`, its chunk hashes, in
+    /// `chunks`, and the chunk read kept in `cache`.
     pub(crate) fn may_hold_cached(
         &self,
         item: &[u8],
@@ -1715,7 +1666,6 @@ impl<'a> UnitStream<'a> {
 
 /// The key ordinals an owner unit `unit` attributes to `owner`, or why it is
 /// malformed.
-/// The ordinals of every record of `owner` in `unit`, in order.
 fn owner_ordinals(unit: &[u8], owner: &[u8; 20]) -> Result<Vec<u64>, &'static str> {
     Ok(owner_records_in(unit)?
         .into_iter()
