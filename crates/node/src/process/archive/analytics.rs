@@ -55,9 +55,16 @@ fn open_archive(
     runtime: &tokio::runtime::Handle,
 ) -> Result<Arc<Archive>> {
     if let Some(dir) = corpus_dir {
-        return Ok(Arc::new(Archive::open(dir).with_context(|| {
-            format!("failed to open local archive at {}", dir.display())
-        })?));
+        let archive = Archive::open(dir)
+            .with_context(|| format!("failed to open local archive at {}", dir.display()))?;
+        ensure!(
+            archive.corpus().chain_id() == chain.chain_id,
+            "the archive's corpus is of chain {}, not {}'s chain {}",
+            archive.corpus().chain_id(),
+            chain.name,
+            chain.chain_id
+        );
+        return Ok(Arc::new(archive));
     }
     let remote_url = if let Some(url) = remote {
         url.clone()
@@ -569,6 +576,30 @@ mod tests {
 
     use super::*;
     use crate::cli::{ArchiveCommand, Cli, Command};
+
+    /// A local corpus is read under the rules of `--network`, so one of
+    /// another chain is refused.
+    #[test]
+    fn a_corpus_of_another_chain_than_the_network_is_refused() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let corpus = super::super::tests::corpus_of(directory.path(), "mainnet", 1, |_| {
+            leani_primitives::BlockHash::ZERO
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let open = |network: &str| {
+            let chain = leani_chain::ChainRegistry::standard()
+                .get(network)
+                .expect("chain");
+            open_archive(Some(&corpus), None, &[], 1, &chain, runtime.handle())
+        };
+        assert!(open("mainnet").is_ok());
+        let Err(error) = open("sepolia") else {
+            panic!("another chain's corpus is refused");
+        };
+        assert!(format!("{error:#}").contains("chain"), "{error:#}");
+    }
 
     #[test]
     fn cli_parses_export_diffs_and_simulate_range() {

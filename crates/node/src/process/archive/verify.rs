@@ -81,6 +81,7 @@ pub(super) fn verify_except(
     let index_wide = widest(|verified| matches!(verified, Verified::Addresses | Verified::Keys));
     largest_first(&mut files, &manifest);
     raise_open_files(2 * (periods_wide + 1) * jobs.get() as u64 + 3 * index_wide + 64);
+    let pruned_eras = pruned(corpus)?;
     let next = Mutex::new(files.iter());
     let failures = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
@@ -94,9 +95,15 @@ pub(super) fn verify_except(
                     else {
                         return;
                     };
-                    if let Err(error) =
-                        verify_file(corpus, directory, listed, *verified, &manifest, jobs)
-                    {
+                    if let Err(error) = verify_file(
+                        corpus,
+                        directory,
+                        listed,
+                        *verified,
+                        &manifest,
+                        &pruned_eras,
+                        jobs,
+                    ) {
                         failures
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
@@ -270,6 +277,7 @@ fn verify_index(
     listed: &ManifestFile,
     verified: Verified,
     manifest: &Manifest,
+    pruned_eras: &BTreeSet<String>,
     jobs: NonZeroUsize,
 ) -> Result<()> {
     let path = directory.join(&listed.name);
@@ -279,13 +287,13 @@ fn verify_index(
         .iter()
         .map(|era| era.content_root.unwrap_or_default())
         .collect();
-    let eras = if spanned.iter().all(|era| corpus.join(&era.name).is_file()) {
+    let eras = if prune_took(corpus, &spanned, pruned_eras)? {
+        Vec::new()
+    } else {
         spanned
             .iter()
             .map(|era| EraFile::open_local(corpus, era, Listing::Corpus, manifest.chain_id))
             .collect::<Result<Vec<_>, _>>()?
-    } else {
-        Vec::new()
     };
     let scratch = tempfile::Builder::new()
         .prefix(".lists-scratch-")
@@ -322,6 +330,7 @@ fn verify_file(
     listed: &ManifestFile,
     verified: Verified,
     manifest: &Manifest,
+    pruned_eras: &BTreeSet<String>,
     jobs: NonZeroUsize,
 ) -> Result<()> {
     let sized = |name: &str, bytes: u64| -> Result<()> {
@@ -357,7 +366,15 @@ fn verify_file(
             .with_context(|| format!("create scratch space in {}", directory.display()))
     };
     if let Verified::Addresses | Verified::Keys = verified {
-        return verify_index(corpus, directory, listed, verified, manifest, jobs);
+        return verify_index(
+            corpus,
+            directory,
+            listed,
+            verified,
+            manifest,
+            pruned_eras,
+            jobs,
+        );
     }
     let listing = match verified {
         Verified::Era => Listing::Corpus,
@@ -399,23 +416,48 @@ fn verify_file(
         } else {
             &spanned[..]
         };
-        // A period or base may outlive eras a prune took: it was checked
-        // against them before they went.
-        if !derived_from
-            .iter()
-            .all(|era| corpus.join(&era.name).is_file())
-        {
-            return Ok(());
-        }
+        let pruned = prune_took(corpus, derived_from, pruned_eras)?;
         if file.is_base() {
-            file.verify_base(&open(derived_from)?, scratch(".root-scratch-")?.path())?;
-        } else {
+            // The state root needs no era.
+            let eras = if pruned {
+                Vec::new()
+            } else {
+                open(derived_from)?
+            };
+            file.verify_base(&eras, scratch(".root-scratch-")?.path())?;
+        } else if !pruned {
             // The files checked at once share the cores.
             let threads = (threads(None).get() / jobs).max(1);
             file.verify_compaction(&open(derived_from)?, threads)?;
         }
     }
     Ok(())
+}
+
+/// Whether a prune took one of `eras` from `corpus`, `pruned_eras` being
+/// the names it noted: what was derived from them was checked against them
+/// before they went, and cannot be again.
+///
+/// # Errors
+///
+/// Returns an error when an era is gone that no prune noted.
+fn prune_took(
+    corpus: &Path,
+    eras: &[&ManifestFile],
+    pruned_eras: &BTreeSet<String>,
+) -> Result<bool> {
+    let mut took = false;
+    for era in eras {
+        if !corpus.join(&era.name).is_file() {
+            ensure!(
+                pruned_eras.contains(&era.name),
+                "{} is gone, and no prune took it",
+                era.name
+            );
+            took = true;
+        }
+    }
+    Ok(took)
 }
 
 /// Compare what the server at `url` serves with the published corpus in

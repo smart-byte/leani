@@ -8764,8 +8764,6 @@ pub(crate) fn spawn_embedded_network_runtime(
     })
 }
 
-/// The execution P2P peers that serve recent state over snap, as the
-/// RPC's state reads ask for it.
 /// The execution peers of a P2P source, as what transactions are sent to.
 #[derive(Debug)]
 struct ExecutionTransactionPeers(Arc<leani_source_p2p::RethP2pSource>);
@@ -8800,6 +8798,8 @@ impl WithExecutionPeers for leani_rpc::TransactionRelays {
     }
 }
 
+/// The execution P2P peers that serve recent state over snap, as the
+/// RPC's state reads ask for it.
 #[derive(Debug)]
 struct SnapStatePeers(leani_source_p2p::SnapPeers);
 

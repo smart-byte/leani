@@ -1663,7 +1663,6 @@ fn pin_contract_address(argument: &str) -> Result<String, String> {
     Ok(format!("{address:#x}"))
 }
 
-/// A `--verifier` argument: a zkVM's slug and its verifier's path.
 fn allowed_origin(argument: &str) -> Result<String, String> {
     crate::config::allowed_origin(argument).ok_or_else(|| {
         "must be an origin such as https://app.example or chrome-extension://<id>, without a path"
@@ -1671,6 +1670,7 @@ fn allowed_origin(argument: &str) -> Result<String, String> {
     })
 }
 
+/// A `--verifier` argument: a zkVM's slug and its verifier's path.
 fn parse_verifier(argument: &str) -> Result<(String, PathBuf), String> {
     let (zkvm, path) = argument
         .split_once('=')

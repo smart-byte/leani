@@ -372,6 +372,11 @@ fn block_rewards(
 ) -> Result<Vec<String>, RpcError> {
     let transactions = crate::complete(&frame.transactions, "complete_transactions_not_retained")?;
     let receipts = crate::complete(&frame.receipts, "complete_receipts_not_retained")?;
+    if transactions.len() != receipts.len() {
+        return Err(RpcError::data_unavailable_reason(
+            "transaction_receipt_count_mismatch",
+        ));
+    }
     if transactions.is_empty() {
         return Ok(percentiles.iter().map(|_| "0x0".to_owned()).collect());
     }
@@ -414,6 +419,34 @@ mod tests {
 
     use super::*;
     use crate::tests::{rpc_frame_with_header, test_state_and_store};
+
+    /// A frame that holds another number of receipts than transactions has
+    /// no reward to name.
+    #[test]
+    fn rewards_refuse_a_frame_whose_receipts_do_not_match_its_transactions() {
+        let mut frame = rpc_frame_with_header(&ConsensusHeader::default());
+        // A type Ethereum's envelope does not know, so it needs no bytes.
+        frame.transactions =
+            leani_primitives::Material::Complete(vec![leani_primitives::TransactionEnvelope {
+                hash: leani_primitives::TransactionHash::new([0x01; 32]),
+                transaction_type: 126,
+                index: 0,
+                encoded: None,
+                from: None,
+                to: None,
+                nonce: None,
+                gas_limit: None,
+                value: None,
+                input: None,
+                max_fee_per_gas: None,
+                max_priority_fee_per_gas: None,
+                max_fee_per_blob_gas: None,
+                blob_versioned_hashes: Vec::new(),
+                size_bytes: None,
+            }]);
+        frame.receipts = leani_primitives::Material::Complete(Vec::new());
+        assert!(block_rewards(&frame, 0, 21_000, &[50.0]).is_err());
+    }
 
     /// The next block's blob base fee follows the blob parameters in force at
     /// its own timestamp: here the block after the parent is the first one

@@ -72,14 +72,14 @@ any address later.
 instead of from genesis: the state takes the base's accounts, slots and code
 and the hashes of its last 256 blocks, and the corpus starts after the base's
 last block. The base must be listed in the `periods.json` next to it, which
-holds its root. Mainnet's state at the start of 2023, 195 million accounts and
+holds its root, under the name it has there, which ends in that root. Mainnet's state at the start of 2023, 195 million accounts and
 889 million slots, imported in 39 minutes. Such a replay keeps every account,
 so it takes no `--owner` or `--contract`, whose slots a corpus attributes from
 genesis on:
 
 ```bash
-leani archive generate corpus --state ./replay-state --corpus ./corpus-2026 \
-  --base ./periods/mainnet-base-02946.erarb
+leani archive generate corpus --state ./replay-state-2026 --corpus ./corpus-2026 \
+  --base ./periods/mainnet-base-02946-<root>.erarb
 ```
 
 Run again with `--base` before it has written a block, it continues the

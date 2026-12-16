@@ -2926,6 +2926,12 @@ impl Config {
                         "must name the archive's directory, ending in /",
                     ));
                 }
+                if leani_archive::holds_secret(&remote.url) {
+                    errors.push(ValidationError::new(
+                        "archive.remote.url",
+                        "must hold no credentials, query or fragment: the URL is logged",
+                    ));
+                }
             }
             if let Some(local) = archive.local.as_ref() {
                 if local.max_disk.bytes() == 0 {
@@ -6993,6 +6999,34 @@ allow_wasm_builds = true
                 .iter()
                 .any(|error| error.field == "archive.remote.url")
         );
+    }
+
+    /// A remote archive's URL is logged and named in errors, so it holds no
+    /// secret.
+    #[test]
+    fn a_remote_archive_url_holds_no_credentials_or_query() {
+        let refused = |url: &str| {
+            toml::from_str::<Config>(&format!(
+                "{VALID_CONFIG_TOML}\n[archive.remote]\nurl = \"{url}\"\nsigners = [\"0x{}\"]\n",
+                "11".repeat(20)
+            ))
+            .expect("configuration")
+            .validate()
+            .err()
+            .is_some_and(|errors| {
+                errors
+                    .0
+                    .iter()
+                    .any(|error| error.field == "archive.remote.url")
+            })
+        };
+        let mut login = Url::parse("https://archive.example/corpus/").expect("url");
+        login.set_username("reader").expect("username");
+        login.set_password(Some("secret")).expect("password");
+        assert!(refused(login.as_str()));
+        assert!(refused("https://archive.example/corpus/?token=secret"));
+        assert!(refused("https://archive.example/corpus/#latest"));
+        assert!(!refused("https://archive.example/corpus/"));
     }
 
     /// Everything archive mode keeps on disk is bounded by one size,

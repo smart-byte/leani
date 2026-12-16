@@ -1241,20 +1241,16 @@ impl MappedFrame {
 
     /// Whether `checksum` is this frame's delta at some finality, mapping
     /// the frame's other finalities when it is none of the checksums known.
-    async fn is_finality_variant(
-        &self,
-        processor: &dyn Processor,
-        checksum: &BlockHash,
-    ) -> Result<bool, ProcessorError> {
+    async fn is_finality_variant(&self, processor: &dyn Processor, checksum: &BlockHash) -> bool {
         if self.equivalent_checksums.contains(checksum) {
-            return Ok(true);
+            return true;
         }
         let Some(material) = &self.material else {
-            return Ok(false);
+            return false;
         };
-        Ok(other_finality_checksums(processor, material.frame())
+        other_finality_checksums(processor, material.frame())
             .await
-            .contains(checksum))
+            .contains(checksum)
     }
 }
 
@@ -1275,7 +1271,7 @@ async fn accept_existing_delta_variant(
     };
     if !mapped
         .is_finality_variant(processor, &stored_checksum)
-        .await?
+        .await
     {
         return Err(StoreError::ConflictingApply {
             block: mapped.delta.block.number,
@@ -1322,7 +1318,7 @@ async fn pending_finality_variant(
         if pending.block == mapped.delta.block
             && mapped
                 .is_finality_variant(processor, &pending.checksum)
-                .await?
+                .await
         {
             return Ok(true);
         }
@@ -3996,7 +3992,7 @@ impl HistoricalRuntime {
                     .await?
                 && !mapped
                     .is_finality_variant(self.processor.as_ref(), &applied)
-                    .await?
+                    .await
             {
                 return Err(StoreError::ConflictingApply {
                     block: mapped.delta.block.number,
@@ -5310,9 +5306,8 @@ impl SharedLiveRuntime {
     }
 
     /// Have the next drain try every lane that waits for input, as after a
-    /// reorg, which may have removed the block it waits for; whether one
-    /// waits.
-    fn retry_inputs_now(&self) -> bool {
+    /// reorg, which may have removed the block it waits for.
+    fn retry_inputs_now(&self) {
         let mut retries = self
             .input_retries
             .lock()
@@ -5320,7 +5315,6 @@ impl SharedLiveRuntime {
         for retry in retries.values_mut() {
             retry.at = None;
         }
-        !retries.is_empty()
     }
 
     /// Have the next drain try the lanes that wait at or below `through`, as
@@ -15866,6 +15860,44 @@ mod tests {
 
         assert_eq!(scripted.open_calls(), 1);
         assert_eq!(coordinator.snapshot().requests_coalesced, 1);
+    }
+
+    #[tokio::test]
+    async fn startup_planning_does_not_wait_for_a_job_that_registers_no_demand() {
+        let range = BlockRange::new(BlockNumber(0), BlockNumber(0)).expect("one-block range");
+        let scripted = Arc::new(ScriptedHistorySource::from_frames(
+            fixture_source_descriptor("startup-planning", range),
+            frames(range),
+        ));
+        let request = request(range);
+        let policy =
+            HistoricalSourcePolicy::from_sources(&[scripted.clone() as Arc<dyn HistorySource>]);
+        let coordinator = HistoricalMaterialCoordinator::new(HistoricalMaterialCoordinatorConfig {
+            mode: HistoricalMaterialCoordinatorMode::Enabled,
+            memory_bytes: 1_024 * 1_024,
+            maximum_buffered_frames_per_acquisition: 2,
+            ..HistoricalMaterialCoordinatorConfig::default()
+        })
+        .expect("material coordinator");
+        let mut permits = coordinator.startup_batch(2);
+        let dense = permits.pop().expect("dense permit");
+        let sparse = permits.pop().expect("sparse permit");
+        // A sparse job reads past the coordinator, so it only ever arrives.
+        let _ = sparse.arrive();
+
+        let cancellation = CancellationToken::new();
+        let planned = coordinator.physical_request_after_startup_registration(
+            policy,
+            scripted.as_ref(),
+            &request,
+            default_source_budget(),
+            &dense,
+            &cancellation,
+        );
+        assert!(
+            futures::FutureExt::now_or_never(planned).is_some(),
+            "the dense job plans once every other participant has arrived"
+        );
     }
 
     #[tokio::test]

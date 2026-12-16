@@ -320,12 +320,6 @@ impl PinTracker {
         self.pin_logs
     }
 
-    /// The configured preset names active on this tracker.
-    #[must_use]
-    pub fn presets(&self) -> &[String] {
-        &self.presets
-    }
-
     /// The pinned contract/user addresses this tracker monitors.
     #[must_use]
     pub fn contracts(&self) -> &[Address] {

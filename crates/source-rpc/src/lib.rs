@@ -625,7 +625,11 @@ impl RpcClient {
         self.call_within(
             "eth_getProof",
             serde_json::json!([address, slots, {"blockHash": block_hash}]),
-            PATH_BYTES * (2 + slots.len()),
+            slots
+                .len()
+                .saturating_add(2)
+                .saturating_mul(PATH_BYTES)
+                .min(MAX_RESPONSE_BYTES),
         )
         .await
     }

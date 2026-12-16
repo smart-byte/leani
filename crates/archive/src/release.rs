@@ -384,10 +384,6 @@ impl Releases {
     /// # Errors
     ///
     /// Returns why the release is refused.
-    pub fn check(&self, key: &str, release: &Release, digest: B256) -> Result<(), ArchiveError> {
-        self.checked_head(key, release, digest).map(drop)
-    }
-
     pub(crate) fn checked_head(
         &self,
         key: &str,

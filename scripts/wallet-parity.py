@@ -21,6 +21,7 @@ import json
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 QUANTITY_FIELDS = {"balance", "nonce", "gasUsed", "cumulativeGasUsed", "timestamp", "number", "blockNumber", "value", "status",
@@ -32,6 +33,20 @@ ERC20_NAME_CALL = "0x06fdde03"
 CONFIRMATIONS = 64
 LOG_RANGE = 1000
 TX_SAMPLES = 3
+
+
+def redact(url):
+    """The endpoint's scheme, host and port: a path, query or userinfo may hold an API key."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname or "?"
+        port = f":{parts.port}" if parts.port else ""
+    except ValueError:
+        return "<endpoint>"
+    if ":" in host:
+        host = f"[{host}]"
+    rest = "/…" if parts.path not in ("", "/") or parts.query else ""
+    return f"{parts.scheme}://{host}{port}{rest}"
 
 
 class Unusable(Exception):
@@ -140,7 +155,7 @@ def probe(endpoint, method):
     try:
         return int(result, 16)
     except (TypeError, ValueError):
-        raise Unusable(f"{endpoint.url} {method} failed: {error or result!r}") from None
+        raise Unusable(f"{redact(endpoint.url)} {method} failed: {error or result!r}") from None
 
 
 def sample_blocks(first, head, count):
@@ -215,7 +230,7 @@ def main(argv=None):
 
     if args.json:
         with open(args.json, "w") as handle:
-            json.dump({"node": args.node, "reference": args.reference, "head": head, "addresses": addresses, "blocks": heights,
+            json.dump({"node": redact(args.node), "reference": redact(args.reference), "head": head, "addresses": addresses, "blocks": heights,
                        "methods": report.methods, "mismatches": report.mismatches}, handle, indent=2)
     return 1 if report.mismatches else 0
 

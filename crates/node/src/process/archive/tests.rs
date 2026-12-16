@@ -1220,6 +1220,11 @@ fn a_release_names_the_anchored_whole_eras_and_their_manifests() {
     release(&corpus, None, None, None).expect("again");
     let read = || fs::read(corpus.join(leani_archive::RELEASE)).expect("release");
     assert_eq!(read(), bytes, "nothing new keeps the release");
+    // A release that does not parse is no missing one, whose sequence
+    // would start again.
+    fs::write(corpus.join(leani_archive::RELEASE), b"{").expect("damage");
+    assert!(release(&corpus, None, None, None).is_err());
+    fs::write(corpus.join(leani_archive::RELEASE), &bytes).expect("restore");
 
     // Blocks of an era that is not whole yet change nothing a release
     // names: a run that only adds some keeps the release.
@@ -2584,6 +2589,90 @@ fn verify_checks_a_period_whose_eras_a_prune_took() {
         verify(&corpus, Some(&out), None, None, NonZeroUsize::MIN, None).expect("verify"),
         Exit::Success
     ));
+}
+
+/// An era that went missing without a prune noting it excuses no check of
+/// a period over it, though the era itself went up and is checked no more.
+#[test]
+fn verify_refuses_a_period_whose_uploaded_era_went_missing() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let corpus = corpus(directory.path(), 4);
+    let out = directory.path().join("periods");
+    periods(&corpus, &out, 2, 0, NonZeroUsize::MIN).expect("periods");
+    let era = read_corpus(&corpus).expect("manifest").files[1].clone();
+    for name in era.names() {
+        fs::remove_file(corpus.join(name)).expect("remove");
+    }
+    let uploaded = era.names().map(str::to_owned).collect();
+    assert!(matches!(
+        verify_except(
+            &corpus,
+            Some(&out),
+            None,
+            None,
+            NonZeroUsize::MIN,
+            None,
+            &uploaded
+        )
+        .expect("verify"),
+        Exit::Failure
+    ));
+}
+
+/// A base's state root needs none of its eras, so a base that outlives
+/// eras a prune took is still held to its head's.
+#[test]
+fn verify_checks_the_state_of_a_base_whose_eras_a_prune_took() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    // Headers of zero state roots, which the records do not hash to.
+    let corpus = corpus_of(directory.path(), "sepolia", 1, |_| BlockHash::ZERO);
+    let out = directory.path().join("periods");
+    fs::create_dir_all(&out).expect("out");
+    let manifest = read_corpus(&corpus).expect("manifest");
+    let era = manifest.files[0].clone();
+    let building = out.join("building");
+    let scratch = tempfile::tempdir_in(&out).expect("scratch");
+    let built = leani_retro_bal::build_base(
+        &corpus,
+        &manifest,
+        0,
+        header_rlp(era.last_block, BlockHash::ZERO),
+        &[],
+        &building,
+        scratch.path(),
+        3,
+    )
+    .expect("base");
+    drop(scratch);
+    assert_ne!(built.state_root, built.header_root);
+    let stem = "sepolia-base-00000".to_owned();
+    let name = leani_retro_bal::place_rooted(&building, &stem, &B256::from(built.root), "erarb")
+        .expect("place");
+    let entry = ManifestFile {
+        name: name.clone(),
+        first_block: 0,
+        last_block: era.last_block,
+        last_hash: era.last_hash,
+        bytes: built.bytes,
+        root: B256::from(built.root),
+        content_root: Some(B256::from(built.content_root)),
+        sidecar: None,
+        reads: None,
+    };
+    update_periods(&out, manifest.chain_id, |(listed, _, _, checked)| {
+        checked.insert(name);
+        listed.insert(stem, entry);
+    })
+    .expect("list");
+    let verified =
+        || verify(&corpus, Some(&out), None, None, NonZeroUsize::MIN, None).expect("verify");
+    assert!(matches!(verified(), Exit::Failure));
+    for name in era.names() {
+        fs::remove_file(corpus.join(name)).expect("remove");
+    }
+    let noted: Vec<&str> = era.names().collect();
+    fs::write(corpus.join(".pruned"), noted.join("\n")).expect("pruned");
+    assert!(matches!(verified(), Exit::Failure));
 }
 
 /// `leani archive verify` refuses a corpus whose eras do not chain: an

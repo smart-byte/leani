@@ -541,9 +541,8 @@ fn repository() -> PathBuf {
 
 #[test]
 fn the_schema_declares_exactly_the_configuration_fields() {
-    // The schema lacked `processors[].artifacts`, the Xatu
-    // tuning fields, and more, while refusing unknown properties, so the
-    // shipped example failed it.
+    // The schema refuses unknown properties, so a field it lacks fails
+    // every configuration that sets it.
     let schema = Schema::load(&repository());
     let mut differences = Vec::new();
     compare(

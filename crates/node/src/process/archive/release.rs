@@ -74,9 +74,14 @@ pub(super) fn release_held(
     // leaves out; its provenance names the anchor.
     manifest.anchor = None;
     let path = corpus.join(leani_archive::RELEASE);
-    let previous = fs::read(&path)
-        .ok()
-        .and_then(|bytes| Release::parse(&bytes).ok());
+    let previous = match fs::read(&path) {
+        Ok(bytes) => Some(
+            Release::parse(&bytes)
+                .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?,
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
     let corpus_part = part(
         corpus,
         PartKind::Corpus,

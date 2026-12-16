@@ -458,8 +458,8 @@ leani --config export.toml erae export --out /srv/erae
   it may not be. A catalog locked with `chflags uchg` needs `chflags nouchg`
   first, and the export names it when it cannot replace it.
 - **Where it stops.** At the newest finalized era, or at `--to-era`, which may
-  not name a later one. Exit status 0 means the folder holds every era up to
-  there. A new era
+  not name a later one. Exit status 0 means the folder holds every era from
+  where the export continued up to there. A new era
   completes about every 27 hours, so a daily run adds at most one.
 - **Cost.** Eras from February 2026 hold 0.9 to 1 GB each and took about a
   minute each, at 130 blocks per second; catching up from the public mirror's
@@ -1543,7 +1543,8 @@ serves an archive needs no processors. It is experimental. Its keys:
 A node needs `corpus`, `remote`, or both. `[archive.remote]` has these keys:
 
 - `url`: string, required. The archive directory's URL, ending in `/`; `https`,
-  or `http` on a loopback host.
+  or `http` on a loopback host. It holds no credentials, query or fragment:
+  the URL is logged.
 - `signers`: array of Ethereum addresses, required, at least one. Each address
   named once; their EIP-191 signatures of `release.json` are trusted.
 - `threshold`: integer, default `1`. How many distinct signers must have signed

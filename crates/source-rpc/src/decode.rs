@@ -292,7 +292,8 @@ fn check_sender(tx: &Value, envelope: &TxEnvelope) -> Result<(), RpcError> {
         return Ok(());
     }
     let served: Address = parsed(tx, "from")?;
-    let signer = envelope.recover_signer().map_err(|error| {
+    // Unchecked: a signature from before Homestead may hold a high `s`.
+    let signer = envelope.recover_signer_unchecked().map_err(|error| {
         RpcError::Unverified(format!("transaction signature does not recover: {error}"))
     })?;
     if served != signer {
@@ -836,6 +837,35 @@ mod tests {
     use alloy_consensus::Eip658Value;
 
     use super::*;
+
+    /// Before Homestead a signature's `s` could lie in the upper half of
+    /// the curve order, and such transactions are in the chain.
+    #[test]
+    fn a_pre_homestead_signature_with_a_high_s_recovers_its_sender() {
+        use alloy_consensus::{Signed, TxLegacy};
+        use alloy_primitives::Signature;
+
+        // The curve order less one: the twin of `s = 1` with the other parity.
+        let high_s = U256::from_str_radix(
+            "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140",
+            16,
+        )
+        .expect("order");
+        let r = U256::from_str_radix(
+            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            16,
+        )
+        .expect("r");
+        let envelope = TxEnvelope::Legacy(Signed::new_unhashed(
+            TxLegacy::default(),
+            Signature::new(r, high_s, false),
+        ));
+        let sender = envelope
+            .recover_signer_unchecked()
+            .expect("a signature on the curve");
+        check_sender(&serde_json::json!({ "from": sender }), &envelope)
+            .expect("the sender the signature recovers");
+    }
 
     fn sample() -> Value {
         serde_json::from_str(include_str!("fixtures/robinhood-block.json")).unwrap()

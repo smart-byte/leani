@@ -77,7 +77,7 @@ pub const SIGNATURE_SUFFIX: &str = ".sig";
 
 /// One file on a web server, read by `Range` requests from blocking threads.
 #[derive(Debug)]
-pub struct HttpFile {
+pub(crate) struct HttpFile {
     clients: Clients,
     url: Url,
     runtime: Handle,
@@ -423,8 +423,24 @@ struct Server<'a> {
     runtime: &'a Handle,
 }
 
+/// Whether `url` holds what an archive's URL may not: credentials, a query
+/// or a fragment. The URL is logged and named in errors, and its files are
+/// joined to its path, which drops a query.
+#[must_use]
+pub fn holds_secret(url: &Url) -> bool {
+    !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+}
+
 impl<'a> Server<'a> {
     fn new(base: &'a Url, runtime: &'a Handle) -> Result<Self, ArchiveError> {
+        if holds_secret(base) {
+            return Err(ArchiveError::Invalid(
+                "the archive's URL holds credentials, a query or a fragment".to_owned(),
+            ));
+        }
         let _entered = runtime.enter();
         let clients = Clients::new()
             .map_err(|error| ArchiveError::Invalid(format!("HTTP client: {error}")))?;
@@ -1478,6 +1494,25 @@ mod tests {
             [b"0123".to_vec(), b"4567".to_vec(), b"89".to_vec()]
         );
         assert_eq!(std::fs::read_dir(&out).expect("listing").count(), 3);
+    }
+
+    /// No server is opened under a URL that holds a secret, and the refusal
+    /// does not repeat it.
+    #[test]
+    fn an_archive_url_with_a_secret_is_refused_unread() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let mut login = Url::parse("https://archive.example/corpus/").expect("url");
+        login.set_username("reader").expect("username");
+        login.set_password(Some("secret")).expect("password");
+        let token = Url::parse("https://archive.example/corpus/?token=secret").expect("url");
+        for url in [login, token] {
+            let Err(error) = Server::new(&url, runtime.handle()) else {
+                panic!("{url} is refused");
+            };
+            assert!(!error.to_string().contains("secret"), "{error}");
+        }
     }
 
     /// A range request the server fails with 503 is tried again and
