@@ -6860,8 +6860,6 @@ mod tests {
 
     #[tokio::test]
     async fn cross_origin_and_non_json_requests_are_refused_before_dispatch() {
-        // A 3 KB `text/plain` batch sent with a
-        // foreign Origin used to be answered with 4.2 MB of logs.
         let (state, store, _directory) = test_state_and_store().await;
         store
             .store_recent_frame(&frame_with_logs(7, BlockHash::ZERO, 1, 64 * 1_024))
@@ -7005,8 +7003,6 @@ mod tests {
 
     #[tokio::test]
     async fn cross_origin_websocket_upgrades_are_refused_and_subscriptions_are_bounded() {
-        // A foreign Origin used to open a
-        // WebSocket and hold 2,048 subscriptions on it.
         let (state, _store, _directory) = test_state_and_store().await;
         let (address, server) = serve(configured_router(state, true, |_| {})).await;
         for origin in ["https://untrusted.example", "null"] {
@@ -13745,6 +13741,56 @@ mod tests {
             let body = answer(&both, method, json!([replacement.tx_hash()])).await;
             assert_eq!(body.get("result"), Some(&Value::Null), "{method}: {body}");
         }
+    }
+
+    /// A simulated block reads the hash of the block it is built on, which
+    /// a call at that block never asks for.
+    #[tokio::test]
+    async fn a_simulated_block_reads_the_hash_of_the_block_it_builds_on() {
+        let (fixture, state, _directory, _server) = proven_sepolia_transfer().await;
+        let router = sepolia_router(&state, Vec::new());
+        let transfer = &fixture["call"];
+        // NUMBER PUSH1 1 SWAP1 SUB BLOCKHASH PUSH0 MSTORE PUSH1 32 PUSH0 RETURN
+        let parent_hash = json!({
+            transfer["to"].as_str().expect("token"): {"code": "0x4360019003405f5260205ff3"}
+        });
+        let payload = json!({"blockStateCalls": [{
+            "stateOverrides": parent_hash,
+            "calls": [{"from": transfer["from"], "to": transfer["to"]}]
+        }]});
+        let (_, body) = call(
+            router,
+            rpc_call("eth_simulateV1", json!([payload, "latest"])),
+        )
+        .await;
+        let body = body.expect("body");
+        assert_eq!(
+            body["result"][0]["calls"][0]["returnData"], fixture["header"]["hash"],
+            "{body}"
+        );
+    }
+
+    /// `eth_createAccessList` names the failure of a run that halts, as it
+    /// does a revert's: the list of a failed run is no list to send with.
+    #[tokio::test]
+    async fn an_access_list_of_a_halted_run_names_its_failure() {
+        let (fixture, state, _directory, _server) = proven_sepolia_transfer().await;
+        let router = sepolia_router(&state, Vec::new());
+        let transfer = &fixture["call"];
+        // INVALID
+        let halting = json!({transfer["to"].as_str().expect("token"): {"code": "0xfe"}});
+        let (_, body) = call(
+            router,
+            rpc_call("eth_createAccessList", json!([transfer, "latest", halting])),
+        )
+        .await;
+        let body = body.expect("body");
+        assert!(
+            body["result"]["error"]
+                .as_str()
+                .is_some_and(|error| error.starts_with("execution halted")),
+            "{body}"
+        );
     }
 
     /// A WETH transfer at a Sepolia block, against what the proof

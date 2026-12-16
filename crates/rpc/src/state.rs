@@ -919,7 +919,7 @@ pub(crate) async fn account_field(
     params: Option<Value>,
     field: AccountField,
 ) -> Result<Value, RpcError> {
-    let (address, selector) = address_and_block(params.as_ref(), 0)?;
+    let (address, selector) = address_and_block(params.as_ref())?;
     let (number, expected) = state_block_number(state, selector).await?;
     let mut value = account_value(state, address, number, field).await?;
     if let Some(hash) = expected {
@@ -1000,7 +1000,7 @@ pub(crate) async fn account_info(
     state: &RpcState,
     params: Option<Value>,
 ) -> Result<Value, RpcError> {
-    let (address, selector) = address_and_block(params.as_ref(), 0)?;
+    let (address, selector) = address_and_block(params.as_ref())?;
     let (number, expected) = state_block_number(state, selector).await?;
     let (balance, nonce, code) = if let Some(archive) = crate::archive::covering(state, number) {
         let alloy = AlloyAddress::from(address);
@@ -1499,15 +1499,9 @@ pub(crate) async fn indexed_code_bytes(
 }
 
 async fn indexed_code(state: &RpcState, hash: BlockHash) -> Result<Option<String>, RpcError> {
-    let Some(index) = &state.config.state.index else {
-        return Ok(None);
-    };
-    Ok(state
-        .store
-        .output_entity(index.descriptor(), CODE_COLLECTION, &hash.0)
-        .await
-        .map_err(|error| RpcError::store(&error))?
-        .map(|stored| crate::hex_bytes(&stored.value)))
+    Ok(indexed_code_bytes(state, B256::from(hash))
+        .await?
+        .map(|code| crate::hex_bytes(&code)))
 }
 
 /// The retained canonical block `number` and its verified state root, once
@@ -2381,18 +2375,14 @@ fn hex_u256(value: U256) -> String {
     format!("{value:#x}")
 }
 
-/// An address and an optional block, the block defaulting to `latest`, with
-/// `extra` parameters before the block.
-fn address_and_block(
-    params: Option<&Value>,
-    extra: usize,
-) -> Result<(Address, BlockSelector), RpcError> {
+/// An address and an optional block, the block defaulting to `latest`.
+fn address_and_block(params: Option<&Value>) -> Result<(Address, BlockSelector), RpcError> {
     let values = params
         .and_then(Value::as_array)
-        .filter(|values| (1 + extra..=2 + extra).contains(&values.len()))
+        .filter(|values| (1..=2).contains(&values.len()))
         .ok_or_else(|| RpcError::invalid_params("expected an address and a block"))?;
     let selector = values
-        .get(1 + extra)
+        .get(1)
         .map_or(Ok(BlockSelector::Latest), parse_state_selector)?;
     Ok((parse_address(&values[0])?, selector))
 }
@@ -3402,9 +3392,6 @@ mod tests {
         assert!(cache.get(address(0)).is_some());
     }
 
-    /// A call reads hundreds of accounts at one block, and each is brought
-    /// to it by the same access lists: a block's list is read from the
-    /// store once, and the next account finds it in memory.
     /// `eth_getProof` at `latest` proves the newest attested block while the
     /// head is not attested yet, as a read of state at `latest` does.
     #[tokio::test]
@@ -3500,6 +3487,9 @@ mod tests {
         assert!(parents[0].attested, "{parents:?}");
     }
 
+    /// A call reads hundreds of accounts at one block, and each is brought
+    /// to it by the same access lists: a block's list is read from the
+    /// store once, and the next account finds it in memory.
     #[tokio::test]
     async fn a_blocks_access_list_is_read_from_the_store_once() {
         use leani_primitives::alloy::eip7928::BalanceChange;
@@ -3705,11 +3695,9 @@ mod tests {
             Ok(BlockSelector::Hash(_))
         ));
         assert!(parse_state_selector(&json!({"other": 1})).is_err());
-        let (address, selector) = address_and_block(
-            Some(&json!(["0x0000000000000000000000000000000000000001"])),
-            0,
-        )
-        .expect("address only");
+        let (address, selector) =
+            address_and_block(Some(&json!(["0x0000000000000000000000000000000000000001"])))
+                .expect("address only");
         assert_eq!(address.0[19], 1);
         assert!(matches!(selector, BlockSelector::Latest));
     }
