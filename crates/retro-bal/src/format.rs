@@ -462,50 +462,64 @@ impl RunWriter {
         let Some(content) = &self.content else {
             return Ok(None);
         };
-        let Some((last, last_hash)) = content.last() else {
-            return Ok(None);
-        };
-        let first = content.first_block();
-        let stem = format!("{}-{:05}", self.network, first / BLOCKS_PER_ERA);
-        let path = directory.join(format!("{stem}.erarb.partial"));
-        let sidecar = directory.join(format!("{stem}.erarbs.partial"));
-        let reads_path = directory.join(format!("{stem}.erarbr.partial"));
-        let (written, side) = content
-            .write(
-                &path,
-                &sidecar,
-                crate::v1::FileKind::Era,
-                self.chain_id,
-                LOCAL_LEVEL,
-            )
-            .map_err(|source| CorpusError::Io {
-                path: path.clone(),
-                source,
-            })?;
-        let reads = content
-            .write_reads(&reads_path, self.chain_id, LOCAL_LEVEL)
-            .map_err(|source| CorpusError::Io {
-                path: reads_path.clone(),
-                source,
-            })?;
-        let listed = ManifestFile {
-            name: place_rooted(&path, &stem, &B256::from(written.root), "erarb")?,
-            first_block: first,
-            last_block: last,
-            last_hash: B256::from(last_hash),
-            bytes: written.bytes,
-            root: B256::from(written.root),
-            content_root: Some(B256::from(written.content_root)),
-            sidecar: Some(ManifestSidecar {
-                name: place_rooted(&sidecar, &stem, &B256::from(side.root), "erarbs")?,
-                bytes: side.bytes,
-                root: B256::from(side.root),
-            }),
-            reads: listed_reads(&reads_path, &stem, reads)?,
-        };
-        self.content = None;
-        Ok(Some(listed))
+        let listed = write_era(content, directory, &self.network, self.chain_id)?;
+        if listed.is_some() {
+            self.content = None;
+        }
+        Ok(listed)
     }
+}
+
+/// Write into `directory` the file of the blocks `content` holds, its
+/// sidecar and its reads file, each named by its root, and list them:
+/// `None` without blocks.
+fn write_era(
+    content: &EraContent,
+    directory: &Path,
+    network: &str,
+    chain_id: u64,
+) -> Result<Option<ManifestFile>, CorpusError> {
+    let Some((last, last_hash)) = content.last() else {
+        return Ok(None);
+    };
+    let first = content.first_block();
+    let stem = format!("{network}-{:05}", first / BLOCKS_PER_ERA);
+    let path = directory.join(format!("{stem}.erarb.partial"));
+    let sidecar = directory.join(format!("{stem}.erarbs.partial"));
+    let reads_path = directory.join(format!("{stem}.erarbr.partial"));
+    let (written, side) = content
+        .write(
+            &path,
+            &sidecar,
+            crate::v1::FileKind::Era,
+            chain_id,
+            LOCAL_LEVEL,
+        )
+        .map_err(|source| CorpusError::Io {
+            path: path.clone(),
+            source,
+        })?;
+    let reads = content
+        .write_reads(&reads_path, chain_id, LOCAL_LEVEL)
+        .map_err(|source| CorpusError::Io {
+            path: reads_path.clone(),
+            source,
+        })?;
+    Ok(Some(ManifestFile {
+        name: place_rooted(&path, &stem, &B256::from(written.root), "erarb")?,
+        first_block: first,
+        last_block: last,
+        last_hash: B256::from(last_hash),
+        bytes: written.bytes,
+        root: B256::from(written.root),
+        content_root: Some(B256::from(written.content_root)),
+        sidecar: Some(ManifestSidecar {
+            name: place_rooted(&sidecar, &stem, &B256::from(side.root), "erarbs")?,
+            bytes: side.bytes,
+            root: B256::from(side.root),
+        }),
+        reads: listed_reads(&reads_path, &stem, reads)?,
+    }))
 }
 
 /// The listing of the reads file `written` at `path`, once named by its
@@ -808,50 +822,16 @@ impl CorpusWriter {
         let Some(era) = self.pending.as_mut().filter(|era| era.unwritten) else {
             return Ok(());
         };
-        let Some((last, last_hash)) = era.content.last() else {
+        let Some(entry) = write_era(
+            &era.content,
+            &self.directory,
+            &self.network,
+            self.manifest.chain_id,
+        )?
+        else {
             return Ok(());
         };
-        let first = era.content.first_block();
-        let stem = format!("{}-{:05}", self.network, first / BLOCKS_PER_ERA);
-        let path = self.directory.join(format!("{stem}.erarb.partial"));
-        let sidecar = self.directory.join(format!("{stem}.erarbs.partial"));
-        let reads_path = self.directory.join(format!("{stem}.erarbr.partial"));
-        let (written, side) = era
-            .content
-            .write(
-                &path,
-                &sidecar,
-                crate::v1::FileKind::Era,
-                self.manifest.chain_id,
-                LOCAL_LEVEL,
-            )
-            .map_err(|source| CorpusError::Io {
-                path: path.clone(),
-                source,
-            })?;
-        let reads = era
-            .content
-            .write_reads(&reads_path, self.manifest.chain_id, LOCAL_LEVEL)
-            .map_err(|source| CorpusError::Io {
-                path: reads_path.clone(),
-                source,
-            })?;
-        let entry = ManifestFile {
-            name: place_rooted(&path, &stem, &B256::from(written.root), "erarb")?,
-            first_block: first,
-            last_block: last,
-            last_hash: B256::from(last_hash),
-            bytes: written.bytes,
-            root: B256::from(written.root),
-            content_root: Some(B256::from(written.content_root)),
-            sidecar: Some(ManifestSidecar {
-                name: place_rooted(&sidecar, &stem, &B256::from(side.root), "erarbs")?,
-                bytes: side.bytes,
-                root: B256::from(side.root),
-            }),
-            reads: listed_reads(&reads_path, &stem, reads)?,
-        };
-        let complete = last % BLOCKS_PER_ERA == BLOCKS_PER_ERA - 1;
+        let complete = entry.last_block % BLOCKS_PER_ERA == BLOCKS_PER_ERA - 1;
         era.unwritten = false;
         let replaced = self.replaces.take();
         if let Some(replaced) = &replaced {

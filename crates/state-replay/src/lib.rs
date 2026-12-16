@@ -26,7 +26,7 @@ use execute::Executor;
 
 pub use codec::{Head, RECENT_BLOCKS};
 pub use execute::{Ahead, BlockStats, ExecutedBlock, OwnedSlots, UncheckedBlock, genesis_diffs};
-pub use flat::{FlatState, Import, Snapshot, StateReader};
+pub use flat::{FlatState, Import, Snapshot, StateReader, retry_busy};
 
 #[derive(Debug, Error)]
 pub enum ReplayError {

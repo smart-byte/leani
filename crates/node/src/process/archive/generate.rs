@@ -615,7 +615,7 @@ pub(super) const GENERATE_LOCK: &str = ".generate.lock";
 pub(super) fn lock_archive(dir: &Path) -> Result<fs::File> {
     let lock = fs::File::create(dir.join(GENERATE_LOCK))
         .with_context(|| format!("create the lock in {}", dir.display()))?;
-    crate::local_state::lock_retrying(&lock)
+    leani_state_replay::retry_busy(|| lock.try_lock())
         .map_err(|_| anyhow!("another archive generate runs in {}", dir.display()))?;
     Ok(lock)
 }
@@ -661,7 +661,7 @@ pub(super) fn bases_to_build(corpus: &Path, out: &Path) -> Result<Vec<usize>> {
             EraFile::open_local(corpus, file, Listing::Corpus, manifest.chain_id)?
                 .header(file.last_block, &headers)?
                 .with_context(|| format!("{} lacks the header of its last block", file.name))?;
-        let year = utc_year(timestamp);
+        let year = utc_year(timestamp)?;
         if year_before.is_some_and(|before| year > before)
             && !listed.values().any(|entry| {
                 entry.first_block == 0
@@ -676,16 +676,13 @@ pub(super) fn bases_to_build(corpus: &Path, out: &Path) -> Result<Vec<usize>> {
     Ok(eras)
 }
 
-/// The year of Unix time `timestamp`, UTC: Howard Hinnant's days to civil
-/// date, of which the year alone.
-pub(super) fn utc_year(timestamp: u64) -> i64 {
-    let days = i64::try_from(timestamp / 86_400).unwrap_or(i64::MAX) + 719_468;
-    let (cycle, day) = (days.div_euclid(146_097), days.rem_euclid(146_097));
-    let year_of_cycle = (day - day / 1_460 + day / 36_524 - day / 146_096) / 365;
-    let day_of_year = day - (365 * year_of_cycle + year_of_cycle / 4 - year_of_cycle / 100);
-    // Years count from March: January and February close the year before.
-    let march_based_month = (5 * day_of_year + 2) / 153;
-    year_of_cycle + cycle * 400 + i64::from(march_based_month >= 10)
+/// The year of Unix time `timestamp`, UTC.
+pub(super) fn utc_year(timestamp: u64) -> Result<i32> {
+    i64::try_from(timestamp)
+        .ok()
+        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+        .map(|time| chrono::Datelike::year(&time))
+        .with_context(|| format!("timestamp {timestamp} is past the calendar"))
 }
 
 /// Whether the periods directory `out` lists address index segments that

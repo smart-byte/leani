@@ -1230,82 +1230,45 @@ impl Archive {
         limit: usize,
         stop: &Stop,
     ) -> Result<Vec<Activity>, ArchiveError> {
-        if to > self.corpus.head() {
-            return Err(ArchiveError::PastHead {
-                block: to,
-                head: self.corpus.head(),
-            });
-        }
-        self.corpus.check_history(from)?;
-        let mut found = Vec::new();
-        if limit == 0 || from > to {
-            return Ok(found);
-        }
-        let account = leani_primitives::Address::new(address.into_array());
-        let (Some(first), Some(last)) = (self.corpus.file_of(from), self.corpus.file_of(to)) else {
-            return Ok(found);
-        };
-        let (positions, covered) = self.corpus.address_files(&account, first, last)?;
-        let slot_bytes = slot.map(|s| s.0);
-        for batch in positions.chunks(self.corpus.prefetch().max(1)) {
-            stop.check()?;
-            for era_diffs in self.corpus.each_file(batch, |position| {
-                let read = || -> Result<Vec<Activity>, ArchiveError> {
-                    if position >= covered && !self.corpus.may_contain(position, account)? {
-                        return Ok(Vec::new());
+        let slot_bytes = slot.map(|slot| slot.0);
+        self.in_address_files(address, from, to, limit, stop, |era, account, wanted| {
+            let raw = era.address_changes_between(
+                account,
+                slot_bytes,
+                from,
+                to,
+                wanted,
+                self.corpus.cache(),
+            )?;
+            let mut mapped = Vec::with_capacity(raw.len());
+            for (field, change) in raw {
+                let changed = match (field, change.value) {
+                    (Field::Balance, ChangeValue::Word(word)) => {
+                        Changed::Balance(U256::from_be_bytes(word))
                     }
-                    let era = self.corpus.file(position)?;
-                    let raw = era.address_changes_between(
-                        &account,
-                        slot_bytes,
-                        from,
-                        to,
-                        limit - found.len(),
-                        self.corpus.cache(),
-                    )?;
-                    let mut mapped = Vec::with_capacity(raw.len());
-                    for (field, change) in raw {
-                        let changed = match (field, change.value) {
-                            (Field::Balance, ChangeValue::Word(word)) => {
-                                Changed::Balance(U256::from_be_bytes(word))
-                            }
-                            (Field::Nonce, ChangeValue::Word(word)) => {
-                                let raw_u256 = U256::from_be_bytes(word);
-                                let nonce = u64::try_from(raw_u256).map_err(|_| {
-                                    ArchiveError::Invalid(format!("{address} nonce overflows u64"))
-                                })?;
-                                Changed::Nonce(nonce)
-                            }
-                            (Field::Code, ChangeValue::Code(code)) => Changed::Code(code),
-                            (Field::Storage(slot), ChangeValue::Word(word)) => Changed::Slot {
-                                contract: address,
-                                slot: B256::from(slot),
-                                value: U256::from_be_bytes(word),
-                            },
-                            _ => continue,
-                        };
-                        mapped.push(Activity {
-                            block: change.block,
-                            index: change.index,
-                            changed,
-                        });
+                    (Field::Nonce, ChangeValue::Word(word)) => {
+                        let raw_u256 = U256::from_be_bytes(word);
+                        let nonce = u64::try_from(raw_u256).map_err(|_| {
+                            ArchiveError::Invalid(format!("{address} nonce overflows u64"))
+                        })?;
+                        Changed::Nonce(nonce)
                     }
-                    Ok(mapped)
+                    (Field::Code, ChangeValue::Code(code)) => Changed::Code(code),
+                    (Field::Storage(slot), ChangeValue::Word(word)) => Changed::Slot {
+                        contract: address,
+                        slot: B256::from(slot),
+                        value: U256::from_be_bytes(word),
+                    },
+                    _ => continue,
                 };
-                Ok(read())
-            })? {
-                if found.len() >= limit {
-                    return Ok(found);
-                }
-                for diff in era_diffs? {
-                    if found.len() >= limit {
-                        return Ok(found);
-                    }
-                    found.push(diff);
-                }
+                mapped.push(Activity {
+                    block: change.block,
+                    index: change.index,
+                    changed,
+                });
             }
-        }
-        Ok(found)
+            Ok(mapped)
+        })
     }
 
     /// Sorted, deduplicated block numbers in `from..=to` where `address`
@@ -1325,6 +1288,30 @@ impl Archive {
         limit: usize,
         stop: &Stop,
     ) -> Result<Vec<u64>, ArchiveError> {
+        let slot_bytes = slot.map(|slot| slot.0);
+        self.in_address_files(address, from, to, limit, stop, |era, account, _| {
+            Ok(era.address_touched_blocks(account, slot_bytes, from, to, self.corpus.cache())?)
+        })
+    }
+
+    /// What `read` finds in each file that may hold a change of `address`
+    /// in blocks `from..=to`, oldest file first, up to `limit` findings.
+    /// `read` gets the file, the account and how many findings are still
+    /// wanted.
+    fn in_address_files<T: Send + Sync>(
+        &self,
+        address: Address,
+        from: u64,
+        to: u64,
+        limit: usize,
+        stop: &Stop,
+        read: impl Fn(
+            &leani_retro_bal::EraFile,
+            &leani_primitives::Address,
+            usize,
+        ) -> Result<Vec<T>, ArchiveError>
+        + Sync,
+    ) -> Result<Vec<T>, ArchiveError> {
         if to > self.corpus.head() {
             return Err(ArchiveError::PastHead {
                 block: to,
@@ -1341,33 +1328,26 @@ impl Archive {
             return Ok(found);
         };
         let (positions, covered) = self.corpus.address_files(&account, first, last)?;
-        let slot_bytes = slot.map(|s| s.0);
         for batch in positions.chunks(self.corpus.prefetch().max(1)) {
             stop.check()?;
-            for era_blocks in self.corpus.each_file(batch, |position| {
-                let read = || -> Result<Vec<u64>, ArchiveError> {
+            for findings in self.corpus.each_file(batch, |position| {
+                let in_file = || -> Result<Vec<T>, ArchiveError> {
                     if position >= covered && !self.corpus.may_contain(position, account)? {
                         return Ok(Vec::new());
                     }
                     let era = self.corpus.file(position)?;
-                    Ok(era.address_touched_blocks(
-                        &account,
-                        slot_bytes,
-                        from,
-                        to,
-                        self.corpus.cache(),
-                    )?)
+                    read(&era, &account, limit - found.len())
                 };
-                Ok(read())
+                Ok(in_file())
             })? {
                 if found.len() >= limit {
                     return Ok(found);
                 }
-                for block in era_blocks? {
+                for finding in findings? {
                     if found.len() >= limit {
                         return Ok(found);
                     }
-                    found.push(block);
+                    found.push(finding);
                 }
             }
         }

@@ -65,8 +65,15 @@ const MIN_FOLD_BYTES: u64 = if cfg!(test) { 4 << 10 } else { 64 << 20 };
 /// Runs after which a commit waits for the compactor.
 const MAX_RUNS: usize = 48;
 
-/// Take a lock with `try_lock`, retried for [`LOCK_RETRY`] while it is busy.
-fn retry_busy(try_lock: impl Fn() -> Result<(), fs::TryLockError>) -> Result<(), fs::TryLockError> {
+/// Take a lock with `try_lock`, retried for half a second while it is busy.
+///
+/// # Errors
+///
+/// Returns `WouldBlock` when another holder kept the lock past the retry,
+/// and any other error of `try_lock` at once.
+pub fn retry_busy(
+    try_lock: impl Fn() -> Result<(), fs::TryLockError>,
+) -> Result<(), fs::TryLockError> {
     let deadline = Instant::now() + LOCK_RETRY;
     loop {
         match try_lock() {

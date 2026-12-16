@@ -285,6 +285,14 @@ const WHOLE_STORAGE_SLOTS: u64 = 3_072;
 /// slots take, at 69 bytes each at most.
 const WHOLE_STORAGE_BYTES: u64 = 512 << 10;
 
+/// Empty `map` when it holds `limit` entries and `key` would be one more: a
+/// full cache starts over.
+fn make_room<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>, limit: usize, key: &K) {
+    if map.len() >= limit && !map.contains_key(key) {
+        map.clear();
+    }
+}
+
 impl ProvenCache {
     pub(crate) fn archived_block_number(&self, hash: BlockHash) -> Option<BlockNumber> {
         self.archived_hashes
@@ -299,9 +307,7 @@ impl ProvenCache {
             .archived_hashes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if map.len() >= PROVEN_CACHE_ARCHIVED_HASHES {
-            map.clear();
-        }
+        make_room(&mut map, PROVEN_CACHE_ARCHIVED_HASHES, &hash);
         map.insert(hash, number);
     }
 
@@ -323,9 +329,7 @@ impl ProvenCache {
             .archived_accounts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if map.len() >= PROVEN_CACHE_ARCHIVED_ACCOUNTS {
-            map.clear();
-        }
+        make_room(&mut map, PROVEN_CACHE_ARCHIVED_ACCOUNTS, &(address, block));
         map.insert((address, block), account);
     }
 
@@ -374,9 +378,7 @@ impl ProvenCache {
         if !promote {
             return None;
         }
-        if map.len() >= PROVEN_CACHE_ARCHIVED_STORAGES {
-            map.clear();
-        }
+        make_room(&mut map, PROVEN_CACHE_ARCHIVED_STORAGES, &key);
         let cell = Arc::new(ArchivedWholeStorage::default());
         map.insert(key, cell.clone());
         Some(cell)
@@ -527,9 +529,7 @@ impl ProvenCache {
             .code
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if codes.len() >= PROVEN_CACHE_CODES {
-            codes.clear();
-        }
+        make_room(&mut codes, PROVEN_CACHE_CODES, &hash);
         codes.insert(hash, code);
     }
 
@@ -539,9 +539,7 @@ impl ProvenCache {
             .blocks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if blocks.len() >= PROVEN_CACHE_BLOCKS && !blocks.contains_key(&hash) {
-            blocks.clear();
-        }
+        make_room(&mut blocks, PROVEN_CACHE_BLOCKS, &hash);
         blocks.entry(hash).or_default().clone()
     }
 
@@ -583,9 +581,7 @@ impl ProvenCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // One for each account the cache keeps at most.
-        if sizes.len() >= PROVEN_CACHE_ACCOUNTS && !sizes.contains_key(&storage_root) {
-            sizes.clear();
-        }
+        make_room(&mut sizes, PROVEN_CACHE_ACCOUNTS, &storage_root);
         sizes.insert(storage_root, slots);
     }
 
@@ -596,9 +592,7 @@ impl ProvenCache {
             .storages
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if storages.len() >= PROVEN_CACHE_STORAGES && !storages.contains_key(&storage_root) {
-            storages.clear();
-        }
+        make_room(&mut storages, PROVEN_CACHE_STORAGES, &storage_root);
         storages.entry(storage_root).or_default().clone()
     }
 
@@ -617,9 +611,7 @@ impl ProvenCache {
                 proven.account.storage.entry(*slot).or_insert(*value);
             }
         }
-        if accounts.len() >= PROVEN_CACHE_ACCOUNTS && !accounts.contains_key(&address) {
-            accounts.clear();
-        }
+        make_room(&mut accounts, PROVEN_CACHE_ACCOUNTS, &address);
         accounts.insert(address, proven);
     }
 }
