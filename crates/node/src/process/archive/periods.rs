@@ -316,7 +316,7 @@ pub(in crate::process) fn base(
     // left, gigabytes for Mainnet, is then its own to remove.
     let lock = fs::File::create(out.join(BASE_LOCK))
         .with_context(|| format!("create the base lock in {}", out.display()))?;
-    crate::local_state::lock_retrying(&lock)
+    leani_state_replay::retry_busy(|| lock.try_lock())
         .map_err(|_| anyhow!("another base is built in {}", out.display()))?;
     for entry in fs::read_dir(out).with_context(|| format!("read {}", out.display()))? {
         let entry = entry?;

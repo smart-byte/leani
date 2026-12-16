@@ -3572,7 +3572,7 @@ fn a_timestamps_year_is_its_utc_year() {
         (1_767_225_599, 2025),
         (1_767_225_600, 2026),
     ] {
-        assert_eq!(utc_year(timestamp), year, "{timestamp}");
+        assert_eq!(utc_year(timestamp).expect("year"), year, "{timestamp}");
     }
 }
 

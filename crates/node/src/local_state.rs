@@ -132,7 +132,7 @@ fn lock_directory(data_dir: &Path) -> Result<RuntimeDirectoryLock> {
         .write(true)
         .open(&path)
         .with_context(|| format!("open runtime lock {}", path.display()))?;
-    lock_retrying(&file).with_context(|| {
+    leani_state_replay::retry_busy(|| file.try_lock()).with_context(|| {
         format!(
             "runtime data directory {} is already in use by another Leani process",
             data_dir.display()
@@ -140,26 +140,6 @@ fn lock_directory(data_dir: &Path) -> Result<RuntimeDirectoryLock> {
     })?;
     Ok(RuntimeDirectoryLock { _file: file })
 }
-
-/// Take `file`'s exclusive lock, retrying for a moment while it is busy.
-/// `WouldBlock` means another holder kept it past the retry.
-pub(crate) fn lock_retrying(file: &File) -> Result<(), std::fs::TryLockError> {
-    // A child forked by another thread holds a copy of the descriptor, and
-    // so the lock, until it execs: a lock this process just released can
-    // still look busy for a moment. Another process holds it far longer.
-    let deadline = std::time::Instant::now() + LOCK_RETRY;
-    loop {
-        match file.try_lock() {
-            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            result => return result,
-        }
-    }
-}
-
-/// How long a busy runtime directory lock is retried before it is refused.
-const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
 
 pub(crate) fn configured_path(
     requested: Option<&Path>,
