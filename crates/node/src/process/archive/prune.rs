@@ -17,8 +17,8 @@ use super::{read_corpus, remove_if_there, stem, upload::Uploaded};
 /// it lists and its logs, once its bundle, the periods that span its eras,
 /// the address index and the logs corpus hold all of them, and once each
 /// longer run of eras the listing holds periods of, or `runs` names as one
-/// the job compacts, has its period over the range: that period is
-/// compacted from the eras of every range it spans.
+/// the job compacts, has its period over the range in the bucket: that
+/// period is compacted from the eras of every range it spans.
 /// The ranges go in order, from the first the corpus holds whole up to the
 /// first one that does not qualify. Era 0 stays, since
 /// a release takes the genesis hash from it, and so do the newest base, the
@@ -104,7 +104,9 @@ pub(super) fn prune(
             });
         let spanned_longer = lengths.iter().all(|blocks| {
             longer.iter().any(|other| {
-                blocks_of(other) == *blocks && other.first_block == first / blocks * blocks
+                blocks_of(other) == *blocks
+                    && other.first_block == first / blocks * blocks
+                    && held("periods/", other)
             })
         });
         let qualifies = whole
@@ -405,6 +407,31 @@ mod tests {
             1
         );
         assert!(!left.exists());
+    }
+
+    /// A range's files stay while the bucket lacks the longer period over
+    /// it, though the listing holds it.
+    #[test]
+    fn a_range_stays_until_the_bucket_holds_the_longer_period_over_it() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let dir = directory.path();
+        let window = Window::new(dir);
+        let mut files = window.files.clone();
+        files.push(window.longer.clone());
+        window.list(&files);
+        let ledger = dir.join(".uploaded");
+        let held = fs::read_to_string(&ledger).expect("ledger");
+        let kept: Vec<&str> = held
+            .lines()
+            .filter(|line| !window.longer.names().any(|name| line.ends_with(name)))
+            .collect();
+        fs::write(&ledger, kept.join("\n")).expect("ledger");
+        let endpoint = url::Url::parse("http://127.0.0.1:1/").expect("url");
+        let bucket = super::super::upload::tests::sepolia(&endpoint);
+        let uploaded = Uploaded::open(dir, &bucket).expect("ledger");
+
+        prune(dir, Some(&window.periods), None, &uploaded, &[]).expect("prune");
+        assert!(window.there(dir, 2 * RANGE_ERAS + 3) && window.there(dir, 3 * RANGE_ERAS + 3));
     }
 
     /// A range's files stay until each longer run of eras the job compacts

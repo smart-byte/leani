@@ -47,9 +47,9 @@ pub use release::{
 };
 pub use remote::{
     Expected, HttpFile, Layout, LocalCopies, PIECE_BYTES, RELEASE_LIMIT, SIGNATURE_LIMIT,
-    SIGNATURE_SUFFIX, Trust, compare_served, manifest_signers, open_remote, open_remote_locator,
-    open_remote_logs, piece_name, published, read_kept_release, read_newer_release, read_release,
-    sign_manifest, stage,
+    SIGNATURE_SUFFIX, Trust, compare_served, locator_bucket, manifest_signers, open_remote,
+    open_remote_locator, open_remote_logs, piece_name, published, read_kept_release,
+    read_newer_release, read_release, sign_manifest, stage,
 };
 pub use tail::{TAIL_WRITE_BLOCKS, Tail};
 pub use window::BlockWindow;

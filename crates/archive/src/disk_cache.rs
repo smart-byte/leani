@@ -517,8 +517,8 @@ impl DiskCache {
     }
 
     /// Number of cached ranges currently marked pinned.
-    #[must_use]
-    pub fn pinned_count(&self) -> usize {
+    #[cfg(test)]
+    fn pinned_count(&self) -> usize {
         self.lock().pinned.len()
     }
 }

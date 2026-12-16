@@ -234,7 +234,9 @@ fn files_to_verify(
             Verified::Period | Verified::Addresses | Verified::Keys => "periods/",
             Verified::Logs => "logs/",
         };
-        !uploaded.contains(&format!("{prefix}{}", file.name))
+        !file
+            .names()
+            .all(|name| uploaded.contains(&format!("{prefix}{name}")))
             && !gone
                 .get(directory)
                 .is_some_and(|names: &BTreeSet<String>| names.contains(&file.name))
@@ -392,13 +394,25 @@ fn verify_file(
         );
     }
     if let Verified::Period = verified {
+        let derived_from = if file.is_base() {
+            &spanned[spanned.len().saturating_sub(2)..]
+        } else {
+            &spanned[..]
+        };
+        // A period or base may outlive eras a prune took: it was checked
+        // against them before they went.
+        if !derived_from
+            .iter()
+            .all(|era| corpus.join(&era.name).is_file())
+        {
+            return Ok(());
+        }
         if file.is_base() {
-            let last = open(&spanned[spanned.len().saturating_sub(2)..])?;
-            file.verify_base(&last, scratch(".root-scratch-")?.path())?;
+            file.verify_base(&open(derived_from)?, scratch(".root-scratch-")?.path())?;
         } else {
             // The files checked at once share the cores.
             let threads = (threads(None).get() / jobs).max(1);
-            file.verify_compaction(&open(&spanned)?, threads)?;
+            file.verify_compaction(&open(derived_from)?, threads)?;
         }
     }
     Ok(())

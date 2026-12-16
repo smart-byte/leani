@@ -1089,7 +1089,8 @@ pub struct Layout<'a> {
 /// The segment, the bucket or `hashes`, and the digest that the published
 /// `name` of a locator bucket or of a segment's hashes names, relative to
 /// `locator/`: `None` for another file.
-fn locator_bucket(name: &str) -> Option<(&str, &str, &str)> {
+#[must_use]
+pub fn locator_bucket(name: &str) -> Option<(&str, &str, &str)> {
     let (segment, file) = name.split_once('/')?;
     let (bucket, digest) = file.strip_suffix(".loc")?.split_once('-')?;
     (bucket.len() == 2 || bucket == "hashes").then_some((segment, bucket, digest))
