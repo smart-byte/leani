@@ -216,7 +216,7 @@ in order:
    128 blocks and learn the hashed addresses and slots asked about. A proven account is kept and
    brought to later blocks by replaying their block access lists, without a
    new proof; the same replay answers for a block the endpoint has not seen
-   yet from a proof at one of its two parents. Replay needs the retained
+   yet from a proof at one of the eight blocks before it. Replay needs the retained
    blocks' lists, which the node fetches only while no processor runs and state
    comes from peers (`rpc.state_from_peers`). While the tip is neither attested nor has its list, as
    before Amsterdam, `latest` is the newest attested block.

@@ -675,8 +675,8 @@ pub enum ArchiveCommand {
 
 Without `--remote` it reads the chain's archive on archive.leani.dev and
 trusts the releases its publisher signed; another archive needs the `--signer`
-of its releases. JSON-RPC and the Etherscan-style API at /api answer on
-127.0.0.1, port 8545 by default. The node follows Mainnet over P2P from a checkpoint two providers
+of its releases. JSON-RPC answers on 127.0.0.1, port 8545 by default, and
+with `--account-api` so does the Etherscan-style API at /api. The node follows Mainnet over P2P from a checkpoint two providers
 agree on, which it asks to trust unless `--yes`, and proves state after the
 archive's last block from execution peers, then from any `--proof-endpoint`.
 Blocks between the archive's last and the recent ones have state from the

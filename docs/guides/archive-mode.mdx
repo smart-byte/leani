@@ -400,7 +400,7 @@ endpoint = "file:///srv/erae/"
 The corpus must keep every account (a replay without `--owner` or
 `--contract`), and its manifest must name the node's chain. The archive
 keeps every era file and its sidecar open, up to 4,096 files (Mainnet has
-about 3,200 eras): the node raises its open file limit to 8,192 when its
+about 3,200 eras): the node raises its open file limit to 10,240 when its
 hard limit allows. Filter chunks, decoded index pages, parsed units and
 code share a 512 MB cache. Without a followed
 chain, `eth_blockNumber` and `latest` name the corpus's last block.
@@ -1042,7 +1042,7 @@ or the network, by kind, cache hits left out:
 `owner_page`, `owner_unit`, `address_filter`, `address_filter_hashes`,
 `key_filter` and `key_filter_hashes` records, an address index's
 `address_index_top`, `address_index_page`, `address_index_unit` and
-`address_index_footer`, and a key index's `key_index_top`, `key_index_page`
+`address_index_eras`, and a key index's `key_index_top`, `key_index_page`
 and `key_index_unit`.
 
 ## Answer Etherscan's account API

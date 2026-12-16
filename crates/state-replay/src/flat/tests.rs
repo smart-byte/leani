@@ -376,9 +376,6 @@ fn a_snapshot_reads_a_closed_state_and_keeps_writers_out() {
     drop(FlatState::open(&path).expect("a writer opens it once no snapshot is open"));
 }
 
-/// An imported base reads back from the state at its head: an account with
-/// code, one with storage only, and the code by its hash; a state that holds
-/// blocks takes no import.
 #[test]
 fn a_state_closed_while_another_thread_spawns_opens_again() {
     let directory = tempfile::tempdir().expect("tempdir");
@@ -410,6 +407,9 @@ fn a_state_closed_while_another_thread_spawns_opens_again() {
     assert_eq!(refused, 0, "opens refused by a lock this process released");
 }
 
+/// An imported base reads back from the state at its head: an account with
+/// code, one with storage only, and the code by its hash; a state that holds
+/// blocks takes no import.
 #[test]
 fn an_imported_base_reads_back_at_its_head() {
     let directory = tempfile::tempdir().expect("tempdir");
