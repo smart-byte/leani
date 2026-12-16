@@ -7090,10 +7090,6 @@ mod tests {
 
     #[tokio::test]
     async fn the_benchmark_refuses_a_held_data_directory_before_opening_anything() {
-        // The benchmark opened the execution P2P
-        // peer store and identity in its data directory without holding the
-        // directory, so it could share them with a running node. It now
-        // refuses before it reads even its configuration, which is absent.
         let directory = tempfile::tempdir().expect("temporary directory");
         let _node = crate::local_state::lock_runtime_directory(directory.path())
             .expect("a node holds the data directory");

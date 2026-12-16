@@ -342,13 +342,17 @@ impl FollowedFinality {
     ) {
         let _stopped = Stopped(self.clone());
         let mut failures = 0_u32;
-        let mut stalled = false;
+        let mut forwarded_nothing = 0_u32;
         loop {
+            let stalled = forwarded_nothing >= STALLED_SUBSCRIPTIONS;
             let probed = tokio::select! {
                 () = cancellation.cancelled() => return,
                 probed = probe(checkpoint, stalled) => probed,
             };
-            stalled = false;
+            // The source the probe builds next gets as many tries.
+            if stalled {
+                forwarded_nothing = 0;
+            }
             let probed = probed.and_then(|(source, selected, bootstrap)| {
                 if self.publish(selected) == AnchorUpdate::Conflict {
                     bail!(
@@ -379,7 +383,6 @@ impl FollowedFinality {
             };
             self.probing.send_replace(Probing::Verified(bootstrap));
             let subscription = bootstrap_checkpoint(bootstrap, checkpoint.root);
-            let mut forwarded_nothing = 0_u32;
             loop {
                 let attempt = tokio::select! {
                     () = cancellation.cancelled() => return,
@@ -406,8 +409,7 @@ impl FollowedFinality {
                 if !pause(&mut failures, &cancellation).await {
                     return;
                 }
-                stalled = forwarded_nothing >= STALLED_SUBSCRIPTIONS;
-                if silent || !retryable(&ended) || stalled {
+                if silent || !retryable(&ended) || forwarded_nothing >= STALLED_SUBSCRIPTIONS {
                     break;
                 }
             }
@@ -1418,6 +1420,41 @@ pub(in crate::process) mod tests {
             .expect("event");
         assert_eq!(next(&mut again).await, finalized(20, 128, ROOT));
         assert_eq!((first.subscribed(), second.subscribed()), (1, 1));
+        cancellation.cancel();
+    }
+
+    /// Silent subscriptions forward nothing either: after
+    /// [`STALLED_SUBSCRIPTIONS`] of them in a row, each of a source probed
+    /// anew, the next probe is told so.
+    #[tokio::test(start_paused = true)]
+    async fn silent_subscriptions_in_a_row_tell_the_next_probe() {
+        let cancellation = CancellationToken::new();
+        let sources: Vec<_> = (0..3)
+            .map(|_| ScriptedFinality::new(vec![Attempt::Events]))
+            .collect();
+        let (probe, answers, asked) =
+            probes(sources.iter().map(|(source, _)| source.clone()).collect());
+        let _follower = follower(probe, &cancellation);
+        for (probed, (source, _events)) in sources.iter().enumerate().take(2) {
+            answers
+                .send(Ok((anchor(10, 64, ROOT), anchor(1, 32, ROOT))))
+                .expect("answer");
+            until("a subscription", || source.subscribed() == 1).await;
+            tokio::time::sleep(FINALITY_SILENCE).await;
+            until("the next probe", || {
+                asked.lock().expect("asked").len() == probed + 2
+            })
+            .await;
+        }
+        assert_eq!(
+            asked
+                .lock()
+                .expect("asked")
+                .iter()
+                .map(|(_, stalled)| *stalled)
+                .collect::<Vec<_>>(),
+            [false, false, true]
+        );
         cancellation.cancel();
     }
 

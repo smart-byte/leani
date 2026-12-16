@@ -1208,7 +1208,8 @@ impl StatsWriter {
         contended_slots,write_groups,largest_write_group";
 
     /// Open `path` to continue at `next_block`, cutting the lines of later
-    /// blocks, which a replay wrote before it last committed its state.
+    /// blocks, which a replay wrote before it last committed its state, and
+    /// a last line a crash cut short.
     fn open(path: &Path, next_block: u64) -> Result<Self> {
         let mut keep = 0_u64;
         match fs::File::open(path) {
@@ -1220,7 +1221,7 @@ impl StatsWriter {
                         .split(',')
                         .next()
                         .and_then(|block| block.parse::<u64>().ok());
-                    if block.is_some_and(|block| block >= next_block) {
+                    if !line.ends_with('\n') || block.is_some_and(|block| block >= next_block) {
                         break;
                     }
                     keep += u64::try_from(line.len())?;
@@ -1790,6 +1791,36 @@ mod tests {
                 .nth(3)
                 .is_some_and(|line| line.starts_with("3,36,0,"))
         );
+    }
+
+    #[test]
+    fn a_resumed_replay_cuts_a_statistics_line_a_crash_cut_short() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("stats.csv");
+        let mut stats = StatsWriter::open(&path, 10).expect("open");
+        for number in 10..=11 {
+            stats
+                .push(number, 12 * number, &BlockStats::default())
+                .expect("push");
+        }
+        stats.flush().expect("flush");
+        drop(stats);
+        let mut torn = fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open");
+        torn.write_all(b"1")
+            .expect("a line cut within its block number");
+        drop(torn);
+        let mut resumed = StatsWriter::open(&path, 12).expect("reopen");
+        resumed.push(12, 144, &BlockStats::default()).expect("push");
+        resumed.flush().expect("flush");
+        let text = fs::read_to_string(&path).expect("read");
+        let blocks: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.split(',').next())
+            .collect();
+        assert_eq!(blocks, ["block", "10", "11", "12"]);
     }
 
     #[test]
