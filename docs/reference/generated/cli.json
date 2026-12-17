@@ -3441,7 +3441,7 @@
                 "id": "follow",
                 "long": "follow",
                 "short": null,
-                "help": "Keep the archive at the chain's newest finalized block: run every step again each `--every`, first writing the eraE files of the eras finalized since into the mirror `--erae-endpoint` names, a `file://` folder (`leani erae export`, with `--config`'s verified finality). A run that fails is tried again on the next",
+                "help": "Keep the archive at the chain's newest finalized block: run every step again each `--every`, first writing the eraE files of the eras finalized since into the mirror `--erae-endpoint` names, a `file://` folder (`leani erae export`, with `--config`'s verified finality). A run that fails is tried again on the next. It builds no base: `generate base` does",
                 "required": false,
                 "action": "SetTrue",
                 "defaultValues": [

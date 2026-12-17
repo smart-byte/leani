@@ -7,12 +7,13 @@
 //! 1 a block), little-endian. Eight bytes of a hash may match another's, so a
 //! lookup returns every candidate, which the caller checks against the block.
 //!
-//! The table is split by era into at most three segments, each with its own
+//! The table is split by era into at most four segments, each with its own
 //! buckets: the whole years before the head's year, the whole periods of the
-//! head's year before the head's period, and the eras of the head's period.
-//! The hashes of an era spread over every bucket, so adding an era rewrites
-//! the buckets of the last segment only; the others are written again once a
-//! period and once a year.
+//! head's year before the head's period, the eras of the head's period
+//! before the head, and the head era. The hashes of an era spread over every
+//! bucket, so adding blocks to the head era rewrites the buckets of the last
+//! segment only; the others are written again once an era, a period and a
+//! year.
 //!
 //! A published locator names each bucket by its segment and digest, and a
 //! node reads it by range. Hash bytes spread evenly, so a lookup estimates
@@ -83,8 +84,8 @@ const MAX_BUCKET_BYTES: u64 = 1 << 40;
 /// Entries of one key a lookup returns at most. Nine bytes of two hashes
 /// hardly ever match, so a bucket with more was written by no addition.
 const MAX_CANDIDATES: usize = 64;
-/// Segments a locator names at most: the ones [`levels`] gives for any head.
-const MAX_SEGMENTS: usize = 3;
+/// Segments a locator names at most: the ones [`tiers`] gives for any head.
+const MAX_SEGMENTS: usize = 4;
 /// The file in a segment's directory that holds its buckets' hashes.
 const HASHES: &str = "hashes.loc";
 
@@ -339,6 +340,15 @@ pub fn levels(head: u64) -> Vec<(u64, u64)> {
         .filter(|(first, end)| first < end)
         .map(|(first, end)| (first, end - 1))
         .collect()
+}
+
+/// The eras each segment of the table holds once it reaches era `head`:
+/// [`levels`] of the eras before `head`, then `head` alone, the era a
+/// replay adds blocks to.
+fn tiers(head: u64) -> Vec<(u64, u64)> {
+    let mut tiers = head.checked_sub(1).map(levels).unwrap_or_default();
+    tiers.push((head, head));
+    tiers
 }
 
 fn bucket_path(directory: &Path, bucket: usize) -> PathBuf {
@@ -604,7 +614,10 @@ impl Locator {
     /// [`Self::verify`] checks it, on the bytes read here: whole entries,
     /// sorted with none repeated. Each segment's hashes are written into its
     /// directory, unless they are there. A hashes file that exists but
-    /// differs from the buckets is rewritten.
+    /// differs from the buckets is rewritten. A segment before the last
+    /// whose hashes file is the one `kept` names for its eras, before its
+    /// own last, is listed as `kept` lists it, its buckets unread: the
+    /// manifest that listed it checked them.
     ///
     /// # Errors
     ///
@@ -614,17 +627,19 @@ impl Locator {
     /// repeated is named by its segment and bucket, and no hashes file is
     /// written for any segment.
     pub fn manifest(&self) -> Result<LocatorManifest, ArchiveError> {
-        self.manifest_with_blocks(|_| {})
+        self.manifest_with_blocks(None, |_| {})
     }
 
     /// Like [`Self::manifest`], visiting the height of each block entry
-    /// in bucket order during validation. Heights may repeat across hashes.
+    /// in bucket order during validation, and every height of the eras of a
+    /// segment it lists unread. Heights may repeat across hashes.
     ///
     /// # Errors
     ///
     /// As for [`Self::manifest`]. Discard the visited heights on error.
     pub fn manifest_with_blocks(
         &self,
+        kept: Option<&LocatorManifest>,
         mut visit: impl FnMut(u64),
     ) -> Result<LocatorManifest, ArchiveError> {
         let directory = self.directory()?;
@@ -635,9 +650,29 @@ impl Locator {
             )));
         }
         let mut rewrites: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-        let segments = live(&segments(directory)?)
+        let counting = live(&segments(directory)?);
+        let last = counting.len().saturating_sub(1);
+        let segments = counting
             .into_iter()
-            .map(|segment| {
+            .enumerate()
+            .map(|(at, segment)| {
+                // The last segment holds the era a replay adds blocks to,
+                // which no manifest has checked whole.
+                let listed = kept
+                    .and_then(|kept| kept.segments.split_last())
+                    .into_iter()
+                    .flat_map(|(_, before)| before)
+                    .find(|listed| {
+                        at < last
+                            && (listed.first_era, listed.last_era) == (segment.first, segment.last)
+                            && fs::read(segment.path.join(HASHES))
+                                .is_ok_and(|hashes| listed.hashes.matches(&hashes))
+                    });
+                if let Some(listed) = listed {
+                    (segment.first * BLOCKS_PER_ERA..(segment.last + 1) * BLOCKS_PER_ERA)
+                        .for_each(&mut visit);
+                    return Ok(listed.clone());
+                }
                 let name = segment_name(segment.first, segment.last);
                 let (mut hashes, mut chunks) = (Vec::new(), Vec::new());
                 let mut roots = Vec::with_capacity(BUCKETS);
@@ -1150,7 +1185,8 @@ fn settle(
         .map(|segment| segment.last)
         .chain(added.map(|(_, last)| last))
         .max();
-    for (first, last) in head.map(levels).unwrap_or_default() {
+    let tiers = head.map(tiers).unwrap_or_default();
+    for &(first, last) in &tiers {
         let sources: Vec<&Segment> = current
             .iter()
             .filter(|segment| segment.first <= last && first <= segment.last)
@@ -1162,7 +1198,21 @@ fn settle(
         }
         write_segment(directory, (first, last), &sources, runs, count)?;
     }
-    let counting = live(&segments(directory)?);
+    // Each tier was written from every segment that shares an era with it,
+    // so the newest segment of each tier's eras counts and every other is
+    // replaced: one of more eras than its tier too, which `live` would
+    // still take for the tiers written from it.
+    let written = segments(directory)?;
+    let counting: Vec<&Segment> = written
+        .iter()
+        .filter(|segment| {
+            tiers.contains(&(segment.first, segment.last))
+                && !written.iter().any(|other| {
+                    (other.first, other.last) == (segment.first, segment.last)
+                        && other.version > segment.version
+                })
+        })
+        .collect();
     let listing = fs::read_dir(directory).map_err(|error| io(directory, error))?;
     for entry in listing {
         let entry = entry.map_err(|error| io(directory, error))?;
@@ -1170,9 +1220,7 @@ fn settle(
         let stale = path
             .extension()
             .is_some_and(|extension| extension == PARTIAL)
-            || (segments(directory)?
-                .iter()
-                .any(|segment| segment.path == path)
+            || (written.iter().any(|segment| segment.path == path)
                 && !counting.iter().any(|segment| segment.path == path));
         if stale {
             fs::remove_dir_all(&path).map_err(|error| io(&path, error))?;
@@ -1391,6 +1439,12 @@ mod tests {
         assert_eq!(levels(383), [(0, 319), (320, 383)], "a whole period");
         assert_eq!(levels(639), [(0, 639)], "a whole year");
         assert_eq!(levels(0), [(0, 0)]);
+        assert_eq!(
+            tiers(353),
+            [(0, 319), (320, 351), (352, 352), (353, 353)],
+            "the head era is a segment of its own"
+        );
+        assert_eq!(tiers(0), [(0, 0)]);
 
         let directory = tempfile::tempdir().expect("tempdir");
         let locator = Locator::open(directory.path());
@@ -1428,17 +1482,23 @@ mod tests {
 
         add(&[5, 319, 320, 351, 352]);
         assert_eq!(counting(), [(0, 319, 0), (320, 351, 0), (352, 352, 0)]);
-        add(&[353]);
+        add(&[352]);
         assert_eq!(
             counting(),
-            [(0, 319, 0), (320, 351, 0), (352, 353, 0)],
-            "only the head's period is written again"
+            [(0, 319, 0), (320, 351, 0), (352, 352, 1)],
+            "only the head era is written again"
         );
         assert_eq!(on_disk(), 3, "what it replaces is removed");
-        add(&[383]);
+        add(&[353, 383]);
         assert_eq!(
             counting(),
-            [(0, 319, 0), (320, 383, 0)],
+            [(0, 319, 0), (320, 351, 0), (352, 382, 0), (383, 383, 0)],
+            "the eras before the head's join its period's"
+        );
+        add(&[384]);
+        assert_eq!(
+            counting(),
+            [(0, 319, 0), (320, 383, 0), (384, 384, 0)],
             "a whole period joins the year's"
         );
         add(&[640]);
@@ -1449,7 +1509,7 @@ mod tests {
             [(0, 639, 1), (640, 640, 0)],
             "an era added before the head's period writes its segment again"
         );
-        for era in [5, 100, 319, 320, 351, 352, 353, 383, 640] {
+        for era in [5, 100, 319, 320, 351, 352, 353, 383, 384, 640] {
             let (number, block_hash, transactions) = block(era);
             assert_eq!(
                 locator.locate(&block_hash).expect("block"),
@@ -1465,6 +1525,97 @@ mod tests {
             );
         }
         assert_eq!(on_disk(), 2);
+    }
+
+    /// A segment that holds the head era with the eras before it, of a table
+    /// that kept them together, is split into its tiers with no hash lost.
+    #[test]
+    fn a_segment_of_more_eras_than_its_tier_is_split() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let locator = Locator::open(directory.path());
+        let hash = |seed: u64| alloy_primitives::keccak256(seed.to_be_bytes());
+        let block = |era: u64| (era * BLOCKS_PER_ERA + 7, hash(era), Vec::new());
+        let add = |eras: &[u64]| {
+            let mut adding = locator.adding(1 << 20).expect("adding");
+            adding
+                .add(&eras.iter().map(|era| block(*era)).collect::<Vec<_>>())
+                .expect("add");
+            adding.finish().expect("finish");
+        };
+        let counting = || {
+            live(&segments(directory.path()).expect("segments"))
+                .into_iter()
+                .map(|segment| (segment.first, segment.last))
+                .collect::<Vec<_>>()
+        };
+        add(&[352, 353]);
+        let held = live(&segments(directory.path()).expect("segments"));
+        write_segment(
+            directory.path(),
+            (352, 353),
+            &held.iter().collect::<Vec<_>>(),
+            &directory.path().join(RUNS),
+            0,
+        )
+        .expect("the wider segment");
+        for segment in &held {
+            fs::remove_dir_all(&segment.path).expect("remove");
+        }
+        assert_eq!(counting(), [(352, 353)]);
+
+        add(&[353]);
+        assert_eq!(counting(), [(352, 352), (353, 353)]);
+        for era in [352, 353] {
+            let (number, block_hash, _) = block(era);
+            assert_eq!(
+                locator.locate(&block_hash).expect("block"),
+                [Located::Block { block: number }],
+                "era {era}"
+            );
+        }
+    }
+
+    /// A manifest lists a segment before the last as the manifest before
+    /// listed it, its buckets unread, and visits every block of its eras;
+    /// the last segment it reads whatever the manifest before listed.
+    #[test]
+    fn a_manifest_keeps_the_segments_the_one_before_listed() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let locator = Locator::open(directory.path());
+        let hash = |seed: u64| alloy_primitives::keccak256(seed.to_be_bytes());
+        let mut adding = locator.adding(1 << 20).expect("adding");
+        adding
+            .add(&[
+                (7, hash(7), Vec::new()),
+                (BLOCKS_PER_ERA + 7, hash(8), Vec::new()),
+            ])
+            .expect("add");
+        adding.finish().expect("finish");
+        let before = locator.manifest().expect("manifest");
+        let held = live(&segments(directory.path()).expect("segments"));
+        assert_eq!(held.len(), 2);
+
+        fs::remove_file(bucket_path(&held[0].path, 0)).expect("remove");
+        assert!(locator.manifest().is_err(), "a bucket is missing");
+        let mut visited = std::collections::BTreeSet::new();
+        let kept = locator
+            .manifest_with_blocks(Some(&before), |block| {
+                visited.insert(block);
+            })
+            .expect("kept");
+        assert_eq!(kept, before);
+        assert!(
+            visited
+                .iter()
+                .copied()
+                .eq((0..BLOCKS_PER_ERA).chain([BLOCKS_PER_ERA + 7]))
+        );
+
+        fs::remove_file(bucket_path(&held[1].path, 0)).expect("remove");
+        assert!(
+            locator.manifest_with_blocks(Some(&before), |_| {}).is_err(),
+            "the last segment is read"
+        );
     }
 
     /// A seal that cannot be read is no missing seal: the runs it may
@@ -1767,7 +1918,7 @@ mod tests {
         assert!(endless.reads.load(std::sync::atomic::Ordering::Relaxed) <= 2);
     }
 
-    /// A locator names the segments [`levels`] gives for its head, three at
+    /// A locator names the segments [`tiers`] gives for its head, four at
     /// most, so a longer one is refused before its segments are read.
     #[test]
     fn a_locator_names_no_more_segments_than_its_levels() {
@@ -1789,8 +1940,8 @@ mod tests {
             segments,
         };
         let error = LocatorManifest::parse(&serde_json::to_vec(&crowded).expect("json"))
-            .expect_err("four segments are refused");
-        assert!(error.contains("4 segments"), "{error}");
+            .expect_err("five segments are refused");
+        assert!(error.contains("5 segments"), "{error}");
     }
 
     /// A published locator lists each segment with every bucket named by
@@ -1821,7 +1972,7 @@ mod tests {
                 .iter()
                 .map(|segment| (segment.first_era, segment.last_era))
                 .collect::<Vec<_>>(),
-            [(0, 319), (320, 383), (384, 400)]
+            [(0, 319), (320, 383), (384, 399), (400, 400)]
         );
         let held = usize::from(hash[0]);
         let bucket = &manifest.segments[0].buckets[held];

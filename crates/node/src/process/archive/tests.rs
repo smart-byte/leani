@@ -2289,10 +2289,11 @@ fn verify_finds_a_changed_byte_in_a_record_no_read_touches() {
 }
 
 /// A release names the archive's locator only once it places every
-/// block of every era the release names: a locator that lacks an era
-/// would answer that era's hashes as unknown. It keeps the locator the
-/// release before names while nothing else changed, unless that one's
-/// manifest is one a node no longer reads.
+/// block of every era the release names and of the runs of its open era: a
+/// locator that lacks one would answer its hashes as unknown. It keeps the
+/// locator the release before names while nothing else changed, unless that
+/// one's manifest is one a node no longer reads, and names the locator
+/// again once its open era grew.
 #[test]
 fn a_release_names_only_a_locator_that_places_every_era() {
     let directory = tempfile::tempdir().expect("tempdir");
@@ -2331,6 +2332,8 @@ fn a_release_names_only_a_locator_that_places_every_era() {
     add(first.first_block + 2, first.last_block);
     assert_eq!(released().locator, None, "an interior block is missing");
     add(first.first_block + 1, first.first_block + 1);
+    assert_eq!(released().locator, None, "the open era is missing");
+    add(last.first_block, last.last_block);
     let current = released().locator.expect("the locator places every era");
 
     let held = |name: &str| locator.join(Path::new(name).file_name().expect("name"));
@@ -2349,7 +2352,42 @@ fn a_release_names_only_a_locator_that_places_every_era() {
     before["locator"] =
         serde_json::json!({ "name": name, "bytes": rootless.len(), "digest": digest });
     fs::write(&path, serde_json::to_vec(&before).expect("json")).expect("release");
-    assert_eq!(released().locator, Some(current));
+    assert_eq!(released().locator, Some(current.clone()));
+
+    let (zero, number) = (|_| BlockHash::ZERO, |number| number);
+    let grown = last.last_block + 3;
+    let mut writer = CorpusWriter::open(
+        &corpus,
+        "mainnet",
+        1,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        last.last_block + 1,
+    )
+    .expect("writer");
+    for block in last.last_block + 1..=grown {
+        writer
+            .push(&fixture_block(block, &zero, &number))
+            .expect("push");
+    }
+    writer.flush().expect("flush");
+    writer.anchor(grown, hash(grown)).expect("anchor");
+    drop(writer);
+    assert_eq!(released().locator, None, "the open era's new blocks");
+    add(last.last_block + 1, grown);
+    let later = released().locator.expect("the locator places the open era");
+    assert_ne!(later, current, "the locator follows the open era");
+    let listed = |part: &leani_archive::ReleasePart| {
+        leani_archive::LocatorManifest::parse(&fs::read(held(&part.name)).expect("manifest"))
+            .expect("parse")
+            .segments
+    };
+    let (before, after) = (listed(&current), listed(&later));
+    assert_eq!(
+        after[..after.len() - 1],
+        before[..before.len() - 1],
+        "only the open era's segment is written again"
+    );
 }
 
 /// A release whose locator's newest segment has a bucket cut within an

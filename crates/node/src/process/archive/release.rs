@@ -108,22 +108,20 @@ pub(super) fn release_held(
         .as_ref()
         .filter(|previous| previous.head == released_head)
         .and_then(|previous| previous.open.as_ref());
+    let located = located(&manifest.files, open.as_ref());
     let open_part = open_part(corpus, previous_open, open)?;
     let unchanged = |previous: &Release| {
         previous.head == released_head
             && previous.corpus == corpus_part
             && previous.periods == periods_part
             && previous.logs == logs_part
+            && previous.open == open_part
     };
-    let kept_locator = previous
-        .as_ref()
-        .filter(|previous| unchanged(previous))
-        .and_then(|previous| previous.locator.clone());
-    let locator_part = locator_part(kept_locator, locator, &manifest.files)?;
+    let same = previous.as_ref().is_some_and(&unchanged);
+    let locator_part = locator_part(previous.as_ref(), same, locator, &located)?;
     if let Some(previous) = &previous
-        && unchanged(previous)
+        && same
         && previous.locator == locator_part
-        && previous.open == open_part
     {
         info!(
             release = %path.display(),
@@ -425,48 +423,61 @@ fn anchor_of(
     Ok(anchor)
 }
 
-/// The locator part of a release: `kept`, the one the last release names,
-/// while nothing else the release names changed, and else the locator in
-/// `directory` as it is. A locator takes the hashes of blocks as a replay
-/// executes them, those of the era being written too; alone that makes no
-/// release, and the locator goes out with the next era. A part whose
-/// manifest in `directory` a node does not read is not kept.
+/// The files a release's locator places: its `whole` eras, then the runs of
+/// its `open` era.
+fn located(whole: &[ManifestFile], open: Option<&Manifest>) -> Vec<ManifestFile> {
+    [whole, open.map_or(&[], |open| &open.files)].concat()
+}
+
+/// The locator part of a release: the one `previous`, the last release,
+/// names, while `unchanged` says nothing else the release names changed, and
+/// else the locator in `directory` as it is. A locator takes the hashes of
+/// blocks as a replay executes them, so it changes with the open era. A
+/// part whose manifest in `directory` a node does not read is not kept.
 fn locator_part(
-    kept: Option<leani_archive::ReleasePart>,
+    previous: Option<&leani_archive::Release>,
+    unchanged: bool,
     directory: Option<&Path>,
     files: &[ManifestFile],
 ) -> Result<Option<leani_archive::ReleasePart>> {
-    let unread = |kept: &leani_archive::ReleasePart| {
-        directory.is_some_and(|directory| {
-            Path::new(&kept.name)
-                .file_name()
-                .and_then(|name| fs::read(directory.join(name)).ok())
-                .is_none_or(|bytes| leani_archive::LocatorManifest::parse(&bytes).is_err())
-        })
-    };
-    match kept.filter(|kept| !unread(kept)) {
-        Some(kept) => Ok(Some(kept)),
-        None => Ok(directory
-            .map(|directory| released_locator(directory, files))
-            .transpose()?
-            .flatten()),
+    let previous = previous.and_then(|previous| previous.locator.clone());
+    let listed = previous.as_ref().and_then(|previous| {
+        let name = Path::new(&previous.name).file_name()?;
+        let bytes = fs::read(directory?.join(name)).ok()?;
+        leani_archive::LocatorManifest::parse(&bytes).ok()
+    });
+    if unchanged && (listed.is_some() || directory.is_none()) {
+        return Ok(previous);
     }
+    Ok(directory
+        .map(|directory| released_locator(directory, files, listed.as_ref()))
+        .transpose()?
+        .flatten())
 }
 
 /// The locator in `directory`, written as a release's part: `None` while
-/// it lacks an era of `files`, whose hashes it would answer as unknown.
-/// The manifest comes first: it refuses a damaged bucket, which the lookups
-/// of `unlocated` would otherwise read as a missing era.
+/// it lacks a block of `files`, the release's eras and the runs of its open
+/// era, whose hashes it would answer as unknown. The manifest comes first:
+/// it refuses a damaged bucket, which the lookups of `unlocated` would
+/// otherwise read as a missing era. A segment `kept`, the locator of the
+/// release before, lists is taken as [`leani_archive::Locator::manifest`]
+/// takes it.
 fn released_locator(
     directory: &Path,
     files: &[ManifestFile],
+    kept: Option<&leani_archive::LocatorManifest>,
 ) -> Result<Option<leani_archive::ReleasePart>> {
     // Replay can start inside an era. Its last hash alone cannot attest
     // to the earlier blocks.
     let first = files.first().context("no whole era")?.first_block;
-    let words = usize::try_from(BLOCKS_PER_ERA / 64)?;
-    let mut missing = vec![u64::MAX; files.len() * words];
-    let manifest = leani_archive::Locator::open(directory).manifest_with_blocks(|block| {
+    let blocks = files.last().map_or(0, |last| last.last_block + 1 - first);
+    let mut missing = vec![u64::MAX; usize::try_from(blocks.div_ceil(64))?];
+    if let Some(last) = missing.last_mut()
+        && !blocks.is_multiple_of(64)
+    {
+        *last = (1 << (blocks % 64)) - 1;
+    }
+    let manifest = leani_archive::Locator::open(directory).manifest_with_blocks(kept, |block| {
         if let Some(index) = block.checked_sub(first)
             && let Ok(at) = usize::try_from(index / 64)
             && let Some(word) = missing.get_mut(at)

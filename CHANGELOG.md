@@ -17,7 +17,11 @@ record, and documented RPC contracts.
   minutes behind the chain's finalized block instead of up to an era, about
   27 hours on Mainnet. Replaced runs leave the bucket once neither the
   release nor the one before names them. A node built before this reads the
-  whole eras of such a release and ignores its open era.
+  whole eras of such a release and ignores its open era. The hash locator
+  keeps the newest era in a segment of its own, published again with each
+  such release, so transactions and blocks of the open era are found by
+  hash. A following run no longer builds the yearly base, which would hold
+  back its releases: `leani archive generate base` builds it.
 - Operators can prepare an archive signer rotation offline with
   `scripts/archive-rotation`. It checks an independently approved release
   and its manifests before producing both sets of signatures for a handoff.

@@ -224,7 +224,9 @@ within minutes, first writing the eraE files of the eras finalized since into th
 checked against the verified finality of `--config`. Logs, the locator and a
 base's head come from those files, so the folder starts as a copy of the
 public mirror, which the follow continues. A run that fails is tried again
-on the next. Run it as a service and publish what it writes with
+on the next. A following run builds no base, which would hold back its
+releases for as long as the base takes: build the one after the era holding
+January 1 with `leani archive generate base`. Run it as a service and publish what it writes with
 `leani archive publish`:
 
 ```ini
@@ -518,12 +520,13 @@ era, run the command above for that whole era using a mirror that has
 it. Repeating a range merges duplicate entries. The locator stores
 positions, so the node still needs the block data to answer a lookup.
 
-The locator is split by era into at most three segments of 256 buckets
+The locator is split by era into at most four segments of 256 buckets
 each: the whole years before the newest era's, the whole periods of 32 eras
-of its year, and its own period. An era added rewrites the last segment
-only, a closed period the second and a closed year the first, so a release
-that adds an era publishes the buckets of the newest period again, not the
-whole locator. `leani archive publish` releases the corpus's own `locator`
+of its year, the eras of its period before it, and the newest era alone.
+Blocks added to the newest era rewrite the last segment only, a closed era
+the third, a closed period the second and a closed year the first, so a
+release that extends its open era publishes the buckets of that era again,
+not the whole locator, and transactions of the open era are found by hash. `leani archive publish` releases the corpus's own `locator`
 directory unless `--locator` names another, each bucket named by its digest,
 and a node reading the archive with no `[archive] locator` of its own reads
 the release's: one range read per segment, three at most, finds a hash. The

@@ -30,6 +30,8 @@ const REPLACED_PIECES: u64 = 4_096;
 /// gone: a removal that stopped halfway leaves a gap before the pieces still
 /// there.
 const REPLACED_GAP: u64 = 64;
+/// Replaced files a removal takes from the bucket at once.
+const REMOVALS: usize = 32;
 /// Bytes of a periods manifest read from the bucket at most.
 const MAX_MANIFEST_BYTES: u64 = 64 << 20;
 /// Lifetime of a cached pointer. A handoff keeps the old signatures for
@@ -450,7 +452,7 @@ async fn send_all<T>(
             Err(error) => {
                 tracing::warn!(
                     error = format!("{error:#}"),
-                    "an upload failed: sending the others"
+                    "a request to the bucket failed: going on with the others"
                 );
                 failures += 1;
                 first.get_or_insert(error);
@@ -673,7 +675,7 @@ fn check_sequence(held: &[u8], bytes: &[u8]) -> Result<()> {
 /// The periods indexes the release `bytes` names, read from the bucket's
 /// periods manifest. A missing or mismatched manifest cannot justify
 /// deleting any of the previous release's indexes. With them, the corpus
-/// files it names, where the bucket's manifests give them.
+/// and locator files it names, where the bucket's manifests give them.
 async fn named_indexes(bucket: &Bucket, bytes: &[u8]) -> Result<Option<BTreeSet<String>>> {
     let Ok(release) = leani_archive::Release::parse(bytes) else {
         return Ok(None);
@@ -705,7 +707,43 @@ async fn named_indexes(bucket: &Bucket, bytes: &[u8]) -> Result<Option<BTreeSet<
         .map(|name| format!("periods/{name}"))
         .collect();
     names.extend(named_corpus(bucket, &release).await?.unwrap_or_default());
+    names.extend(named_locator(bucket, &release).await?);
     Ok(Some(names))
+}
+
+/// The locator files `release` names and the manifest that lists them, read
+/// from the bucket: none when the manifest is missing or mismatched, which
+/// cannot justify deleting a locator file.
+async fn named_locator(
+    bucket: &Bucket,
+    release: &leani_archive::Release,
+) -> Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    let Some(part) = release
+        .locator
+        .as_ref()
+        .filter(|part| part.bytes <= MAX_MANIFEST_BYTES)
+    else {
+        return Ok(names);
+    };
+    let Some(bytes) = bucket.get(&part.name, MAX_MANIFEST_BYTES).await? else {
+        return Ok(names);
+    };
+    if let Some(locator) = part
+        .matches(&bytes)
+        .then(|| leani_archive::LocatorManifest::parse(&bytes).ok())
+        .flatten()
+    {
+        names.insert(part.name.clone());
+        names.extend(
+            locator
+                .segments
+                .iter()
+                .flat_map(|segment| segment.buckets.iter().chain([&segment.hashes]))
+                .map(|file| format!("locator/{}", file.name)),
+        );
+    }
+    Ok(names)
 }
 
 /// The corpus files `release` names, the runs of its open era among them,
@@ -1166,19 +1204,21 @@ impl Uploaded {
     }
 }
 
-/// Remove from `bucket` the address and key indexes and the runs of an era
-/// it holds that neither `named`, the names of the release just written,
-/// nor `previous`, those of the release it replaced, names: a newer index
-/// or a longer run or the era's file replaced each, and a node still on the
-/// previous release reads it until its next poll. A file's object or pieces
-/// go before the ledger forgets it, so a removal that stops halfway is
-/// finished by the next.
+/// Remove from `bucket` the address and key indexes, the runs of an era and
+/// the locator files it holds that neither `named`, the names of the release
+/// just written, nor `previous`, those of the release it replaced, names: a
+/// newer index, a longer run or the era's file, or a segment written again
+/// replaced each, and a node still on the previous release reads it until
+/// its next poll. A file's object or pieces go before the ledger forgets it,
+/// so a removal that stops halfway is finished by the next.
 async fn remove_replaced(
     bucket: &Bucket,
     named: &BTreeSet<String>,
     previous: &BTreeSet<String>,
     uploaded: &mut Uploaded,
 ) -> Result<()> {
+    use futures::StreamExt as _;
+
     // A corpus file goes only from the eras the release lists, and only
     // when the previous release's corpus files are known.
     let first = named
@@ -1186,6 +1226,9 @@ async fn remove_replaced(
         .filter_map(|name| corpus_era(name))
         .min()
         .filter(|_| previous.iter().any(|name| corpus_era(name).is_some()));
+    // As a corpus file, a locator file goes only when the previous
+    // release's are known.
+    let located = previous.iter().any(|name| name.starts_with("locator/"));
     let replaced: Vec<String> = uploaded
         .names()
         .iter()
@@ -1197,38 +1240,52 @@ async fn remove_replaced(
             let run = corpus_era(name)
                 .zip(first)
                 .is_some_and(|(era, first)| era >= first);
-            (index || run) && !named.contains(*name) && !previous.contains(*name)
+            let locator = located && name.starts_with("locator/");
+            (index || run || locator) && !named.contains(*name) && !previous.contains(*name)
         })
         .cloned()
         .collect();
-    for name in replaced {
-        if bucket.size(&name).await?.is_some() {
-            bucket.delete(&name).await?;
-        }
-        let mut found = Vec::new();
-        let mut missed = 0;
-        for n in 0..REPLACED_PIECES {
-            if missed == REPLACED_GAP {
-                break;
+    let removed = replaced.len();
+    send_all(
+        futures::stream::iter(replaced).map(|name| async move {
+            // The bucket holds a file whole or as its pieces.
+            if bucket.size(&name).await?.is_some() {
+                bucket.delete(&name).await?;
+                return Ok(name);
             }
-            if bucket
-                .size(&leani_archive::piece_name(&name, n))
-                .await?
-                .is_some()
-            {
-                found.push(n);
-                missed = 0;
-            } else {
-                missed += 1;
+            let mut found = Vec::new();
+            let mut missed = 0;
+            for n in 0..REPLACED_PIECES {
+                if missed == REPLACED_GAP {
+                    break;
+                }
+                if bucket
+                    .size(&leani_archive::piece_name(&name, n))
+                    .await?
+                    .is_some()
+                {
+                    found.push(n);
+                    missed = 0;
+                } else {
+                    missed += 1;
+                }
             }
-        }
-        // From the last piece down, so a removal that stops halfway leaves
-        // the pieces before it.
-        for n in found.into_iter().rev() {
-            bucket.delete(&leani_archive::piece_name(&name, n)).await?;
-        }
-        uploaded.forget(&name)?;
-        tracing::info!(name, "removed from the bucket a file a newer one replaced");
+            // From the last piece down, so a removal that stops halfway
+            // leaves the pieces before it.
+            for n in found.into_iter().rev() {
+                bucket.delete(&leani_archive::piece_name(&name, n)).await?;
+            }
+            Ok(name)
+        }),
+        REMOVALS,
+        |name| uploaded.forget(&name),
+    )
+    .await?;
+    if removed > 0 {
+        tracing::info!(
+            removed,
+            "removed from the bucket the files newer ones replaced"
+        );
     }
     Ok(())
 }
@@ -1933,6 +1990,48 @@ pub(super) mod tests {
             .await
             .expect("remove");
         let kept = [before, era, run, longer];
+        assert_eq!(left(), kept.map(|key| format!("{prefix}{key}")));
+        assert_eq!(*uploaded.names(), kept.map(str::to_owned).into());
+    }
+
+    /// A locator file that neither the release being published nor the one
+    /// before names leaves the bucket; all stay while the previous
+    /// release's locator files are unknown.
+    #[tokio::test]
+    async fn a_locator_file_no_release_names_leaves_the_bucket() {
+        let (endpoint, objects, _) = bucket().await;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let bucket = sepolia(&endpoint);
+        let prefix = "leani-archive/v1/ethereum-sepolia/";
+        let all = [
+            "locator/00003-00003/00-aa.loc",
+            "locator/00003-00003/00-bb.loc",
+            "locator/00003-00003/00-cc.loc",
+            "locator/manifest-aa.json",
+            "locator/manifest-cc.json",
+            "logs/manifest-aa.json",
+        ];
+        let mut uploaded = Uploaded::open(directory.path(), &bucket).expect("ledger");
+        for name in all {
+            uploaded.add(name.to_owned()).expect("add");
+        }
+        objects
+            .lock()
+            .expect("objects")
+            .extend(all.map(|key| (format!("{prefix}{key}"), b"bytes".to_vec())));
+        let left = || -> Vec<String> { objects.lock().expect("objects").keys().cloned().collect() };
+
+        let named = BTreeSet::from([all[2].to_owned(), all[4].to_owned()]);
+        remove_replaced(&bucket, &named, &BTreeSet::new(), &mut uploaded)
+            .await
+            .expect("remove");
+        assert_eq!(left().len(), all.len(), "the previous locator is unknown");
+
+        let previous = BTreeSet::from([all[1].to_owned()]);
+        remove_replaced(&bucket, &named, &previous, &mut uploaded)
+            .await
+            .expect("remove");
+        let kept = [all[1], all[2], all[4], all[5]];
         assert_eq!(left(), kept.map(|key| format!("{prefix}{key}")));
         assert_eq!(*uploaded.names(), kept.map(str::to_owned).into());
     }
