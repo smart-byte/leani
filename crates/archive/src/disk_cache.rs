@@ -131,14 +131,20 @@ impl Index {
     }
 
     /// Remove the file of a dropped range of `size` bytes, or keep it
-    /// counted as stuck while it stays on disk.
+    /// counted as stuck while it stays on disk. Its directory goes with its
+    /// last range, so the cache holds no more directories than ranges.
     fn unlink(&mut self, path: PathBuf, size: u64) {
         match fs::remove_file(&path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                 self.bytes += size;
                 self.stuck.push((path, size));
             }
-            _ => {}
+            _ => {
+                if let Some(directory) = path.parent() {
+                    // Fails while the directory holds another range.
+                    let _ = fs::remove_dir(directory);
+                }
+            }
         }
     }
 }
@@ -193,6 +199,8 @@ impl DiskCache {
                 }
                 kept.push((metadata.modified()?, range.path(), metadata.len()));
             }
+            // Fails unless a former run left the directory empty.
+            let _ = fs::remove_dir(file.path());
         }
         kept.sort();
         let mut index = Index::default();
@@ -969,6 +977,25 @@ mod tests {
         let reopened = DiskCache::open(directory.path(), 1 << 20).expect("cache");
         assert_eq!(reopened.whole(key).as_deref(), Some(&b"three"[..]));
         assert_eq!(reopened.bytes(), 5);
+    }
+
+    /// A dropped value's directory goes with it, and one a former run left
+    /// empty goes when the cache opens: distinct keys leave no more
+    /// directories than the cache keeps values.
+    #[test]
+    fn a_directory_goes_with_its_last_value() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        fs::create_dir(directory.path().join("ab".repeat(32))).expect("empty directory");
+        let cache = DiskCache::open(directory.path(), 8).expect("cache");
+        for key in 0..4 {
+            cache.keep_whole(B256::repeat_byte(key), b"12345678");
+        }
+
+        let kept: Vec<_> = fs::read_dir(directory.path())
+            .expect("list")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(kept, [format!("{:x}", B256::repeat_byte(3)).as_str()]);
     }
 
     /// A file of the bytes 0 to 255 that counts its reads and keeps what it

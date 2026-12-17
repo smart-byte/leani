@@ -3308,14 +3308,16 @@ impl HistoricalRuntime {
     /// Whether `job` may let its sources leave out blocks without the
     /// processor's material: a materialization job, whose finalized batches
     /// commit as compact intervals, for a processor whose every requirement
-    /// declares such blocks change nothing and whose output keeps no window,
-    /// which prunes after every block.
+    /// declares such blocks change nothing, whose output keeps no window,
+    /// which prunes after every block, and which retains no artifacts, of
+    /// which a replay needs every block's.
     fn allows_sparse_history(&self, job: &BackfillJob) -> bool {
         let descriptor = self.processor.descriptor();
         job.owner == HistoricalJobOwner::Materialization
             && job.delivery_stream_id.is_none()
             && job.mode == BackfillMode::FillMissing
             && descriptor.lifecycle.output.mode != OutputPolicyMode::Window
+            && descriptor.lifecycle.artifacts.mode == leani_processor_api::ArtifactPolicyMode::None
             && descriptor
                 .requirements
                 .iter()
@@ -6122,7 +6124,19 @@ impl SharedLiveRuntime {
                         .await?;
                     continue;
                 }
-                let finality = self.canonical_finality(block).await?;
+                let mut finality = self.canonical_finality(block).await?;
+                // Finality stays below a block the lane set aside: with an
+                // older one still waiting, this one is applied as attested
+                // and recorded final once that one is applied.
+                if finality.rank() >= Finality::Finalized.rank()
+                    && self
+                        .store
+                        .deferred_live_block_stats(descriptor)
+                        .await?
+                        .is_some_and(|deferred| deferred.oldest_block < block.number)
+                {
+                    finality = Finality::Attested;
+                }
                 match self.apply_delta(processor, &deferred.delta, finality).await {
                     Ok(outcome) => {
                         info!(
@@ -9589,11 +9603,21 @@ fn verify_successor_anchor(
     Ok(())
 }
 
+/// Refuse a block past `range`, which a commit would cover outside what its
+/// job claimed, and one ending `range` under another hash than the stored
+/// block after it expects.
 fn verify_range_end_hash(
     range: BlockRange,
     delta: &EncodedDelta,
     expected_end_hash: Option<BlockHash>,
 ) -> Result<(), RuntimeError> {
+    if delta.block.number > range.end() {
+        return Err(RuntimeError::Source(SourceError::CorruptFrame(format!(
+            "block {} lies past block {}, the last of its chunk",
+            delta.block.number.0,
+            range.end().0,
+        ))));
+    }
     if delta.block.number == range.end()
         && let Some(expected) = expected_end_hash
         && delta.block.hash != expected
@@ -26565,6 +26589,58 @@ mod tests {
                 .await
                 .expect("finalized"),
             Some(BlockNumber(3))
+        );
+    }
+
+    /// A lane fills the blocks it set aside newest first once its oldest
+    /// keeps waiting. A finalized block it fills above that one is not
+    /// recorded final, or its finality would pass the block still waiting.
+    #[tokio::test]
+    async fn a_filled_block_is_not_final_above_one_still_set_aside() {
+        let chain = live_blocks(3);
+        let lane = |onward: bool, times: usize| {
+            let lane = FailingReduce::new(
+                BlockLocalCounter::named("input-skip-fill-finality").with_split_delivery(),
+                BlockNumber(1),
+            )
+            .with_delivery_ordering(leani_processor_api::DeliveryOrdering::BlockVersionedIdempotent)
+            .unavailable(times);
+            Arc::new(if onward { lane.onward() } else { lane })
+        };
+        let skipped = lane(true, usize::MAX);
+        let (_directory, store) = store().await;
+        let lanes: Vec<Arc<dyn Processor>> = vec![skipped.clone()];
+        let mut steps = block_events(&chain);
+        steps.push(LiveStep::Delay(Duration::from_millis(300)));
+        run_live(&input_skip_live(
+            &store,
+            &lanes,
+            steps,
+            &[skipped.as_ref()],
+            8,
+        ))
+        .await
+        .expect("live run");
+        assert_eq!(covered(&store, skipped.as_ref(), &chain).await, [0]);
+        store
+            .mark_recent_finalized(ChainId(1), chain[3].block.number, chain[3].block.hash)
+            .await
+            .expect("finalize the canonical blocks");
+
+        let waiting = lane(false, usize::MAX);
+        let waiting_lanes: Vec<Arc<dyn Processor>> = vec![waiting.clone()];
+        input_wait_live(&store, &waiting_lanes, Vec::new())
+            .fill_deferred_blocks(waiting.as_ref(), &mut SharedLiveReport::default())
+            .await
+            .expect("fill");
+
+        assert_eq!(covered(&store, skipped.as_ref(), &chain).await, [0, 2, 3]);
+        assert_eq!(
+            store
+                .finalized_through(skipped.descriptor())
+                .await
+                .expect("finalized"),
+            None
         );
     }
 

@@ -1298,11 +1298,15 @@ async fn newest_attested(state: &RpcState, head: BlockNumber) -> Result<BlockNum
 
 /// The block the index reduced last, while it is canonical. During a reorg
 /// the canonical chain moves before the index is undone, so the index's
-/// values answer for no block until it catches up.
+/// values answer for no block until it catches up. A sampled index keeps
+/// values at its sampled blocks only, so it answers for no block either.
 async fn index_cursor(state: &RpcState) -> Result<Option<(BlockNumber, BlockHash)>, RpcError> {
     let Some(index) = &state.config.state.index else {
         return Ok(None);
     };
+    if index.config().sampling.is_some() {
+        return Ok(None);
+    }
     let Some(cursor) = state
         .store
         .processor_cursor(index.descriptor())
@@ -1379,8 +1383,6 @@ async fn indexed_slot(
 }
 
 /// The index, when it has reduced every block from its start to `number`.
-/// A sampled index keeps values at its sampled blocks only, so it answers
-/// for no block.
 async fn indexed_through(
     state: &RpcState,
     number: BlockNumber,
@@ -1388,9 +1390,6 @@ async fn indexed_through(
     let Some(index) = state.config.state.index.clone() else {
         return Ok(None);
     };
-    if index.config().sampling.is_some() {
-        return Ok(None);
-    }
     let Some(cursor) = index_cursor(state).await? else {
         return Ok(None);
     };
@@ -3752,6 +3751,8 @@ mod tests {
                 .expect("read")
                 .is_some();
             assert_eq!(read, answers, "sampling {sampling:?}");
+            let latest = index_cursor(&state).await.expect("cursor").is_some();
+            assert_eq!(latest, answers, "latest with sampling {sampling:?}");
         }
     }
 }

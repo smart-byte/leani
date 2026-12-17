@@ -1062,7 +1062,7 @@ fn an_era_answers_for_an_address_and_the_slots_keyed_by_it() {
     let era = EraFile::open_local(directory.path(), &file, Listing::Corpus, 1).expect("era");
 
     let blocks = era
-        .read_addresses(&[owner(25)], usize::MAX)
+        .read_addresses(&[owner(25)], &[], usize::MAX)
         .expect("owner's blocks");
     assert_eq!(blocks.len(), 31, "every block of the file, with its header");
     for found in &blocks {
@@ -1081,7 +1081,7 @@ fn an_era_answers_for_an_address_and_the_slots_keyed_by_it() {
 
     let sender = Address::new([0x55; 20]);
     let blocks = era
-        .read_addresses(&[sender], usize::MAX)
+        .read_addresses(&[sender], &[], usize::MAX)
         .expect("sender's blocks");
     for found in &blocks {
         assert_eq!(found.diffs, vec![block(found.number).diffs[1].clone()]);
@@ -1921,6 +1921,60 @@ async fn frames_for(
         .await?
         .try_collect()
         .await
+}
+
+/// A destruction zeroes a contract's slots without the hashing that names
+/// their owners, so the era it falls in attributes none of them: a request
+/// for an owner still gets the contract's code change there with the slots
+/// an earlier era attributed to the owner.
+#[tokio::test]
+async fn a_request_for_an_owner_follows_its_slots_into_a_later_destruction() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let mut writer = CorpusWriter::open(
+        directory.path(),
+        "mainnet",
+        1,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        FIRST,
+    )
+    .expect("writer");
+    let destruction = BLOCKS_PER_ERA + 5;
+    let mut gone = AccountChanges::new(AlloyAddress::repeat_byte(0x33));
+    gone.code_changes = vec![CodeChange::new(BlockAccessIndex(1), Bytes::new())];
+    gone.storage_changes = block(FIRST).diffs[0]
+        .account_writes()
+        .expect("writes")
+        .0
+        .storage_changes;
+    gone.storage_changes[0].changes[0].new_value = U256::ZERO;
+    let gone = StateDiff::retro_account(gone, &[]);
+    for number in FIRST..=LAST {
+        let mut pushed = block(number);
+        if number == destruction {
+            pushed.diffs[0] = gone.clone();
+        }
+        writer.push(&pushed).expect("push");
+    }
+    writer.flush().expect("flush");
+    let source = RetroBalSource::open(SourceId::new("corpus").expect("id"), directory.path())
+        .expect("source");
+    let range = BlockRange::new(BlockNumber(BLOCKS_PER_ERA), BlockNumber(LAST)).expect("range");
+
+    let frames = frames_for(&source, range, owner(FIRST))
+        .await
+        .expect("frames");
+
+    let changed: Vec<(u64, Vec<StateDiff>)> = frames
+        .into_iter()
+        .filter_map(|frame| match frame.state_diffs {
+            Material::Filtered { value, .. } if !value.is_empty() => {
+                Some((frame.block.number.0, value))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(changed, [(destruction, vec![gone])]);
 }
 
 /// A read checks each record it takes against the hash in the entry that

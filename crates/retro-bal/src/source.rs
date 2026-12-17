@@ -10,9 +10,9 @@
 //! alone, as material filtered to them.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -45,7 +45,15 @@ pub struct RetroBalSource {
     /// The accounts whose every change a filtered corpus keeps, or `None`
     /// for a corpus that keeps every account's changes.
     kept: Option<FilterScope>,
+    /// By the addresses a request named, the slots each file's owner index
+    /// attributes to them and no file before it does, in file order: a later
+    /// file's read follows them.
+    owned: Arc<Mutex<HashMap<Vec<Address>, OwnedByFile>>>,
 }
+
+/// A contract and a slot of it that an owner index attributes to an address.
+type OwnedSlot = (Address, [u8; 32]);
+type OwnedByFile = Vec<Arc<[OwnedSlot]>>;
 
 impl RetroBalSource {
     /// The corpus in `directory`, as source `id`.
@@ -102,6 +110,7 @@ impl RetroBalSource {
             directory: directory.to_owned(),
             manifest: Arc::new(manifest),
             kept,
+            owned: Arc::default(),
         })
     }
 }
@@ -263,6 +272,59 @@ impl RetroBalSource {
         Ok(era)
     }
 
+    /// The slots the owner indexes of the files before the one at `index`
+    /// attribute to `addresses`, by contract.
+    fn owned_before(
+        &self,
+        index: usize,
+        addresses: &[Address],
+        budget: SourceBudget,
+    ) -> Result<Vec<OwnedSlot>, SourceError> {
+        let corrupt = |error: CorpusError| SourceError::CorruptFrame(error.to_string());
+        let kept = || self.owned.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut files = kept().get(addresses).cloned().unwrap_or_default();
+        let known = files.len();
+        let mut owned: BTreeSet<OwnedSlot> = files
+            .iter()
+            .take(index)
+            .flat_map(|slots| slots.iter().copied())
+            .collect();
+        for file in self.manifest.files.iter().take(index).skip(known) {
+            let era = EraFile::open_local(
+                &self.directory,
+                file,
+                Listing::Corpus,
+                self.manifest.chain_id,
+            )
+            .map_err(corrupt)?;
+            let filters = crate::RecordCache::new(0);
+            let mut first = Vec::new();
+            for address in addresses {
+                if era.may_contain(address, &filters).map_err(corrupt)? {
+                    let slots = era.owned_slots(address).map_err(corrupt)?;
+                    first.extend(slots.into_iter().filter(|slot| owned.insert(*slot)));
+                }
+            }
+            files.push(first.into());
+        }
+        let bytes = (owned.len() * size_of::<OwnedSlot>()) as u64;
+        if bytes > budget.max_resident_bytes {
+            return Err(SourceError::BudgetExceeded {
+                resource: "resident_bytes",
+                limit: budget.max_resident_bytes,
+                observed: bytes,
+            });
+        }
+        if files.len() > known {
+            let mut kept = kept();
+            let longest = kept.entry(addresses.to_vec()).or_default();
+            if longest.len() < files.len() {
+                *longest = files;
+            }
+        }
+        Ok(owned.into_iter().collect())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn send_frames(
         &self,
@@ -287,7 +349,8 @@ impl RetroBalSource {
         } else if addresses.is_empty() {
             era.read_blocks(resident)
         } else {
-            era.read_addresses(addresses, resident)
+            let earlier = self.owned_before(partition.index, addresses, budget)?;
+            era.read_addresses(addresses, &earlier, resident)
         }
         .map_err(|error| match error {
             CorpusError::TooLarge { bytes, .. } => SourceError::BudgetExceeded {

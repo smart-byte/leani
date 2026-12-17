@@ -1124,15 +1124,19 @@ pub struct RangeCallOutcome {
 }
 
 /// Execute `request` (with optional `overrides`) in parallel across `blocks`
-/// directly against `archive`'s retro-BAL state, using each era's block
-/// timestamp to build execution headers.
+/// directly against `archive`'s retro-BAL state.
+///
+/// An archive holds a block's number, hash and timestamp, not its header:
+/// each call runs with those, a gas limit of 30 million, and a zero base
+/// fee, coinbase and prevrandao. A call that reads another header field
+/// answers as it would not have on chain.
 ///
 /// Results are returned in the exact order of `blocks`.
 ///
 /// # Errors
 ///
-/// Returns an error if `overrides` are invalid, an archive read fails, or
-/// `stop` cancels execution.
+/// Returns an error if `overrides` are invalid, an archive read fails,
+/// the archive does not hold one of `blocks`, or `stop` cancels execution.
 pub fn simulate_call_range(
     archive: &Arc<Archive>,
     chain: &Arc<reth_chainspec::ChainSpec>,
@@ -1202,10 +1206,16 @@ fn simulate_chunk(
             return Ok(Vec::new());
         }
         stop.check()?;
+        // A made-up timestamp would pick another fork's rules.
         let timestamp = archive
             .block_timestamp(block)
             .map_err(RpcError::from)?
-            .unwrap_or(0);
+            .ok_or_else(|| RpcError {
+                code: crate::INTERNAL_ERROR,
+                message: format!("the archive holds no block {block}").into(),
+                data: None,
+                over_budget: false,
+            })?;
         let header = ConsensusHeader {
             number: block,
             timestamp,
