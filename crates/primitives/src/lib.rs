@@ -36,7 +36,9 @@ pub use provenance::{
     CheckStatus, ConsensusAnchor, ObjectIdentity, Provenance, SourceId, SourceIdError, SourceKind,
     TrustModel, VerificationCheck, VerificationReport,
 };
-pub use retro::{EmptyAccountChange, PostBlock, Preimages, RETRO_ACCOUNT_SCHEMA};
+pub use retro::{
+    EmptyAccountChange, LISTED_ACCOUNT_SCHEMA, PostBlock, Preimages, RETRO_ACCOUNT_SCHEMA,
+};
 
 /// The public project name used in status and client-version responses.
 pub const PROJECT_NAME: &str = "leani";

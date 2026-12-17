@@ -59,10 +59,13 @@ that starts or stops existing with nothing in it in the block:
   index from the state before and after the block.
 
 From Amsterdam on, a header commits to its block's access list, and a block
-that does is written as that list: one `eip7928.account-changes.v1` diff per
-account it holds, reads included and without preimages, the same diffs a
-node takes from its peers. Its era file keeps the writes, and its reads file
-what else the list holds.
+that does is written as that list, reads included: one
+`eip7928.account-changes.v1` diff per account it holds, the diffs a node
+takes from its peers, or from a replay one
+`leani.retro-bal.listed-account.v1` diff, the RLP list
+`[changes, preimages]` of the account's entry and the preimages that explain
+its written slots. Its era file keeps the writes with those preimages, and
+its reads file what else the list holds.
 
 A slot belongs to an address when a 32-byte word of an input explaining it
 holds the address: left-padded, which is how Solidity and Vyper hash an

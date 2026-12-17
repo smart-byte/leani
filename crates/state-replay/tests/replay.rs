@@ -290,11 +290,11 @@ fn blocks_that_do_not_continue_or_match_their_header_are_refused() {
 
 /// From Amsterdam on, a block's access list records its changes and lists
 /// carry no KECCAK256 preimages: a block that commits to its list is
-/// executed into that list, reads included and without preimages, as a
-/// block written from its list is, while the same block without the
-/// commitment carries the ones that attribute its token slots.
+/// executed into that list, reads included, with the preimages that
+/// attribute its token slots, as the same block without the commitment
+/// carries them.
 #[test]
-fn a_block_committing_to_its_access_list_carries_no_preimages() {
+fn a_block_committing_to_its_access_list_carries_its_preimages() {
     let fixture: Value = serde_json::from_str(TOKEN_BLOCK).expect("fixture");
     let directory = tempfile::tempdir().expect("tempdir");
     seed(directory.path(), &fixture);
@@ -317,23 +317,45 @@ fn a_block_committing_to_its_access_list_carries_no_preimages() {
         .and_then(|rest| rest.split(' ').next())
         .and_then(|hash| hash.parse().ok())
         .expect("the hash of the block's list");
-    let carried = |executed: &leani_state_replay::ExecutedBlock| {
+    let decoded = |executed: &leani_state_replay::ExecutedBlock| {
         executed
             .diffs
             .iter()
-            .map(|diff| diff.account_writes().expect("decode").1.len())
-            .sum::<usize>()
+            .map(|diff| diff.account_writes().expect("decode"))
+            .unzip::<_, _, Vec<_>, Vec<_>>()
     };
     let committed = execute(Some(list_hash)).expect("the block's own list");
     assert!(committed.access_list_verified);
-    assert_eq!(carried(&committed), 0);
+    let (list, carried) = decoded(&committed);
     assert_eq!(
-        alloy_primitives::keccak256(leani_primitives::StateDiff::block_access_list(
-            &committed.diffs
-        )),
+        alloy_primitives::keccak256(alloy_rlp::encode(&list)),
         list_hash
     );
-    assert!(carried(&execute(None).expect("no list")) > 0);
+    let uncommitted = execute(None).expect("no list");
+    let regenerated: Vec<_> = decoded(&uncommitted)
+        .1
+        .into_iter()
+        .filter(|preimages| !preimages.is_empty())
+        .collect();
+    assert!(!regenerated.is_empty());
+    assert_eq!(
+        carried
+            .into_iter()
+            .filter(|preimages| !preimages.is_empty())
+            .collect::<Vec<_>>(),
+        regenerated
+    );
+
+    // So what a corpus keeps for an owner does not depend on the commitment.
+    let recipient: Address = GNT_RECIPIENT.parse().expect("address");
+    let kept = |executed: &leani_state_replay::ExecutedBlock| {
+        let owners = std::collections::BTreeSet::from([recipient.into()]);
+        OwnedSlots::new(owners, std::collections::BTreeSet::new())
+            .keep(executed.diffs.clone())
+            .expect("filter")
+    };
+    assert_eq!(kept(&committed).len(), 2);
+    assert_eq!(kept(&committed), kept(&uncommitted));
 }
 
 /// A legacy call from the synthetic blocks' sender.

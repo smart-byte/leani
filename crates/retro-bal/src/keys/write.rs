@@ -5,8 +5,8 @@ use std::{collections::HashMap, path::Path};
 
 use alloy_primitives::{Bytes, U256};
 use leani_primitives::{
-    ACCOUNT_CHANGES_SCHEMA, BlockHash, EmptyAccountChange, Preimages,
-    alloy::eip7928::AccountChanges,
+    ACCOUNT_CHANGES_SCHEMA, BlockHash, EmptyAccountChange, LISTED_ACCOUNT_SCHEMA, Preimages,
+    StateDiff, alloy::eip7928::AccountChanges,
 };
 
 use crate::{
@@ -219,15 +219,11 @@ impl EraContent {
         }
         // A whole list keeps what the block read; a regenerated one, its
         // writes only.
-        let whole = block
-            .diffs
-            .first()
-            .is_some_and(|diff| diff.schema == ACCOUNT_CHANGES_SCHEMA);
-        if block
-            .diffs
-            .iter()
-            .any(|diff| (diff.schema == ACCOUNT_CHANGES_SCHEMA) != whole)
-        {
+        let listed = |diff: &StateDiff| {
+            diff.schema == ACCOUNT_CHANGES_SCHEMA || diff.schema == LISTED_ACCOUNT_SCHEMA
+        };
+        let whole = block.diffs.first().is_some_and(listed);
+        if block.diffs.iter().any(|diff| listed(diff) != whole) {
             return Err(format!(
                 "block {}'s diffs mix a whole list and writes",
                 block.number
