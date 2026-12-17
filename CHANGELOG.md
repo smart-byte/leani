@@ -242,8 +242,9 @@ record, and documented RPC contracts.
 - Experimental: a logs corpus answers `eth_getLogs` for named contracts from
   each contract's logs per era, grouped by first topic, instead of every
   block's receipts, over up to 10,000 blocks a query where any other query
-  spans 1,024; `leani_getCapabilities` names both as `maximumContractRange`
-  and `maximumRange`. `leani archive generate logs` writes one from eraE over
+  spans 1,024, and at most 1,024 of them blocks the node retains as recent;
+  `leani_getCapabilities` names both as `maximumContractRange` and
+  `maximumRange`. `leani archive generate logs` writes one from eraE over
   the blocks of a state corpus (`--corpus`), each block's hash checked against
   the corpus's, from genesis on; `[archive] logs` names it, and a node with
   `[archive] remote` reads the one a server publishes in `logs/`. A node whose
@@ -565,7 +566,8 @@ record, and documented RPC contracts.
   and last block, and on each frame the hashes of the blocks it left out, so
   the run maps and stores only those blocks while coverage keeps every
   block's hash. It applies to a backfill whose finalized commits are compact
-  intervals; others still take every block.
+  intervals and whose processor retains no artifacts; others still take every
+  block.
 - `account-state` takes `sampling = { blocks = n }`, `"daily"` or `"weekly"`:
   a backfill from a `retro_bal` corpus then takes history only at the last
   block of each period (UTC days, weeks from Monday) and at the first and last
@@ -583,7 +585,9 @@ record, and documented RPC contracts.
   balances and allowances, and the zeros a contract's destruction leaves in
   those slots. Regenerated diffs name keys through their preimages; for
   peers' access lists, which carry none, it guesses the owners' keys and
-  keeps every later write to a slot it holds.
+  keeps every later write to a slot it holds. A corpus built for some
+  accounts serves an owner only when built with `--owner` for it: `--contract`
+  keeps nothing an account holds in other contracts.
 - Experimental: JSON-RPC answers `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode`,
   `eth_getStorageAt`, and `eth_call` from an `account-state` index, then from
   untrusted `rpc.proof_endpoints` whose `eth_getProof` answers must lead to a
@@ -878,6 +882,11 @@ record, and documented RPC contracts.
 
 ### Fixed
 
+- Consensus P2P closes its connection to a peer it bans for invalid
+  light-client material and does not dial it again while it tops up its
+  peers; such a peer kept one of the node's peer places. A connection also
+  forgets a peer whose redials are used up, and all it dialed once they
+  number 4,096.
 - Archive generation fills locator gaps covered by the eraE mirror even
   when it lacks earlier eras. A release omits the locator if any block
   height is missing, including gaps inside an era.

@@ -362,7 +362,7 @@ error, not plain text: `-32005` with a `null` ID, and `error.data` holding
 | Request body or WebSocket message | 1 MiB | — | HTTP 413 with a `-32005` error; a longer WebSocket message ends the connection |
 | Calls per batch | 100 | `rpc.max_batch_requests` | one `-32600` error object for the whole batch |
 | Response bytes | 16 MiB | `rpc.max_response_bytes` | `-32005` for the call that passes the limit, or whose `eth_getLogs` result would, and for every later call in the batch, which do not run; later notifications still run |
-| `eth_getLogs` block range | 1,024 blocks; 10,000 for a query that names its contracts on a node that reads a logs corpus | — | `-32004` with `reason` `requested_range_exceeds_rpc_limit` |
+| `eth_getLogs` block range | 1,024 blocks; 10,000 for a query that names its contracts on a node that reads a logs corpus, of which at most 1,024 may be blocks the node retains as recent | — | `-32004` with `reason` `requested_range_exceeds_rpc_limit` |
 | `eth_getLogs` results | 10,000 | `rpc.max_log_results` | `-32005` "query returned more than 10000 results. Try with this block range [0x…, 0x…]." |
 | Filter addresses | 1,000 | `rpc.max_log_addresses` | `-32602` |
 | Alternatives per topic position | 1,000 | `rpc.max_log_topic_alternatives` | `-32602` |

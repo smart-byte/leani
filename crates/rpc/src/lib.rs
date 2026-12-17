@@ -495,16 +495,22 @@ impl HistoricalRpc {
     }
 
     /// The frames of `range` the cache keeps with what `request` asks: none
-    /// unless it keeps every one.
+    /// unless it keeps every one, within the bytes a fetch may take in.
     async fn kept(&self, request: &DataRequest) -> Option<Vec<BlockFrame>> {
         let cache = self.frames.clone()?;
         if request.filters != FilterSet::default() {
             return None;
         }
         let (chain_id, range) = (request.chain_id, request.range);
+        let limit = self.config.max_input_bytes;
         let kept = tokio::task::spawn_blocking(move || {
+            let mut bytes = 0_u64;
             (range.start().0..=range.end().0)
-                .map(|number| cache.whole(frame_key(chain_id, number)))
+                .map(|number| {
+                    let frame = cache.whole(frame_key(chain_id, number))?;
+                    bytes += frame.len() as u64;
+                    (bytes <= limit).then_some(frame)
+                })
                 .collect::<Option<Vec<_>>>()
         })
         .await
@@ -776,17 +782,6 @@ impl HistoricalRpc {
             return Err(HistoricalRpcError::RangeLimit);
         }
         let request = self.data_request(chain_id, range, required, filters);
-        if let Some(frames) = self.kept(&request).await {
-            // A frame kept before the pins reached its block is held to
-            // them like a fresh one: the sources are asked again otherwise.
-            let hashes: Vec<(u64, BlockHash)> = frames
-                .iter()
-                .map(|frame| (frame.block.number.0, frame.block.hash))
-                .collect();
-            if self.pinned(&hashes).await? {
-                return Ok(frames);
-            }
-        }
         let cancellation = CancellationToken::new();
         let result = tokio::time::timeout(self.config.timeout, async {
             let _permit = self
@@ -794,16 +789,28 @@ impl HistoricalRpc {
                 .acquire()
                 .await
                 .map_err(|_| HistoricalRpcError::Unavailable)?;
-            self.fetch_inner(&request, cancellation.clone()).await
+            if let Some(frames) = self.kept(&request).await {
+                // A frame kept before the pins reached its block is held to
+                // them like a fresh one: the sources are asked again
+                // otherwise.
+                let hashes: Vec<(u64, BlockHash)> = frames
+                    .iter()
+                    .map(|frame| (frame.block.number.0, frame.block.hash))
+                    .collect();
+                if self.pinned(&hashes).await? {
+                    return Ok(frames);
+                }
+            }
+            let frames = self.fetch_inner(&request, cancellation.clone()).await?;
+            self.keep(&request, &frames).await;
+            Ok(frames)
         })
         .await;
         let Ok(result) = result else {
             cancellation.cancel();
             return Err(HistoricalRpcError::Timeout);
         };
-        let frames = result?;
-        self.keep(&request, &frames).await;
-        Ok(frames)
+        result
     }
 
     /// What a fetch of `range` asks its sources.
@@ -4348,6 +4355,13 @@ async fn read_recent_frames(
     state: &RpcState,
     range: BlockRange,
 ) -> Result<Vec<BlockFrame>, RpcError> {
+    // A recent block is read whole, whatever a query keeps of it: the wider
+    // range of a query that names its contracts holds where history answers.
+    if range.len() > state.config.max_log_range {
+        return Err(RpcError::data_unavailable_reason(
+            "requested_range_exceeds_rpc_limit",
+        ));
+    }
     let mut frames = Vec::with_capacity(
         usize::try_from(range.len())
             .map_err(|_| RpcError::data_unavailable_reason("log_range_exceeds_platform"))?,
@@ -6130,6 +6144,23 @@ mod tests {
         assert_eq!(kept, vec![frame.clone()]);
         assert_eq!(restarted, vec![frame]);
         assert_eq!(source.open_calls(), 1);
+
+        // Kept blocks count against the bytes a fetch may take in, as sent
+        // ones do: past them the cache answers nothing.
+        let small = HistoricalRpc::new(
+            vec![source.clone()],
+            HistoricalRpcConfig {
+                max_input_bytes: 64,
+                max_frame_bytes: 64,
+                ..HistoricalRpcConfig::default()
+            },
+        )
+        .expect("historical RPC")
+        .with_frames(cache());
+        let _ = small
+            .fetch(ChainId(1), range, capabilities, FilterSet::default())
+            .await;
+        assert_eq!(source.open_calls(), 2);
     }
 
     #[tokio::test]
@@ -7255,7 +7286,8 @@ mod tests {
 
     /// A query that names its contracts may span `max_contract_log_range`
     /// blocks, which a logs corpus answers without every block's receipts;
-    /// any other spans `max_log_range` at most.
+    /// any other spans `max_log_range` at most, and so does what any query
+    /// takes of the recent blocks, which are read whole.
     #[tokio::test]
     async fn get_logs_spans_more_blocks_when_it_names_its_contracts() {
         let (state, store, _directory) = test_state_and_store().await;
@@ -7291,10 +7323,19 @@ mod tests {
             logs(json!({"address": named, "fromBlock": "0x7", "toBlock": "0x9"})),
         )
         .await;
+        assert!(
+            refused(&contract.expect("body")),
+            "three recent blocks of one contract"
+        );
+        let (_, contract) = call(
+            router.clone(),
+            logs(json!({"address": named, "fromBlock": "0x7", "toBlock": "0x8"})),
+        )
+        .await;
         let contract = contract.expect("body");
         assert!(
             contract["result"].is_array(),
-            "three blocks of one contract: {contract}"
+            "two recent blocks of one contract: {contract}"
         );
         let (_, long) = call(
             router,

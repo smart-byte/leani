@@ -1938,13 +1938,15 @@ fn activity_lists_an_addresss_changes_in_block_order() {
             .len(),
         2
     );
-    assert_eq!(
-        archive
-            .activity(EOA, 0, LAST, 3, &Stop::default())
-            .expect("limit")
-            .len(),
-        3
-    );
+    for limit in 1..activity.len() {
+        assert_eq!(
+            archive
+                .activity(EOA, 0, LAST, limit, &Stop::default())
+                .expect("limit"),
+            activity[..limit],
+            "the first {limit}"
+        );
+    }
 }
 
 /// A key's changes over a range, in block order with their block access

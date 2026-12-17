@@ -975,7 +975,9 @@ without a verifier are listed, not counted.")]
     ExportDiffs(Box<ExportDiffsArgs>),
     /// Run a parallel `eth_call` simulation across a historical block range
     /// using fixed-step or retro-BAL mutation-driven (`--on-touch`) stepping,
-    /// exporting results to NDJSON or Parquet.
+    /// exporting results to NDJSON or Parquet. A call sees its block's
+    /// number, hash and timestamp; the gas limit (30 million), base fee
+    /// (zero), coinbase and prevrandao are not the block's own.
     SimulateRange(Box<SimulateRangeArgs>),
 }
 

@@ -1434,7 +1434,10 @@ impl EraFile {
     }
 
     /// Every block of the file with only what concerns `addresses`: their
-    /// own changes and the slots attributed to them.
+    /// own changes and the slots attributed to them. `earlier` are the slots
+    /// the files before this one attribute to them, by contract: a contract
+    /// whose code this file changes comes with that change and those slots,
+    /// which a destruction zeroes without the hashing that attributes them.
     ///
     /// # Errors
     ///
@@ -1442,10 +1445,22 @@ impl EraFile {
     pub fn read_addresses(
         &self,
         addresses: &[Address],
+        earlier: &[(Address, [u8; 32])],
         max_bytes: usize,
     ) -> Result<Vec<RetroBlock>, CorpusError> {
         let cache = RecordCache::new(0);
         let mut ranges = Vec::new();
+        for slots in earlier.chunk_by(|(one, _), (other, _)| one == other) {
+            let contract = &slots[0].0;
+            if self.may_change(contract, Field::Code, &cache)? {
+                let code = Field::Code.key(contract);
+                ranges.push((code, code));
+                ranges.extend(slots.iter().map(|(_, slot)| {
+                    let slot = key(&contract.0, STORAGE, slot);
+                    (slot, slot)
+                }));
+            }
+        }
         for address in addresses {
             if self.may_contain(address, &cache)? {
                 ranges.push((

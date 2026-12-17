@@ -22,7 +22,8 @@ use super::{read_corpus, remove_if_there, stem, upload::Uploaded};
 /// The ranges go in order, from the first the corpus holds whole up to the
 /// first one that does not qualify. Era 0 stays, since
 /// a release takes the genesis hash from it, and so do the newest base, the
-/// bundles, the index and the manifests. Each file is named in its
+/// bundles, the index and the manifests; of a corpus that continues a base,
+/// every base and period, which its next base is built on. Each file is named in its
 /// directory's [`PRUNED`] file before it goes, so the listings keep it.
 /// Returns how many files went.
 ///
@@ -30,6 +31,7 @@ use super::{read_corpus, remove_if_there, stem, upload::Uploaded};
 ///
 /// Returns an error when a manifest or listing cannot be read, or a file
 /// cannot be noted or removed.
+#[allow(clippy::too_many_lines)]
 pub(super) fn prune(
     dir: &Path,
     periods: Option<&Path>,
@@ -127,10 +129,12 @@ pub(super) fn prune(
         let bases = listed
             .values()
             .filter(|entry| in_range(range, entry) && is_base(entry) && entry.name != newest.name);
+        // A corpus continuing a base builds later bases on it and its periods.
         gone.entry(periods).or_default().extend(
             spanned
                 .into_iter()
-                .chain(bases.filter(|base| held("periods/", base))),
+                .chain(bases.filter(|base| held("periods/", base)))
+                .filter(|_| manifest.base.is_none()),
         );
         if let Some(logs) = logs {
             gone.entry(logs).or_default().extend(era_logs);
@@ -371,6 +375,41 @@ mod tests {
             dir.join(&self.eras[usize::try_from(era).expect("era")].name)
                 .is_file()
         }
+    }
+
+    /// A corpus that continues a base builds every later base on that one
+    /// and the periods after it, so a prune takes its eras and leaves them.
+    #[test]
+    fn a_corpus_that_continues_a_base_keeps_its_periods() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let dir = directory.path();
+        let window = Window::new(dir);
+        let mut manifest = read_corpus(dir).expect("manifest");
+        manifest
+            .files
+            .retain(|era| era.first_block >= BUNDLE_BLOCKS);
+        manifest.base = Some(leani_retro_bal::ManifestBase {
+            name: "sepolia-base-00031".to_owned(),
+            last_block: BUNDLE_BLOCKS - 1,
+            last_hash: B256::ZERO,
+            content_root: B256::ZERO,
+        });
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec(&manifest).expect("json"),
+        )
+        .expect("manifest");
+
+        prune(dir, Some(&window.periods), None, &window.uploaded, &[]).expect("prune");
+
+        assert!(!window.there(dir, RANGE_ERAS + 3), "an era a period covers");
+        assert!(
+            window.files[1]
+                .names()
+                .into_iter()
+                .all(|name| window.periods.join(name).is_file()),
+            "the period over the corpus's first range"
+        );
     }
 
     /// A range's files stay while a longer run of eras the listing holds

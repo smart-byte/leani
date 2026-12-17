@@ -341,6 +341,131 @@ async fn a_windowed_processor_takes_every_block() {
     );
 }
 
+/// A [`SparseSource`] that sends each chunk's last block as the block after
+/// it, the chunk's own last block left out before it.
+struct OvershootingSource(SparseSource);
+
+#[async_trait]
+impl HistorySource for OvershootingSource {
+    fn descriptor(&self) -> &SourceDescriptor {
+        self.0.descriptor()
+    }
+
+    async fn plan(&self, request: &DataRequest) -> Result<SourcePlan, SourceError> {
+        self.0.plan(request).await
+    }
+
+    async fn open(
+        &self,
+        chunk: &SourceChunk,
+        budget: SourceBudget,
+        cancellation: CancellationToken,
+    ) -> Result<BlockFrameStream, SourceError> {
+        let end = chunk.range.end();
+        let frames = self.0.open(chunk, budget, cancellation).await?;
+        Ok(Box::pin(frames.map_ok(move |mut frame| {
+            if frame.block.number == end {
+                frame.skipped.push(frame.block.hash);
+                frame.block.parent_hash = frame.block.hash;
+                frame.block.hash = BlockHash::new([0xee; 32]);
+                frame.block.number = BlockNumber(end.0 + 1);
+            }
+            frame
+        })))
+    }
+}
+
+/// A block a sparse source sends past its chunk, counting the blocks before
+/// it as left out, is refused before it commits: coverage never reaches past
+/// the range a job claimed.
+#[tokio::test]
+async fn a_sparse_block_past_its_chunk_is_never_covered() {
+    let (inner, manifest) =
+        GeneratedHistorySource::new(SyntheticCorpusKind::Sparse, BLOCKS, 7, 256)
+            .expect("generated history");
+    let processor = SparseCounter::new();
+    // One chunk of the source, so no other chunk covers the block after it.
+    let range = BlockRange::new(
+        manifest.range.start(),
+        BlockNumber(manifest.range.start().0 + 255),
+    )
+    .expect("range");
+    let job = BackfillJob::for_processor(
+        "overshooting",
+        processor.as_ref(),
+        ChainId(1),
+        range,
+        VerificationPolicy::CompleteCryptographic,
+    )
+    .expect("job");
+    let directory = tempfile::tempdir().expect("store directory");
+    let store = SqliteStore::open(StoreConfig::new(directory.path().join("store.sqlite")))
+        .await
+        .expect("store");
+    let source = OvershootingSource(SparseSource {
+        inner,
+        sent: Arc::default(),
+        planned: Arc::default(),
+        skips_unasked: false,
+    });
+    let error = HistoricalRuntime::new(
+        store.clone(),
+        Arc::new(source),
+        processor.clone(),
+        HistoricalRuntimeConfig::default(),
+    )
+    .expect("runtime")
+    .run(job, BUDGET, CancellationToken::new())
+    .await
+    .expect_err("a block past its chunk");
+
+    assert_eq!(
+        store
+            .coverage_hash(&processor.descriptor, BlockNumber(range.end().0 + 1))
+            .await
+            .expect("coverage"),
+        None
+    );
+    assert!(error.to_string().contains("lies past block"), "{error}");
+}
+
+/// A replay reads every block's artifact, so a processor that retains them
+/// takes every block.
+#[tokio::test]
+async fn a_processor_that_retains_artifacts_takes_every_block() {
+    let (inner, manifest) =
+        GeneratedHistorySource::new(SyntheticCorpusKind::Sparse, BLOCKS, 7, 256)
+            .expect("generated history");
+    let processor = SparseCounter::with_descriptor(|descriptor| {
+        descriptor.lifecycle.artifacts.mode = leani_processor_api::ArtifactPolicyMode::Full;
+    });
+    let job = BackfillJob::for_processor(
+        "retaining",
+        processor.as_ref(),
+        ChainId(1),
+        manifest.range,
+        VerificationPolicy::CompleteCryptographic,
+    )
+    .expect("job");
+    let directory = tempfile::tempdir().expect("store directory");
+    let store = SqliteStore::open(StoreConfig::new(directory.path().join("store.sqlite")))
+        .await
+        .expect("store");
+    let sent = Arc::new(AtomicU64::new(0));
+    let source = SparseSource {
+        inner,
+        sent: sent.clone(),
+        planned: Arc::default(),
+        skips_unasked: false,
+    };
+    runtime(&store, source, &processor)
+        .run(job, BUDGET, CancellationToken::new())
+        .await
+        .expect("backfill");
+
+    assert_eq!(sent.load(Ordering::Relaxed), BLOCKS);
+}
+
 /// A frame the full delivery stream refuses waits without its source frame,
 /// and still commits the blocks the source left out before it, so the job
 /// replans only the rest of its range, never a gap behind that frame.

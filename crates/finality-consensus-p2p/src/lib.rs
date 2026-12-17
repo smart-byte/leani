@@ -105,6 +105,10 @@ const PEER_TOP_UP_INTERVAL: Duration = Duration::from_secs(20);
 /// Peers waiting to be dialed at once.
 const DIAL_QUEUE: usize = 64;
 const MAX_PEER_REDIALS: usize = 2;
+/// Dialed peers a connection remembers so as not to dial them again; past
+/// that it forgets them all, and a peer that failed long ago gets another
+/// dial.
+const REMEMBERED_DIALS: usize = 4_096;
 /// Default and largest consensus peer set dialed at once.
 pub const DEFAULT_MAXIMUM_PEERS: usize = 24;
 /// How often an exhausted peer set is reported at `warn` level.
@@ -1115,11 +1119,6 @@ async fn connect_network(
     status_slot: u64,
     cancellation: &CancellationToken,
 ) -> Result<P2pNetwork, ProbeFailure> {
-    let banned = source
-        .banned
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
     let mut network = source
         .connector
         .connect(
@@ -1127,7 +1126,7 @@ async fn connect_network(
             &source.config,
             status_root,
             status_slot,
-            &banned,
+            &source.banned,
             cancellation.child_token(),
         )
         .await?;
@@ -1245,6 +1244,10 @@ trait ConsensusPeers: Send {
 
     /// Tell gossip whether it forwards `update`.
     fn validated(&mut self, _update: &Gossiped, _acceptance: gossipsub::MessageAcceptance) {}
+
+    /// Close the connection to `peer` and do not dial it again: its place
+    /// goes to another peer.
+    fn disconnect(&mut self, _peer: PeerId) {}
 }
 
 /// Opens a consensus peer set of `beacon` that advertises
@@ -1257,7 +1260,7 @@ trait PeerConnector: Send + Sync + fmt::Debug {
         config: &ConsensusP2pConfig,
         status_root: [u8; 32],
         status_slot: u64,
-        banned: &HashSet<PeerId>,
+        banned: &Arc<Mutex<HashSet<PeerId>>>,
         cancellation: CancellationToken,
     ) -> Result<P2pNetwork, ProbeFailure>;
 }
@@ -1276,7 +1279,7 @@ impl PeerConnector for Libp2pConnector {
         config: &ConsensusP2pConfig,
         status_root: [u8; 32],
         status_slot: u64,
-        banned: &HashSet<PeerId>,
+        banned: &Arc<Mutex<HashSet<PeerId>>>,
         cancellation: CancellationToken,
     ) -> Result<P2pNetwork, ProbeFailure> {
         let current_slot = current_slot(beacon, self.clock.now());
@@ -1288,7 +1291,10 @@ impl PeerConnector for Libp2pConnector {
                 attempted_peers: 0,
                 errors: vec![error.to_string()],
             })?;
-        discovered.retain(|peer| !banned.contains(&peer.peer_id));
+        {
+            let banned = banned.lock().unwrap_or_else(PoisonError::into_inner);
+            discovered.retain(|peer| !banned.contains(&peer.peer_id));
+        }
         let discovered_peers = discovered.len();
         if discovered_peers < config.minimum_peers {
             return Err(ProbeFailure {
@@ -1327,6 +1333,7 @@ impl PeerConnector for Libp2pConnector {
             swarm.connected.clone(),
             swarm.dials,
             peers.iter().map(|peer| peer.peer_id).collect(),
+            banned.clone(),
             cancellation.clone(),
         ));
         let mut network = P2pNetwork::new(
@@ -1352,8 +1359,9 @@ impl PeerConnector for Libp2pConnector {
 }
 
 /// While fewer than [`TARGET_PEERS`] consensus peers are connected, discover
-/// more and have the swarm dial those not in `dialed`: peers leave, and
-/// many a dial reaches a full or unreachable node.
+/// more and have the swarm dial those neither in `dialed` nor `banned`:
+/// peers leave, and many a dial reaches a full or unreachable node.
+#[allow(clippy::too_many_arguments)]
 async fn keep_peers(
     beacon: Arc<BeaconNetwork>,
     config: ConsensusP2pConfig,
@@ -1361,6 +1369,7 @@ async fn keep_peers(
     connected: watch::Receiver<Vec<PeerId>>,
     dials: mpsc::Sender<PeerAddress>,
     mut dialed: HashSet<PeerId>,
+    banned: Arc<Mutex<HashSet<PeerId>>>,
     cancellation: CancellationToken,
 ) {
     let target = TARGET_PEERS.min(config.maximum_peers);
@@ -1380,11 +1389,17 @@ async fn keep_peers(
                 continue;
             }
         };
-        let fresh = discovered
-            .into_iter()
-            .filter(|peer| dialed.insert(peer.peer_id))
-            .take(config.maximum_peers)
-            .collect::<Vec<_>>();
+        if dialed.len() >= REMEMBERED_DIALS {
+            dialed.clear();
+        }
+        let fresh = {
+            let banned = banned.lock().unwrap_or_else(PoisonError::into_inner);
+            discovered
+                .into_iter()
+                .filter(|peer| !banned.contains(&peer.peer_id) && dialed.insert(peer.peer_id))
+                .take(config.maximum_peers)
+                .collect::<Vec<_>>()
+        };
         debug!(
             connected = connected.borrow().len(),
             dialing = fresh.len(),
@@ -1458,11 +1473,16 @@ impl ConsensusPeers for Libp2pPeers {
             // A peer without the light-client protocols serves this node
             // nothing: its place goes to one that may.
             if error.contains(UNSUPPORTED_PROTOCOL) {
-                let _ = self.drops.send(peer);
+                self.disconnect(peer);
             }
             PeerFailure::Unavailable(error)
         })?;
         decode_light_client_response(&self.beacon, request, &response.payload, response.context)
+    }
+
+    fn disconnect(&mut self, peer: PeerId) {
+        // The swarm may have stopped, and its connections with it.
+        let _ = self.drops.send(peer);
     }
 }
 
@@ -1743,6 +1763,7 @@ impl P2pNetwork {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(peer);
+        self.peers.disconnect(peer);
         format!("{peer}: {error} (banned)")
     }
 
@@ -2286,6 +2307,32 @@ fn gossip_behaviour(
     .map_err(str::to_owned)
 }
 
+/// Dial `peer` again while it has an address and redials left; a peer out
+/// of redials is forgotten.
+fn redial(
+    swarm: &mut libp2p::Swarm<ConsensusBehaviour>,
+    addresses: &mut HashMap<PeerId, Multiaddr>,
+    attempts: &mut HashMap<PeerId, usize>,
+    peer: PeerId,
+) {
+    let Some(address) = addresses.get(&peer) else {
+        return;
+    };
+    let attempt = attempts.entry(peer).or_default();
+    if *attempt >= MAX_PEER_REDIALS {
+        addresses.remove(&peer);
+        attempts.remove(&peer);
+        return;
+    }
+    *attempt += 1;
+    let options = DialOpts::peer_id(peer)
+        .addresses(vec![address.clone()])
+        .build();
+    if let Err(error) = swarm.dial(options) {
+        debug!(peer_id = %peer, %error, "could not schedule consensus peer redial");
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn spawn_swarm(
     beacon: Arc<BeaconNetwork>,
@@ -2427,6 +2474,7 @@ fn spawn_swarm(
                 Some(peer) = drops_rx.recv() => {
                     // No address: a closed connection is not dialed again.
                     peer_addresses.remove(&peer);
+                    redial_attempts.remove(&peer);
                     let _ = swarm.disconnect_peer_id(peer);
                 }
                 Some((peer, result)) = status_rx.recv() => {
@@ -2517,33 +2565,12 @@ fn spawn_swarm(
                         } => {
                             validated.remove(&peer_id);
                             connected_tx.send_replace(validated.iter().copied().collect());
-                            if let Some(address) = peer_addresses.get(&peer_id)
-                                && *redial_attempts.entry(peer_id).or_default()
-                                    < MAX_PEER_REDIALS
-                            {
-                                *redial_attempts.entry(peer_id).or_default() += 1;
-                                let options = DialOpts::peer_id(peer_id)
-                                    .addresses(vec![address.clone()])
-                                    .build();
-                                if let Err(error) = swarm.dial(options) {
-                                    debug!(%peer_id, %error, "could not schedule consensus peer redial");
-                                }
-                            }
+                            redial(&mut swarm, &mut peer_addresses, &mut redial_attempts, peer_id);
                         }
                         SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
                             debug!(?peer_id, %error, "consensus peer dial failed");
-                            if let Some(peer_id) = peer_id
-                                && let Some(address) = peer_addresses.get(&peer_id)
-                                && *redial_attempts.entry(peer_id).or_default()
-                                    < MAX_PEER_REDIALS
-                            {
-                                *redial_attempts.entry(peer_id).or_default() += 1;
-                                let options = DialOpts::peer_id(peer_id)
-                                    .addresses(vec![address.clone()])
-                                    .build();
-                                if let Err(error) = swarm.dial(options) {
-                                    debug!(%peer_id, %error, "could not schedule consensus peer redial");
-                                }
+                            if let Some(peer_id) = peer_id {
+                                redial(&mut swarm, &mut peer_addresses, &mut redial_attempts, peer_id);
                             }
                         }
                         _ => {}
@@ -2860,6 +2887,8 @@ mod tests {
         connects: AtomicUsize,
         /// The banned peers each connection was asked to skip.
         dial_bans: Mutex<Vec<HashSet<PeerId>>>,
+        /// The peers whose connections the node closed.
+        disconnected: Mutex<Vec<PeerId>>,
     }
 
     impl Default for Script {
@@ -2874,6 +2903,7 @@ mod tests {
                 verdicts: Mutex::default(),
                 connects: AtomicUsize::default(),
                 dial_bans: Mutex::default(),
+                disconnected: Mutex::default(),
             }
         }
     }
@@ -2978,6 +3008,14 @@ mod tests {
                 .push(acceptance);
         }
 
+        fn disconnect(&mut self, peer: PeerId) {
+            self.script
+                .disconnected
+                .lock()
+                .expect("disconnected")
+                .push(peer);
+        }
+
         async fn request(
             &mut self,
             peer: PeerId,
@@ -3043,7 +3081,7 @@ mod tests {
             config: &ConsensusP2pConfig,
             _status_root: [u8; 32],
             _status_slot: u64,
-            banned: &HashSet<PeerId>,
+            banned: &Arc<Mutex<HashSet<PeerId>>>,
             cancellation: CancellationToken,
         ) -> Result<P2pNetwork, ProbeFailure> {
             self.0.connects.fetch_add(1, Ordering::SeqCst);
@@ -3051,7 +3089,7 @@ mod tests {
                 .dial_bans
                 .lock()
                 .expect("dial bans")
-                .push(banned.clone());
+                .push(banned.lock().expect("banned").clone());
             let peers = self.0.behaviours.lock().expect("behaviours").len();
             Ok(P2pNetwork::new(
                 Box::new(ScriptedPeers {
@@ -3798,6 +3836,11 @@ mod tests {
             .filter(|request| request.starts_with(&format!("{} finality", peers[0])))
             .count();
         assert_eq!(forged_requests, 1, "a banned peer was asked again");
+        assert_eq!(
+            *script.disconnected.lock().expect("disconnected"),
+            [peers[0]],
+            "a banned peer keeps no place in the peer set"
+        );
         let dial_bans = script.dial_bans.lock().expect("dial bans").clone();
         assert!(
             dial_bans
@@ -4037,7 +4080,7 @@ mod tests {
             config: &ConsensusP2pConfig,
             _status_root: [u8; 32],
             _status_slot: u64,
-            _banned: &HashSet<PeerId>,
+            _banned: &Arc<Mutex<HashSet<PeerId>>>,
             cancellation: CancellationToken,
         ) -> Result<P2pNetwork, ProbeFailure> {
             Ok(P2pNetwork::new(

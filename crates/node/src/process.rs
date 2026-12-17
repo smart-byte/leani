@@ -4853,6 +4853,11 @@ fn configured_history_candidates(
                 "{}: it serves the required material only filtered, and the processor reads whole blocks",
                 descriptor.id
             ));
+        } else if let Some(owner) = owner_without_holdings(configured, configured_processor)? {
+            excluded.push(format!(
+                "{}: the corpus was not built with --owner {owner}, so it keeps nothing that account holds in other contracts",
+                descriptor.id
+            ));
         } else {
             if matches!(
                 configured.trust,
@@ -4960,6 +4965,44 @@ fn retained_rpc_log_sources(
             as Arc<dyn leani_source_api::HistorySource>);
     }
     Ok(sources)
+}
+
+/// An owner an `account-state` `processor` follows and whose holdings in
+/// other contracts the corpus of `configured` leaves out: a corpus built for
+/// some accounts keeps them for its owners only, though it lists a contract
+/// it keeps whole among its addresses too. `None` for any other processor or
+/// source and for a whole corpus.
+fn owner_without_holdings(
+    configured: &crate::config::HistorySourceConfig,
+    processor: &crate::config::ProcessorConfig,
+) -> Result<Option<String>> {
+    let (crate::config::HistorySourceKind::RetroBal, Some(toml::Value::Array(owners))) =
+        (configured.kind, processor.settings.get("owners"))
+    else {
+        return Ok(None);
+    };
+    if processor.id != "account-state" {
+        return Ok(None);
+    }
+    let directory = configured
+        .manifest
+        .as_deref()
+        .and_then(Path::parent)
+        .context("a retro_bal manifest path names its corpus directory")?;
+    let manifest = leani_retro_bal::Manifest::read(directory)?
+        .with_context(|| format!("{} has no corpus manifest", directory.display()))?;
+    if manifest.owners.is_empty() && manifest.contracts.is_empty() {
+        return Ok(None);
+    }
+    Ok(owners
+        .iter()
+        .filter_map(toml::Value::as_str)
+        .find(|owner| {
+            owner
+                .parse()
+                .map_or(true, |owner| !manifest.owners.contains(&owner))
+        })
+        .map(str::to_owned))
 }
 
 fn retro_bal_source(
@@ -6757,10 +6800,8 @@ pub(crate) async fn refresh_release(
             ),
         )?;
     }
+    let read_before = live.current();
     live.replace(archive);
-    if let (Some(logs), Some(next)) = (logs, next_logs) {
-        logs.replace_logs_source(next);
-    }
     // Only a release the node recorded moves the tail: the release it
     // starts on again must hold the tail's head.
     // On a thread that may wait: the move reads headers, over the network
@@ -6770,10 +6811,14 @@ pub(crate) async fn refresh_release(
         tokio::task::spawn_blocking(move || archive_tail::rebase(&tail, &archive, &moved.corpus))
             .await?;
     if let Err(error) = rebased {
-        warn!(
-            error = format!("{error:#}"),
-            "could not move the archive's tail onto the newer release: it moves when the node starts again"
-        );
+        // The tail took blocks since it was checked that the release does
+        // not hold: read with that tail, the release would answer for two
+        // chains.
+        live.replace(read_before);
+        return Err(error.context("the newer release is not read: the node keeps the one it read"));
+    }
+    if let (Some(logs), Some(next)) = (logs, next_logs) {
+        logs.replace_logs_source(next);
     }
     if let Some(index) = &kept.managed_index {
         archive::prune_bundles(index, &release.corpus.bundles);
@@ -11988,6 +12033,64 @@ mod tests {
 
     /// A release is late once it is more than three days old, and a clock
     /// behind its making is not.
+    /// A corpus built with `--contract` for an account keeps that account
+    /// whole and nothing it holds in other contracts, so a processor that
+    /// follows the account as an owner does not read it.
+    #[test]
+    fn a_corpus_serves_an_owner_only_when_built_for_it() {
+        let owner = alloy_primitives::Address::repeat_byte(0x55);
+        let mut processor =
+            toml::from_str::<crate::config::Config>(crate::config::VALID_CONFIG_TOML)
+                .expect("configuration fixture")
+                .processors
+                .remove(0);
+        "account-state".clone_into(&mut processor.id);
+        processor.settings = toml::from_str(&format!("owners = [\"{owner}\"]")).expect("settings");
+        let accounts =
+            std::collections::BTreeSet::from([leani_primitives::Address::new(owner.into_array())]);
+        let none = std::collections::BTreeSet::new();
+        let missing = |owners, contracts| {
+            let directory = tempfile::tempdir().expect("tempdir");
+            let mut writer = leani_retro_bal::CorpusWriter::open(
+                directory.path(),
+                "mainnet",
+                1,
+                owners,
+                contracts,
+                0,
+            )
+            .expect("writer");
+            writer
+                .push(&leani_retro_bal::RetroBlock {
+                    number: 0,
+                    hash: leani_primitives::BlockHash::new([0xab; 32]),
+                    parent_hash: leani_primitives::BlockHash::ZERO,
+                    timestamp: 0,
+                    state_root: leani_primitives::BlockHash::ZERO,
+                    diffs: Vec::new(),
+                })
+                .expect("push");
+            writer.flush().expect("flush");
+            let source = crate::config::HistorySourceConfig {
+                id: "corpus".to_owned(),
+                kind: crate::config::HistorySourceKind::RetroBal,
+                priority: 10,
+                trust: crate::config::HistoryTrust::TrustedDataset,
+                chunk_blocks: None,
+                blobs_chunk_blocks: None,
+                batch_rows: None,
+                manifest: Some(directory.path().join(leani_retro_bal::MANIFEST)),
+                endpoint: None,
+                allow_insecure_http: false,
+            };
+            owner_without_holdings(&source, &processor).expect("manifest")
+        };
+
+        assert_eq!(missing(&none, &accounts), Some(owner.to_string()));
+        assert_eq!(missing(&accounts, &none), None);
+        assert_eq!(missing(&none, &none), None);
+    }
+
     #[test]
     fn a_release_lags_past_three_days() {
         let created = 1_800_000_000;

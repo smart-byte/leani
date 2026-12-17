@@ -6190,7 +6190,7 @@
           },
           {
             "name": "simulate-range",
-            "about": "Run a parallel `eth_call` simulation across a historical block range using fixed-step or retro-BAL mutation-driven (`--on-touch`) stepping, exporting results to NDJSON or Parquet",
+            "about": "Run a parallel `eth_call` simulation across a historical block range using fixed-step or retro-BAL mutation-driven (`--on-touch`) stepping, exporting results to NDJSON or Parquet. A call sees its block's number, hash and timestamp; the gas limit (30 million), base fee (zero), coinbase and prevrandao are not the block's own",
             "usage": "Usage: leani archive simulate-range [OPTIONS] --to <ADDRESS> --data <HEX> --from-block <FROM_BLOCK> --to-block <TO_BLOCK>",
             "arguments": [
               {
@@ -6607,7 +6607,7 @@
               },
               {
                 "name": "simulate-range",
-                "about": "Run a parallel `eth_call` simulation across a historical block range using fixed-step or retro-BAL mutation-driven (`--on-touch`) stepping, exporting results to NDJSON or Parquet",
+                "about": "Run a parallel `eth_call` simulation across a historical block range using fixed-step or retro-BAL mutation-driven (`--on-touch`) stepping, exporting results to NDJSON or Parquet. A call sees its block's number, hash and timestamp; the gas limit (30 million), base fee (zero), coinbase and prevrandao are not the block's own",
                 "usage": "Usage: leani archive help simulate-range",
                 "arguments": [],
                 "subcommands": []
@@ -9127,7 +9127,7 @@
               },
               {
                 "name": "simulate-range",
-                "about": "Run a parallel `eth_call` simulation across a historical block range using fixed-step or retro-BAL mutation-driven (`--on-touch`) stepping, exporting results to NDJSON or Parquet",
+                "about": "Run a parallel `eth_call` simulation across a historical block range using fixed-step or retro-BAL mutation-driven (`--on-touch`) stepping, exporting results to NDJSON or Parquet. A call sees its block's number, hash and timestamp; the gas limit (30 million), base fee (zero), coinbase and prevrandao are not the block's own",
                 "usage": "Usage: leani help archive simulate-range",
                 "arguments": [],
                 "subcommands": []

@@ -846,7 +846,7 @@ impl Archive {
                     if position >= covered && !self.corpus.may_contain(position, account)? {
                         return Ok(Vec::new());
                     }
-                    self.era_activity(position, &account, from, to)
+                    self.era_activity(position, &account, from, to, limit)
                 };
                 Ok(read())
             })? {
@@ -921,7 +921,7 @@ impl Archive {
                     if position >= covered && !self.corpus.may_contain(position, account)? {
                         return Ok(Vec::new());
                     }
-                    self.era_activity(position, &account, from, to)
+                    self.era_activity(position, &account, from, to, usize::MAX)
                 };
                 Ok(read())
             })?;
@@ -1354,18 +1354,27 @@ impl Archive {
         Ok(found)
     }
 
-    /// The activity of `account` in blocks `from..=to` that the file at
-    /// `position` holds, in block order.
+    /// The first `limit` of the activity of `account` in blocks `from..=to`
+    /// that the file at `position` holds, in block order.
     fn era_activity(
         &self,
         position: usize,
         account: &leani_primitives::Address,
         from: u64,
         to: u64,
+        limit: usize,
     ) -> Result<Vec<Activity>, ArchiveError> {
         let within = |change: &leani_retro_bal::Change| (from..=to).contains(&change.block);
         let era = self.corpus.file(position)?;
         let mut era_changes = Vec::new();
+        // Cut down after each key once twice the limit is held, so a busy
+        // address's era takes memory by the limit, not by its changes.
+        let first = |changes: &mut Vec<Activity>, held: usize| {
+            if changes.len() / 2 >= held {
+                changes.sort_by_key(|activity| (activity.block, activity.index));
+                changes.truncate(limit);
+            }
+        };
         for field in [Field::Balance, Field::Nonce, Field::Code] {
             for change in era.changes_between(account, field, from, to, self.corpus.cache())? {
                 if !within(&change) {
@@ -1387,6 +1396,7 @@ impl Archive {
                     changed,
                 });
             }
+            first(&mut era_changes, limit);
         }
         for (contract, slot) in era.owned_slots(account)? {
             let contract_address = Address::new(contract.0);
@@ -1412,8 +1422,9 @@ impl Archive {
                     });
                 }
             }
+            first(&mut era_changes, limit);
         }
-        era_changes.sort_by_key(|activity| (activity.block, activity.index));
+        first(&mut era_changes, 0);
         Ok(era_changes)
     }
 }
