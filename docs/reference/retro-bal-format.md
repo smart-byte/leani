@@ -465,8 +465,7 @@ so an index may list an era that does not hold an address, never leave out
 one that does. `leani archive generate addresses` writes the index of a
 corpus's whole eras from its first on in up to three segments, each such a
 file: the years of 320 eras before the head's, the periods of 32 eras of its
-year before its period, and the eras of its period, as a hash locator is
-split. An era more writes the last segment alone; a period's and a year's
+year before its period, and the eras of its period. An era more writes the last segment alone; a period's and a year's
 end merge segments into one, from the segments alone. They are named
 `{network}-addresses-{first era:05}-{last era:05}-{root}.index` and listed in
 era order as `address_indexes` in the directory's `periods.json`. A reader
@@ -522,8 +521,11 @@ of 16-byte entries sorted by their first eight bytes: the hash's bytes 1 to
 Eight bytes of a hash may match another's, so a lookup checks each candidate
 against its block.
 
-A locator is split by era into at most three segments, each with its own
-256 buckets. A release publishes it under `locator/` with a manifest:
+A locator is split by era into at most four segments, each with its own
+256 buckets: the years of 320 eras before the head's, the periods of 32 eras
+of its year before its period, the eras of its period before the head, and
+the head era, which a release that lists an open era publishes again as that
+era grows. A release publishes it under `locator/` with a manifest:
 
 ```json
 {

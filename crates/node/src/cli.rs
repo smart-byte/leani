@@ -1037,7 +1037,8 @@ pub struct GenerateArchive {
     /// step again each `--every`, first writing the eraE files of the eras
     /// finalized since into the mirror `--erae-endpoint` names, a
     /// `file://` folder (`leani erae export`, with `--config`'s verified
-    /// finality). A run that fails is tried again on the next.
+    /// finality). A run that fails is tried again on the next. It builds
+    /// no base: `generate base` does.
     #[arg(long)]
     pub follow: bool,
     /// How long `--follow` waits between runs.

@@ -146,8 +146,9 @@ pub(super) async fn generate_archive(generate: GenerateArchive, config: &Path) -
 /// Every step of generating the archive in `generate.dir` in order, each
 /// going on from what it finds: the corpus through `--to-block`, the
 /// periods of its complete runs of eras, a base after each era holding
-/// January 1, the logs and locator of the eras they lack, the address
-/// index through the last whole era and the index bundle.
+/// January 1 unless it follows the chain, the logs and locator of the eras
+/// they lack, the address index through the last whole era and the index
+/// bundle.
 pub(super) async fn generate_all(generate: GenerateArchive, config: &Path) -> Result<Exit> {
     let (Some(dir), Some(state)) = (generate.dir, generate.state) else {
         return Err(anyhow!(
@@ -185,6 +186,7 @@ pub(super) async fn generate_all(generate: GenerateArchive, config: &Path) -> Re
         &state,
         generate.to_block,
         publish.as_ref().map(|publish| publish.bucket.url()),
+        generate.follow,
         generate.yes,
     )?;
     if generate.follow {
@@ -414,7 +416,7 @@ impl Run {
             state,
             to_block,
             endpoint,
-            exports: _,
+            exports,
             config,
             chain,
             publish: _,
@@ -462,7 +464,14 @@ impl Run {
                 return Ok(compacted);
             }
         }
-        for era in bases_to_build(&dir, &periods_dir)? {
+        // A base takes long enough to build that the releases a following
+        // run held back for it would end behind the blocks peers serve.
+        let bases = if exports.is_some() {
+            Vec::new()
+        } else {
+            bases_to_build(&dir, &periods_dir)?
+        };
+        for era in bases {
             let base = base_from_erae(
                 dir.clone(),
                 periods_dir.clone(),
@@ -560,6 +569,7 @@ fn announce(
     state: &Path,
     to_block: Option<u64>,
     publish: Option<String>,
+    follow: bool,
     yes: bool,
 ) -> Result<()> {
     let through = to_block.map_or_else(
@@ -577,7 +587,9 @@ fn announce(
     eprintln!(
         "  periods    compacts each complete run of {PERIOD_ERAS} eras and of {LONG_PERIOD_ERAS} not in periods/"
     );
-    eprintln!("  base       builds the state after each era holding January 1 periods/ lacks");
+    if !follow {
+        eprintln!("  base       builds the state after each era holding January 1 periods/ lacks");
+    }
     eprintln!("  logs       writes the logs of the eras logs/ lacks");
     eprintln!("  locator    adds the hashes of the eras locator/ lacks");
     eprintln!("  addresses  indexes which eras hold each address, unless periods/ lists it");
