@@ -558,9 +558,11 @@ record, and documented RPC contracts.
   keeps every account, or only the slots it names: an `account-state` that
   keeps only `slots` asks for those alone. So `account-state` indexes balances
   and storage from genesis on and refuses a corpus that lacks an account it
-  names. From Amsterdam on it writes no preimages, as a block's access list
-  carries none: an era after the fork is the same file, by root, whether a
-  replay or the network's lists wrote it.
+  names. From Amsterdam on a replay writes each block as the access list its
+  header commits to, reads included, with the preimages its execution hashed,
+  which the network's lists lack: an era after the fork shares its changes
+  root and its reads file with one written from those lists, and only a
+  replayed one attributes slots to addresses.
 - An `account-state` backfill asks its sources for only the blocks that
   change a key it keeps. A `retro_bal` corpus sends those, its range's first
   and last block, and on each frame the hashes of the blocks it left out, so

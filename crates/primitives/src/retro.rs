@@ -20,6 +20,15 @@ use crate::{ACCOUNT_CHANGES_SCHEMA, Address, StateDiff, StateDiffError};
 /// trustworthy as whoever executed the block.
 pub const RETRO_ACCOUNT_SCHEMA: &str = "leani.retro-bal.account.v1";
 
+/// [`StateDiff::schema`] of one account's entry of a block access list its
+/// header commits to, as executing the block found it.
+/// [`StateDiff::encoded`] is the RLP list `[changes, preimages]`: the
+/// entry, `storage_reads` included, and the KECCAK256 preimages that
+/// [`Preimages::explaining`] needs for its written slots. A corpus writer
+/// takes these; a corpus hands an account's writes out as a
+/// [`RETRO_ACCOUNT_SCHEMA`] diff.
+pub const LISTED_ACCOUNT_SCHEMA: &str = "leani.retro-bal.listed-account.v1";
+
 /// Levels of nested hashes followed for one slot: a mapping of mappings
 /// takes two.
 const MAX_NESTING: usize = 16;
@@ -41,36 +50,21 @@ impl StateDiff {
         existence: &[EmptyAccountChange],
     ) -> Self {
         changes.storage_reads.clear();
-        let flips: usize = existence.iter().map(EmptyAccountChange::length).sum();
-        let flips_length = if existence.is_empty() {
-            0
-        } else {
-            alloy_rlp::length_of_length(flips) + flips
-        };
-        let mut encoded = Vec::new();
-        Header {
-            list: true,
-            payload_length: changes.length()
-                + alloy_rlp::list_length::<Bytes, Bytes>(preimages)
-                + flips_length,
-        }
-        .encode(&mut encoded);
-        changes.encode(&mut encoded);
-        alloy_rlp::encode_list::<Bytes, Bytes>(preimages, &mut encoded);
-        if !existence.is_empty() {
-            Header {
-                list: true,
-                payload_length: flips,
-            }
-            .encode(&mut encoded);
-            for flip in existence {
-                flip.encode(&mut encoded);
-            }
-        }
         Self {
             address: changes.address.into(),
             schema: RETRO_ACCOUNT_SCHEMA.to_owned(),
-            encoded,
+            encoded: encode_retro(&changes, preimages, existence),
+        }
+    }
+
+    /// A [`LISTED_ACCOUNT_SCHEMA`] diff of `changes`, an account's entry of
+    /// its block's access list, carrying `preimages`.
+    #[must_use]
+    pub fn listed_account(changes: &AccountChanges, preimages: &[Bytes]) -> Self {
+        Self {
+            address: changes.address.into(),
+            schema: LISTED_ACCOUNT_SCHEMA.to_owned(),
+            encoded: encode_retro(changes, preimages, &[]),
         }
     }
 
@@ -80,7 +74,8 @@ impl StateDiff {
     /// # Errors
     ///
     /// Rejects another schema, bytes that are not exactly one diff of this
-    /// diff's address, and a [`RETRO_ACCOUNT_SCHEMA`] diff that lists reads.
+    /// diff's address, a [`RETRO_ACCOUNT_SCHEMA`] diff that lists reads and a
+    /// [`LISTED_ACCOUNT_SCHEMA`] diff with existence changes.
     pub fn account_writes(&self) -> Result<(AccountChanges, Vec<Bytes>), StateDiffError> {
         let (changes, preimages, _) = self.writes_with_existence()?;
         Ok((changes, preimages))
@@ -100,10 +95,21 @@ impl StateDiff {
         if self.schema == ACCOUNT_CHANGES_SCHEMA {
             return Ok((self.account_changes()?, Vec::new(), Vec::new()));
         }
-        if self.schema != RETRO_ACCOUNT_SCHEMA {
+        let listed = self.schema == LISTED_ACCOUNT_SCHEMA;
+        if !listed && self.schema != RETRO_ACCOUNT_SCHEMA {
             return Err(StateDiffError::Schema(self.schema.clone()));
         }
         let decoded = decode_retro(&self.encoded)?;
+        if listed && !decoded.2.is_empty() {
+            return Err(StateDiffError::Rlp(
+                "a listed diff holds existence changes".to_owned(),
+            ));
+        }
+        if !listed && !decoded.0.storage_reads.is_empty() {
+            return Err(StateDiffError::Rlp(
+                "a regenerated diff lists storage reads".to_owned(),
+            ));
+        }
         if Address::from(decoded.0.address) != self.address {
             return Err(StateDiffError::Rlp(
                 "account changes name another address".to_owned(),
@@ -190,6 +196,42 @@ impl<'a> PostBlock<'a> {
 
 type RetroWrites = (AccountChanges, Vec<Bytes>, Vec<EmptyAccountChange>);
 
+/// The RLP list `[changes, preimages]`, followed by `existence` as a list
+/// when there is any.
+fn encode_retro(
+    changes: &AccountChanges,
+    preimages: &[Bytes],
+    existence: &[EmptyAccountChange],
+) -> Vec<u8> {
+    let flips: usize = existence.iter().map(EmptyAccountChange::length).sum();
+    let flips_length = if existence.is_empty() {
+        0
+    } else {
+        alloy_rlp::length_of_length(flips) + flips
+    };
+    let mut encoded = Vec::new();
+    Header {
+        list: true,
+        payload_length: changes.length()
+            + alloy_rlp::list_length::<Bytes, Bytes>(preimages)
+            + flips_length,
+    }
+    .encode(&mut encoded);
+    changes.encode(&mut encoded);
+    alloy_rlp::encode_list::<Bytes, Bytes>(preimages, &mut encoded);
+    if !existence.is_empty() {
+        Header {
+            list: true,
+            payload_length: flips,
+        }
+        .encode(&mut encoded);
+        for flip in existence {
+            flip.encode(&mut encoded);
+        }
+    }
+    encoded
+}
+
 fn decode_retro(encoded: &[u8]) -> Result<RetroWrites, StateDiffError> {
     let rlp = |error: alloy_rlp::Error| StateDiffError::Rlp(error.to_string());
     let mut buffer = encoded;
@@ -213,11 +255,6 @@ fn decode_retro(encoded: &[u8]) -> Result<RetroWrites, StateDiffError> {
     if !buffer.is_empty() {
         return Err(StateDiffError::Rlp(
             "trailing bytes after existence changes".to_owned(),
-        ));
-    }
-    if !changes.storage_reads.is_empty() {
-        return Err(StateDiffError::Rlp(
-            "a regenerated diff lists storage reads".to_owned(),
         ));
     }
     Ok((changes, preimages, existence))
@@ -550,6 +587,22 @@ mod tests {
             ..diff
         };
         assert!(read.account_writes().is_err());
+
+        let listed = StateDiff::listed_account(&changes, &preimages);
+        assert_eq!(listed.schema, LISTED_ACCOUNT_SCHEMA);
+        assert_eq!(
+            listed.account_writes().expect("decode"),
+            (changes.clone(), preimages.clone())
+        );
+        let flip = [EmptyAccountChange {
+            block_access_index: 1,
+            exists: true,
+        }];
+        let existing = StateDiff {
+            encoded: StateDiff::retro_account_existing(changes.clone(), &preimages, &flip).encoded,
+            ..listed
+        };
+        assert!(existing.account_writes().is_err());
 
         let raw = alloy_rlp::encode(vec![changes.clone()]);
         let list = StateDiff::from_block_access_list(&raw)

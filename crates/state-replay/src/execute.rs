@@ -52,8 +52,9 @@ pub struct ExecutedBlock {
     pub state_root: B256,
     /// One `leani.retro-bal.account.v1` diff per account the block wrote,
     /// in address order; for a block whose header commits to its access
-    /// list, that list: one `eip7928.account-changes.v1` diff per account it
-    /// holds, reads included.
+    /// list, that list: one `leani.retro-bal.listed-account.v1` diff per
+    /// account it holds, reads included. Either carries the preimages that
+    /// explain the account's written slots.
     pub diffs: Vec<StateDiff>,
     /// Whether the header commits to an access list, which then hashed to
     /// the regenerated one.
@@ -118,9 +119,10 @@ impl UncheckedBlock {
             )));
         }
         let logs = receipt_logs(block, &self.result.receipts).map_err(failed)?;
+        let preimages = Preimages::new(self.preimages.into_values());
         // A block that commits to its access list is written as that list,
-        // reads included and without preimages, so an era of such blocks is
-        // one file whoever writes it: from executing them or from the lists.
+        // reads included, so an era of such blocks holds the changes and
+        // reads of one written from the lists, which carry no preimages.
         let diffs = if committed.is_some() {
             if !self.existence.is_empty() {
                 return Err(failed(
@@ -128,11 +130,12 @@ impl UncheckedBlock {
                         .to_owned(),
                 ));
             }
-            StateDiff::from_block_access_list(&alloy_rlp::encode(&self.list))
-                .map_err(|error| failed(error.to_string()))?
+            self.list
+                .iter()
+                .map(|account| StateDiff::listed_account(account, &explaining(account, &preimages)))
+                .collect()
         } else {
             let list = zero_wiped(self.list, self.wiped, &self.destructions).map_err(failed)?;
-            let preimages = Preimages::new(self.preimages.into_values());
             regenerated_diffs(list, &preimages, &self.existence).map_err(failed)?
         };
         Ok(ExecutedBlock {
@@ -1141,20 +1144,22 @@ fn regenerated_diffs(
                 || existence.contains_key(&account.address)
         })
         .map(|account| {
-            let explaining: BTreeSet<Bytes> = account
-                .storage_changes
-                .iter()
-                .flat_map(|slot| preimages.explaining(slot.slot))
-                .cloned()
-                .collect();
+            let explaining = explaining(&account, preimages);
             let flips = existence
                 .get(&account.address)
                 .map_or(&[][..], Vec::as_slice);
-            StateDiff::retro_account_existing(
-                account,
-                &explaining.into_iter().collect::<Vec<_>>(),
-                flips,
-            )
+            StateDiff::retro_account_existing(account, &explaining, flips)
         })
         .collect())
+}
+
+/// Those of `preimages` that explain a slot `account` writes, in byte order
+/// without repeats.
+fn explaining(account: &AccountChanges, preimages: &Preimages) -> Vec<Bytes> {
+    let explaining: BTreeSet<&Bytes> = account
+        .storage_changes
+        .iter()
+        .flat_map(|slot| preimages.explaining(slot.slot))
+        .collect();
+    explaining.into_iter().cloned().collect()
 }

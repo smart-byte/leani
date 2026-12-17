@@ -965,6 +965,73 @@ fn an_era_of_whole_lists_rebuilds_each_list_from_its_file_and_reads() {
     assert_eq!(reloaded.files[0].reads, file.reads);
 }
 
+/// A replay writes a block that commits to its list with the preimages its
+/// execution hashed, which lists from peers lack: the changes and the reads
+/// are those of the lists, and the preimages attribute the written slot.
+#[test]
+fn an_era_of_explained_lists_shares_its_changes_and_reads_with_the_lists() {
+    use alloy_rlp::Decodable as _;
+
+    let first = BLOCKS_PER_ERA;
+    let owner = AlloyAddress::repeat_byte(0xaa);
+    let mut key = [0u8; 64];
+    key[12..32].copy_from_slice(owner.as_slice());
+    let slot = U256::from_be_bytes(keccak256(key).0);
+    let explained = |number: u64, preimages: &[Bytes]| {
+        let (mut block, list) = listed(number);
+        let mut accounts = Vec::<AccountChanges>::decode(&mut list.as_slice()).expect("list");
+        accounts[0].storage_changes[0].slot = slot;
+        block.diffs = accounts
+            .iter()
+            .map(|account| {
+                let carried = if account.storage_changes.is_empty() {
+                    &[][..]
+                } else {
+                    preimages
+                };
+                StateDiff::listed_account(account, carried)
+            })
+            .collect();
+        (block, alloy_rlp::encode(&accounts))
+    };
+    let written = |preimages: &[Bytes]| {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut writer = sepolia_writer(directory.path(), first);
+        let mut lists = Vec::new();
+        for number in first..first + 9 {
+            let (block, list) = explained(number, preimages);
+            writer.push(&block).expect("push");
+            lists.push((number, list));
+        }
+        writer.flush().expect("flush");
+        let file = writer.manifest().files[0].clone();
+        assert_eq!(rebuilt(directory.path(), &file), lists);
+        (directory, file)
+    };
+    let (replayed_directory, replayed) = written(&[Bytes::copy_from_slice(&key)]);
+    let (listed_directory, from_lists) = written(&[]);
+    let open = |directory: &tempfile::TempDir, file: &ManifestFile| {
+        EraFile::open_local(directory.path(), file, Listing::Corpus, 11_155_111).expect("era")
+    };
+    let (ours, theirs) = (
+        open(&replayed_directory, &replayed),
+        open(&listed_directory, &from_lists),
+    );
+    assert_eq!(ours.changes_root(), theirs.changes_root());
+    assert_ne!(ours.content_root(), theirs.content_root());
+    assert_eq!(
+        replayed.reads.as_ref().map(|reads| reads.root),
+        from_lists.reads.as_ref().map(|reads| reads.root)
+    );
+    let token = Address::new([0x33; 20]);
+    let owner = Address::new(owner.into_array());
+    assert_eq!(
+        ours.owned_slots(&owner).expect("owned"),
+        vec![(token, slot.to_be_bytes::<32>())]
+    );
+    assert_eq!(theirs.owned_slots(&owner).expect("owned"), Vec::new());
+}
+
 #[test]
 fn an_era_of_writes_only_has_no_reads() {
     let directory = tempfile::tempdir().expect("tempdir");

@@ -195,9 +195,12 @@ contract storing to a slot number it read back from storage, is missed. A
 corpus written with `--owner` carries each kept slot's preimages into such
 writes.
 
-From Amsterdam on, the lists come from peers without preimages, and a
-replay writes none into the eras after the fork either, so such an era and
-its reads file are the same files whether a replay or the lists wrote them. `account-state` keeps
+From Amsterdam on, a replay writes each block as the list its header commits
+to, with the preimages its execution hashed, so a replayed corpus attributes
+slots after the fork as before it. The lists that peers serve carry no
+preimages: an era written from them holds the same changes and the same reads
+file as the replayed one, under the same changes root, and attributes no
+slot. On peers' lists `account-state` keeps
 following the owners: it matches each written slot
 against keys guessed for them, and keeps every later write to a slot it
 already holds. A slot whose first write it cannot guess, such as an approval
