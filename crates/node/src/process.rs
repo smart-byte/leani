@@ -6715,8 +6715,9 @@ fn contract_log_range(config: &Config) -> u64 {
 }
 
 /// How often a running node asks its remote archive's server for a newer
-/// release.
-const RELEASE_REFRESH: Duration = Duration::from_mins(10);
+/// release: a publisher that follows the chain makes one at each finalized
+/// checkpoint, and a release's server caches it for a minute.
+const RELEASE_REFRESH: Duration = Duration::from_mins(1);
 
 /// Read the remote archive's release again and, when it is newer than the
 /// one `kept` holds, fetch its index bundle where the node keeps one, open

@@ -42,6 +42,11 @@ pub struct Release {
     /// in `locator/`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locator: Option<ReleasePart>,
+    /// The era its publisher is writing, through the newest block it
+    /// anchored: a corpus manifest of the era's runs that continues the
+    /// corpus's last file, published beside the corpus's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<ReleasePart>,
     /// What made the corpus, such as the writer's version and compression,
     /// so another publisher can compare a replay of its own.
     #[serde(default)]
@@ -100,6 +105,7 @@ pub enum PartKind {
     Periods,
     Logs,
     Locator,
+    Open,
 }
 
 impl PartKind {
@@ -114,6 +120,7 @@ impl PartKind {
             Self::Periods => format!("periods/periods-{digest}.json"),
             Self::Logs => format!("logs/manifest-{digest}.json"),
             Self::Locator => format!("locator/manifest-{digest}.json"),
+            Self::Open => format!("open-{digest}.json"),
         }
     }
 }
@@ -146,6 +153,7 @@ impl Release {
             (PartKind::Periods, release.periods.as_ref()),
             (PartKind::Logs, release.logs.as_ref()),
             (PartKind::Locator, release.locator.as_ref()),
+            (PartKind::Open, release.open.as_ref()),
         ];
         for (kind, part) in parts {
             if let Some(part) = part
@@ -201,17 +209,22 @@ fn listed_hash(manifest: &Manifest, block: u64) -> Option<B256> {
 
 impl VerifiedRelease {
     /// Check that `corpus`, `periods` and `logs`, fetched by the parts of
-    /// `release` with its `locator`, are of its chain and end at its head.
+    /// `release` with its `locator`, are of its chain and end at its head,
+    /// and that `open`, the runs of the era being written, continues the
+    /// corpus's last file for the accounts it keeps: `corpus` then lists
+    /// those runs after its own files.
     ///
     /// # Errors
     ///
     /// Returns why a manifest does not fit the release.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         release: Release,
-        corpus: Manifest,
+        mut corpus: Manifest,
         periods: Option<Periods>,
         logs: Option<Manifest>,
         locator: Option<LocatorManifest>,
+        open: Option<Manifest>,
         digest: B256,
         kept: KeptFiles,
     ) -> Result<Self, ArchiveError> {
@@ -260,6 +273,24 @@ impl VerifiedRelease {
                     "a release manifest contradicts the state corpus at block {block}"
                 ));
             }
+        }
+        if let Some(open) = open {
+            let continued = corpus.files.last().zip(open.base.as_ref());
+            if open.chain_id != chain
+                || open.owners != corpus.owners
+                || open.contracts != corpus.contracts
+                || open.files.is_empty()
+                || continued.is_none_or(|(last, base)| {
+                    base.name != last.name
+                        || (base.last_block, base.last_hash) != (last.last_block, last.last_hash)
+                        || Some(base.content_root) != last.content_root
+                })
+            {
+                return invalid(
+                    "the release's open era does not continue its corpus's last file".to_owned(),
+                );
+            }
+            corpus.files.extend(open.files);
         }
         Ok(Self {
             release,

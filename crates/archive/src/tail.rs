@@ -396,37 +396,39 @@ impl Tail {
         self.movable(&mut run, base, published)
     }
 
-    /// The tail written out and checked against `published`: whether it
-    /// would move onto `base`, `false` for the release head it continues.
+    /// The tail checked against `published`: whether it would move onto
+    /// `base`, for which it is written out first, `false` for the release
+    /// head it continues.
     fn movable(
         &self,
         run: &mut RunWriter,
         base: &ManifestBase,
         published: &crate::Corpus,
     ) -> Result<bool, ArchiveError> {
-        if let Err(error) = self.write_run(run) {
-            self.resync(run)?;
-            return Err(error);
-        }
-        self.merge_complete_eras()?;
         let continued = self.written().base.clone();
-        if base.last_block <= continued.last_block {
-            if same_head(base, &continued) {
-                return Ok(false);
-            }
+        let moves = base.last_block > continued.last_block;
+        if !moves && !same_head(base, &continued) {
             return Err(ArchiveError::Invalid(format!(
                 "the release ends at block {}, not after the release head {} the tail continues",
                 base.last_block, continued.last_block
             )));
         }
+        if moves {
+            if let Err(error) = self.write_run(run) {
+                self.resync(run)?;
+                return Err(error);
+            }
+            self.merge_complete_eras()?;
+        }
         self.check_covered(&continued, base, published)?;
-        Ok(true)
+        Ok(moves)
     }
 
-    /// Refuse `published`, a release whose head `base` follows `continued`,
-    /// the tail's release head, unless it holds that head and the last of
-    /// the tail's blocks it covers under the tail's hashes and each whole
-    /// era of them with the changes the tail's file holds.
+    /// Refuse `published`, a release whose last whole era ends at `base`, at
+    /// or after `continued`, the tail's release head, unless it holds that
+    /// head and the last of the tail's blocks it covers, the runs of the era
+    /// its publisher is writing included, under the tail's hashes and each
+    /// whole era of them with the changes the tail's file holds.
     fn check_covered(
         &self,
         continued: &ManifestBase,
@@ -449,7 +451,7 @@ impl Tail {
             )));
         }
         let written = self.written();
-        let covered = written.head.0.min(base.last_block);
+        let covered = written.head.0.min(published.head());
         if covered > continued.last_block {
             let ours = written.hash(covered, &self.cache)?;
             if ours.is_none() || theirs(covered)? != ours {

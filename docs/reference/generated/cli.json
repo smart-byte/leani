@@ -3460,7 +3460,7 @@
                 "required": false,
                 "action": "Set",
                 "defaultValues": [
-                  "10m"
+                  "1m"
                 ],
                 "possibleValues": []
               },
@@ -4689,7 +4689,7 @@
           },
           {
             "name": "release",
-            "about": "Write the release of a corpus, its periods and its logs corpus: the one file a node reads a remote archive by, which names the corpus's last whole era, at or below its anchor, and the digest of each manifest, written next to it as a copy named by that digest. A server publishes the corpus at its root, the periods in `periods/` and the logs corpus in `logs/`; sign the release with `leani archive sign`",
+            "about": "Write the release of a corpus, its periods and its logs corpus: the one file a node reads a remote archive by, which names the corpus's last whole era, at or below its anchor, the runs of the era after it up to the anchor, and the digest of each manifest, written next to it as a copy named by that digest. A server publishes the corpus at its root, the periods in `periods/` and the logs corpus in `logs/`; sign the release with `leani archive sign`",
             "usage": "Usage: leani archive release [OPTIONS] --corpus <CORPUS>",
             "arguments": [
               {
@@ -6523,7 +6523,7 @@
               },
               {
                 "name": "release",
-                "about": "Write the release of a corpus, its periods and its logs corpus: the one file a node reads a remote archive by, which names the corpus's last whole era, at or below its anchor, and the digest of each manifest, written next to it as a copy named by that digest. A server publishes the corpus at its root, the periods in `periods/` and the logs corpus in `logs/`; sign the release with `leani archive sign`",
+                "about": "Write the release of a corpus, its periods and its logs corpus: the one file a node reads a remote archive by, which names the corpus's last whole era, at or below its anchor, the runs of the era after it up to the anchor, and the digest of each manifest, written next to it as a copy named by that digest. A server publishes the corpus at its root, the periods in `periods/` and the logs corpus in `logs/`; sign the release with `leani archive sign`",
                 "usage": "Usage: leani archive help release",
                 "arguments": [],
                 "subcommands": []
@@ -9043,7 +9043,7 @@
               },
               {
                 "name": "release",
-                "about": "Write the release of a corpus, its periods and its logs corpus: the one file a node reads a remote archive by, which names the corpus's last whole era, at or below its anchor, and the digest of each manifest, written next to it as a copy named by that digest. A server publishes the corpus at its root, the periods in `periods/` and the logs corpus in `logs/`; sign the release with `leani archive sign`",
+                "about": "Write the release of a corpus, its periods and its logs corpus: the one file a node reads a remote archive by, which names the corpus's last whole era, at or below its anchor, the runs of the era after it up to the anchor, and the digest of each manifest, written next to it as a copy named by that digest. A server publishes the corpus at its root, the periods in `periods/` and the logs corpus in `logs/`; sign the release with `leani archive sign`",
                 "usage": "Usage: leani help archive release",
                 "arguments": [],
                 "subcommands": []

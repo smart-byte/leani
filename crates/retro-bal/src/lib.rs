@@ -21,7 +21,7 @@ pub use counters::{RecordReads, record_reads};
 pub use format::{
     BLOCKS_PER_ERA, CorpusError, CorpusWriter, FORMAT, LOGS_FORMAT, MANIFEST, MAX_BUNDLE_BYTES,
     MAX_BUNDLES, Manifest, ManifestAnchor, ManifestBase, ManifestBundle, ManifestFile,
-    ManifestSidecar, PERIOD_ERAS, RetroBlock, RunWriter, digest, is_rooted, merge_runs,
+    ManifestSidecar, PERIOD_ERAS, RUN_BLOCKS, RetroBlock, RunWriter, digest, is_rooted, merge_runs,
     next_sequence, place_rooted, rooted_name,
 };
 pub use keys::{

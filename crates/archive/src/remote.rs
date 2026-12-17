@@ -937,7 +937,13 @@ fn read_parts(
                 .map_err(|reason| ArchiveError::Invalid(format!("{base}{}: {reason}", listed.name)))
         })
         .transpose()?;
-    let verified = VerifiedRelease::new(release, corpus, periods, logs, locator, digest, kept)?;
+    let open = release
+        .open
+        .as_ref()
+        .map(|listed| Ok::<_, ArchiveError>(Manifest::parse(&part(listed)?)?))
+        .transpose()?;
+    let verified =
+        VerifiedRelease::new(release, corpus, periods, logs, locator, open, digest, kept)?;
     if let Some(head) = previous {
         verified.check_previous_head(head)?;
     }
@@ -1316,6 +1322,10 @@ pub fn published(local: Layout<'_>) -> Result<Vec<(String, u64)>, ArchiveError> 
         &corpus.files,
         piece_bytes(corpus.piece_bytes, &corpus.files)?,
     );
+    if let Some(part) = &release.open {
+        let open = Manifest::parse(&read(&part.name)?)?;
+        listed("", &open.files, piece_bytes(open.piece_bytes, &open.files)?);
+    }
     let periods = release
         .periods
         .as_ref()
@@ -1369,6 +1379,7 @@ pub fn published(local: Layout<'_>) -> Result<Vec<(String, u64)>, ArchiveError> 
             .into_iter()
             .chain(logs.map(|(name, _)| name))
             .chain(locator.map(|(name, _)| name))
+            .chain(release.open.map(|part| part.name))
             .chain(corpus.bundles.into_iter().map(|bundle| bundle.name))
             .map(|name| (name, whole)),
     );
@@ -2232,6 +2243,7 @@ mod tests {
                 periods: None,
                 logs: None,
                 locator: None,
+                open: None,
                 provenance: BTreeMap::new(),
             };
             let mut files = self.files.lock().expect("files");
@@ -2319,6 +2331,7 @@ mod tests {
             periods: None,
             logs: None,
             locator: None,
+            open: None,
             provenance: BTreeMap::new(),
         };
         let held = BTreeMap::from([
@@ -2848,6 +2861,74 @@ mod tests {
                 let error = read.expect_err("the log file ends on a different block");
                 let last = leani_retro_bal::BLOCKS_PER_ERA - 1;
                 assert!(error.to_string().contains(&last.to_string()), "{error}");
+            }
+        }
+    }
+
+    /// A release's open era, the runs of the era its publisher is writing,
+    /// is read as the corpus's last files, past the release's head, once it
+    /// continues the corpus's last file; one that continues another block
+    /// there is refused.
+    #[test]
+    fn a_release_reads_its_open_era_after_its_corpus() {
+        use leani_retro_bal::{BLOCKS_PER_ERA, rooted_name};
+
+        let published = Published::new();
+        let trust = Trust {
+            signers: vec![signer(&[7; 32])],
+            threshold: 1,
+        };
+        for (continued, continues) in [(8, false), (9, true)] {
+            let (root, side) = (B256::repeat_byte(4), B256::repeat_byte(5));
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "format": leani_retro_bal::FORMAT,
+                "chain_id": 1,
+                "owners": [],
+                "contracts": [],
+                "base": {
+                    "name": rooted_name("mainnet-00000", &B256::repeat_byte(1), "erarb"),
+                    "last_block": BLOCKS_PER_ERA - 1,
+                    "last_hash": B256::repeat_byte(continued),
+                    "content_root": B256::repeat_byte(3),
+                },
+                "files": [{
+                    "name": rooted_name("mainnet-00001", &root, "erarb"),
+                    "first_block": BLOCKS_PER_ERA,
+                    "last_block": BLOCKS_PER_ERA + 99,
+                    "last_hash": B256::repeat_byte(6),
+                    "bytes": 1,
+                    "root": root,
+                    "content_root": B256::repeat_byte(7),
+                    "sidecar": {
+                        "name": rooted_name("mainnet-00001", &side, "erarbs"),
+                        "bytes": 1,
+                        "root": side,
+                    },
+                }],
+            }))
+            .expect("json");
+            let digest = leani_retro_bal::digest(&bytes);
+            let part = ReleasePart {
+                name: crate::PartKind::Open.name(&digest),
+                bytes: bytes.len() as u64,
+                digest,
+            };
+            published
+                .files
+                .lock()
+                .expect("files")
+                .insert(format!("/{}", part.name), bytes);
+            published.release(10, &[[7; 32]], |release| release.open = Some(part));
+            let read = published.read(&trust, None);
+            if continues {
+                let read = read.expect("an open era that continues the corpus");
+                assert_eq!(read.release.head.block, BLOCKS_PER_ERA - 1);
+                assert_eq!(
+                    read.corpus.files.last().map(|file| file.last_block),
+                    Some(BLOCKS_PER_ERA + 99)
+                );
+            } else {
+                assert!(read.is_err(), "an open era that continues another block");
             }
         }
     }

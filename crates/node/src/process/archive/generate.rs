@@ -706,24 +706,24 @@ pub(super) fn index_listed(corpus: &Path, out: &Path) -> Result<bool> {
 }
 
 /// The first era of the corpus in `corpus` the logs corpus in `logs` does
-/// not hold through its last block, `None` when it holds them all: eras are
-/// listed in order, and a partial last era grows.
+/// not hold through the corpus's last block of it, `None` when it holds
+/// them all: eras are listed in order, and a partial last era grows.
 pub(super) fn logs_from(corpus: &Path, logs: &Path) -> Result<Option<u64>> {
-    let manifest = read_corpus(corpus)?;
-    let held: BTreeSet<(u64, u64)> = Manifest::read_logs(logs)?
-        .map(|listed| {
-            listed
-                .files
-                .iter()
-                .map(|file| (file.first_block, file.last_block))
-                .collect()
-        })
+    // Per era, since the era a corpus is writing is several runs there and
+    // one file in the logs.
+    let ends = |files: &[ManifestFile]| -> std::collections::BTreeMap<u64, u64> {
+        files
+            .iter()
+            .map(|file| (file.first_block / BLOCKS_PER_ERA, file.last_block))
+            .collect()
+    };
+    let held = Manifest::read_logs(logs)?
+        .map(|listed| ends(&listed.files))
         .unwrap_or_default();
-    Ok(manifest
-        .files
-        .iter()
-        .find(|file| !held.contains(&(file.first_block, file.last_block)))
-        .map(|file| file.first_block / BLOCKS_PER_ERA))
+    Ok(ends(&read_corpus(corpus)?.files)
+        .into_iter()
+        .find(|(era, last)| held.get(era) != Some(last))
+        .map(|(era, _)| era))
 }
 
 /// The logs corpus `dir/logs` that a run's replay writes beside the corpus

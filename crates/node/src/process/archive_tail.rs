@@ -111,9 +111,16 @@ pub(crate) fn rebase(
     Ok(())
 }
 
-/// The base a tail continues on the release whose corpus `corpus` lists.
+/// The base a tail continues on the release whose corpus `corpus` lists:
+/// its last whole era, before the runs of the era its publisher is writing.
 fn release_base(corpus: &leani_retro_bal::Manifest) -> Result<leani_retro_bal::ManifestBase> {
-    let last = corpus.files.last().context("the release lists no file")?;
+    let last = corpus
+        .files
+        .iter()
+        .rfind(|file| {
+            file.last_block % leani_retro_bal::BLOCKS_PER_ERA == leani_retro_bal::BLOCKS_PER_ERA - 1
+        })
+        .context("the release lists no era through its last block")?;
     Ok(leani_retro_bal::ManifestBase {
         name: last.name.clone(),
         last_block: last.last_block,

@@ -696,8 +696,9 @@ setting, write a configuration for `leani serve`.")]
     Generate(Box<GenerateArchive>),
     /// Write the release of a corpus, its periods and its logs corpus: the
     /// one file a node reads a remote archive by, which names the corpus's
-    /// last whole era, at or below its anchor, and the digest of each
-    /// manifest, written next to it as a copy named by that digest. A server
+    /// last whole era, at or below its anchor, the runs of the era after it
+    /// up to the anchor, and the digest of each manifest, written next to
+    /// it as a copy named by that digest. A server
     /// publishes the corpus at its root, the periods in `periods/` and the
     /// logs corpus in `logs/`; sign the release with `leani archive sign`.
     #[command(after_help = "Examples:
@@ -1040,7 +1041,7 @@ pub struct GenerateArchive {
     #[arg(long)]
     pub follow: bool,
     /// How long `--follow` waits between runs.
-    #[arg(long, value_name = "DURATION", value_parser = parse_duration, default_value = "10m", requires = "follow")]
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration, default_value = "1m", requires = "follow")]
     pub every: Duration,
     /// After each run of every step, publish the archive to an
     /// S3-compatible bucket, such as Cloudflare R2, named by a path-style
