@@ -1183,11 +1183,14 @@ fn a_logs_block_must_carry_the_state_corpus_hash() {
     );
 }
 
-/// A release covers the corpus's whole eras up to its anchor, names
-/// copies of its manifests by their digests, and is refused for a corpus
-/// no anchor covers. Releasing again keeps it until a whole era more is
-/// anchored, which makes a newer one.
+/// A release covers the corpus's whole eras up to its anchor and, as its
+/// open era, the run of the era being written, names copies of its
+/// manifests by their digests, and is refused for a corpus no anchor
+/// covers. Releasing again keeps it until later blocks are anchored, which
+/// makes a newer one; blocks past the anchor, which would take the run they
+/// extend out of the open era, are refused.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn a_release_names_the_anchored_whole_eras_and_their_manifests() {
     let directory = tempfile::tempdir().expect("tempdir");
     let corpus = corpus(directory.path(), 2);
@@ -1216,7 +1219,19 @@ fn a_release_names_the_anchored_whole_eras_and_their_manifests() {
     let copied = fs::read(corpus.join(&written.corpus.name)).expect("corpus manifest");
     assert_eq!(leani_retro_bal::digest(&copied), written.corpus.digest);
     let listed = leani_retro_bal::Manifest::parse(&copied).expect("parse");
-    assert_eq!(listed.files.len(), 2, "the partial era is not released");
+    assert_eq!(listed.files.len(), 2, "whole eras");
+    let open_of = |release: &leani_archive::Release| {
+        let part = release.open.as_ref().expect("an open era");
+        let copied = fs::read(corpus.join(&part.name)).expect("open manifest");
+        assert_eq!(leani_retro_bal::digest(&copied), part.digest);
+        leani_retro_bal::Manifest::parse(&copied).expect("parse")
+    };
+    let open = open_of(&written);
+    assert_eq!(
+        open.base.as_ref().map(|base| (&base.name, base.last_block)),
+        Some((&manifest.files[1].name, 2 * BLOCKS_PER_ERA - 1))
+    );
+    assert_eq!(open.files, std::slice::from_ref(&last));
     release(&corpus, None, None, None).expect("again");
     let read = || fs::read(corpus.join(leani_archive::RELEASE)).expect("release");
     assert_eq!(read(), bytes, "nothing new keeps the release");
@@ -1226,8 +1241,8 @@ fn a_release_names_the_anchored_whole_eras_and_their_manifests() {
     assert!(release(&corpus, None, None, None).is_err());
     fs::write(corpus.join(leani_archive::RELEASE), &bytes).expect("restore");
 
-    // Blocks of an era that is not whole yet change nothing a release
-    // names: a run that only adds some keeps the release.
+    // Blocks past the anchor extend the run it lies in, and an open era
+    // without that run would end before the one it replaces.
     let (zero, number) = (|_| BlockHash::ZERO, |number| number);
     let partial = last.last_block + 5;
     let mut writer = CorpusWriter::open(
@@ -1245,15 +1260,30 @@ fn a_release_names_the_anchored_whole_eras_and_their_manifests() {
             .expect("push");
     }
     writer.flush().expect("flush");
+    assert!(
+        release(&corpus, None, None, None).is_err(),
+        "blocks past the anchor"
+    );
+    assert_eq!(read(), bytes, "a refused release keeps the one before");
     writer
         .anchor(partial, fixture_block(partial, &zero, &number).hash)
         .expect("anchor");
     drop(writer);
-    release(&corpus, None, None, None).expect("with blocks of the next era");
+    release(&corpus, None, None, None).expect("with later blocks of the era");
+    let later = leani_archive::Release::parse(&read()).expect("parse");
     assert_eq!(
-        read(),
-        bytes,
-        "an era that is not whole yet keeps the release"
+        (later.head, &later.corpus),
+        (written.head, &written.corpus),
+        "the whole eras stay"
+    );
+    assert!(later.sequence > written.sequence);
+    let open = open_of(&later);
+    assert_eq!(
+        open.files
+            .iter()
+            .map(|file| (file.first_block, file.last_block))
+            .collect::<Vec<_>>(),
+        [(2 * BLOCKS_PER_ERA, partial)]
     );
 
     let mut writer = CorpusWriter::open(
@@ -1279,7 +1309,8 @@ fn a_release_names_the_anchored_whole_eras_and_their_manifests() {
     release(&corpus, None, None, None).expect("a newer release");
     let newer = leani_archive::Release::parse(&read()).expect("parse");
     assert_eq!(newer.head.block, end);
-    assert!(newer.sequence > written.sequence);
+    assert!(newer.sequence > later.sequence);
+    assert_eq!(newer.open, None, "no era is being written");
 }
 
 /// The files of `root` served over HTTP as an archive's server serves
@@ -1447,8 +1478,9 @@ async fn a_running_node_reads_a_newer_release() {
     let key = directory.path().join("publisher.key");
     fs::write(&key, alloy_primitives::hex::encode([0x42; 32])).expect("key");
     fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).expect("mode");
-    // The corpus of `eras` eras, anchored at its last block, released
-    // after `before` and signed.
+    // The corpus of `eras` eras and some blocks of the next, anchored at
+    // its last block, released after `before` and signed: with the
+    // release's head, and the block its open era reaches.
     let published = |eras: u64, before: Option<&Path>, conflict: Option<u64>| {
         let corpus = corpus_of(
             &directory.path().join(format!("eras-{eras}")),
@@ -1489,7 +1521,7 @@ async fn a_running_node_reads_a_newer_release() {
         .expect("parse")
         .head
         .block;
-        (corpus, head)
+        (corpus, head, last.last_block)
     };
     let serve = |corpus: &Path, served: &Path| {
         fs::create_dir_all(served).expect("served");
@@ -1500,8 +1532,8 @@ async fn a_running_node_reads_a_newer_release() {
             }
         }
     };
-    let (older, older_head) = published(2, None, None);
-    let (newer, newer_head) = published(3, Some(&older), None);
+    let (older, _, older_reach) = published(2, None, None);
+    let (newer, newer_head, newer_reach) = published(3, Some(&older), None);
     let served = directory.path().join("served");
     serve(&older, &served);
     let url = serve_directory(served.clone()).await;
@@ -1531,16 +1563,16 @@ async fn a_running_node_reads_a_newer_release() {
             .await
             .expect("open"),
     );
-    assert_eq!(live.current().head(), older_head);
+    assert_eq!(live.current().head(), older_reach);
     let refresh = || super::super::refresh_release(&live, None, &config, expected, &kept);
     assert!(!refresh().await.expect("the same release"), "nothing newer");
     serve(&newer, &served);
     assert!(refresh().await.expect("a newer release"), "swapped");
-    assert_eq!(live.current().head(), newer_head);
+    assert_eq!(live.current().head(), newer_reach);
     assert!(!refresh().await.expect("again"), "the same release again");
     serve(&older, &served);
     assert!(refresh().await.is_err(), "an older release is refused");
-    assert_eq!(live.current().head(), newer_head, "and the newer kept");
+    assert_eq!(live.current().head(), newer_reach, "and the newer kept");
     // The older corpus released again after the newer release.
     let shorter = directory.path().join("shorter");
     serve(&older, &shorter);
@@ -1556,8 +1588,8 @@ async fn a_running_node_reads_a_newer_release() {
         refresh().await.is_err(),
         "a newer release that ends before the one the node reads"
     );
-    assert_eq!(live.current().head(), newer_head);
-    let (conflicting, later_head) = published(4, Some(&newer), Some(newer_head));
+    assert_eq!(live.current().head(), newer_reach);
+    let (conflicting, later_head, _) = published(4, Some(&newer), Some(newer_head));
     assert!(later_head > newer_head);
     serve(&conflicting, &served);
     let error = refresh()
@@ -1567,7 +1599,7 @@ async fn a_running_node_reads_a_newer_release() {
         error.to_string().contains(&newer_head.to_string()),
         "{error:#}"
     );
-    assert_eq!(live.current().head(), newer_head);
+    assert_eq!(live.current().head(), newer_reach);
     serve(&newer, &served);
     assert!(!refresh().await.expect("the kept generation still loads"));
 }

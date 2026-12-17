@@ -8,6 +8,16 @@ record, and documented RPC contracts.
 
 ### Added
 
+- An archive release covers the era its publisher is writing: each run of
+  `leani archive generate --follow` publishes that era's blocks up to the
+  newest finalized one as runs of 1,024 blocks, listed in the release's new
+  `open` part, and the era's last block merges them into the era's file. A
+  node reads them as the archive's last files and asks for a newer release
+  every minute instead of every ten, so an archive node's history ends
+  minutes behind the chain's finalized block instead of up to an era, about
+  27 hours on Mainnet. Replaced runs leave the bucket once neither the
+  release nor the one before names them. A node built before this reads the
+  whole eras of such a release and ignores its open era.
 - Operators can prepare an archive signer rotation offline with
   `scripts/archive-rotation`. It checks an independently approved release
   and its manifests before producing both sets of signatures for a handoff.

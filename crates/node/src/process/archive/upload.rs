@@ -672,12 +672,13 @@ fn check_sequence(held: &[u8], bytes: &[u8]) -> Result<()> {
 
 /// The periods indexes the release `bytes` names, read from the bucket's
 /// periods manifest. A missing or mismatched manifest cannot justify
-/// deleting any of the previous release's indexes.
+/// deleting any of the previous release's indexes. With them, the corpus
+/// files it names, where the bucket's manifests give them.
 async fn named_indexes(bucket: &Bucket, bytes: &[u8]) -> Result<Option<BTreeSet<String>>> {
     let Ok(release) = leani_archive::Release::parse(bytes) else {
         return Ok(None);
     };
-    let Some(part) = release.periods else {
+    let Some(part) = &release.periods else {
         return Ok(Some(BTreeSet::new()));
     };
     if part.bytes > MAX_MANIFEST_BYTES {
@@ -695,16 +696,63 @@ async fn named_indexes(bucket: &Bucket, bytes: &[u8]) -> Result<Option<BTreeSet<
     if periods.chain_id != release.chain_id {
         return Ok(None);
     }
-    Ok(Some(
-        periods
-            .files
-            .iter()
-            .chain(&periods.address_indexes)
-            .chain(&periods.keys)
-            .flat_map(leani_retro_bal::ManifestFile::names)
-            .map(|name| format!("periods/{name}"))
-            .collect(),
-    ))
+    let mut names: BTreeSet<String> = periods
+        .files
+        .iter()
+        .chain(&periods.address_indexes)
+        .chain(&periods.keys)
+        .flat_map(leani_retro_bal::ManifestFile::names)
+        .map(|name| format!("periods/{name}"))
+        .collect();
+    names.extend(named_corpus(bucket, &release).await?.unwrap_or_default());
+    Ok(Some(names))
+}
+
+/// The corpus files `release` names, the runs of its open era among them,
+/// read from the bucket's manifests: `None` when one is missing or
+/// mismatched, which cannot justify deleting a run.
+async fn named_corpus(
+    bucket: &Bucket,
+    release: &leani_archive::Release,
+) -> Result<Option<BTreeSet<String>>> {
+    let mut names = BTreeSet::new();
+    for part in [Some(&release.corpus), release.open.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if part.bytes > MAX_MANIFEST_BYTES {
+            return Ok(None);
+        }
+        let Some(bytes) = bucket.get(&part.name, MAX_MANIFEST_BYTES).await? else {
+            return Ok(None);
+        };
+        let Some(manifest) = part
+            .matches(&bytes)
+            .then(|| leani_retro_bal::Manifest::parse(&bytes).ok())
+            .flatten()
+            .filter(|manifest| manifest.chain_id == release.chain_id)
+        else {
+            return Ok(None);
+        };
+        names.extend(
+            manifest
+                .files
+                .iter()
+                .flat_map(leani_retro_bal::ManifestFile::names)
+                .map(str::to_owned),
+        );
+    }
+    Ok(Some(names))
+}
+
+/// The era in the name of a corpus file at a bucket's root, as a corpus's
+/// writer names an era's file and its runs: `None` for another object.
+fn corpus_era(name: &str) -> Option<u64> {
+    let kind = Path::new(name).extension()?.to_str()?;
+    if name.contains('/') || !matches!(kind, "erarb" | "erarbs" | "erarbr") {
+        return None;
+    }
+    name.rsplit('-').nth(1)?.parse().ok()
 }
 
 /// Preserve the signatures of the previous release across the switch.
@@ -1118,28 +1166,38 @@ impl Uploaded {
     }
 }
 
-/// Remove from `bucket` the address and key indexes it holds that neither
-/// `named`, the names of the release just written, nor `previous`, those of
-/// the release it replaced, names: a newer index replaced each, and a node
-/// still on the previous release reads it until its next poll. An index's
-/// object or pieces go before the ledger forgets it, so a removal that stops
-/// halfway is finished by the next.
+/// Remove from `bucket` the address and key indexes and the runs of an era
+/// it holds that neither `named`, the names of the release just written,
+/// nor `previous`, those of the release it replaced, names: a newer index
+/// or a longer run or the era's file replaced each, and a node still on the
+/// previous release reads it until its next poll. A file's object or pieces
+/// go before the ledger forgets it, so a removal that stops halfway is
+/// finished by the next.
 async fn remove_replaced(
     bucket: &Bucket,
     named: &BTreeSet<String>,
     previous: &BTreeSet<String>,
     uploaded: &mut Uploaded,
 ) -> Result<()> {
+    // A corpus file goes only from the eras the release lists, and only
+    // when the previous release's corpus files are known.
+    let first = named
+        .iter()
+        .filter_map(|name| corpus_era(name))
+        .min()
+        .filter(|_| previous.iter().any(|name| corpus_era(name).is_some()));
     let replaced: Vec<String> = uploaded
         .names()
         .iter()
         .filter(|name| {
-            name.starts_with("periods/")
+            let index = name.starts_with("periods/")
                 && Path::new(name)
                     .extension()
-                    .is_some_and(|kind| kind == "index")
-                && !named.contains(*name)
-                && !previous.contains(*name)
+                    .is_some_and(|kind| kind == "index");
+            let run = corpus_era(name)
+                .zip(first)
+                .is_some_and(|(era, first)| era >= first);
+            (index || run) && !named.contains(*name) && !previous.contains(*name)
         })
         .cloned()
         .collect();
@@ -1170,10 +1228,7 @@ async fn remove_replaced(
             bucket.delete(&leani_archive::piece_name(&name, n)).await?;
         }
         uploaded.forget(&name)?;
-        tracing::info!(
-            name,
-            "removed from the bucket an index a newer one replaced"
-        );
+        tracing::info!(name, "removed from the bucket a file a newer one replaced");
     }
     Ok(())
 }
@@ -1183,9 +1238,9 @@ async fn remove_replaced(
 /// read from the archive's own files, then reconcile the corpus's
 /// `release.json` and its signature. A file or piece the bucket holds at
 /// its size is kept, since a published name holds the root or digest of its
-/// bytes. Once the release is up, the address and key indexes the bucket
-/// holds that neither it nor the release it replaces names are removed
-/// there. Returns the upload count, the files already held and whether
+/// bytes. Once the release is up, the address and key indexes and the runs
+/// the bucket holds that neither it nor the release it replaces names are
+/// removed there. Returns the upload count, the files already held and whether
 /// either release object was written.
 ///
 /// # Errors
@@ -1231,7 +1286,7 @@ pub(super) async fn upload_release(
     {
         tracing::warn!(
             error = format!("{error:#}"),
-            "could not remove the indexes a newer one replaced"
+            "could not remove the files a newer one replaced"
         );
     }
     Ok((count + written, held.len(), written > 0))
@@ -1837,6 +1892,51 @@ pub(super) mod tests {
         assert_eq!(*uploaded.names(), BTreeSet::from([previous.to_owned()]));
     }
 
+    /// A run of the era being written that neither the release being
+    /// published nor the one before names leaves the bucket, as a file of
+    /// another root for an era they list does; files of eras before the
+    /// release's first stay, and all stay while the previous release's
+    /// corpus files are unknown.
+    #[tokio::test]
+    async fn a_run_no_release_names_leaves_the_bucket() {
+        let (endpoint, objects, _) = bucket().await;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let bucket = sepolia(&endpoint);
+        let prefix = "leani-archive/v1/ethereum-sepolia/";
+        let [before, era, shorter, sidecar, run, longer] = [
+            "sepolia-00001-aa.erarb",
+            "sepolia-00002-bb.erarb",
+            "sepolia-00003-cc.erarb",
+            "sepolia-00003-cc.erarbs",
+            "sepolia-00003-dd.erarb",
+            "sepolia-00003-ee.erarb",
+        ];
+        let all = [before, era, shorter, sidecar, run, longer];
+        let mut uploaded = Uploaded::open(directory.path(), &bucket).expect("ledger");
+        for name in all {
+            uploaded.add(name.to_owned()).expect("add");
+        }
+        objects
+            .lock()
+            .expect("objects")
+            .extend(all.map(|key| (format!("{prefix}{key}"), b"bytes".to_vec())));
+        let left = || -> Vec<String> { objects.lock().expect("objects").keys().cloned().collect() };
+
+        let named = BTreeSet::from([era.to_owned(), longer.to_owned()]);
+        remove_replaced(&bucket, &named, &BTreeSet::new(), &mut uploaded)
+            .await
+            .expect("remove");
+        assert_eq!(left().len(), all.len(), "the previous corpus is unknown");
+
+        let previous = BTreeSet::from([era.to_owned(), run.to_owned()]);
+        remove_replaced(&bucket, &named, &previous, &mut uploaded)
+            .await
+            .expect("remove");
+        let kept = [before, era, run, longer];
+        assert_eq!(left(), kept.map(|key| format!("{prefix}{key}")));
+        assert_eq!(*uploaded.names(), kept.map(str::to_owned).into());
+    }
+
     /// A bucket's redirect is not followed: its requests carry the bucket's
     /// signature and its files, which go to the bucket's endpoint alone.
     #[tokio::test]
@@ -1941,6 +2041,7 @@ pub(super) mod tests {
             periods: None,
             logs: None,
             locator: None,
+            open: None,
             provenance: BTreeMap::new(),
         };
         let bytes = serde_json::to_vec(&release).expect("release");

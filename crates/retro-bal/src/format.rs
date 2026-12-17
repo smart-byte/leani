@@ -27,6 +27,10 @@ pub const FORMAT: &str = "leani.retro-bal.erarb.v1";
 pub const LOGS_FORMAT: &str = "leani.retro-bal.logs.v1";
 /// Blocks per file, as in era and eraE files.
 pub const BLOCKS_PER_ERA: u64 = 8_192;
+/// Blocks per run of an era a [`CorpusWriter`] is writing, counted from the
+/// era's first block: the era's last run ends with the era.
+pub const RUN_BLOCKS: u64 = 1_024;
+const _: () = assert!(BLOCKS_PER_ERA.is_multiple_of(RUN_BLOCKS));
 /// Era files per period an archive compacts, counted from genesis.
 pub const PERIOD_ERAS: u64 = 32;
 /// Index bundles a manifest lists at most: 1,024 periods of [`PERIOD_ERAS`]
@@ -373,25 +377,28 @@ pub fn next_sequence(previous: u64) -> u64 {
         .max(previous.saturating_add(1))
 }
 
-/// Appends executed blocks to a corpus directory, one file per era. A file
-/// for a partial era is written by [`CorpusWriter::flush`], and replaced
-/// when later blocks complete the era. The era's blocks wait in memory,
-/// grouped by key: about the size of its file decoded.
+/// Appends executed blocks to a corpus directory, one file per era. An era
+/// being written is a file per run of [`RUN_BLOCKS`] blocks:
+/// [`CorpusWriter::flush`] writes the run it is in, replacing the file an
+/// earlier flush wrote of it, and the era's last block merges its runs into
+/// the era's file, the one a single write of all its blocks writes. The
+/// run's blocks wait in memory, grouped by key: about the size of its file
+/// decoded.
 #[derive(Debug)]
 pub struct CorpusWriter {
     directory: PathBuf,
     network: String,
     manifest: Manifest,
-    pending: Option<PendingEra>,
-    /// A partial era's file that the pending blocks extend.
+    pending: Option<PendingRun>,
+    /// An unfinished run's file that the pending blocks extend.
     replaces: Option<ManifestFile>,
 }
 
-/// The blocks of the era being written.
+/// The blocks of the run being written.
 #[derive(Debug)]
-struct PendingEra {
+struct PendingRun {
     content: EraContent,
-    /// Whether blocks arrived since the era's file was last written.
+    /// Whether blocks arrived since the run's file was last written.
     unwritten: bool,
 }
 
@@ -595,15 +602,17 @@ pub fn merge_runs(
 impl CorpusWriter {
     /// Open the corpus in `directory` to continue at `next_block`, keeping
     /// what concerns `owners` and `contracts`, or everything when both are
-    /// empty. The file a replay wrote before it last committed its state
-    /// reaches past it: it is cut back to `next_block`. A partial last era
-    /// is reloaded so the era is written as one file.
+    /// empty. The files a replay wrote before it last committed its state
+    /// reach past it: the corpus is cut back to `next_block`. An unfinished
+    /// last run is reloaded so the next flush replaces its file, and an era
+    /// a stop left as runs is merged into its file.
     ///
     /// # Errors
     ///
     /// Returns an error when the corpus belongs to another chain or keeps
-    /// other owners or contracts, ends before `next_block - 1`, holds more
-    /// than one file past it, which no crash leaves, or cannot be read.
+    /// other owners or contracts, ends before `next_block - 1`, reaches
+    /// past the era a commit ends in, which no crash leaves, or cannot be
+    /// read.
     pub fn open(
         directory: &Path,
         network: &str,
@@ -713,11 +722,18 @@ impl CorpusWriter {
         {
             ahead.extend(manifest.files.pop());
         }
-        if ahead.len() > 1 {
+        // A commit ends with its era at the latest, and the blocks after it
+        // are written while it is pending: up to the next era's end.
+        let reached = next_block.div_ceil(BLOCKS_PER_ERA);
+        if let Some(beyond) = ahead
+            .iter()
+            .find(|file| file.first_block / BLOCKS_PER_ERA > reached)
+        {
             return Err(CorpusError::Manifest(format!(
-                "the corpus holds {} files past block {}, which the state has not executed: \
-                 it was not written from this state",
-                ahead.len(),
+                "the corpus holds blocks {} to {}, more than an era past block {}, the last \
+                 the state has executed: it was not written from this state",
+                beyond.first_block,
+                beyond.last_block,
                 next_block.saturating_sub(1)
             )));
         }
@@ -731,7 +747,7 @@ impl CorpusWriter {
                 )));
             }
             let kept = next_block - 1;
-            if kept % BLOCKS_PER_ERA == BLOCKS_PER_ERA - 1 && last.last_block == kept {
+            if kept % RUN_BLOCKS == RUN_BLOCKS - 1 && last.last_block == kept {
                 manifest.files.push(last);
             } else {
                 // The file still holds every reloaded block.
@@ -742,7 +758,7 @@ impl CorpusWriter {
                     manifest.chain_id,
                     kept,
                 )?
-                .map(|content| PendingEra {
+                .map(|content| PendingRun {
                     content,
                     unwritten: false,
                 });
@@ -758,27 +774,35 @@ impl CorpusWriter {
                 remove_listed(directory, &file)?;
             }
         }
-        Ok(Self {
+        let mut writer = Self {
             directory: directory.to_owned(),
             network: network.to_owned(),
             manifest,
             pending,
             replaces,
-        })
+        };
+        if writer.pending.is_none()
+            && let Some(last) = writer.manifest.files.last()
+            && last.last_block % BLOCKS_PER_ERA == BLOCKS_PER_ERA - 1
+        {
+            writer.merge_era(last.last_block / BLOCKS_PER_ERA)?;
+        }
+        Ok(writer)
     }
 
-    /// Add the next block, writing its era's file once the era is complete.
+    /// Add the next block, writing its run's file once the run is complete
+    /// and its era's file once the era is.
     ///
     /// # Errors
     ///
     /// Returns an error for a block that does not follow the last one or
-    /// whose diffs are malformed, and when the file or manifest cannot be
+    /// whose diffs are malformed, and when a file or the manifest cannot be
     /// written.
     pub fn push(&mut self, block: &RetroBlock) -> Result<(), CorpusError> {
         let expected = self
             .pending
             .as_ref()
-            .and_then(|era| era.content.last())
+            .and_then(|run| run.content.last())
             .map(|(number, hash)| (number + 1, hash))
             .or_else(|| {
                 self.manifest
@@ -794,36 +818,39 @@ impl CorpusWriter {
                 block.number
             )));
         }
-        let era = self.pending.get_or_insert_with(|| PendingEra {
+        let run = self.pending.get_or_insert_with(|| PendingRun {
             content: EraContent::new(block),
             unwritten: false,
         });
-        era.content
+        run.content
             .add(block)
             .map_err(|reason| CorpusError::Invalid {
                 path: self.directory.clone(),
                 reason,
             })?;
-        era.unwritten = true;
-        if block.number % BLOCKS_PER_ERA == BLOCKS_PER_ERA - 1 {
+        run.unwritten = true;
+        if block.number % RUN_BLOCKS == RUN_BLOCKS - 1 {
             self.flush()?;
+        }
+        if block.number % BLOCKS_PER_ERA == BLOCKS_PER_ERA - 1 {
+            self.merge_era(block.number / BLOCKS_PER_ERA)?;
         }
         Ok(())
     }
 
-    /// Write the pending blocks' file, for a partial era too, and the
-    /// manifest naming it; a partial era's file is replaced by the next
+    /// Write the pending blocks' file, for an unfinished run too, and the
+    /// manifest naming it; an unfinished run's file is replaced by the next
     /// flush. Without blocks since the last flush it writes nothing.
     ///
     /// # Errors
     ///
     /// Returns an error when the file or manifest cannot be written.
     pub fn flush(&mut self) -> Result<(), CorpusError> {
-        let Some(era) = self.pending.as_mut().filter(|era| era.unwritten) else {
+        let Some(run) = self.pending.as_mut().filter(|run| run.unwritten) else {
             return Ok(());
         };
         let Some(entry) = write_era(
-            &era.content,
+            &run.content,
             &self.directory,
             &self.network,
             self.manifest.chain_id,
@@ -831,8 +858,8 @@ impl CorpusWriter {
         else {
             return Ok(());
         };
-        let complete = entry.last_block % BLOCKS_PER_ERA == BLOCKS_PER_ERA - 1;
-        era.unwritten = false;
+        let complete = entry.last_block % RUN_BLOCKS == RUN_BLOCKS - 1;
+        run.unwritten = false;
         let replaced = self.replaces.take();
         if let Some(replaced) = &replaced {
             self.manifest
@@ -846,11 +873,53 @@ impl CorpusWriter {
         {
             remove_listed(&self.directory, &replaced)?;
         }
-        // A partial era stays pending, so the era ends as one file.
+        // An unfinished run stays pending, so its next file holds it whole.
         if complete {
             self.pending = None;
         } else {
             self.replaces = Some(entry);
+        }
+        Ok(())
+    }
+
+    /// Merge the files the manifest lists of `era`, its last, into the
+    /// era's file once they hold it in several, and remove them.
+    fn merge_era(&mut self, era: u64) -> Result<(), CorpusError> {
+        let start = self
+            .manifest
+            .files
+            .partition_point(|file| file.first_block / BLOCKS_PER_ERA < era);
+        let listed = &self.manifest.files[start..];
+        if listed.len() < 2 {
+            return Ok(());
+        }
+        let runs = listed
+            .iter()
+            .map(|run| EraFile::open(&self.directory.join(&run.name), &run.root))
+            .collect::<Result<Vec<_>, _>>()?;
+        let reads = listed
+            .iter()
+            .map(|run| {
+                run.reads
+                    .as_ref()
+                    .map(|reads| {
+                        crate::ReadsFile::open(&self.directory.join(&reads.name), &reads.root)
+                    })
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let merged = merge_runs(&runs, &reads, &self.directory, &self.network)?;
+        let kept: Vec<String> = merged.names().map(str::to_owned).collect();
+        let retired: Vec<ManifestFile> = self
+            .manifest
+            .files
+            .splice(start.., std::iter::once(merged))
+            .collect();
+        self.manifest.write(&self.directory)?;
+        for name in retired.iter().flat_map(ManifestFile::names) {
+            if !kept.iter().any(|kept| kept == name) {
+                remove_file(&self.directory.join(name))?;
+            }
         }
         Ok(())
     }
@@ -863,9 +932,10 @@ impl CorpusWriter {
     /// Returns an error when `block` is not the corpus's last written block,
     /// whose hash is not `hash`, or the manifest cannot be written.
     pub fn anchor(&mut self, block: u64, hash: BlockHash) -> Result<(), CorpusError> {
-        // A partial era reloaded on open is listed again only once written.
-        if let Some(era) = self.pending.as_mut() {
-            era.unwritten = true;
+        // An unfinished run reloaded on open is listed again only once
+        // written.
+        if let Some(run) = self.pending.as_mut() {
+            run.unwritten = true;
         }
         self.flush()?;
         let last = self
@@ -890,7 +960,7 @@ impl CorpusWriter {
     pub fn next_block(&self) -> Option<u64> {
         self.pending
             .as_ref()
-            .and_then(|era| era.content.last())
+            .and_then(|run| run.content.last())
             .map(|(number, _)| number + 1)
             .or_else(|| self.manifest.files.last().map(|file| file.last_block + 1))
     }
@@ -1005,18 +1075,20 @@ pub fn place_rooted(
 /// reads file.
 pub(crate) fn remove_listed(directory: &Path, listed: &ManifestFile) -> Result<(), CorpusError> {
     for name in listed.names() {
-        let path = directory.join(name);
-        match fs::remove_file(&path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                return Err(CorpusError::Io {
-                    path,
-                    source: error,
-                });
-            }
-            _ => {}
-        }
+        remove_file(&directory.join(name))?;
     }
     Ok(())
+}
+
+/// Remove the file at `path`, or find it gone.
+fn remove_file(path: &Path) -> Result<(), CorpusError> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(CorpusError::Io {
+            path: path.to_owned(),
+            source: error,
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// Write one e2store record and return its size.

@@ -32,7 +32,8 @@ pub(super) fn read_pointer(path: &Path, limit: usize) -> Result<Vec<u8>> {
 }
 
 /// Write `release.json` in `corpus`, the release of its whole eras up to its
-/// anchor, with `periods` and `logs` cut to them, each manifest copied next
+/// anchor, with `periods` and `logs` cut to them, and of the runs of the era
+/// being written up to the anchor as its open era, each manifest copied next
 /// to itself under the name its digest gives it. Copies of earlier releases
 /// stay, so a node reading one finds its parts while the next goes up. The
 /// genesis hash is block 0's, or for a corpus continuing a base the one of
@@ -69,19 +70,13 @@ pub(super) fn release_held(
         .clone();
     let anchor = anchor_of(corpus, &manifest, head.last_block)?;
     let genesis = genesis_hash(corpus, &manifest, &whole[0])?;
+    let open = open_era(&manifest, &head, anchor.block)?;
     manifest.files = whole;
     // The release's head stands for the anchor, which may lie in an era it
     // leaves out; its provenance names the anchor.
     manifest.anchor = None;
     let path = corpus.join(leani_archive::RELEASE);
-    let previous = match fs::read(&path) {
-        Ok(bytes) => Some(
-            Release::parse(&bytes)
-                .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?,
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
-    };
+    let previous = held_release(&path)?;
     let corpus_part = part(
         corpus,
         PartKind::Corpus,
@@ -109,6 +104,11 @@ pub(super) fn release_held(
         block: head.last_block,
         hash: head.last_hash,
     };
+    let previous_open = previous
+        .as_ref()
+        .filter(|previous| previous.head == released_head)
+        .and_then(|previous| previous.open.as_ref());
+    let open_part = open_part(corpus, previous_open, open)?;
     let unchanged = |previous: &Release| {
         previous.head == released_head
             && previous.corpus == corpus_part
@@ -123,6 +123,7 @@ pub(super) fn release_held(
     if let Some(previous) = &previous
         && unchanged(previous)
         && previous.locator == locator_part
+        && previous.open == open_part
     {
         info!(
             release = %path.display(),
@@ -146,6 +147,7 @@ pub(super) fn release_held(
         periods: periods_part,
         logs: logs_part,
         locator: locator_part,
+        open: open_part,
         provenance: provenance(&anchor),
     };
     replace_synced(&path, &serde_json::to_vec_pretty(&release)?)?;
@@ -156,6 +158,92 @@ pub(super) fn release_held(
         "wrote the release: sign it before publishing it"
     );
     Ok(Exit::Success)
+}
+
+/// The release at `path`, `None` when there is none.
+fn held_release(path: &Path) -> Result<Option<leani_archive::Release>> {
+    match fs::read(path) {
+        Ok(bytes) => leani_archive::Release::parse(&bytes)
+            .map(Some)
+            .map_err(|error| anyhow::anyhow!("{}: {error}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+/// The open era of a release of the corpus `manifest` that ends at `head`:
+/// the runs after it up to block `anchor`, as a corpus manifest continuing
+/// `head`, or `None` when the corpus holds none. A run that reaches past the
+/// anchor is left out, with those after it.
+fn open_era(manifest: &Manifest, head: &ManifestFile, anchor: u64) -> Result<Option<Manifest>> {
+    let files: Vec<ManifestFile> = manifest
+        .files
+        .iter()
+        .filter(|file| file.first_block > head.last_block && file.last_block <= anchor)
+        .cloned()
+        .collect();
+    if files.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Manifest {
+        base: Some(leani_retro_bal::ManifestBase {
+            name: head.name.clone(),
+            last_block: head.last_block,
+            last_hash: head.last_hash,
+            content_root: head
+                .content_root
+                .context("the corpus's last whole era names no content root")?,
+        }),
+        anchor: None,
+        bundles: Vec::new(),
+        files,
+        ..manifest.clone()
+    }))
+}
+
+/// The part of `open`, the open era of a release of `corpus`, written as
+/// [`part`] writes one, after `previous`, the open era of the release it
+/// replaces where that one has the same head.
+///
+/// # Errors
+///
+/// Returns an error for an open era that ends before the previous one's:
+/// a node that read the previous release would lose blocks it answered.
+fn open_part(
+    corpus: &Path,
+    previous: Option<&leani_archive::ReleasePart>,
+    open: Option<Manifest>,
+) -> Result<Option<leani_archive::ReleasePart>> {
+    let reaches = open
+        .as_ref()
+        .and_then(|open| open.files.last())
+        .map(|last| last.last_block);
+    if let Some(reached) = previous.and_then(|part| last_block_of(corpus, part))
+        && reaches.is_none_or(|reaches| reaches < reached)
+    {
+        anyhow::bail!(
+            "the corpus is anchored before block {reached}, where the release it would replace \
+             ends its open era: replay the corpus to a block whose hash is known"
+        );
+    }
+    open.map(|open| {
+        part(
+            corpus,
+            leani_archive::PartKind::Open,
+            previous,
+            open,
+            |manifest| &mut manifest.sequence,
+        )
+    })
+    .transpose()
+}
+
+/// The last block of the corpus manifest `part` names in `directory`:
+/// `None` when the copy is gone.
+fn last_block_of(directory: &Path, part: &leani_archive::ReleasePart) -> Option<u64> {
+    let name = Path::new(&part.name).file_name()?;
+    let listed = Manifest::parse(&fs::read(directory.join(name)).ok()?).ok()?;
+    listed.files.last().map(|file| file.last_block)
 }
 
 /// The genesis hash a release of the corpus `manifest` in `corpus` names:

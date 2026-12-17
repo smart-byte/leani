@@ -217,8 +217,9 @@ leani archive generate --dir /srv/leani/archive --state /srv/leani/state
 ```
 
 With `--follow` it keeps the archive at the chain's newest finalized block:
-it runs every step again each `--every`, 10 minutes by default, first
-writing the eraE files of the eras finalized since into the mirror folder
+it runs every step again after a pause of `--every`, a minute by default,
+so each block the chain finalizes, every 6.4 minutes on Mainnet, is released
+within minutes, first writing the eraE files of the eras finalized since into the mirror folder
 `--erae-endpoint` names, as `leani erae export` does, from execution P2P
 checked against the verified finality of `--config`. Logs, the locator and a
 base's head come from those files, so the folder starts as a copy of the
@@ -657,7 +658,8 @@ catches a file spoiled on disk or in a copy, or built wrong, before any node
 does; a sidecar's rebuild holds an entry per key, as its build did.
 
 Then it writes `release.json` over the corpus's whole eras up to its anchor,
-the block a replay ended at with a hash it checked, copies each manifest next
+the block a replay ended at with a hash it checked, with the runs of the era
+being written up to that block as its open era, copies each manifest next
 to itself under the name its digest gives it, and signs the release with the
 key file, which holds the 32-byte key in hex and is readable by its owner
 alone. Last, it lays out in `--out`, another directory than those, every file

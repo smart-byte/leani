@@ -345,8 +345,10 @@ as filtered material, declared complete for the owners and contracts and for
 no other account. A corpus that keeps every account answers a request for
 some addresses from their keys alone, as material declared complete for those
 addresses. Files follow each other without gaps and each lies
-within one era. The last file may hold a partial era; a later write rewrites
-the era as one file.
+within one era. The era a corpus is writing is a file per run of 1,024
+blocks, counted from the era's first block, of which a later write rewrites
+only the last; the write of the era's last block merges the runs into the
+era's one file, the file one write of the whole era gives, root for root.
 
 A corpus starts at genesis or continues a base. A replay that starts from a
 published base writes `base`: the base's name, last block, last hash and
@@ -365,10 +367,10 @@ corpus back below its anchor drops it.
 
 A replay writes a file before it commits its state, so after a crash the
 corpus may hold one file the state has not executed: the next replay cuts
-the corpus back to the state's head. While it runs, the blocks of the era it
+the corpus back to the state's head. While it runs, the blocks of the run it
 has not finished wait in memory, grouped by key, about the decoded size of
-the era's file; each commit writes them as the era's partial file. A corpus
-further ahead, or a state ahead of an empty corpus, belongs to another replay
+the run's file; each commit writes them as that file. A corpus more than an
+era ahead, or a state ahead of an empty corpus, belongs to another replay
 and is refused.
 
 ## Periods and bases
@@ -574,6 +576,14 @@ generation of it, and `release.json.sig`:
 
 `locator`, when the release has one, is the hash locator's part, published in
 `locator/`; a release without a locator leaves the field out.
+
+`open`, when the release has one, is the part of the era its publisher is
+writing, `open-<digest>.json` at the root: a corpus manifest of the era's
+runs up to the block the replay anchored, whose `base` names the corpus's
+last file. A reader refuses one that does not continue that file for the
+same accounts, and reads its runs as the corpus's last files. The periods,
+the logs, the locator and the indexes end with the corpus's whole eras; a
+release that only extends the open era changes no other part.
 
 `head` is the corpus's last block, which ends a whole era, at or below the
 block its replay anchored it at, and its hash. Each part is a manifest named

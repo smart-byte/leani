@@ -14,8 +14,8 @@ use leani_primitives::{
 };
 use leani_retro_bal::{
     AddressIndex, BLOCKS_PER_ERA, Change, ChangeValue, Compaction, CorpusError, CorpusWriter,
-    EraFile, Field, Listing, MANIFEST, Manifest, ManifestFile, ReadsFile, RecordCache,
-    RetroBalSource, RetroBlock, compact_eras, merge_runs, write_address_index,
+    EraFile, Field, Listing, MANIFEST, Manifest, ManifestFile, RUN_BLOCKS, ReadsFile, RecordCache,
+    RetroBalSource, RetroBlock, RunWriter, compact_eras, merge_runs, write_address_index,
 };
 use leani_source_api::{
     DataRequest, FieldProjection, FilterSet, HistorySource as _, SourceBudget, SourceError,
@@ -881,6 +881,191 @@ fn runs_of_an_era_merge_into_the_eras_file() {
         merge_runs(&[open(0), open(2)], &[None, None], out.path(), "mainnet").is_err(),
         "runs with a gap"
     );
+}
+
+/// A corpus writer of everything for Mainnet in `directory`, continuing at
+/// `next`.
+fn mainnet_writer(directory: &std::path::Path, next: u64) -> CorpusWriter {
+    CorpusWriter::open(
+        directory,
+        "mainnet",
+        1,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        next,
+    )
+    .expect("writer")
+}
+
+/// The block ranges of the files `writer` lists.
+fn ranges(writer: &CorpusWriter) -> Vec<(u64, u64)> {
+    writer
+        .manifest()
+        .files
+        .iter()
+        .map(|file| (file.first_block, file.last_block))
+        .collect()
+}
+
+/// How many era files `directory` holds.
+fn era_files(directory: &std::path::Path) -> usize {
+    std::fs::read_dir(directory)
+        .expect("list")
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .is_ok_and(|entry| entry.path().extension().is_some_and(|ext| ext == "erarb"))
+        })
+        .count()
+}
+
+/// An era being written is a file per run of its blocks: a flush rewrites
+/// the run it is in and leaves the earlier ones, and the era's end merges
+/// them into the file one write of all its blocks writes.
+#[test]
+fn an_open_era_is_written_as_runs_that_end_as_its_file() {
+    const ERA: u64 = BLOCKS_PER_ERA;
+    let directory = tempfile::tempdir().expect("tempdir");
+    let mut writer = mainnet_writer(directory.path(), ERA);
+    for number in ERA..ERA + 2 * RUN_BLOCKS + 10 {
+        writer.push(&block(number)).expect("push");
+    }
+    writer.flush().expect("flush");
+    assert_eq!(
+        ranges(&writer),
+        [
+            (ERA, ERA + RUN_BLOCKS - 1),
+            (ERA + RUN_BLOCKS, ERA + 2 * RUN_BLOCKS - 1),
+            (ERA + 2 * RUN_BLOCKS, ERA + 2 * RUN_BLOCKS + 9)
+        ]
+    );
+    let finished = writer.manifest().files[..2].to_vec();
+    for number in ERA + 2 * RUN_BLOCKS + 10..ERA + 2 * RUN_BLOCKS + 20 {
+        writer.push(&block(number)).expect("push");
+    }
+    writer.flush().expect("flush");
+    assert_eq!(writer.manifest().files[..2], finished);
+    assert_eq!(
+        ranges(&writer)[2],
+        (ERA + 2 * RUN_BLOCKS, ERA + 2 * RUN_BLOCKS + 19)
+    );
+    assert_eq!(
+        era_files(directory.path()),
+        3,
+        "the run's earlier file is gone"
+    );
+
+    for number in ERA + 2 * RUN_BLOCKS + 20..2 * ERA {
+        writer.push(&block(number)).expect("push");
+    }
+    let straight = tempfile::tempdir().expect("tempdir");
+    let mut whole = RunWriter::new("mainnet", 1);
+    for number in ERA..2 * ERA {
+        whole.push(&block(number)).expect("push");
+    }
+    let whole = whole
+        .write(straight.path())
+        .expect("write")
+        .expect("a file");
+    assert_eq!(writer.manifest().files, [whole]);
+    assert_eq!(era_files(directory.path()), 1, "the runs are gone");
+}
+
+/// A writer opened inside a run reloads that run alone, and drops the runs
+/// after it, which the state has not executed.
+#[test]
+fn a_corpus_of_runs_is_cut_back_to_the_state() {
+    const ERA: u64 = BLOCKS_PER_ERA;
+    let directory = tempfile::tempdir().expect("tempdir");
+    let mut writer = mainnet_writer(directory.path(), ERA);
+    for number in ERA..ERA + 2 * RUN_BLOCKS + 50 {
+        writer.push(&block(number)).expect("push");
+    }
+    writer.flush().expect("flush");
+    drop(writer);
+    let mut writer = mainnet_writer(directory.path(), ERA + RUN_BLOCKS + 101);
+    for number in ERA + RUN_BLOCKS + 101..ERA + RUN_BLOCKS + 110 {
+        writer.push(&block(number)).expect("push");
+    }
+    writer.flush().expect("flush");
+    assert_eq!(
+        ranges(&writer),
+        [
+            (ERA, ERA + RUN_BLOCKS - 1),
+            (ERA + RUN_BLOCKS, ERA + RUN_BLOCKS + 109)
+        ]
+    );
+    assert_eq!(era_files(directory.path()), 2);
+    let listed = &writer.manifest().files[1];
+    let run = EraFile::open(&directory.path().join(&listed.name), &listed.root).expect("run");
+    let blocks = run.read_blocks(1 << 30).expect("blocks");
+    assert_eq!(blocks.len(), 110);
+    assert_eq!(blocks.first(), Some(&block(ERA + RUN_BLOCKS)));
+    assert_eq!(blocks.last(), Some(&block(ERA + RUN_BLOCKS + 109)));
+
+    // A state at a run's end continues with the next run.
+    drop(writer);
+    let mut writer = mainnet_writer(directory.path(), ERA + RUN_BLOCKS);
+    writer.push(&block(ERA + RUN_BLOCKS)).expect("push");
+    writer.flush().expect("flush");
+    assert_eq!(
+        ranges(&writer),
+        [
+            (ERA, ERA + RUN_BLOCKS - 1),
+            (ERA + RUN_BLOCKS, ERA + RUN_BLOCKS)
+        ]
+    );
+}
+
+/// A stop between an era's last run and their merge leaves the era as runs:
+/// the writer that opens the corpus next merges them.
+#[test]
+fn an_era_left_as_runs_is_merged_when_the_corpus_opens() {
+    const ERA: u64 = BLOCKS_PER_ERA;
+    let directory = tempfile::tempdir().expect("tempdir");
+    let mut files = Vec::new();
+    let mut run = RunWriter::new("mainnet", 1);
+    for number in ERA..2 * ERA {
+        run.push(&block(number)).expect("push");
+        if number % RUN_BLOCKS == RUN_BLOCKS - 1 {
+            files.extend(run.write(directory.path()).expect("write"));
+        }
+    }
+    assert_eq!(files.len(), 8);
+    Manifest {
+        format: leani_retro_bal::FORMAT.to_owned(),
+        chain_id: 1,
+        sequence: 0,
+        piece_bytes: None,
+        bundles: Vec::new(),
+        base: None,
+        anchor: None,
+        owners: Vec::new(),
+        contracts: Vec::new(),
+        files,
+    }
+    .write(directory.path())
+    .expect("manifest");
+
+    let straight = tempfile::tempdir().expect("tempdir");
+    let mut whole = RunWriter::new("mainnet", 1);
+    for number in ERA..2 * ERA {
+        whole.push(&block(number)).expect("push");
+    }
+    let whole = whole
+        .write(straight.path())
+        .expect("write")
+        .expect("a file");
+    let writer = mainnet_writer(directory.path(), 2 * ERA);
+    assert_eq!(writer.manifest().files, std::slice::from_ref(&whole));
+    assert_eq!(
+        Manifest::read(directory.path())
+            .expect("read")
+            .expect("manifest")
+            .files,
+        [whole]
+    );
+    assert_eq!(era_files(directory.path()), 1);
 }
 
 /// Block `number` as the whole access list its header commits to holds it,
@@ -2228,23 +2413,14 @@ impl leani_retro_bal::RangeRead for Counted {
 /// Blocks of era 1 where the busy pool changes, past several units' worth.
 const BUSY: std::ops::RangeInclusive<u64> = BLOCKS_PER_ERA..=BLOCKS_PER_ERA + 2_999;
 
-/// The busy era's file, written by a corpus writer, opened through a reader
-/// that counts the bytes it takes.
+/// The busy blocks as one file, opened through a reader that counts the
+/// bytes it takes.
 fn busy_era(directory: &std::path::Path) -> (EraFile, std::sync::Arc<Counted>) {
-    let mut writer = CorpusWriter::open(
-        directory,
-        "mainnet",
-        1,
-        &BTreeSet::new(),
-        &BTreeSet::new(),
-        *BUSY.start(),
-    )
-    .expect("writer");
+    let mut writer = RunWriter::new("mainnet", 1);
     for number in BUSY {
         writer.push(&busy(number)).expect("push");
     }
-    writer.flush().expect("flush");
-    let file = writer.manifest().files[0].clone();
+    let file = writer.write(directory).expect("write").expect("a file");
     let path = directory.join(&file.name);
     let counted = std::sync::Arc::new(Counted {
         file: std::fs::File::open(&path).expect("open"),
