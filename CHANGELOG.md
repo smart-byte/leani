@@ -6,6 +6,12 @@ record, and documented RPC contracts.
 
 ## [Unreleased]
 
+### Changed
+
+- The build toolchain moves to Rust 1.100.1. Rebuilding the bundled Wasm
+  processors changes their BLAKE3 hashes. When replacing an installed module,
+  update its configured hash pin and rebuild its processor instance.
+
 ### Fixed
 
 - `serve` and `archive serve` notice that their data directory is gone, for
