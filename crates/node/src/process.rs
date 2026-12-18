@@ -5041,6 +5041,7 @@ impl leani_source_erae::KeptIndexes for KeptEraIndexes {
 fn configured_rpc_history_sources(
     config: &Config,
     kept: Option<&Arc<leani_archive::DiskCache>>,
+    open_blocks: Option<&std::sync::OnceLock<leani_source_erae::EraeSource>>,
 ) -> Result<Vec<std::sync::Arc<dyn leani_source_api::HistorySource>>> {
     use leani_source_api::HistorySource;
     use leani_source_archive::LocalArchiveSource;
@@ -5092,10 +5093,16 @@ fn configured_rpc_history_sources(
                 erae.priority = source.priority;
                 erae.allow_insecure_http = source.allow_insecure_http;
                 let erae = EraeSource::new(erae)?;
-                sources.push(std::sync::Arc::new(match kept {
+                let erae = match kept {
                     Some(kept) => erae.with_kept_indexes(Arc::new(KeptEraIndexes(kept.clone()))),
                     None => erae,
-                }));
+                };
+                if let Some(open_blocks) = open_blocks {
+                    // Only the first reads them: the sources are in the order
+                    // they are asked in.
+                    let _ = open_blocks.set(erae.clone());
+                }
+                sources.push(std::sync::Arc::new(erae));
             }
             crate::config::HistorySourceKind::AwsPublic => {
                 sources.push(aws_public_source(config, source)?);
@@ -6514,6 +6521,42 @@ pub(crate) struct ArchiveLocal {
     /// The tail the archive reads past its release: opened with the first
     /// release the node reads, and moved onto each newer one.
     tail: Arc<std::sync::OnceLock<Arc<leani_archive::Tail>>>,
+    /// The eraE source that reads the blocks of the release's open era: the
+    /// node's first one.
+    blocks: Arc<std::sync::OnceLock<leani_source_erae::EraeSource>>,
+}
+
+impl ArchiveLocal {
+    /// Have the eraE source read the blocks files `release` lists for the
+    /// runs of its open era, which the archive at `remote` publishes in
+    /// `erae/open/`, in place of those of the release before.
+    fn read_open_blocks(
+        &self,
+        remote: &url::Url,
+        release: &leani_archive::VerifiedRelease,
+    ) -> Result<()> {
+        use leani_primitives::{BlockHash, BlockNumber, BlockRange};
+
+        let Some(source) = self.blocks.get() else {
+            return Ok(());
+        };
+        let folder = remote.join("erae/open/")?;
+        let runs = release
+            .open_blocks()
+            .map(|(run, file)| {
+                Ok(leani_source_erae::RunFile {
+                    url: folder.join(&file.name)?,
+                    range: BlockRange::new(
+                        BlockNumber(run.first_block),
+                        BlockNumber(run.last_block),
+                    )?,
+                    last_hash: BlockHash::new(run.last_hash.0),
+                    pieces: file.pieces,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(source.set_runs(&runs)?)
+    }
 }
 
 /// The [`ArchiveLocal`] of the node `config` describes: nothing without a
@@ -6545,6 +6588,7 @@ fn archive_local(config: &Config) -> Result<ArchiveLocal> {
             .then(|| archive::managed_index(&config.data_dir)),
         tail_directory: Some(directory.join("tail")),
         tail: Arc::default(),
+        blocks: Arc::default(),
     })
 }
 
@@ -6821,6 +6865,7 @@ pub(crate) async fn refresh_release(
     if let (Some(logs), Some(next)) = (logs, next_logs) {
         logs.replace_logs_source(next);
     }
+    kept.read_open_blocks(&remote.url, &release)?;
     if let Some(index) = &kept.managed_index {
         archive::prune_bundles(index, &release.corpus.bundles);
     }
@@ -7428,18 +7473,30 @@ async fn serve_config(
     }));
     let kept = archive_local(config.get())?;
     let external_history_sources = if on_demand || config.get().raw_history.enabled {
-        configured_rpc_history_sources(config.get(), kept.cache.as_ref())?
+        configured_rpc_history_sources(config.get(), kept.cache.as_ref(), Some(&kept.blocks))?
     } else {
         Vec::new()
     };
     let archive = match config.get().archive.clone() {
         Some(archive) => {
             archive::raise_open_files(archive::ARCHIVE_OPEN_FILES);
-            Some(
-                open_archive(archive, expected_chain(config.get()), kept.clone(), None)
-                    .await
-                    .context("open the archive")?,
+            let opened = open_archive(
+                archive.clone(),
+                expected_chain(config.get()),
+                kept.clone(),
+                None,
             )
+            .await
+            .context("open the archive")?;
+            let release = kept
+                .release
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let (Some(remote), Some(release)) = (&archive.remote, release) {
+                kept.read_open_blocks(&remote.url, &release)?;
+            }
+            Some(opened)
         }
         None => None,
     };
@@ -7622,9 +7679,11 @@ async fn serve_config(
             .is_some_and(|archive| archive.remote.is_some())
             && let Some(follower) = &follower
             && let Some(anchors) = follower.anchors()
+            && let Some(archive) = &archive
         {
             rpc_sources.push(Arc::new(peer_history::PeerHistory::new(
                 follower.execution().clone(),
+                archive.clone(),
                 anchors,
             )));
         }
@@ -14862,7 +14921,7 @@ markets = ["ETH/USDT"]
             config.sources.history[0].manifest.as_deref(),
             Some(manifest.as_path())
         );
-        let sources = configured_rpc_history_sources(&config, None)
+        let sources = configured_rpc_history_sources(&config, None, None)
             .expect("the manifest beside the configuration opens");
         assert_eq!(sources.len(), 1);
     }
@@ -14909,7 +14968,7 @@ markets = ["ETH/USDT"]
         let cache = leani_archive::DiskCache::open(&directory.path().join("cache"), 1 << 20)
             .expect("cache");
 
-        let sources = configured_rpc_history_sources(&config, Some(&cache)).expect("sources");
+        let sources = configured_rpc_history_sources(&config, Some(&cache), None).expect("sources");
         let plan = sources[0]
             .plan(&leani_source_api::DataRequest {
                 chain_id: leani_primitives::ChainId(1),

@@ -1,13 +1,14 @@
 //! `leani erae export`: eraE files of finalized post-merge eras, read from
 //! execution P2P and proven from verified finality.
-use std::{path::Path, time::Instant};
+use std::{collections::BTreeSet, fs, path::Path, time::Instant};
 
 use anyhow::{Context, Result, bail};
-use leani_primitives::{BlockNumber, BlockRange};
+use leani_primitives::{BlockHash, BlockNumber, BlockRange};
 use leani_source_erae::{
     BLOCKS_PER_FILE,
     export::{
-        ArchiveFolder, EraProgress, ExportOptions, era_range, export_eras, first_post_merge_era,
+        ArchiveFolder, EraProgress, ExportOptions, era_range, export_eras, export_run,
+        first_post_merge_era, run_filename,
     },
 };
 use tokio_util::sync::CancellationToken;
@@ -97,6 +98,107 @@ pub(super) async fn run(config_path: &Path, out: &Path, to_era: Option<u64>) -> 
         eras = report.written.len(),
         to_era, "the archive folder is current"
     );
+    Ok(Exit::Success)
+}
+
+/// The name of the eraE file of `run`, a run of the era a corpus of
+/// `network` is writing.
+pub(super) fn run_name(network: &str, run: &leani_retro_bal::ManifestFile) -> Result<String> {
+    Ok(run_filename(
+        network,
+        BlockRange::new(BlockNumber(run.first_block), BlockNumber(run.last_block))?,
+        BlockHash::new(run.last_hash.0),
+    ))
+}
+
+/// Where the folder `out` assembles a run's file.
+const RUN_SCRATCH: &str = ".leani-export";
+
+/// Write into `out` the eraE file of each of `runs`, the runs of the era a
+/// corpus is writing, that it lacks, under its [`run_name`], and remove the
+/// files of other runs. A run that grew is read from peers again whole.
+pub(super) async fn export_runs(
+    config_path: &Path,
+    out: &Path,
+    runs: &[leani_retro_bal::ManifestFile],
+) -> Result<Exit> {
+    let config = Config::load(config_path)
+        .with_context(|| format!("load configuration {}", config_path.display()))?
+        .validate()
+        .map_err(|errors| anyhow::anyhow!(errors))?
+        .into_inner();
+    let chain = config.chain_entry()?;
+    exportable(&config, &chain)?;
+    let network = super::erae_network(&chain);
+    let scratch = out.join(RUN_SCRATCH);
+    fs::create_dir_all(&scratch).with_context(|| format!("create {}", scratch.display()))?;
+    let runs = runs
+        .iter()
+        .map(|run| {
+            let range = BlockRange::new(BlockNumber(run.first_block), BlockNumber(run.last_block))?;
+            Ok((range, run_name(network, run)?))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let names: BTreeSet<&str> = runs.iter().map(|(_, name)| name.as_str()).collect();
+    for entry in fs::read_dir(out).with_context(|| format!("read {}", out.display()))? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() && !names.contains(&*entry.file_name().to_string_lossy()) {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    let missing: Vec<_> = runs
+        .iter()
+        .filter(|(_, name)| !out.join(name).is_file())
+        .collect();
+    let Some((first, _)) = missing.first() else {
+        return Ok(Exit::Success);
+    };
+    let _data_dir_lock = crate::local_state::lock_runtime_directory(&config.data_dir).context(
+        "an eraE export needs a data directory no node uses: give it a configuration with its own data_dir",
+    )?;
+    let mut signals = ShutdownSignals::new()?;
+    let anchor = tokio::select! {
+        anchor = persisting_p2p_history_anchor(&config) => anchor.context("verify the finalized head")?,
+        signal = signals.recv() => { signal?; bail!("export cancelled while verifying the finalized head"); }
+    };
+    let persistent =
+        execution_p2p_source(&config, leani_source_api::NetworkTelemetry::default(), None)?;
+    let source = leani_source_p2p::RethP2pHistorySource::from_persistent_source(
+        persistent.as_ref().clone(),
+        BlockRange::new(first.start(), anchor.block.number)?,
+        anchor,
+    )?;
+    let cancellation = CancellationToken::new();
+    for (range, name) in missing {
+        let options = ExportOptions {
+            chunks_in_flight: config.budgets.history_pipeline.maximum_active_chunks,
+            budget: historical_source_budget(&config, *range),
+        };
+        let started = Instant::now();
+        let written = tokio::select! {
+            written = export_run(&source, *range, (&scratch, out, network), &options, &cancellation) => written?,
+            signal = signals.recv() => {
+                signal?;
+                cancellation.cancel();
+                bail!("export cancelled; the run in progress left no file, and the next run writes it");
+            }
+        };
+        // The corpus was replayed from the same finalized blocks.
+        if written.filename != *name {
+            fs::remove_file(out.join(&written.filename))?;
+            bail!(
+                "peers' block {} is not the one the corpus ends its run at",
+                range.end()
+            );
+        }
+        info!(
+            first = %range.start(),
+            last = %range.end(),
+            megabytes = written.bytes / 1_000_000,
+            seconds = started.elapsed().as_secs(),
+            "exported the run's blocks"
+        );
+    }
     Ok(Exit::Success)
 }
 

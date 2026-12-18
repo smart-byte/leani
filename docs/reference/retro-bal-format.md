@@ -589,6 +589,15 @@ the logs and the indexes end with the corpus's whole eras, and the locator
 covers the open era's blocks as well: a release that only extends the open
 era changes its locator and no other part.
 
+`open_blocks`, when the release has it, lists the headers, transactions and
+receipts of the open era's runs as eraE files: one `{ "name", "pieces" }` for
+each run of `open`, in their order, published in `erae/open/`. `name` is
+`<network>-<first block>-<last block>-<first four bytes of the last block's
+hash>.erae`, and `pieces` how many pieces, `<name>.0000` on, the file is
+stored as, 0 for a whole file. A reader refuses a list that is not of one
+file for each run, and checks each block it reads from them against the hash
+the run's state file gives the block.
+
 `head` is the corpus's last block, which ends a whole era, at or below the
 block its replay anchored it at, and its hash. Each part is a manifest named
 by the blake3 hash of its bytes, its digest, so a cache may keep it for good;

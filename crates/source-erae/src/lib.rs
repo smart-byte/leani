@@ -346,12 +346,25 @@ pub trait KeptIndexes: fmt::Debug + Send + Sync {
     fn keep(&self, key: [u8; 32], bytes: &[u8]);
 }
 
+/// The eraE file of a run of blocks of the era a mirror's publisher is
+/// writing, which no catalog lists.
+#[derive(Clone, Debug)]
+pub struct RunFile {
+    pub url: Url,
+    pub range: BlockRange,
+    pub last_hash: BlockHash,
+    /// How many pieces, `<url>.0000` on, the file is published as; 0 for a
+    /// whole file.
+    pub pieces: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct EraeSource {
     config: EraeConfig,
     descriptor: SourceDescriptor,
     client: Client,
     catalog: Arc<tokio::sync::Mutex<Option<CachedCatalog>>>,
+    runs: Arc<Mutex<Arc<Vec<CatalogObject>>>>,
     indexes: Arc<Mutex<VecDeque<CachedIndex>>>,
     kept_indexes: Option<Arc<dyn KeptIndexes>>,
     acquisition_metrics: Arc<Mutex<SourceAcquisitionMetrics>>,
@@ -396,6 +409,7 @@ impl EraeSource {
             descriptor,
             client,
             catalog: Arc::new(tokio::sync::Mutex::new(None)),
+            runs: Arc::default(),
             indexes: Arc::new(Mutex::new(VecDeque::new())),
             kept_indexes: None,
             acquisition_metrics: Arc::new(Mutex::new(SourceAcquisitionMetrics::default())),
@@ -408,6 +422,78 @@ impl EraeSource {
     pub fn with_kept_indexes(mut self, kept: Arc<dyn KeptIndexes>) -> Self {
         self.kept_indexes = Some(kept);
         self
+    }
+
+    /// Serve `runs`, in block order, for the blocks past the catalog's last
+    /// era, in place of the runs set before. The caller vouches for them as
+    /// for the mirror: a block they hold is checked against its own header
+    /// only.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a run whose URL names no file.
+    pub fn set_runs(&self, runs: &[RunFile]) -> Result<(), EraeError> {
+        let runs = runs
+            .iter()
+            .map(|run| {
+                let filename = run
+                    .url
+                    .path_segments()
+                    .and_then(|mut segments| segments.next_back())
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| EraeError::InvalidConfig(format!("{} names no file", run.url)))?
+                    .to_owned();
+                Ok(CatalogObject {
+                    label: redacted_url(&run.url),
+                    filename,
+                    locator: run.url.clone(),
+                    // No catalog names the file's SHA-256; its last block's
+                    // hash tells its bytes apart as well.
+                    checksum: run.last_hash.0,
+                    advertised_range: run.range,
+                    short_last_hash: [
+                        run.last_hash.0[0],
+                        run.last_hash.0[1],
+                        run.last_hash.0[2],
+                        run.last_hash.0[3],
+                    ],
+                    pieces: run.pieces,
+                    piece_bytes: Arc::default(),
+                })
+            })
+            .collect::<Result<Vec<_>, EraeError>>()?;
+        *self
+            .runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(runs);
+        Ok(())
+    }
+
+    fn runs(&self) -> Arc<Vec<CatalogObject>> {
+        Arc::clone(
+            &self
+                .runs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// Cover `request` from `catalog`, then from the runs past its last era.
+    fn plan_over(
+        &self,
+        catalog: &[CatalogObject],
+        request: &DataRequest,
+    ) -> Result<Vec<SourceChunk>, SourceError> {
+        let runs = self.runs();
+        let covered = catalog.last().map(|era| era.advertised_range.end());
+        plan_chunks(
+            &self.descriptor,
+            catalog.iter().chain(
+                runs.iter()
+                    .filter(|run| covered.is_none_or(|end| run.advertised_range.start() > end)),
+            ),
+            request,
+        )
     }
 
     fn record_physical_read(&self) {
@@ -685,10 +771,10 @@ impl EraeSource {
             .as_ref()
             .filter(|catalog| catalog.fetched_at.elapsed() < catalog.miss_refresh)
         {
-            return plan_chunks(&self.descriptor, &catalog.objects, request);
+            return self.plan_over(&catalog.objects, request);
         }
         let objects = self.refresh_catalog(&mut cached).await?;
-        let chunks = plan_chunks(&self.descriptor, &objects, request);
+        let chunks = self.plan_over(&objects, request);
         if let (Err(SourceError::MissingRange(_)), Some(catalog)) = (&chunks, cached.as_mut()) {
             catalog.miss_refresh = catalog.miss_refresh.saturating_mul(2).min(CATALOG_TTL);
         }
@@ -1360,7 +1446,7 @@ impl HistorySource for EraeSource {
             ));
         }
         let catalog = self.catalog(Some(CATALOG_TTL)).await?;
-        let chunks = match plan_chunks(&self.descriptor, &catalog, request) {
+        let chunks = match self.plan_over(&catalog, request) {
             Err(SourceError::MissingRange(_)) => self.replan_after_miss(request).await?,
             chunks => chunks?,
         };
@@ -1407,8 +1493,10 @@ impl HistorySource for EraeSource {
         // The chunk was planned from the cached catalog, so its age does not
         // matter here, and a failed refresh cannot fail the chunk.
         let catalog = self.catalog(None).await?;
+        let runs = self.runs();
         let object = catalog
             .iter()
+            .chain(runs.iter())
             .find(|object| object.filename == identity.filename)
             .cloned()
             .ok_or_else(|| SourceError::InvalidPlan("unknown eraE object".to_owned()))?;
@@ -1442,10 +1530,10 @@ impl HistorySource for EraeSource {
 }
 
 /// Cover `request` with chunks of at most 1,024 blocks from consecutive
-/// catalog objects.
-fn plan_chunks(
+/// objects of `catalog`.
+fn plan_chunks<'a>(
     descriptor: &SourceDescriptor,
-    catalog: &[CatalogObject],
+    catalog: impl IntoIterator<Item = &'a CatalogObject>,
     request: &DataRequest,
 ) -> Result<Vec<SourceChunk>, SourceError> {
     let mut chunks = Vec::new();

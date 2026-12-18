@@ -750,6 +750,7 @@ async fn named_indexes(bucket: &Bucket, bytes: &[u8]) -> Result<Option<BTreeSet<
     }
     names.extend(named_corpus(bucket, &release).await?.unwrap_or_default());
     names.extend(named_locator(bucket, &release).await?);
+    names.extend(blocks_names(&release));
     Ok(Some(names))
 }
 
@@ -1247,12 +1248,12 @@ impl Uploaded {
     }
 }
 
-/// Remove from `bucket` the address and key indexes, the runs of an era and
-/// the locator files it holds that neither `named`, the names of the release
-/// just written, nor `previous`, those of the release it replaced, names: a
-/// newer index, a longer run or the era's file, or a segment written again
-/// replaced each, and a node still on the previous release reads it until
-/// its next poll. A file's object or pieces go before the ledger forgets it,
+/// Remove from `bucket` the address and key indexes, the runs of an era with
+/// their blocks files, and the locator files it holds that neither `named`,
+/// the names of the release just written, nor `previous`, those of the
+/// release it replaced, names: a newer index, a longer run or the era's
+/// file, or a segment written again replaced each, and a node still on the
+/// previous release reads it until its next poll. A file's object or pieces go before the ledger forgets it,
 /// so a removal that stops halfway is finished by the next.
 async fn remove_replaced(
     bucket: &Bucket,
@@ -1284,7 +1285,10 @@ async fn remove_replaced(
                 .zip(first)
                 .is_some_and(|(era, first)| era >= first);
             let locator = located && name.starts_with("locator/");
-            (index || run || locator) && !named.contains(*name) && !previous.contains(*name)
+            let blocks = name.starts_with(&format!("{ERAE}{OPEN_BLOCKS}/"));
+            (index || run || locator || blocks)
+                && !named.contains(*name)
+                && !previous.contains(*name)
         })
         .cloned()
         .collect();
@@ -1357,7 +1361,8 @@ pub(super) async fn upload_release(
 
     let releases = release_names();
     let published = leani_archive::published(layout)?;
-    let named: BTreeSet<String> = published.iter().map(|(name, _)| name.clone()).collect();
+    let mut named: BTreeSet<String> = published.iter().map(|(name, _)| name.clone()).collect();
+    named.extend(blocks_names(&held_release(layout.corpus)?));
     let (held, missing): (Vec<_>, Vec<_>) = published
         .into_iter()
         .filter(|(name, _)| !releases.contains(name))
@@ -1460,6 +1465,50 @@ async fn ensure_digest(name: &str, path: &Path, digest: &str) -> Result<()> {
 /// Where a bucket keeps the eraE files of the archive's chain, a mirror
 /// with its catalog beside the archive's files.
 const ERAE: &str = "erae/";
+
+/// The folder of an eraE export folder, and of a bucket's `erae/`, that
+/// holds the eraE files of the runs of the era being written.
+pub(super) const OPEN_BLOCKS: &str = "open";
+
+/// The release `corpus` holds.
+fn held_release(corpus: &Path) -> Result<leani_archive::Release> {
+    let path = corpus.join(leani_archive::RELEASE);
+    let bytes = super::release::read_pointer(&path, leani_archive::RELEASE_LIMIT)?;
+    leani_archive::Release::parse(&bytes)
+        .map_err(|reason| anyhow::anyhow!("{}: {reason}", path.display()))
+}
+
+/// The names a bucket holds the blocks files `release` lists under.
+fn blocks_names(release: &leani_archive::Release) -> impl Iterator<Item = String> {
+    release
+        .open_blocks
+        .iter()
+        .map(|file| format!("{ERAE}{OPEN_BLOCKS}/{}", file.name))
+}
+
+/// Upload from `folder` the blocks files the release in `corpus` lists that
+/// `uploaded` lacks, each above a piece's size as its pieces.
+pub(super) async fn upload_blocks(
+    bucket: &Bucket,
+    corpus: &Path,
+    folder: &Path,
+    uploaded: &mut Uploaded,
+) -> Result<()> {
+    let release = held_release(corpus)?;
+    for (file, name) in release.open_blocks.iter().zip(blocks_names(&release)) {
+        if !uploaded.holds(&name) {
+            put_pieces(
+                bucket,
+                &name,
+                &folder.join(&file.name),
+                leani_archive::PIECE_BYTES,
+            )
+            .await?;
+            uploaded.add(name)?;
+        }
+    }
+    Ok(())
+}
 
 /// Upload the eraE files the export folder `folder` of `network`'s eras
 /// holds and the bucket's `erae/` catalog lacks, each once its bytes are the
@@ -2079,6 +2128,59 @@ pub(super) mod tests {
         assert_eq!(*uploaded.names(), kept.map(str::to_owned).into());
     }
 
+    /// A blocks file of a run that neither the release being published nor
+    /// the one before lists leaves the bucket; an era's eraE file stays.
+    #[tokio::test]
+    async fn a_blocks_file_no_release_lists_leaves_the_bucket() {
+        let (endpoint, objects, _) = bucket().await;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let bucket = sepolia(&endpoint);
+        let prefix = "leani-archive/v1/ethereum-sepolia/";
+        let all = [
+            "erae/open/sepolia-00008192-00008291-aaaaaaaa.erae",
+            "erae/open/sepolia-00008192-00008391-bbbbbbbb.erae",
+            "erae/open/sepolia-00008192-00008491-cccccccc.erae",
+            "erae/sepolia-00000-dddddddd.erae",
+        ];
+        let mut uploaded = Uploaded::open(directory.path(), &bucket).expect("ledger");
+        for name in all {
+            uploaded.add(name.to_owned()).expect("add");
+        }
+        objects
+            .lock()
+            .expect("objects")
+            .extend(all.map(|key| (format!("{prefix}{key}"), b"bytes".to_vec())));
+        let release = |name: &str| leani_archive::Release {
+            open_blocks: vec![leani_archive::BlocksFile {
+                name: name.strip_prefix("erae/open/").expect("name").to_owned(),
+                pieces: 0,
+            }],
+            ..serde_json::from_value(serde_json::json!({
+                "format": leani_archive::RELEASE_FORMAT,
+                "chain_id": 11_155_111,
+                "genesis_hash": alloy_primitives::B256::ZERO,
+                "sequence": 1,
+                "created": 1,
+                "head": { "block": 8_191, "hash": alloy_primitives::B256::ZERO },
+                "corpus": {
+                    "name": "manifest.json",
+                    "bytes": 1,
+                    "digest": alloy_primitives::B256::ZERO,
+                },
+            }))
+            .expect("release")
+        };
+        let named = blocks_names(&release(all[2])).collect();
+        let previous = blocks_names(&release(all[1])).collect();
+        remove_replaced(&bucket, &named, &previous, &mut uploaded)
+            .await
+            .expect("remove");
+        let kept = [all[1], all[2], all[3]];
+        let left: Vec<String> = objects.lock().expect("objects").keys().cloned().collect();
+        assert_eq!(left, kept.map(|key| format!("{prefix}{key}")));
+        assert_eq!(*uploaded.names(), kept.map(str::to_owned).into());
+    }
+
     /// A bucket's redirect is not followed: its requests carry the bucket's
     /// signature and its files, which go to the bucket's endpoint alone.
     #[tokio::test]
@@ -2184,6 +2286,7 @@ pub(super) mod tests {
             logs: None,
             locator: None,
             open: None,
+            open_blocks: Vec::new(),
             provenance: BTreeMap::new(),
         };
         let bytes = serde_json::to_vec(&release).expect("release");

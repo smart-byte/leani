@@ -53,8 +53,21 @@ pub fn era_filename(network: &str, era: u64, last: BlockHash) -> String {
     format!("{network}-{era:05}-{}.erae", hex::encode(&last.0[..4]))
 }
 
-/// An era file in its archive folder: its era, and its name, length and
-/// SHA-256 as the catalog lists them.
+/// The archive file name of the blocks `range` of one era on `network`, the
+/// era being written, from its last block's hash: the eras' names take whole
+/// eras only.
+#[must_use]
+pub fn run_filename(network: &str, range: BlockRange, last: BlockHash) -> String {
+    format!(
+        "{network}-{:08}-{:08}-{}.erae",
+        range.start().0,
+        range.end().0,
+        hex::encode(&last.0[..4])
+    )
+}
+
+/// A written file: the era of its blocks, and its name, length and SHA-256
+/// as the catalog lists an era's.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WrittenEra {
     pub era: u64,
@@ -147,8 +160,7 @@ pub async fn export_eras(
     Ok(ExportReport { written })
 }
 
-/// Write `era` into `folder`, reading several of its chunks at once and
-/// writing their frames in block order.
+/// Write `era` into `folder`.
 async fn export_era(
     source: &dyn HistorySource,
     folder: &ArchiveFolder,
@@ -156,10 +168,59 @@ async fn export_era(
     options: &ExportOptions,
     cancellation: &CancellationToken,
 ) -> Result<WrittenEra, ExportError> {
+    let writer = EraWriter::create(folder.scratch(), era)?;
+    let (scratch, out) = (folder.scratch(), folder.path());
+    write_blocks(
+        source,
+        writer,
+        era_range(era),
+        (scratch, out, &folder.network),
+        options,
+        cancellation,
+    )
+    .await
+}
+
+/// Write `range`, blocks of one era that is not whole yet, with the
+/// finalized blocks of `source` into `out` under its [`run_filename`],
+/// spooling in `scratch`.
+///
+/// # Errors
+///
+/// Returns the first source, block, or I/O error, after which no file
+/// remains.
+pub async fn export_run(
+    source: &dyn HistorySource,
+    range: BlockRange,
+    (scratch, out, network): (&Path, &Path, &str),
+    options: &ExportOptions,
+    cancellation: &CancellationToken,
+) -> Result<WrittenEra, ExportError> {
+    let writer = EraWriter::create_run(scratch, range)?;
+    write_blocks(
+        source,
+        writer,
+        range,
+        (scratch, out, network),
+        options,
+        cancellation,
+    )
+    .await
+}
+
+/// Fill `writer` with `range`, reading several of its chunks at once and
+/// writing their frames in block order, and finish its file in `out`.
+async fn write_blocks(
+    source: &dyn HistorySource,
+    mut writer: EraWriter,
+    range: BlockRange,
+    (scratch, out, network): (&Path, &Path, &str),
+    options: &ExportOptions,
+    cancellation: &CancellationToken,
+) -> Result<WrittenEra, ExportError> {
     let plan = source
-        .plan(&era_request(source.descriptor().chain_id, era))
+        .plan(&blocks_request(source.descriptor().chain_id, range))
         .await?;
-    let mut writer = EraWriter::create(folder.scratch(), era)?;
     let mut chunks = stream::iter(&plan.chunks)
         .map(|chunk| async move {
             source
@@ -174,20 +235,20 @@ async fn export_era(
             writer.push(&frame)?;
         }
     }
-    writer.finish(folder.scratch(), folder.path(), &folder.network)
+    writer.finish(scratch, out, network)
 }
 
-/// What an era file holds of each block.
+/// What a file holds of each block.
 const EXPORTED: CapabilitySet = CapabilitySet::of(Capability::Header)
     .with(Capability::Body)
     .with(Capability::Receipts)
     .with(Capability::Withdrawals);
 
-/// The request for the verified, finalized blocks of `era` on `chain_id`.
-fn era_request(chain_id: ChainId, era: u64) -> DataRequest {
+/// The request for the verified, finalized blocks `range` on `chain_id`.
+fn blocks_request(chain_id: ChainId, range: BlockRange) -> DataRequest {
     DataRequest {
         chain_id,
-        range: era_range(era),
+        range,
         required: EXPORTED,
         log_fields: LogFieldSet::NONE,
         allow_filtered: false,

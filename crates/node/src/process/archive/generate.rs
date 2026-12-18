@@ -324,7 +324,16 @@ impl Publish {
             return Ok(Exit::Failure);
         }
         upload::finish_switch(&self.bucket, dir, &self.key_file).await?;
-        release_held(dir, periods.as_deref(), logs.as_deref(), locator.as_deref())?;
+        let blocks = erae.map(|(folder, network)| (folder.join(upload::OPEN_BLOCKS), network));
+        release_held(
+            dir,
+            periods.as_deref(),
+            logs.as_deref(),
+            locator.as_deref(),
+            blocks
+                .as_ref()
+                .map(|(folder, network)| (folder.as_path(), *network)),
+        )?;
         let release_path = dir.join(leani_archive::RELEASE);
         sign_held(&self.key_file, std::slice::from_ref(&release_path))?;
         let layout = leani_archive::Layout {
@@ -348,6 +357,9 @@ impl Publish {
                     "published the eraE files of the eras the bucket lacked"
                 );
             }
+        }
+        if let Some((folder, _)) = &blocks {
+            upload::upload_blocks(&self.bucket, dir, folder, &mut uploaded).await?;
         }
         let (went_up, held, released) =
             upload::upload_release(&self.bucket, layout, &mut uploaded, PUBLISH_UPLOADS).await?;
@@ -397,6 +409,23 @@ impl Run {
             }
         }
         let ran = self.steps().await?;
+        if let Some(mirror) = self
+            .exports
+            .as_ref()
+            .filter(|_| matches!(ran, Exit::Success))
+        {
+            // A release lists the blocks of each run of the era being
+            // written beside its state.
+            let exported = Box::pin(crate::process::erae_export::export_runs(
+                &self.config,
+                &mirror.join(upload::OPEN_BLOCKS),
+                &super::release::open_runs(&self.dir)?,
+            ))
+            .await?;
+            if !matches!(exported, Exit::Success) {
+                return Ok(exported);
+            }
+        }
         match &self.publish {
             Some(publish) if matches!(ran, Exit::Success) => {
                 let erae = self

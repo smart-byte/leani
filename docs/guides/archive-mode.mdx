@@ -223,7 +223,10 @@ within minutes, first writing the eraE files of the eras finalized since into th
 `--erae-endpoint` names, as `leani erae export` does, from execution P2P
 checked against the verified finality of `--config`. Logs, the locator and a
 base's head come from those files, so the folder starts as a copy of the
-public mirror, which the follow continues. A run that fails is tried again
+public mirror, which the follow continues. For the era being written, which
+has no eraE file yet, it writes the blocks of each run as an eraE file into
+the folder's `open/`, a run that grew again whole; the release lists these
+files, and a node reads them until the era's file replaces them. A run that fails is tried again
 on the next. A following run builds no base, which would hold back its
 releases for as long as the base takes: build the one after the era holding
 January 1 with `leani archive generate base`. Run it as a service and publish what it writes with
@@ -319,8 +322,11 @@ node skips the bundle and cold reads fetch individual file indexes over the
 network. Headers, transactions and receipts come from the
 archive's own eraE mirror, its `erae/` folder, unless `--erae-endpoint` names
 another, then from the chain's public mirror and Xatu for the blocks they
-hold, and, while the node follows the chain, from its execution peers for
-blocks up to two eras below the newest finalized one. `--port` moves the listener,
+hold. The blocks of the era the publisher is writing come from the files the
+release lists, in the archive's `erae/open/`. While the node follows the
+chain, its execution peers are asked last: for a block the archive holds, up
+to two eras below its head, proven from the archive's hash of it, and for
+blocks past the archive up to two eras below the newest finalized one. `--port` moves the listener,
 and `--ws-port` (18546) and `--api-port` (18080) the websocket and leani's own
 API, so a second node runs beside another on one machine.
 `--threshold` sets how many of several signers must have signed a release.
@@ -839,8 +845,8 @@ each release, and `--publish-to` cannot be combined with `--to-block`. Without
 
 A run publishes only after every step succeeds. It first checks the files the
 bucket does not hold yet, and uploads nothing when one fails. It signs
-`release.json`, uploads missing eraE files when following, uploads the other
-files the bucket lacks and reconciles the release and its signatures. A
+`release.json`, uploads missing eraE files and the blocks files of the open
+era's runs when following, uploads the other files the bucket lacks and reconciles the release and its signatures. A
 missing signature or a change of keys takes effect on the next successful
 pass even between eras. Data files carry their root or digest in the name
 and use `Cache-Control: public, max-age=31536000, immutable`. The two
