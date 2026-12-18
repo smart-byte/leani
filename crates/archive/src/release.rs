@@ -10,7 +10,7 @@ use std::{
 };
 
 use alloy_primitives::{Address, B256};
-use leani_retro_bal::{BLOCKS_PER_ERA, Manifest, digest};
+use leani_retro_bal::{BLOCKS_PER_ERA, Manifest, RUN_BLOCKS, digest};
 use serde::{Deserialize, Serialize};
 
 use crate::{ArchiveError, LocatorManifest, Periods};
@@ -288,6 +288,18 @@ impl VerifiedRelease {
             {
                 return invalid(
                     "the release's open era does not continue its corpus's last file".to_owned(),
+                );
+            }
+            // A reader takes the corpus's piece size for every file it
+            // lists.
+            if open.files.len() as u64 > BLOCKS_PER_ERA / RUN_BLOCKS
+                || open.files.last().is_some_and(|last| {
+                    last.last_block > release.head.block.saturating_add(BLOCKS_PER_ERA)
+                })
+                || open.piece_bytes != corpus.piece_bytes
+            {
+                return invalid(
+                    "the release's open era is not the runs of the era after its head".to_owned(),
                 );
             }
             corpus.files.extend(open.files);

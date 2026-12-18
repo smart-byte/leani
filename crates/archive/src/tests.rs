@@ -459,6 +459,32 @@ fn a_tail_reads_as_one_corpus_of_all_its_blocks() {
     reads_as(&with_tail(&tail), &whole, &blocks);
 }
 
+/// A tail with no block past its release head checks a release of that
+/// head without reading a file of it: a node restarts on the release it
+/// kept while its server cannot be reached.
+#[test]
+fn an_empty_tail_checks_its_own_release_without_reading_it() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let corpus = corpus_to(&directory.path().join("corpus"), BLOCKS_PER_ERA - 1).to_owned();
+    let base = tail_base(&corpus);
+    let tail = Tail::open(&directory.path().join("tail"), "mainnet", 1, &base).expect("tail");
+    let archive = Archive::open(&corpus).expect("archive");
+    for entry in std::fs::read_dir(&corpus).expect("corpus") {
+        let path = entry.expect("entry").path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "erarb")
+        {
+            std::fs::remove_file(path).expect("remove");
+        }
+    }
+    assert!(
+        !tail
+            .check_rebase(&base, archive.corpus())
+            .expect("the release the tail continues")
+    );
+}
+
 /// A tail moves to a newer release head once each whole era the release
 /// covers holds the changes the release's file of it holds: it drops those
 /// files, and reads answer as before through the newer release, through the

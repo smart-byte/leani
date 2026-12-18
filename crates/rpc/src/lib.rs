@@ -10907,14 +10907,17 @@ mod tests {
             let answer = history(params.clone()).await;
             assert_eq!(answer["error"]["code"], code, "{params}: {answer}");
         }
-        // With the second era's file gone, a stepped read whose samples all
+        // With the second era's files gone, a stepped read whose samples all
         // lie in the first era still answers; a read through it fails.
-        let second = std::fs::read_dir(&corpus)
+        let second: Vec<_> = std::fs::read_dir(&corpus)
             .expect("corpus")
             .map(|entry| entry.expect("entry").path())
-            .find(|path| path.to_string_lossy().contains("-00001-"))
-            .expect("the second era's file");
-        std::fs::remove_file(&second).expect("remove");
+            .filter(|path| path.to_string_lossy().contains("-00001-"))
+            .collect();
+        assert!(!second.is_empty(), "the second era's files");
+        for file in second {
+            std::fs::remove_file(&file).expect("remove");
+        }
         let reopened = Arc::new(leani_archive::Archive::open(&corpus).expect("archive"));
         let fresh = configured_router(state.clone(), false, move |config| {
             config.state.archive = Some(reopened.into());

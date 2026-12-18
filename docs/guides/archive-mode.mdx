@@ -529,7 +529,7 @@ release that extends its open era publishes the buckets of that era again,
 not the whole locator, and transactions of the open era are found by hash. `leani archive publish` releases the corpus's own `locator`
 directory unless `--locator` names another, each bucket named by its digest,
 and a node reading the archive with no `[archive] locator` of its own reads
-the release's: one range read per segment, three at most, finds a hash. The
+the release's: one range read per segment, four at most, finds a hash. The
 node checks each range against chunk hashes the release commits to, read
 beside it, so bytes a server changed fail the lookup instead of hiding a
 transaction.

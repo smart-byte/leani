@@ -16,8 +16,7 @@ record, and documented RPC contracts.
   every minute instead of every ten, so an archive node's history ends
   minutes behind the chain's finalized block instead of up to an era, about
   27 hours on Mainnet. Replaced runs leave the bucket once neither the
-  release nor the one before names them. A node built before this reads the
-  whole eras of such a release and ignores its open era. The hash locator
+  release nor the one before names them. The hash locator
   keeps the newest era in a segment of its own, published again with each
   such release, so transactions and blocks of the open era are found by
   hash. A following run no longer builds the yearly base, which would hold

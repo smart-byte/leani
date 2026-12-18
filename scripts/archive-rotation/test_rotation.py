@@ -72,7 +72,7 @@ class Rotation(unittest.TestCase):
             control.verify(BIN, *self.pair, [self.addr["old"]], 1, self.network)
         self.snapshot, self.origin, self.mirror = [self.work / n for n in ("writer", "origin", "mirror")]
         self.snapshot.mkdir()
-        for kind in ("corpus", "logs", "periods", "locator"):
+        for kind in ("corpus", "logs", "periods", "locator", "open"):
             if part := doc.get(kind):
                 dst = self.snapshot / part["name"]
                 dst.parent.mkdir(exist_ok=True)
@@ -140,7 +140,7 @@ class Rotation(unittest.TestCase):
 
     def test_manifest_corruption_even_if_all_three_copies_agree(self):
         document = control.decode(self.raw)
-        for kind in ("corpus", "periods", "logs", "locator"):
+        for kind in ("corpus", "periods", "logs", "locator", "open"):
             if not (part := document.get(kind)):
                 continue
             with self.subTest(kind=kind):

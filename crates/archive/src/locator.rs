@@ -615,9 +615,10 @@ impl Locator {
     /// sorted with none repeated. Each segment's hashes are written into its
     /// directory, unless they are there. A hashes file that exists but
     /// differs from the buckets is rewritten. A segment before the last
-    /// whose hashes file is the one `kept` names for its eras, before its
-    /// own last, is listed as `kept` lists it, its buckets unread: the
-    /// manifest that listed it checked them.
+    /// whose hashes file is the one `kept` names for its eras, and whose
+    /// eras end by the block `kept` comes with, is listed as `kept` lists
+    /// it, its buckets unread: the release that named `kept` checked every
+    /// block through that one.
     ///
     /// # Errors
     ///
@@ -639,7 +640,7 @@ impl Locator {
     /// As for [`Self::manifest`]. Discard the visited heights on error.
     pub fn manifest_with_blocks(
         &self,
-        kept: Option<&LocatorManifest>,
+        kept: Option<(&LocatorManifest, u64)>,
         mut visit: impl FnMut(u64),
     ) -> Result<LocatorManifest, ArchiveError> {
         let directory = self.directory()?;
@@ -657,11 +658,16 @@ impl Locator {
             .enumerate()
             .map(|(at, segment)| {
                 // The last segment holds the era a replay adds blocks to,
-                // which no manifest has checked whole.
+                // and an era past `proven` may lack blocks the release
+                // before did not name.
                 let listed = kept
-                    .and_then(|kept| kept.segments.split_last())
                     .into_iter()
-                    .flat_map(|(_, before)| before)
+                    .flat_map(|(kept, proven)| {
+                        kept.segments.iter().filter(move |listed| {
+                            (listed.last_era + 1).saturating_mul(BLOCKS_PER_ERA)
+                                <= proven.saturating_add(1)
+                        })
+                    })
                     .find(|listed| {
                         at < last
                             && (listed.first_era, listed.last_era) == (segment.first, segment.last)
@@ -1213,20 +1219,37 @@ fn settle(
                 })
         })
         .collect();
-    let listing = fs::read_dir(directory).map_err(|error| io(directory, error))?;
-    for entry in listing {
-        let entry = entry.map_err(|error| io(directory, error))?;
-        let path = entry.path();
-        let stale = path
+    let listing = fs::read_dir(directory)
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .map_err(|error| io(directory, error))?;
+    for path in listing.iter().map(fs::DirEntry::path) {
+        if path
             .extension()
             .is_some_and(|extension| extension == PARTIAL)
-            || (written.iter().any(|segment| segment.path == path)
-                && !counting.iter().any(|segment| segment.path == path));
-        if stale {
-            fs::remove_dir_all(&path).map_err(|error| io(&path, error))?;
+        {
+            remove_directory(&path)?;
+        } else if written.iter().any(|segment| segment.path == path)
+            && !counting.iter().any(|segment| segment.path == path)
+        {
+            // Renamed first: a removal that stopped halfway would leave a
+            // segment that counts and reads its missing buckets as empty.
+            let mut gone = path.clone().into_os_string();
+            gone.push(format!(".{PARTIAL}"));
+            let gone = PathBuf::from(gone);
+            remove_directory(&gone)?;
+            fs::rename(&path, &gone).map_err(|error| io(&path, error))?;
+            remove_directory(&gone)?;
         }
     }
     Ok(())
+}
+
+/// Remove the directory at `path` with what it holds, if it is there.
+fn remove_directory(path: &Path) -> Result<(), ArchiveError> {
+    match fs::remove_dir_all(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(io(path, error)),
+        _ => Ok(()),
+    }
 }
 
 /// Write the segment of eras `range` from the entries of `sources` and of
@@ -1248,12 +1271,7 @@ fn write_segment(
         .unwrap_or(0);
     let name = format!("{}.{version}", segment_name(range.0, range.1));
     let partial = directory.join(format!("{name}.{PARTIAL}"));
-    match fs::remove_dir_all(&partial) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            return Err(io(&partial, error));
-        }
-        _ => {}
-    }
+    remove_directory(&partial)?;
     fs::create_dir_all(&partial).map_err(|error| io(&partial, error))?;
     let at_once = (FILES_AT_ONCE / (sources.len() + count + 1)).max(1);
     for buckets in (0..BUCKETS).collect::<Vec<_>>().chunks(at_once) {
@@ -1597,9 +1615,15 @@ mod tests {
 
         fs::remove_file(bucket_path(&held[0].path, 0)).expect("remove");
         assert!(locator.manifest().is_err(), "a bucket is missing");
+        assert!(
+            locator
+                .manifest_with_blocks(Some((&before, BLOCKS_PER_ERA - 2)), |_| {})
+                .is_err(),
+            "a segment past the block the manifest before was checked through is read"
+        );
         let mut visited = std::collections::BTreeSet::new();
         let kept = locator
-            .manifest_with_blocks(Some(&before), |block| {
+            .manifest_with_blocks(Some((&before, BLOCKS_PER_ERA - 1)), |block| {
                 visited.insert(block);
             })
             .expect("kept");
@@ -1613,7 +1637,9 @@ mod tests {
 
         fs::remove_file(bucket_path(&held[1].path, 0)).expect("remove");
         assert!(
-            locator.manifest_with_blocks(Some(&before), |_| {}).is_err(),
+            locator
+                .manifest_with_blocks(Some((&before, 2 * BLOCKS_PER_ERA - 1)), |_| {})
+                .is_err(),
             "the last segment is read"
         );
     }

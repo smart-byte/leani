@@ -444,7 +444,10 @@ impl Tail {
                 None => published.base_hash(number),
             }
         };
-        if theirs(continued.last_block)? != Some(continued.last_hash) {
+        // A release that ends where the tail continues names that block's
+        // hash itself, so none of its files is read for it.
+        if !same_head(base, continued) && theirs(continued.last_block)? != Some(continued.last_hash)
+        {
             return Err(ArchiveError::Invalid(format!(
                 "the release does not hold block {} the tail continues under its hash",
                 continued.last_block

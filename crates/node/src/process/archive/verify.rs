@@ -516,9 +516,17 @@ pub(super) fn verify_against(
         &runtime,
         &leani_archive::LocalCopies::default(),
     )?;
-    let last = served.file(release.corpus.files.len() - 1)?;
+    // The runs of the open era follow the whole eras in the listing.
+    let last = release
+        .corpus
+        .files
+        .iter()
+        .rposition(|file| file.last_block == head.block)
+        .context("the server's release lists no file that ends at its head")?;
     ensure!(
-        last.header(head.block, &leani_retro_bal::RecordCache::new(0))?
+        served
+            .file(last)?
+            .header(head.block, &leani_retro_bal::RecordCache::new(0))?
             .map(|(hash, _, _)| B256::from(hash.0))
             == Some(head.hash),
         "the server's head block is not the release's"

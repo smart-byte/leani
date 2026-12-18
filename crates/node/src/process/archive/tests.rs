@@ -1889,6 +1889,46 @@ async fn verify_against_compares_a_server_with_the_published_corpus() {
     assert!(matches!(failed, Ok(Exit::Failure)), "{failed:?}");
 }
 
+/// `leani archive verify --against` finds the head of a release with an
+/// open era in the last whole era's file, which the runs follow.
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_against_passes_a_server_whose_release_has_an_open_era() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let corpus = corpus(directory.path(), 2);
+    let run = read_corpus(&corpus).expect("manifest").files[2].clone();
+    let mut writer = CorpusWriter::open(
+        &corpus,
+        "mainnet",
+        1,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        run.last_block + 1,
+    )
+    .expect("writer");
+    writer
+        .anchor(run.last_block, BlockHash::new(run.last_hash.0))
+        .expect("anchor");
+    drop(writer);
+    release(&corpus, None, None, None).expect("release");
+    let released = leani_archive::Release::parse(
+        &fs::read(corpus.join(leani_archive::RELEASE)).expect("release"),
+    )
+    .expect("a release");
+    assert!(released.open.is_some(), "the release names an open era");
+    let key = directory.path().join("publisher.key");
+    fs::write(&key, alloy_primitives::hex::encode([0x42; 32])).expect("key");
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).expect("mode");
+    sign(&key, &[corpus.join(leani_archive::RELEASE)]).expect("sign");
+    let url = serve_directory(corpus.clone()).await;
+    let passed =
+        tokio::task::spawn_blocking(move || verify_against(&corpus, None, None, None, &url))
+            .await
+            .expect("join");
+    assert!(matches!(passed, Ok(Exit::Success)), "{passed:?}");
+}
+
 /// `leani archive publish` refuses a key others can read and an output
 /// that is its source before it verifies, and releases nothing while
 /// verify fails; once it passes, it releases and signs the corpus with

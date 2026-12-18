@@ -672,6 +672,47 @@ fn check_sequence(held: &[u8], bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Refuse to replace the release `held` in the bucket with `bytes`, a
+/// release of the same head read from `corpus`, when its open era ends
+/// before the one `held` names: a node that read `held` would lose blocks
+/// it answered. The bucket's copy of that open era decides, as a corpus
+/// directory may not hold one. An open era the bucket lacks is one no node
+/// read.
+async fn check_open(bucket: &Bucket, corpus: &Path, held: &[u8], bytes: &[u8]) -> Result<()> {
+    let (Ok(held), Ok(release)) = (
+        leani_archive::Release::parse(held),
+        leani_archive::Release::parse(bytes),
+    ) else {
+        return Ok(());
+    };
+    let Some(part) = held
+        .open
+        .as_ref()
+        .filter(|part| held.head == release.head && part.bytes <= MAX_MANIFEST_BYTES)
+    else {
+        return Ok(());
+    };
+    let Some(reached) = bucket
+        .get(&part.name, MAX_MANIFEST_BYTES)
+        .await?
+        .filter(|manifest| part.matches(manifest))
+        .and_then(|manifest| leani_retro_bal::Manifest::parse(&manifest).ok())
+        .and_then(|manifest| manifest.files.last().map(|file| file.last_block))
+    else {
+        return Ok(());
+    };
+    let ends = release
+        .open
+        .as_ref()
+        .and_then(|part| super::release::last_block_of(corpus, part));
+    ensure!(
+        ends.is_some_and(|ends| ends >= reached),
+        "the release ends its open era before block {reached}, where the release in the bucket \
+         ends its own: replay the corpus to that block"
+    );
+    Ok(())
+}
+
 /// The periods indexes the release `bytes` names, read from the bucket's
 /// periods manifest. A missing or mismatched manifest cannot justify
 /// deleting any of the previous release's indexes. With them, the corpus
@@ -680,32 +721,33 @@ async fn named_indexes(bucket: &Bucket, bytes: &[u8]) -> Result<Option<BTreeSet<
     let Ok(release) = leani_archive::Release::parse(bytes) else {
         return Ok(None);
     };
-    let Some(part) = &release.periods else {
-        return Ok(Some(BTreeSet::new()));
-    };
-    if part.bytes > MAX_MANIFEST_BYTES {
-        return Ok(None);
+    let mut names = BTreeSet::new();
+    if let Some(part) = &release.periods {
+        if part.bytes > MAX_MANIFEST_BYTES {
+            return Ok(None);
+        }
+        let Some(manifest) = bucket.get(&part.name, MAX_MANIFEST_BYTES).await? else {
+            return Ok(None);
+        };
+        if !part.matches(&manifest) {
+            return Ok(None);
+        }
+        let Ok(periods) = leani_archive::Periods::parse(&manifest) else {
+            return Ok(None);
+        };
+        if periods.chain_id != release.chain_id {
+            return Ok(None);
+        }
+        names.extend(
+            periods
+                .files
+                .iter()
+                .chain(&periods.address_indexes)
+                .chain(&periods.keys)
+                .flat_map(leani_retro_bal::ManifestFile::names)
+                .map(|name| format!("periods/{name}")),
+        );
     }
-    let Some(manifest) = bucket.get(&part.name, MAX_MANIFEST_BYTES).await? else {
-        return Ok(None);
-    };
-    if !part.matches(&manifest) {
-        return Ok(None);
-    }
-    let Ok(periods) = leani_archive::Periods::parse(&manifest) else {
-        return Ok(None);
-    };
-    if periods.chain_id != release.chain_id {
-        return Ok(None);
-    }
-    let mut names: BTreeSet<String> = periods
-        .files
-        .iter()
-        .chain(&periods.address_indexes)
-        .chain(&periods.keys)
-        .flat_map(leani_retro_bal::ManifestFile::names)
-        .map(|name| format!("periods/{name}"))
-        .collect();
     names.extend(named_corpus(bucket, &release).await?.unwrap_or_default());
     names.extend(named_locator(bucket, &release).await?);
     Ok(Some(names))
@@ -1043,6 +1085,7 @@ async fn put_release(
         && !unchanged
     {
         check_sequence(current, &bytes)?;
+        check_open(bucket, corpus, current, &bytes).await?;
         let indexes = named_indexes(bucket, current).await?;
         if indexes.is_none() {
             tracing::warn!("cannot verify the previous periods manifest, keeping its indexes");
@@ -2224,6 +2267,114 @@ pub(super) mod tests {
                 .await
                 .expect("indexes")
                 .is_none()
+        );
+    }
+
+    /// A release of the head the bucket's release has does not end its open
+    /// era before the bucket's, whatever the corpus directory holds of it.
+    #[tokio::test]
+    async fn an_open_era_shorter_than_the_buckets_is_refused() {
+        use alloy_primitives::B256;
+        use leani_archive::BLOCKS_PER_ERA;
+
+        let (endpoint, objects, _) = bucket().await;
+        let bucket = sepolia(&endpoint);
+        let directory = tempfile::tempdir().expect("tempdir");
+        let open = |last: u64| {
+            let (root, side) = (B256::repeat_byte(4), B256::repeat_byte(5));
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "format": leani_retro_bal::FORMAT,
+                "chain_id": 11_155_111,
+                "owners": [],
+                "contracts": [],
+                "files": [{
+                    "name": leani_retro_bal::rooted_name("sepolia-00001", &root, "erarb"),
+                    "first_block": BLOCKS_PER_ERA,
+                    "last_block": last,
+                    "last_hash": B256::repeat_byte(6),
+                    "bytes": 1,
+                    "root": root,
+                    "content_root": B256::repeat_byte(7),
+                    "sidecar": {
+                        "name": leani_retro_bal::rooted_name("sepolia-00001", &side, "erarbs"),
+                        "bytes": 1,
+                        "root": side,
+                    },
+                }],
+            }))
+            .expect("json");
+            let digest = leani_retro_bal::digest(&bytes);
+            let part = leani_archive::ReleasePart {
+                name: leani_archive::PartKind::Open.name(&digest),
+                bytes: bytes.len() as u64,
+                digest,
+            };
+            (part, bytes)
+        };
+        let release = |sequence: u64, part: Option<&leani_archive::ReleasePart>| {
+            let mut release =
+                leani_archive::Release::parse(&signed_release(sequence, 1).0).expect("release");
+            release.open = part.cloned();
+            serde_json::to_vec(&release).expect("release")
+        };
+        let (held, manifest) = open(BLOCKS_PER_ERA + 99);
+        objects.lock().expect("objects").insert(
+            format!("leani-archive/v1/ethereum-sepolia/{}", held.name),
+            manifest,
+        );
+        let held = release(2, Some(&held));
+        for (last, passes) in [(98, false), (99, true), (100, true)] {
+            let (part, manifest) = open(BLOCKS_PER_ERA + last);
+            fs::write(directory.path().join(&part.name), manifest).expect("manifest");
+            let checked =
+                check_open(&bucket, directory.path(), &held, &release(3, Some(&part))).await;
+            assert_eq!(checked.is_ok(), passes, "an open era to block {last}");
+        }
+        assert!(
+            check_open(&bucket, directory.path(), &held, &release(3, None))
+                .await
+                .is_err(),
+            "no open era"
+        );
+    }
+
+    /// A release without a periods part still names its locator's files, so
+    /// the files it replaces can leave the bucket.
+    #[tokio::test]
+    async fn a_release_without_periods_names_its_locator_files() {
+        let (endpoint, objects, _) = bucket().await;
+        let bucket = sepolia(&endpoint);
+        let directory = tempfile::tempdir().expect("tempdir");
+        let locator = leani_archive::Locator::open(directory.path());
+        let mut adding = locator.adding(1 << 20).expect("adding");
+        adding
+            .add(&[(3, alloy_primitives::B256::repeat_byte(1), Vec::new())])
+            .expect("add");
+        adding.finish().expect("finish");
+        let manifest = serde_json::to_vec(&locator.manifest().expect("manifest")).expect("json");
+        let digest = leani_retro_bal::digest(&manifest);
+        let name = leani_archive::PartKind::Locator.name(&digest);
+        objects.lock().expect("objects").insert(
+            format!("leani-archive/v1/ethereum-sepolia/{name}"),
+            manifest.clone(),
+        );
+        let mut release = leani_archive::Release::parse(&signed_release(2, 1).0).expect("release");
+        assert!(release.periods.is_none());
+        release.locator = Some(leani_archive::ReleasePart {
+            name: name.clone(),
+            digest,
+            bytes: manifest.len() as u64,
+        });
+        let names = named_indexes(&bucket, &serde_json::to_vec(&release).expect("release"))
+            .await
+            .expect("names")
+            .expect("known");
+        assert!(names.contains(&name), "{names:?}");
+        assert!(
+            names
+                .iter()
+                .any(|listed| listed.starts_with("locator/") && *listed != name),
+            "{names:?}"
         );
     }
 
