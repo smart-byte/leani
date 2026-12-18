@@ -10,7 +10,7 @@ use std::{
 };
 
 use alloy_primitives::{Address, B256};
-use leani_retro_bal::{BLOCKS_PER_ERA, Manifest, RUN_BLOCKS, digest};
+use leani_retro_bal::{BLOCKS_PER_ERA, Manifest, ManifestFile, RUN_BLOCKS, digest};
 use serde::{Deserialize, Serialize};
 
 use crate::{ArchiveError, LocatorManifest, Periods};
@@ -47,10 +47,24 @@ pub struct Release {
     /// corpus's last file, published beside the corpus's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open: Option<ReleasePart>,
+    /// The blocks of the open era's runs as eraE files, published in
+    /// `erae/open/`: none, or one for each run `open` lists, in their
+    /// order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_blocks: Vec<BlocksFile>,
     /// What made the corpus, such as the writer's version and compression,
     /// so another publisher can compare a replay of its own.
     #[serde(default)]
     pub provenance: BTreeMap<String, String>,
+}
+
+/// An eraE file of a run's blocks.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BlocksFile {
+    pub name: String,
+    /// How many pieces, `<name>.0000` on, it is published as; 0 for a whole
+    /// file.
+    pub pieces: u32,
 }
 
 /// A block and its hash.
@@ -131,7 +145,8 @@ impl Release {
     /// # Errors
     ///
     /// Returns why the bytes are no release: another format, a head that
-    /// ends no whole era, or a part not named by its digest.
+    /// ends no whole era, a part not named by its digest, or a blocks file
+    /// whose name is no file's.
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         let release: Self = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
         if release.format != RELEASE_FORMAT {
@@ -161,6 +176,11 @@ impl Release {
             {
                 return Err(format!("{} is not named by its digest", part.name));
             }
+        }
+        if let Some(file) = release.open_blocks.iter().find(|file| {
+            file.name.is_empty() || file.name.contains(['/', '\\']) || file.name.starts_with('.')
+        }) {
+            return Err(format!("{:?} names no blocks file", file.name));
         }
         Ok(release)
     }
@@ -274,6 +294,13 @@ impl VerifiedRelease {
                 ));
             }
         }
+        if !release.open_blocks.is_empty()
+            && open.as_ref().map(|open| open.files.len()) != Some(release.open_blocks.len())
+        {
+            return invalid(
+                "the release lists no blocks file for a run of its open era".to_owned(),
+            );
+        }
         if let Some(open) = open {
             let continued = corpus.files.last().zip(open.base.as_ref());
             if open.chain_id != chain
@@ -313,6 +340,14 @@ impl VerifiedRelease {
             digest,
             kept,
         })
+    }
+
+    /// The runs of the open era whose blocks the release publishes as eraE
+    /// files, each with its file.
+    pub fn open_blocks(&self) -> impl Iterator<Item = (&ManifestFile, &BlocksFile)> {
+        let files = &self.corpus.files;
+        let runs = files.len().saturating_sub(self.release.open_blocks.len());
+        files[runs..].iter().zip(&self.release.open_blocks)
     }
 
     /// Check a refresh against the last finalized head before switching readers.

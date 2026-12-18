@@ -82,7 +82,7 @@ pub(super) fn publish(
         tracing::error!("a file failed verify: nothing was released");
         return Ok(Exit::Failure);
     }
-    release_held(corpus, layout.periods, layout.logs, layout.locator)?;
+    release_held(corpus, layout.periods, layout.logs, layout.locator, None)?;
     let release = corpus.join(leani_archive::RELEASE);
     sign_held(key_file, std::slice::from_ref(&release))?;
     let staged = leani_archive::stage(layout, out)?;

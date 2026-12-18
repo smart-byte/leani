@@ -322,7 +322,7 @@ async fn round_trip(frames: &[BlockFrame]) {
     config.base_url = Url::from_directory_path(directory.path()).expect("directory URL");
     let source = EraeSource::new(config).expect("file mirror");
     let plan = source
-        .plan(&era_request(ChainId(1), ERA))
+        .plan(&blocks_request(ChainId(1), era_range(ERA)))
         .await
         .expect("plan");
     let mut read = Vec::new();
@@ -350,6 +350,85 @@ async fn round_trip(frames: &[BlockFrame]) {
         2,
         "the fixture carries transactions"
     );
+}
+
+/// The runs of the era a publisher is writing read back as the blocks past
+/// the catalog's last era, a request across the two included, and no block
+/// past the last run does.
+#[tokio::test]
+async fn runs_continue_the_catalog() {
+    let directory = tempfile::tempdir().expect("directory");
+    let mut folder = ArchiveFolder::open(directory.path(), "mainnet", ERA).expect("folder");
+    let source = ScriptedSource::new(&[ERA, ERA + 1]);
+    export(&source, &mut folder, ERA, 2).await.expect("era");
+    let open = directory.path().join("open");
+    std::fs::create_dir(&open).expect("open");
+    let first = era_range(ERA + 1).start().0;
+    let range = |start, end| BlockRange::new(BlockNumber(start), BlockNumber(end)).expect("range");
+    let mut runs = Vec::new();
+    for run in [
+        range(first, first + 1_023),
+        range(first + 1_024, first + 1_100),
+    ] {
+        let written = export_run(
+            &source,
+            run,
+            (folder.scratch(), &open, "mainnet"),
+            &ExportOptions {
+                chunks_in_flight: 2,
+                budget: budget(),
+            },
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("run");
+        let last_hash = source.frames[&run.end().0].block.hash;
+        assert_eq!(written.filename, run_filename("mainnet", run, last_hash));
+        runs.push(crate::RunFile {
+            url: Url::from_file_path(open.join(&written.filename)).expect("run URL"),
+            range: run,
+            last_hash,
+            pieces: 0,
+        });
+    }
+
+    let mut config = EraeConfig::public_mainnet().expect("config");
+    config.base_url = Url::from_directory_path(directory.path()).expect("directory URL");
+    let reader = EraeSource::new(config).expect("file mirror");
+    let across = blocks_request(ChainId(1), range(first - 2, first + 1_100));
+    assert!(
+        matches!(
+            reader.plan(&across).await,
+            Err(SourceError::MissingRange(missing)) if missing.start().0 == first
+        ),
+        "no run is set yet"
+    );
+    reader.set_runs(&runs).expect("runs");
+    let plan = reader.plan(&across).await.expect("plan");
+    let mut read = Vec::new();
+    for chunk in &plan.chunks {
+        read.extend(
+            reader
+                .open(chunk, budget(), CancellationToken::new())
+                .await
+                .expect("open")
+                .try_collect::<Vec<_>>()
+                .await
+                .expect("read back"),
+        );
+    }
+    let written = source.frames.range(first - 2..=first + 1_100);
+    assert_eq!(read.len(), 1_103);
+    for (read, (_, written)) in read.iter().zip(written) {
+        assert_eq!(read.block, written.block);
+        assert_eq!(encoded_receipts(read), encoded_receipts(written));
+    }
+    assert!(matches!(
+        reader
+            .plan(&blocks_request(ChainId(1), range(first, first + 1_101)))
+            .await,
+        Err(SourceError::MissingRange(missing)) if missing.start().0 == first + 1_101
+    ));
 }
 
 #[test]

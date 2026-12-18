@@ -16,7 +16,12 @@ record, and documented RPC contracts.
   every minute instead of every ten, so an archive node's history ends
   minutes behind the chain's finalized block instead of up to an era, about
   27 hours on Mainnet. Replaced runs leave the bucket once neither the
-  release nor the one before names them. The hash locator
+  release nor the one before names them. A publisher with an eraE mirror
+  folder publishes each run's headers, transactions and receipts beside it
+  as an eraE file in `erae/open/`, which the release lists in `open_blocks`,
+  so a node reads the blocks of that era without peers. A node that follows
+  the chain also asks its execution peers for a block the archive holds,
+  proven from the archive's hash of it. The hash locator
   keeps the newest era in a segment of its own, published again with each
   such release, so transactions and blocks of the open era are found by
   hash. A following run no longer builds the yearly base, which would hold

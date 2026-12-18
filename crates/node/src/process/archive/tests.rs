@@ -3503,6 +3503,16 @@ async fn a_published_archive_keeps_what_later_runs_read() {
         ),
     )
     .expect("catalog");
+    let runs = super::release::open_runs(&corpus).expect("runs");
+    let blocks: Vec<String> = runs
+        .iter()
+        .map(|run| crate::process::erae_export::run_name("sepolia", run).expect("name"))
+        .collect();
+    assert!(!blocks.is_empty(), "the corpus is writing an era");
+    fs::create_dir_all(exports.join("open")).expect("open");
+    for name in &blocks {
+        fs::write(exports.join("open").join(name), b"a run's blocks").expect("blocks");
+    }
     assert!(matches!(
         publish
             .pass(&corpus, Some((&exports, "sepolia")))
@@ -3512,6 +3522,28 @@ async fn a_published_archive_keeps_what_later_runs_read() {
     ));
     let sent = puts.lock().expect("puts").clone();
     let order = |key: String| sent.iter().position(|sent| *sent == key).expect("sent");
+    let release = leani_archive::Release::parse(
+        &fs::read(corpus.join(leani_archive::RELEASE)).expect("release"),
+    )
+    .expect("release");
+    assert_eq!(
+        release.open_blocks,
+        blocks
+            .iter()
+            .map(|name| leani_archive::BlocksFile {
+                name: name.clone(),
+                pieces: 0
+            })
+            .collect::<Vec<_>>(),
+        "the release lists the blocks of each run of its open era"
+    );
+    for name in &blocks {
+        assert!(
+            order(format!("{prefix}erae/open/{name}"))
+                < order(format!("{prefix}{}", leani_archive::RELEASE)),
+            "a run's blocks go up before a release that lists them"
+        );
+    }
     assert!(
         order(format!("{prefix}erae/{exported}"))
             < order(format!("{prefix}{}", leani_archive::RELEASE)),

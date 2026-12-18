@@ -43,7 +43,8 @@ pub use presets::{
     PIN_PRESETS, PinPreset, PresetContract, pin_preset, pin_preset_names, resolve_pin_preset,
 };
 pub use release::{
-    PartKind, RELEASE, RELEASE_FORMAT, Release, ReleaseHead, ReleasePart, Releases, VerifiedRelease,
+    BlocksFile, PartKind, RELEASE, RELEASE_FORMAT, Release, ReleaseHead, ReleasePart, Releases,
+    VerifiedRelease,
 };
 pub use remote::{
     Expected, Layout, LocalCopies, PIECE_BYTES, RELEASE_LIMIT, SIGNATURE_LIMIT, SIGNATURE_SUFFIX,

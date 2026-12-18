@@ -12,7 +12,7 @@ use alloy_eips::{
     eip4895::{Withdrawal as AlloyWithdrawal, Withdrawals},
 };
 use alloy_primitives::{Address as AlloyAddress, keccak256};
-use leani_primitives::{BlockFrame, BlockHash, Finality, Material};
+use leani_primitives::{BlockFrame, BlockHash, BlockRange, Finality, Material};
 use reth_era::{
     e2s::types::{Entry, VERSION},
     ere::types::{
@@ -25,19 +25,19 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{BLOCKS_PER_FILE, validate_bodies, validate_receipts};
 
-use super::{ExportError, WrittenEra, era_filename, era_range, sync_dir};
+use super::{ExportError, WrittenEra, era_filename, era_range, run_filename, sync_dir};
 
 /// Indexed records per block: header, body and slim receipts.
 const COMPONENTS: u64 = 3;
 
-/// One era file in assembly. Each block's compressed header, body and slim
+/// One era file, or one of a run of an era's blocks, in assembly. Each block's compressed header, body and slim
 /// receipts go to one spool file per section as the block arrives, so memory
 /// holds only the record lengths until [`Self::finish`] joins the sections.
 /// Dropping the writer removes its spool files. After an error the writer is
 /// unusable: drop it.
 #[derive(Debug)]
 pub struct EraWriter {
-    era: u64,
+    range: BlockRange,
     sections: [Section; 3],
     pushed: u64,
     last: Option<BlockHash>,
@@ -80,8 +80,27 @@ impl EraWriter {
     /// Returns an error when a spool file cannot be created.
     pub fn create(scratch: &Path, era: u64) -> Result<Self, ExportError> {
         let section = |name: &str| Section::create(scratch.join(format!("era-{era}.{name}")));
+        Self::spooling(era_range(era), section)
+    }
+
+    /// Start the file of `range`, blocks of one era, spooling its sections
+    /// into `scratch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a spool file cannot be created.
+    pub fn create_run(scratch: &Path, range: BlockRange) -> Result<Self, ExportError> {
+        let start = range.start().0;
+        let section = |name: &str| Section::create(scratch.join(format!("run-{start}.{name}")));
+        Self::spooling(range, section)
+    }
+
+    fn spooling(
+        range: BlockRange,
+        section: impl Fn(&str) -> io::Result<Section>,
+    ) -> Result<Self, ExportError> {
         Ok(Self {
-            era,
+            range,
             sections: [
                 section("headers")?,
                 section("bodies")?,
@@ -92,12 +111,12 @@ impl EraWriter {
         })
     }
 
-    /// Append the era's next block.
+    /// Append the file's next block.
     ///
     /// # Errors
     ///
     /// Returns [`ExportError::Frame`] for a block that is not finalized, not
-    /// the era's next block, not the child of the block before, of proof of
+    /// the file's next block, not the child of the block before, of proof of
     /// work, committing to ommers, or without complete header bytes, EIP-2718
     /// transactions and receipts, and withdrawals; and an I/O error from a
     /// spool file. An Amsterdam block is written as any other: its header
@@ -111,11 +130,12 @@ impl EraWriter {
         if frame.finality != Finality::Finalized {
             return Err(fail(format!("{:?} is not finalized", frame.finality)));
         }
-        let expected = era_range(self.era).start().0 + self.pushed;
-        if self.pushed == BLOCKS_PER_FILE || number != expected {
+        let expected = self.range.start().0 + self.pushed;
+        if expected > self.range.end().0 || number != expected {
             return Err(fail(format!(
-                "era {} takes block {expected} next",
-                self.era
+                "the file of blocks {}..={} takes block {expected} next",
+                self.range.start(),
+                self.range.end()
             )));
         }
         if self
@@ -167,14 +187,15 @@ impl EraWriter {
         Ok(())
     }
 
-    /// Join the sections into `out` through a `.partial` file in `scratch`.
-    /// The file is synced before its rename and `out` after it, so the era
-    /// file appears whole or not at all.
+    /// Join the sections into `out` through a `.partial` file in `scratch`,
+    /// named as an era file when the blocks are a whole era and as a run's
+    /// otherwise. The file is synced before its rename and `out` after it, so
+    /// it appears whole or not at all.
     ///
     /// # Errors
     ///
     /// Returns [`ExportError::Frame`] naming the first missing block when the
-    /// era is incomplete, and an I/O error from assembling, syncing or
+    /// file is incomplete, and an I/O error from assembling, syncing or
     /// renaming, after which no partial file remains.
     pub fn finish(
         mut self,
@@ -182,23 +203,29 @@ impl EraWriter {
         out: &Path,
         network: &str,
     ) -> Result<WrittenEra, ExportError> {
-        let start = era_range(self.era).start().0;
-        let Some(last) = self.last.filter(|_| self.pushed == BLOCKS_PER_FILE) else {
+        let (start, blocks) = (self.range.start().0, self.range.len());
+        let Some(last) = self.last.filter(|_| self.pushed == blocks) else {
             return Err(ExportError::Frame {
                 block: start + self.pushed,
                 reason: format!(
-                    "era {} holds {} of its {BLOCKS_PER_FILE} blocks",
-                    self.era, self.pushed
+                    "the file of blocks {start}..={} holds {} of its {blocks} blocks",
+                    self.range.end(),
+                    self.pushed
                 ),
             });
         };
-        let filename = era_filename(network, self.era, last);
+        let era = start / BLOCKS_PER_FILE;
+        let filename = if self.range == era_range(era) {
+            era_filename(network, era, last)
+        } else {
+            run_filename(network, self.range, last)
+        };
         let partial = scratch.join(format!("{filename}.partial"));
         let written = self.assemble(&partial, start).and_then(|(bytes, sha256)| {
             fs::rename(&partial, out.join(&filename))?;
             sync_dir(out)?;
             Ok(WrittenEra {
-                era: self.era,
+                era,
                 filename,
                 bytes,
                 sha256,

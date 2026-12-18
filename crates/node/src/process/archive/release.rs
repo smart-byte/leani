@@ -46,15 +46,18 @@ pub(super) fn release(
     locator: Option<&Path>,
 ) -> Result<Exit> {
     let _lock = lock_archive(corpus)?;
-    release_held(corpus, periods, logs, locator)
+    release_held(corpus, periods, logs, locator, None)
 }
 
-/// [`release`] for a caller that holds `corpus`'s lock already.
+/// [`release`] for a caller that holds `corpus`'s lock already, listing for
+/// each run of the open era its eraE file in `blocks`, a folder of the
+/// exported runs of a network.
 pub(super) fn release_held(
     corpus: &Path,
     periods: Option<&Path>,
     logs: Option<&Path>,
     locator: Option<&Path>,
+    blocks: Option<(&Path, &str)>,
 ) -> Result<Exit> {
     use leani_archive::{PartKind, Release, ReleaseHead};
 
@@ -109,6 +112,7 @@ pub(super) fn release_held(
         .filter(|previous| previous.head == released_head)
         .and_then(|previous| previous.open.as_ref());
     let located = located(&manifest.files, open.as_ref());
+    let open_blocks = blocks_files(blocks, open.as_ref())?;
     let open_part = open_part(corpus, previous_open, open)?;
     let unchanged = |previous: &Release| {
         previous.head == released_head
@@ -116,6 +120,7 @@ pub(super) fn release_held(
             && previous.periods == periods_part
             && previous.logs == logs_part
             && previous.open == open_part
+            && previous.open_blocks == open_blocks
     };
     let same = previous.as_ref().is_some_and(&unchanged);
     let locator_part = locator_part(previous.as_ref(), same, locator, &located)?;
@@ -146,6 +151,7 @@ pub(super) fn release_held(
         logs: logs_part,
         locator: locator_part,
         open: open_part,
+        open_blocks,
         provenance: provenance(&anchor),
     };
     replace_synced(&path, &serde_json::to_vec_pretty(&release)?)?;
@@ -197,6 +203,45 @@ fn open_era(manifest: &Manifest, head: &ManifestFile, anchor: u64) -> Result<Opt
         files,
         ..manifest.clone()
     }))
+}
+
+/// The runs of the era `corpus` is writing, up to its anchor: the open era
+/// of the release it would get.
+pub(super) fn open_runs(corpus: &Path) -> Result<Vec<ManifestFile>> {
+    let manifest = read_corpus(corpus)?;
+    let head = whole_eras(&manifest)?
+        .last()
+        .context("the corpus holds no whole era")?;
+    let anchor = anchor_of(corpus, &manifest, head.last_block)?;
+    Ok(open_era(&manifest, head, anchor.block)?.map_or_else(Vec::new, |open| open.files))
+}
+
+/// The eraE file of each run of `open` in `blocks`, a folder of the exported
+/// runs of a network, as the export names it and in pieces as a bucket
+/// stores it: none without a folder or an open era.
+fn blocks_files(
+    blocks: Option<(&Path, &str)>,
+    open: Option<&Manifest>,
+) -> Result<Vec<leani_archive::BlocksFile>> {
+    let (Some((folder, network)), Some(open)) = (blocks, open) else {
+        return Ok(Vec::new());
+    };
+    open.files
+        .iter()
+        .map(|run| {
+            let name = crate::process::erae_export::run_name(network, run)?;
+            let path = folder.join(&name);
+            let bytes = fs::metadata(&path)
+                .with_context(|| format!("read {}", path.display()))?
+                .len();
+            let pieces = if bytes > leani_archive::PIECE_BYTES {
+                u32::try_from(bytes.div_ceil(leani_archive::PIECE_BYTES))?
+            } else {
+                0
+            };
+            Ok(leani_archive::BlocksFile { name, pieces })
+        })
+        .collect()
 }
 
 /// The part of `open`, the open era of a release of `corpus`, written as

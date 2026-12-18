@@ -2244,6 +2244,7 @@ mod tests {
                 logs: None,
                 locator: None,
                 open: None,
+                open_blocks: Vec::new(),
                 provenance: BTreeMap::new(),
             };
             let mut files = self.files.lock().expect("files");
@@ -2332,6 +2333,7 @@ mod tests {
             logs: None,
             locator: None,
             open: None,
+            open_blocks: Vec::new(),
             provenance: BTreeMap::new(),
         };
         let held = BTreeMap::from([
@@ -2868,7 +2870,8 @@ mod tests {
     /// A release's open era, the runs of the era its publisher is writing,
     /// is read as the corpus's last files, past the release's head, once it
     /// continues the corpus's last file; one that continues another block
-    /// there is refused.
+    /// there is refused. The blocks files a release lists are one for each
+    /// of those runs, each a file's name.
     #[test]
     fn a_release_reads_its_open_era_after_its_corpus() {
         use leani_retro_bal::{BLOCKS_PER_ERA, rooted_name};
@@ -2878,11 +2881,20 @@ mod tests {
             signers: vec![signer(&[7; 32])],
             threshold: 1,
         };
-        for (continued, last, piece, continues) in [
-            (8, BLOCKS_PER_ERA + 99, None, false),
-            (9, BLOCKS_PER_ERA + 99, None, true),
-            (9, 2 * BLOCKS_PER_ERA, None, false),
-            (9, BLOCKS_PER_ERA + 99, Some(1_u64 << 20), false),
+        for (continued, last, piece, blocks, continues) in [
+            (8, BLOCKS_PER_ERA + 99, None, &[][..], false),
+            (9, BLOCKS_PER_ERA + 99, None, &[], true),
+            (9, 2 * BLOCKS_PER_ERA, None, &[], false),
+            (9, BLOCKS_PER_ERA + 99, Some(1_u64 << 20), &[], false),
+            (9, BLOCKS_PER_ERA + 99, None, &["run.erae"], true),
+            (
+                9,
+                BLOCKS_PER_ERA + 99,
+                None,
+                &["run.erae", "next.erae"],
+                false,
+            ),
+            (9, BLOCKS_PER_ERA + 99, None, &["../run.erae"], false),
         ] {
             let (root, side) = (B256::repeat_byte(4), B256::repeat_byte(5));
             let bytes = serde_json::to_vec(&serde_json::json!({
@@ -2924,11 +2936,26 @@ mod tests {
                 .lock()
                 .expect("files")
                 .insert(format!("/{}", part.name), bytes);
-            published.release(10, &[[7; 32]], |release| release.open = Some(part));
+            published.release(10, &[[7; 32]], |release| {
+                release.open = Some(part);
+                release.open_blocks = blocks
+                    .iter()
+                    .map(|name| crate::BlocksFile {
+                        name: (*name).to_owned(),
+                        pieces: 0,
+                    })
+                    .collect();
+            });
             let read = published.read(&trust, None);
             if continues {
                 let read = read.expect("an open era that continues the corpus");
                 assert_eq!(read.release.head.block, BLOCKS_PER_ERA - 1);
+                assert_eq!(
+                    read.open_blocks()
+                        .map(|(run, file)| (run.last_block, file.name.as_str()))
+                        .collect::<Vec<_>>(),
+                    blocks.iter().map(|name| (last, *name)).collect::<Vec<_>>()
+                );
                 assert_eq!(
                     read.corpus.files.last().map(|file| file.last_block),
                     Some(last)
@@ -2936,7 +2963,8 @@ mod tests {
             } else {
                 assert!(
                     read.is_err(),
-                    "an open era on hash {continued} to block {last} in pieces of {piece:?}"
+                    "an open era on hash {continued} to block {last} in pieces of {piece:?} \
+                     with the blocks files {blocks:?}"
                 );
             }
         }
