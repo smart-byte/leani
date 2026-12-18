@@ -3361,15 +3361,19 @@ fn parse_block_selector(value: &Value) -> Result<BlockSelector, RpcError> {
     }
 }
 
-/// Whether `frame`, a block the node retained, is the block at its height
-/// for an archive, whose state at a height it holds is its own block's.
-/// `false` only for a block the node has not seen finalized, which may be
-/// another branch's: a finalized one costs no read of the archive.
-async fn archived_as(state: &RpcState, frame: &BlockFrame) -> Result<bool, RpcError> {
-    Ok(frame.finality.satisfies(Finality::Finalized)
-        || archive::block_hash(state, frame.block.number)
+/// Whether `block`, which the node retained at `finality`, is the block at
+/// its height for an archive, whose state at a height it holds is its own
+/// block's. `false` only for a block the node has not seen finalized, which
+/// may be another branch's: a finalized one costs no read of the archive.
+pub(crate) async fn archived_as(
+    state: &RpcState,
+    block: BlockRef,
+    finality: Finality,
+) -> Result<bool, RpcError> {
+    Ok(finality.satisfies(Finality::Finalized)
+        || archive::block_hash(state, block.number)
             .await?
-            .is_none_or(|archived| archived.0 == frame.block.hash.0))
+            .is_none_or(|archived| archived.0 == block.hash.0))
 }
 
 /// Resolve a canonical block by number or tag. `None`, which callers answer
@@ -3402,7 +3406,7 @@ async fn resolve_canonical_frame(
     // History, held to the archive's hashes, serves the height of a
     // retained block the archive holds another for.
     if let Some(frame) = recent
-        && archived_as(state, &frame).await?
+        && archived_as(state, frame.block, frame.finality).await?
     {
         return Ok(Some(frame));
     }
@@ -3973,7 +3977,7 @@ async fn find_recent_transaction(
     };
     // The archive's block there holds other transactions, if this one at
     // all: it is looked up where the archive's are.
-    if !archived_as(state, &frame).await? {
+    if !archived_as(state, frame.block, frame.finality).await? {
         return Ok(None);
     }
     let index = usize::try_from(location.transaction_index)
@@ -12514,6 +12518,108 @@ mod tests {
             capabilities["result"]["methods"]["eth_getBalance"]["coverage"],
             "indexed_keys"
         );
+    }
+
+    /// The index follows the blocks the node retains: where its block is one
+    /// the node has not seen finalized and the archive holds another, the
+    /// archive answers.
+    #[tokio::test]
+    async fn an_index_on_another_branch_than_the_archive_leaves_the_read_to_it() {
+        use leani_primitives::{
+            StateDiff,
+            alloy::eip7928::{AccountChanges, BalanceChange, BlockAccessIndex},
+        };
+        use leani_processor_account_state::{AccountStateConfig, AccountStateProcessor};
+        use leani_retro_bal::{CorpusWriter, RetroBlock};
+
+        let (state, store, directory) = test_state_and_store().await;
+        let alice = Address::new([0x11; 20]);
+        let holds = |balance: u64| {
+            let mut changes = AccountChanges::new(alice.into());
+            changes.balance_changes = vec![BalanceChange {
+                block_access_index: BlockAccessIndex(1),
+                post_balance: U256::from(balance),
+            }];
+            changes
+        };
+        let corpus = directory.path().join("corpus");
+        let mut writer = CorpusWriter::open(
+            &corpus,
+            "mainnet",
+            1,
+            &std::collections::BTreeSet::new(),
+            &std::collections::BTreeSet::new(),
+            0,
+        )
+        .expect("writer");
+        let hash = |number: u64| BlockHash::new(B256::from(U256::from(number + 1)).0);
+        for number in 0..=2_u64 {
+            writer
+                .push(&RetroBlock {
+                    number,
+                    hash: hash(number),
+                    parent_hash: number.checked_sub(1).map_or(BlockHash::ZERO, hash),
+                    timestamp: number,
+                    state_root: BlockHash::ZERO,
+                    diffs: if number == 2 {
+                        vec![StateDiff::retro_account(holds(7), &[])]
+                    } else {
+                        Vec::new()
+                    },
+                })
+                .expect("push");
+        }
+        writer.flush().expect("flush");
+        let archive = Arc::new(leani_archive::Archive::open(&corpus).expect("archive"));
+
+        let index = Arc::new(
+            AccountStateProcessor::new(AccountStateConfig {
+                start_block: BlockNumber(2),
+                accounts: vec![alice],
+                history: true,
+                ..AccountStateConfig::default()
+            })
+            .expect("processor"),
+        );
+        let mut frame = fixture_frame(2, BlockHash::ZERO);
+        frame.finality = Finality::Attested;
+        frame.state_diffs = Material::Complete(
+            StateDiff::from_block_access_list(&alloy_rlp::encode(vec![holds(50)])).expect("diffs"),
+        );
+        let delta = index.map(&frame).await.expect("map");
+        store
+            .apply(
+                index.as_ref(),
+                leani_primitives::ProcessorCursor {
+                    processor_id: index.descriptor().id.to_string(),
+                    processor_version: index.descriptor().version.to_string(),
+                    chain_id: ChainId(1),
+                    block_number: frame.block.number,
+                    block_hash: frame.block.hash,
+                    finality: Finality::Attested,
+                    sequence: 2,
+                },
+                &delta,
+                &[],
+            )
+            .await
+            .expect("apply");
+        store
+            .store_recent_frame(&frame)
+            .await
+            .expect("recent frame");
+        let router = configured_router(state, false, |config| {
+            config.state.index = Some(index);
+            config.state.archive = Some(archive.into());
+        });
+        let balance = call(
+            router,
+            rpc_call("eth_getBalance", json!([hex_bytes(&alice.0), "0x2"])),
+        )
+        .await
+        .1
+        .expect("body");
+        assert_eq!(balance["result"], "0x7", "{balance}");
     }
 
     #[tokio::test]

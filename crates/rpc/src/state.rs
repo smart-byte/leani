@@ -1390,8 +1390,22 @@ async fn indexed_through(
     let Some(cursor) = index_cursor(state).await? else {
         return Ok(None);
     };
-    let reduced = number >= index.config().start_block && number <= cursor.0;
-    Ok(reduced.then_some((index, cursor)))
+    if number < index.config().start_block || number > cursor.0 {
+        return Ok(None);
+    }
+    // The index follows the blocks the node retains, and the archive
+    // answers where it holds another block than they do.
+    if crate::archive::covering(state, number).is_some()
+        && let Some((block, finality)) = state
+            .store
+            .canonical_block(state.config.chain_id, number)
+            .await
+            .map_err(|error| RpcError::store(&error))?
+        && !crate::archived_as(state, block, finality).await?
+    {
+        return Ok(None);
+    }
+    Ok(Some((index, cursor)))
 }
 
 /// The index's value of `key` at `number`, read while the index stays at
