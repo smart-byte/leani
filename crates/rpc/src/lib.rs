@@ -3361,6 +3361,17 @@ fn parse_block_selector(value: &Value) -> Result<BlockSelector, RpcError> {
     }
 }
 
+/// Whether `frame`, a block the node retained, is the block at its height
+/// for an archive, whose state at a height it holds is its own block's.
+/// `false` only for a block the node has not seen finalized, which may be
+/// another branch's: a finalized one costs no read of the archive.
+async fn archived_as(state: &RpcState, frame: &BlockFrame) -> Result<bool, RpcError> {
+    Ok(frame.finality.satisfies(Finality::Finalized)
+        || archive::block_hash(state, frame.block.number)
+            .await?
+            .is_none_or(|archived| archived.0 == frame.block.hash.0))
+}
+
 /// Resolve a canonical block by number or tag. `None`, which callers answer
 /// with `null`, only for a block above the head: a block at or below it
 /// exists, so one the node cannot serve is an error, never `null`.
@@ -3388,8 +3399,12 @@ async fn resolve_canonical_frame(
         .recent_frame(state.config.chain_id, number)
         .await
         .map_err(|error| RpcError::store(&error))?;
-    if recent.is_some() {
-        return Ok(recent);
+    // History, held to the archive's hashes, serves the height of a
+    // retained block the archive holds another for.
+    if let Some(frame) = recent
+        && archived_as(state, &frame).await?
+    {
+        return Ok(Some(frame));
     }
     let unavailable = match &state.config.history {
         Some(history) if on_demand => match history
@@ -3956,6 +3971,11 @@ async fn find_recent_transaction(
             "transaction_locator_frame_missing",
         ));
     };
+    // The archive's block there holds other transactions, if this one at
+    // all: it is looked up where the archive's are.
+    if !archived_as(state, &frame).await? {
+        return Ok(None);
+    }
     let index = usize::try_from(location.transaction_index)
         .map_err(|_| RpcError::data_unavailable_reason("transaction_index_invalid"))?;
     let transactions = complete(&frame.transactions, "complete_transactions_not_retained")?;
@@ -11429,6 +11449,10 @@ mod tests {
         // `NUMBER PUSH0 MSTORE PUSH1 32 PUSH0 RETURN`.
         let code =
             alloy_primitives::Bytes::from_static(&[0x43, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]);
+        let clock = alloy_primitives::Address::repeat_byte(0x31);
+        // `TIMESTAMP PUSH0 MSTORE PUSH1 32 PUSH0 RETURN`.
+        let clock_code =
+            alloy_primitives::Bytes::from_static(&[0x42, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]);
         let headers = |tamper: bool| {
             let mut parent = B256::ZERO;
             (0..=2_u64)
@@ -11462,6 +11486,10 @@ mod tests {
             if header.number == 0 {
                 let mut deployed = AccountChanges::new(numberer);
                 deployed.code_changes = vec![CodeChange::new(BlockAccessIndex(0), code.clone())];
+                diffs.push(StateDiff::retro_account(deployed, &[]));
+                let mut deployed = AccountChanges::new(clock);
+                deployed.code_changes =
+                    vec![CodeChange::new(BlockAccessIndex(0), clock_code.clone())];
                 diffs.push(StateDiff::retro_account(deployed, &[]));
             }
             writer
@@ -11535,6 +11563,26 @@ mod tests {
         let other = headers(true)[2].clone();
         let mut frame = rpc_frame_with_header(&other);
         frame.chain_id = ChainId(SEPOLIA);
+        frame.finality = Finality::Attested;
+        let sent = TransactionHash::new(alloy_primitives::keccak256([0x01]).0);
+        frame.transactions = Material::Complete(vec![leani_primitives::TransactionEnvelope {
+            hash: sent,
+            transaction_type: 0,
+            index: 0,
+            encoded: Some(vec![0x01]),
+            from: None,
+            to: None,
+            nonce: None,
+            gas_limit: None,
+            value: None,
+            input: None,
+            max_fee_per_gas: None,
+            max_priority_fee_per_gas: None,
+            max_fee_per_blob_gas: None,
+            blob_versioned_hashes: Vec::new(),
+            size_bytes: None,
+        }]);
+        frame.receipts = Material::Missing(leani_primitives::MissingReason::NotRequested);
         store
             .store_recent_frame(&frame)
             .await
@@ -11552,6 +11600,34 @@ mod tests {
         assert_eq!(
             by_hash["error"]["data"]["reason"], "block_not_archived",
             "{by_hash}"
+        );
+
+        // Nor does that block lend its header to a call on the archive's
+        // state by number: the call runs under the archive's block.
+        let time = call(
+            router(vec![source(false)], true),
+            rpc_call("eth_call", json!([{"to": clock}, "0x2"])),
+        )
+        .await
+        .1
+        .expect("body");
+        assert_eq!(
+            time["result"],
+            json!(format!("{:#066x}", U256::from(headers(false)[2].timestamp))),
+            "{time}"
+        );
+        // Its transactions are not the archive's block's either: one is
+        // looked up where the archive's are.
+        let raw = call(
+            router(vec![source(false)], true),
+            rpc_call("eth_getRawTransactionByHash", json!([B256::from(sent.0)])),
+        )
+        .await
+        .1
+        .expect("body");
+        assert_eq!(
+            raw["error"]["data"]["reason"], "transaction_hash_locator_unavailable",
+            "{raw}"
         );
     }
 
