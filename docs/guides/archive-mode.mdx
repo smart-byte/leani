@@ -278,7 +278,9 @@ transactions and receipts come from the node's history sources, so a call or
 trace at a block needs a source that holds it, such as an eraE mirror. A
 block the archive holds counts only under the hash the archive's own files
 give it: a source that sends another, from another branch or with bytes a
-mirror changed, has failed, and the next source is asked.
+mirror changed, has failed, and the next source is asked. A block the node
+kept from following the chain and has not seen finalized is held to that
+hash too, and the sources are asked when it carries another.
 
 `eth_getProof` answers only at blocks the node keeps, from peers or
 `rpc.proof_endpoints`: the files hold no Merkle trie. Calls, estimates,

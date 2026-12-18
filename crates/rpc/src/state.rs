@@ -1241,14 +1241,11 @@ pub(crate) async fn state_block_number(
             }
             // An archive answers by number as well: what it holds at that
             // height answers for the hash only when it is that block.
-            if let Some(archive) = crate::archive::covering(state, number) {
-                let archived = crate::archive::blocking(move |_| {
-                    archive.block_hash(number.0).map_err(RpcError::from)
-                })
-                .await?;
-                if archived.is_some_and(|archived| archived.0 != hash.0) {
-                    return Err(RpcError::data_unavailable_reason("block_not_archived"));
-                }
+            if crate::archive::block_hash(state, number)
+                .await?
+                .is_some_and(|archived| archived.0 != hash.0)
+            {
+                return Err(RpcError::data_unavailable_reason("block_not_archived"));
             }
             return Ok((number, Some(hash.into())));
         }

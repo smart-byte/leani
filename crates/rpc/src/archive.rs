@@ -142,6 +142,18 @@ pub(crate) fn covering(state: &RpcState, number: BlockNumber) -> Option<Arc<Arch
         .filter(|archive| number.0 <= archive.head())
 }
 
+/// The hash the archive holds for block `number`: `None` for a block it
+/// does not hold, or holds no hash of.
+pub(crate) async fn block_hash(
+    state: &RpcState,
+    number: BlockNumber,
+) -> Result<Option<B256>, RpcError> {
+    let Some(archive) = covering(state, number) else {
+        return Ok(None);
+    };
+    blocking(move |_| archive.block_hash(number.0).map_err(RpcError::from)).await
+}
+
 /// The archive whose files hold the changes of each of block `number`'s
 /// transactions, which a trace replays: a tail past the corpus holds the
 /// state after a block only, and a base before the corpus's first file
