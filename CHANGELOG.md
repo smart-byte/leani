@@ -6,6 +6,8 @@ record, and documented RPC contracts.
 
 ## [Unreleased]
 
+## [0.2.0-rc.4] - 2026-12-18
+
 ### Added
 
 - An archive release covers the era its publisher is writing: each run of
