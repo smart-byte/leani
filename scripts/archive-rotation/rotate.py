@@ -27,7 +27,7 @@ def content(folder, part):
 
 
 def check_manifests(document, snapshot, origin, mirror, digest_tool):
-    for kind in ("corpus", "periods", "logs", "locator"):
+    for kind in ("corpus", "periods", "logs", "locator", "open"):
         part = document.get(kind)
         if part is None:
             continue

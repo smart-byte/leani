@@ -583,9 +583,11 @@ generation of it, and `release.json.sig`:
 writing, `open-<digest>.json` at the root: a corpus manifest of the era's
 runs up to the block the replay anchored, whose `base` names the corpus's
 last file. A reader refuses one that does not continue that file for the
-same accounts, and reads its runs as the corpus's last files. The periods,
-the logs, the locator and the indexes end with the corpus's whole eras; a
-release that only extends the open era changes no other part.
+same accounts and piece size or that lists more than the runs of one era,
+and reads its runs as the corpus's last files. The periods,
+the logs and the indexes end with the corpus's whole eras, and the locator
+covers the open era's blocks as well: a release that only extends the open
+era changes its locator and no other part.
 
 `head` is the corpus's last block, which ends a whole era, at or below the
 block its replay anchored it at, and its hash. Each part is a manifest named

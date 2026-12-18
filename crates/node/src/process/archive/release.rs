@@ -238,7 +238,7 @@ fn open_part(
 
 /// The last block of the corpus manifest `part` names in `directory`:
 /// `None` when the copy is gone.
-fn last_block_of(directory: &Path, part: &leani_archive::ReleasePart) -> Option<u64> {
+pub(super) fn last_block_of(directory: &Path, part: &leani_archive::ReleasePart) -> Option<u64> {
     let name = Path::new(&part.name).file_name()?;
     let listed = Manifest::parse(&fs::read(directory.join(name)).ok()?).ok()?;
     listed.files.last().map(|file| file.last_block)
@@ -440,17 +440,21 @@ fn locator_part(
     directory: Option<&Path>,
     files: &[ManifestFile],
 ) -> Result<Option<leani_archive::ReleasePart>> {
+    let proven = previous.map(|previous| previous.head.block);
     let previous = previous.and_then(|previous| previous.locator.clone());
     let listed = previous.as_ref().and_then(|previous| {
         let name = Path::new(&previous.name).file_name()?;
         let bytes = fs::read(directory?.join(name)).ok()?;
-        leani_archive::LocatorManifest::parse(&bytes).ok()
+        previous
+            .matches(&bytes)
+            .then(|| leani_archive::LocatorManifest::parse(&bytes).ok())
+            .flatten()
     });
     if unchanged && (listed.is_some() || directory.is_none()) {
         return Ok(previous);
     }
     Ok(directory
-        .map(|directory| released_locator(directory, files, listed.as_ref()))
+        .map(|directory| released_locator(directory, files, listed.as_ref().zip(proven)))
         .transpose()?
         .flatten())
 }
@@ -460,12 +464,12 @@ fn locator_part(
 /// era, whose hashes it would answer as unknown. The manifest comes first:
 /// it refuses a damaged bucket, which the lookups of `unlocated` would
 /// otherwise read as a missing era. A segment `kept`, the locator of the
-/// release before, lists is taken as [`leani_archive::Locator::manifest`]
-/// takes it.
+/// release before with the last block of that release's whole eras, lists
+/// is taken as [`leani_archive::Locator::manifest`] takes it.
 fn released_locator(
     directory: &Path,
     files: &[ManifestFile],
-    kept: Option<&leani_archive::LocatorManifest>,
+    kept: Option<(&leani_archive::LocatorManifest, u64)>,
 ) -> Result<Option<leani_archive::ReleasePart>> {
     // Replay can start inside an era. Its last hash alone cannot attest
     // to the earlier blocks.

@@ -2878,13 +2878,19 @@ mod tests {
             signers: vec![signer(&[7; 32])],
             threshold: 1,
         };
-        for (continued, continues) in [(8, false), (9, true)] {
+        for (continued, last, piece, continues) in [
+            (8, BLOCKS_PER_ERA + 99, None, false),
+            (9, BLOCKS_PER_ERA + 99, None, true),
+            (9, 2 * BLOCKS_PER_ERA, None, false),
+            (9, BLOCKS_PER_ERA + 99, Some(1_u64 << 20), false),
+        ] {
             let (root, side) = (B256::repeat_byte(4), B256::repeat_byte(5));
             let bytes = serde_json::to_vec(&serde_json::json!({
                 "format": leani_retro_bal::FORMAT,
                 "chain_id": 1,
                 "owners": [],
                 "contracts": [],
+                "piece_bytes": piece,
                 "base": {
                     "name": rooted_name("mainnet-00000", &B256::repeat_byte(1), "erarb"),
                     "last_block": BLOCKS_PER_ERA - 1,
@@ -2894,7 +2900,7 @@ mod tests {
                 "files": [{
                     "name": rooted_name("mainnet-00001", &root, "erarb"),
                     "first_block": BLOCKS_PER_ERA,
-                    "last_block": BLOCKS_PER_ERA + 99,
+                    "last_block": last,
                     "last_hash": B256::repeat_byte(6),
                     "bytes": 1,
                     "root": root,
@@ -2925,10 +2931,13 @@ mod tests {
                 assert_eq!(read.release.head.block, BLOCKS_PER_ERA - 1);
                 assert_eq!(
                     read.corpus.files.last().map(|file| file.last_block),
-                    Some(BLOCKS_PER_ERA + 99)
+                    Some(last)
                 );
             } else {
-                assert!(read.is_err(), "an open era that continues another block");
+                assert!(
+                    read.is_err(),
+                    "an open era on hash {continued} to block {last} in pieces of {piece:?}"
+                );
             }
         }
     }

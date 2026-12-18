@@ -1017,6 +1017,31 @@ fn a_corpus_of_runs_is_cut_back_to_the_state() {
     );
 }
 
+/// A state saved at an era's end may have had a commit pending through the
+/// next era's end, with a run of the era after that written meanwhile: the
+/// writer cuts those files back as it does any other the state lacks.
+#[test]
+fn a_run_written_past_a_pending_era_is_cut_back_to_the_state() {
+    const ERA: u64 = BLOCKS_PER_ERA;
+    let directory = tempfile::tempdir().expect("tempdir");
+    let mut writer = mainnet_writer(directory.path(), 2 * ERA - 2);
+    for number in 2 * ERA - 2..3 * ERA + RUN_BLOCKS {
+        writer.push(&block(number)).expect("push");
+    }
+    assert_eq!(
+        ranges(&writer),
+        [
+            (2 * ERA - 2, 2 * ERA - 1),
+            (2 * ERA, 3 * ERA - 1),
+            (3 * ERA, 3 * ERA + RUN_BLOCKS - 1)
+        ]
+    );
+    drop(writer);
+    let writer = mainnet_writer(directory.path(), 2 * ERA);
+    assert_eq!(ranges(&writer), [(2 * ERA - 2, 2 * ERA - 1)]);
+    assert_eq!(era_files(directory.path()), 1);
+}
+
 /// A stop between an era's last run and their merge leaves the era as runs:
 /// the writer that opens the corpus next merges them.
 #[test]
@@ -1233,6 +1258,26 @@ fn a_block_of_writes_after_one_of_its_whole_list_is_refused() {
     let mut next = block(first + 1);
     next.parent_hash = hash(first);
     assert!(writer.push(&next).is_err());
+}
+
+/// Blocks without diffs follow whole lists in a run of their own as they do
+/// within one: the era's runs still merge, into one reads file.
+#[test]
+fn a_run_without_diffs_after_whole_lists_merges_into_the_era() {
+    const ERA: u64 = BLOCKS_PER_ERA;
+    let directory = tempfile::tempdir().expect("tempdir");
+    let first = 2 * ERA - RUN_BLOCKS - 4;
+    let mut writer = sepolia_writer(directory.path(), first);
+    for number in first..first + 4 {
+        writer.push(&listed(number).0).expect("push");
+    }
+    for number in first + 4..2 * ERA {
+        let mut empty = listed(number).0;
+        empty.diffs.clear();
+        writer.push(&empty).expect("push");
+    }
+    assert_eq!(ranges(&writer), [(first, 2 * ERA - 1)]);
+    assert!(writer.manifest().files[0].reads.is_some());
 }
 
 #[test]

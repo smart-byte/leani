@@ -722,9 +722,10 @@ impl CorpusWriter {
         {
             ahead.extend(manifest.files.pop());
         }
-        // A commit ends with its era at the latest, and the blocks after it
-        // are written while it is pending: up to the next era's end.
-        let reached = next_block.div_ceil(BLOCKS_PER_ERA);
+        // A commit ends with the era of its first block at the latest, and
+        // the blocks after it are written while it is pending: up to the
+        // next era's end.
+        let reached = next_block / BLOCKS_PER_ERA + 1;
         if let Some(beyond) = ahead
             .iter()
             .find(|file| file.first_block / BLOCKS_PER_ERA > reached)
@@ -818,9 +819,20 @@ impl CorpusWriter {
                 block.number
             )));
         }
-        let run = self.pending.get_or_insert_with(|| PendingRun {
-            content: EraContent::new(block),
-            unwritten: false,
+        let listed = self.manifest.files.last().is_some_and(|run| {
+            run.reads.is_some() && run.last_block / BLOCKS_PER_ERA == block.number / BLOCKS_PER_ERA
+        });
+        let run = self.pending.get_or_insert_with(|| {
+            let mut content = EraContent::new(block);
+            // An era's blocks after its first whole list bring theirs,
+            // whichever run each is in: its runs merge into one reads file.
+            if listed {
+                content.reload_reads(&[]);
+            }
+            PendingRun {
+                content,
+                unwritten: false,
+            }
         });
         run.content
             .add(block)
