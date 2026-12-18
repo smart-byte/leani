@@ -343,10 +343,12 @@ pub async fn follow(config: FeedConfig, hashes: SignedHashes, cancellation: Canc
 /// default then.
 fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .map(|builder| Arc::new(builder.with_root_certificates(roots).with_no_client_auth()))
-        .map_err(|error| error.to_string())
+    rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map(|builder| Arc::new(builder.with_root_certificates(roots).with_no_client_auth()))
+    .map_err(|error| error.to_string())
 }
 
 /// Read one feed connection until it closes, returning the last block it
