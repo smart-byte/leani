@@ -525,8 +525,9 @@ setup more than Docker's default 10 seconds.
 
 Background work runs in supervised tasks: the durable backfill and
 raw-history schedulers, the network lane supervisor, artifact compaction,
-query snapshot cleanup, and each processor's delivery pruning and coverage
-compaction. Each runs until the shutdown. A task that stops before it, by
+query snapshot cleanup, the data directory watch, and each processor's
+delivery pruning and coverage compaction.
+Each runs until the shutdown. A task that stops before it, by
 returning, failing, or panicking, shuts the node down: the log names the task
 in `a background task ended; shutting the node down` at error level, and the
 node exits with status 1 after the same bounded shutdown. The systemd unit
@@ -1117,6 +1118,21 @@ reports, per processor, the blocks applied and reverted and the pending deltas
 left. A consistent store is left untouched, so the warning appears only after
 an interruption or for a lane that trails the retained frames. No operator
 action is needed.
+
+### Data directory gone
+
+`serve` checks every 2 seconds that its data directory is still the
+directory it opened. When the disk under it is detached or unmounted, or the
+directory is moved or replaced, the log says
+`the data directory is gone` in `a background task ended; shutting the node
+down`, and the node exits with status 1. A disk that fails while it stays
+mounted is not noticed this way.
+
+A node that starts creates a data directory that is missing. Where the data
+directory is on its own mount, keep a supervisor from restarting the node
+before the mount is back, or the node starts an empty store on the disk under
+the mount point: give the systemd unit `RequiresMountsFor=` with the data
+directory, and a container the mount as a volume that must exist.
 
 ### SQLite failure
 

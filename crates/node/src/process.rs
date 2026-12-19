@@ -8303,6 +8303,10 @@ async fn serve_config(
             Ok(())
         });
     }
+    background.spawn(
+        "data directory watch",
+        watch_data_directory(config.get().data_dir.clone(), cancellation.clone()),
+    );
     let snapshot_store = store.clone();
     let snapshot_cancellation = cancellation.clone();
     background.spawn("query snapshot cleanup", async move {
@@ -8375,6 +8379,56 @@ async fn serve_config(
     signal.abort();
     served?;
     Ok(Exit::Success)
+}
+
+/// How often `serve` checks that its data directory is still there.
+const DATA_DIRECTORY_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Run until `cancellation`, and fail once `data_dir` is no longer the
+/// directory it was when this began: its disk was detached, or it was moved
+/// or replaced. Nothing else reports that: the store's files stay open, and
+/// the node answers as ready until a bus error ends it.
+async fn watch_data_directory(
+    data_dir: std::path::PathBuf,
+    cancellation: CancellationToken,
+) -> Result<()> {
+    let opened = directory_identity(&data_dir)
+        .await
+        .with_context(|| format!("read the data directory {}", data_dir.display()))?;
+    let mut ticker = tokio::time::interval(DATA_DIRECTORY_WATCH_INTERVAL);
+    loop {
+        tokio::select! {
+            () = cancellation.cancelled() => return Ok(()),
+            _ = ticker.tick() => {}
+        }
+        match directory_identity(&data_dir).await {
+            Ok(found) if found == opened => {}
+            Ok(_) => bail!(
+                "the data directory is gone: {} is another directory now",
+                data_dir.display()
+            ),
+            Err(error) => bail!(
+                "the data directory is gone: {}: {error}",
+                data_dir.display()
+            ),
+        }
+    }
+}
+
+/// What tells one directory from another at the same path: its device and
+/// inode on Unix, and nothing but its presence elsewhere.
+async fn directory_identity(path: &Path) -> std::io::Result<(u64, u64)> {
+    let metadata = tokio::fs::metadata(path).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        Ok((0, 0))
+    }
 }
 
 pub(crate) async fn supervise_artifact_compaction(

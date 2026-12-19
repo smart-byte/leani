@@ -310,6 +310,30 @@ fn sigterm_ends_a_node_that_starts_with_it_ignored() {
     assert_eq!(status.code(), Some(143), "{status}\n{}", node.log());
 }
 
+#[test]
+fn a_node_whose_data_directory_is_gone_says_so_and_exits() {
+    // The store's files stay open when the disk under them is detached, so
+    // the node would answer as ready until a bus error ends it.
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let (mut node, _, _) = start_node(directory.path(), "");
+
+    fs::rename(
+        directory.path().join("data"),
+        directory.path().join("detached"),
+    )
+    .expect("move the data directory away");
+
+    let status = node
+        .wait_for_exit(Duration::from_secs(20))
+        .unwrap_or_else(|| panic!("the node kept running:\n{}", node.log()));
+    assert!(!status.success(), "{status}\n{}", node.log());
+    assert!(
+        node.log().contains("the data directory is gone"),
+        "{}",
+        node.log()
+    );
+}
+
 /// One request to the node's API: its status and body.
 fn request(api: u16, method: &str, path: &str, body: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", api)).expect("connect to the node");
