@@ -8,6 +8,10 @@ record, and documented RPC contracts.
 
 ### Fixed
 
+- `serve` and `archive serve` notice that their data directory is gone, for
+  example when its disk is detached: the node logs
+  `the data directory is gone` and exits with status 1. It used to keep
+  answering as ready and then end with a bus error and no log line.
 - SIGTERM and Ctrl-C end every command. A node that ran as the first process
   of a container, or whose parent ignored SIGTERM, lost a signal that arrived
   while it started, and `archive generate --follow` ignored every signal
