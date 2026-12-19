@@ -197,6 +197,7 @@ A rollup node in Docker, on the second set of ports above:
 
 ```sh
 docker run -d --name leani-op --restart unless-stopped \
+  --init --stop-timeout 30 \
   --read-only --tmpfs /tmp/leani:size=1g,mode=1777 \
   --cap-drop ALL --security-opt no-new-privileges --memory 3g --cpus 1.5 \
   --network leani-op \
@@ -511,9 +512,13 @@ WebSocket connections get a `1001` going-away close frame; clients reconnect
 from their last cursor as after any closed connection. The node then waits at
 most 10 seconds for open connections and its background work, and at most 5
 more for blocking work such as a file write, abandons whatever is still
-open, and exits 0. A second signal during the first 10 seconds exits at once
-with status 130; startup reconciliation repairs a commit it interrupted (see
-[Crash or interrupted commit](#crash-or-interrupted-commit)).
+open, and exits 0. A second signal exits at once with status 130, and so
+does the process 20 seconds after the first signal if it is still running;
+startup reconciliation repairs a commit it interrupted (see
+[Crash or interrupted commit](#crash-or-interrupted-commit)). A signal that
+arrives while the node starts, before it serves, exits at once with status
+130 for SIGINT or 143 for SIGTERM, also when the node is the first process
+of a container.
 `deploy/leani.service` (`TimeoutStopSec`) and `compose.yaml`
 (`stop_grace_period`) allow 30 seconds for the stop; give another container
 setup more than Docker's default 10 seconds.

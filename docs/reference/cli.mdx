@@ -24,7 +24,8 @@ tree. The Bun-only site consumes that reviewed fixture without compiling Leani.
 | 2 | Usage error: an unknown command, flag, or value. |
 | 3 | `doctor` found the configuration unreadable or invalid. |
 | 124 | `subscribe --once` reached `--timeout` before a match. |
-| 130 | `subscribe --once` was stopped by SIGINT or SIGTERM before a match, or a second signal cut a shutdown short. |
+| 130 | `subscribe --once` was stopped by SIGINT or SIGTERM before a match; a second signal, or 20 seconds without an exit after the first, cut a shutdown short; or SIGINT arrived while the command was not waiting for it, such as a node that still starts. |
+| 143 | SIGTERM arrived while the command was not waiting for it, such as a node that still starts. |
 
 ## Commands
 

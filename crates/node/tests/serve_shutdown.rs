@@ -253,6 +253,63 @@ fn a_shutdown_signal_ends_open_streams_and_the_node_exits_promptly() {
     assert!(status.success(), "{status}\n{}", node.log());
 }
 
+#[test]
+fn sigterm_ends_a_node_that_starts_with_it_ignored() {
+    // A process that runs as PID 1 in a container, or whose parent ignores
+    // SIGTERM, has no default action for it: nothing but leani ends the node
+    // before `serve` listens for the signal.
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let archive = TcpListener::bind("127.0.0.1:0").expect("archive listener");
+    let remote = format!(
+        "http://127.0.0.1:{}/",
+        archive.local_addr().expect("archive address").port()
+    );
+    let log = directory.path().join("node.log");
+    let output = fs::File::create(&log).expect("node log");
+    let child = Command::new("sh")
+        .args(["-c", r#"trap "" TERM; exec "$0" "$@""#])
+        .arg(env!("CARGO_BIN_EXE_leani"))
+        .args(["archive", "serve", "--network", "sepolia", "--no-live"])
+        .args(["--no-index", "--remote", &remote])
+        .args(["--signer", "0x0000000000000000000000000000000000000001"])
+        .arg("--data-dir")
+        .arg(directory.path().join("data"))
+        .stdin(Stdio::null())
+        .stdout(output.try_clone().expect("node log"))
+        .stderr(output)
+        .spawn()
+        .expect("start leani archive serve");
+    let mut node = Node { child, log };
+
+    // The node asks the archive for its release before it serves, and waits
+    // for an answer that never comes.
+    archive
+        .set_nonblocking(true)
+        .expect("non-blocking listener");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let _unanswered = loop {
+        if let Ok((request, _)) = archive.accept() {
+            break request;
+        }
+        assert!(
+            Instant::now() < deadline && node.child.try_wait().expect("node status").is_none(),
+            "leani never asked for the archive's release:\n{}",
+            node.log()
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    let status = Command::new("kill")
+        .args(["-TERM", &node.child.id().to_string()])
+        .status()
+        .expect("send SIGTERM");
+    assert!(status.success(), "kill -TERM failed");
+    let status = node
+        .wait_for_exit(Duration::from_secs(5))
+        .unwrap_or_else(|| panic!("SIGTERM did not end the node:\n{}", node.log()));
+    assert_eq!(status.code(), Some(143), "{status}\n{}", node.log());
+}
+
 /// One request to the node's API: its status and body.
 fn request(api: u16, method: &str, path: &str, body: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", api)).expect("connect to the node");

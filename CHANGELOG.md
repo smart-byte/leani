@@ -6,6 +6,16 @@ record, and documented RPC contracts.
 
 ## [Unreleased]
 
+### Fixed
+
+- SIGTERM and Ctrl-C end every command. A node that ran as the first process
+  of a container, or whose parent ignored SIGTERM, lost a signal that arrived
+  while it started, and `archive generate --follow` ignored every signal
+  after the first. A command that stops by itself at a signal now exits with
+  status 130 at a second one, or 20 seconds after the first if it is still
+  running. The runbook's `docker run` example gives the node an init process
+  and 30 seconds to stop.
+
 ## [0.2.0-rc.4] - 2026-12-18
 
 ### Added
