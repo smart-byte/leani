@@ -1,6 +1,9 @@
-//! Bounded shutdown of `serve`: the shutdown signals, the background tasks,
-//! and the deadline for them and open connections.
+//! Bounded shutdown: the guard that ends every command at a shutdown signal,
+//! and for `serve` the shutdown signals, the background tasks, and the
+//! deadline for them and open connections.
 
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -11,9 +14,108 @@ use tracing::{info, warn};
 /// background tasks to finish, before it exits anyway.
 pub(super) const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
 
-/// The exit code after a second shutdown signal cut the graceful shutdown
-/// short.
+/// How long a command that stops at a shutdown signal has to exit, before
+/// the process exits anyway: longer than `serve` takes at most, which is
+/// [`SHUTDOWN_DEADLINE`] and the wait for blocking work after it.
+#[cfg(unix)]
+const FORCED_EXIT_DEADLINE: Duration = Duration::from_secs(20);
+
+/// The exit code after a second shutdown signal or [`FORCED_EXIT_DEADLINE`]
+/// cut the graceful shutdown short.
 const FORCED_SHUTDOWN_EXIT_CODE: i32 = 130;
+
+/// Whether the command listens for the shutdown signals, to stop by itself.
+#[cfg(unix)]
+static STOPS_ITSELF: AtomicBool = AtomicBool::new(false);
+
+/// Make SIGINT and SIGTERM end the process whatever the command does with
+/// them. Called before the command starts.
+///
+/// The signals are watched from a thread with a runtime of its own, so
+/// neither a stalled runtime nor a command that stopped listening leaves the
+/// process running. Until the command listens ([`ShutdownSignals::new`]), a
+/// signal exits at once with the status of its default action, which a
+/// process that runs as PID 1 or inherited an ignored signal does not have.
+/// Once the command listens, a second signal exits at once, and so does
+/// [`FORCED_EXIT_DEADLINE`] after the first.
+#[cfg(unix)]
+pub(super) fn guard_shutdown() -> std::io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let (installed, install) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("shutdown-guard".to_owned())
+        .spawn(move || {
+            let listen = |kind: SignalKind| {
+                signal(kind).map(|signal| {
+                    Box::pin(futures::stream::unfold(
+                        signal,
+                        move |mut signal| async move {
+                            let code = 128 + kind.as_raw_value();
+                            signal.recv().await.map(|()| (code, signal))
+                        },
+                    ))
+                })
+            };
+            let guard = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .enable_time()
+                .build()
+                .and_then(|runtime| {
+                    let _context = runtime.enter();
+                    let signals = futures::stream::select(
+                        listen(SignalKind::interrupt())?,
+                        listen(SignalKind::terminate())?,
+                    );
+                    Ok((runtime, signals))
+                });
+            let (runtime, signals) = match guard {
+                Ok(guard) => {
+                    let _ = installed.send(Ok(()));
+                    guard
+                }
+                Err(error) => {
+                    let _ = installed.send(Err(error));
+                    return;
+                }
+            };
+            runtime.block_on(exit_at_shutdown_signals(
+                signals,
+                || STOPS_ITSELF.load(Ordering::Relaxed),
+                |code| std::process::exit(code),
+            ));
+        })?;
+    install
+        .recv()
+        .unwrap_or_else(|_| Err(std::io::Error::other("the shutdown guard stopped")))
+}
+
+/// [`guard_shutdown`] over `signals`, each the exit status of its signal's
+/// default action. Exits without a log line: a stalled process may block on
+/// writing one.
+#[cfg(unix)]
+async fn exit_at_shutdown_signals(
+    signals: impl futures::Stream<Item = i32>,
+    stops_itself: impl FnOnce() -> bool,
+    exit: impl FnOnce(i32),
+) {
+    use futures::StreamExt as _;
+
+    let mut signals = std::pin::pin!(signals);
+    let Some(code) = signals.next().await else {
+        return;
+    };
+    if !stops_itself() {
+        return exit(code);
+    }
+    tokio::select! {
+        second = signals.next() => if second.is_none() {
+            tokio::time::sleep(FORCED_EXIT_DEADLINE).await;
+        },
+        () = tokio::time::sleep(FORCED_EXIT_DEADLINE) => {}
+    }
+    exit(FORCED_SHUTDOWN_EXIT_CODE);
+}
 
 /// The background tasks of `serve`, named for the log.
 #[derive(Default)]
@@ -152,10 +254,12 @@ impl ShutdownSignals {
     pub(crate) fn new() -> std::io::Result<Self> {
         use tokio::signal::unix::{SignalKind, signal};
 
-        Ok(Self {
+        let signals = Self {
             interrupt: signal(SignalKind::interrupt())?,
             terminate: signal(SignalKind::terminate())?,
-        })
+        };
+        STOPS_ITSELF.store(true, Ordering::Relaxed);
+        Ok(signals)
     }
 
     #[cfg(not(unix))]
@@ -183,5 +287,60 @@ impl ShutdownSignals {
         futures::stream::unfold(self, |mut signals| async move {
             signals.recv().await.ok().map(|()| ((), signals))
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// [`exit_at_shutdown_signals`] over a channel of signals, and the exit
+    /// codes it asked for.
+    fn guard(
+        stops_itself: bool,
+    ) -> (
+        tokio::sync::mpsc::UnboundedSender<i32>,
+        tokio::sync::mpsc::UnboundedReceiver<i32>,
+    ) {
+        let (signal, signals) = tokio::sync::mpsc::unbounded_channel();
+        let (exited, exit_code) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(exit_at_shutdown_signals(
+            futures::stream::unfold(signals, |mut signals| async move {
+                signals.recv().await.map(|code| (code, signals))
+            }),
+            move || stops_itself,
+            move |code| exited.send(code).expect("exit code"),
+        ));
+        (signal, exit_code)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_signal_ends_a_command_that_does_not_listen_for_it() {
+        let (signal, mut exit_code) = guard(false);
+        signal.send(143).expect("signal");
+        assert_eq!(exit_code.recv().await, Some(143));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_command_that_stops_by_itself_has_until_the_deadline() {
+        let (signal, mut exit_code) = guard(true);
+        signal.send(143).expect("signal");
+        let waited = tokio::time::timeout(
+            FORCED_EXIT_DEADLINE.saturating_sub(Duration::from_secs(1)),
+            exit_code.recv(),
+        )
+        .await;
+        assert!(waited.is_err(), "exited before the deadline: {waited:?}");
+        assert_eq!(exit_code.recv().await, Some(FORCED_SHUTDOWN_EXIT_CODE));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_signal_ends_a_command_that_stopped_listening() {
+        let (signal, mut exit_code) = guard(true);
+        signal.send(143).expect("first signal");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        signal.send(143).expect("second signal");
+        let exited = tokio::time::timeout(Duration::from_secs(1), exit_code.recv()).await;
+        assert_eq!(exited, Ok(Some(FORCED_SHUTDOWN_EXIT_CODE)));
     }
 }

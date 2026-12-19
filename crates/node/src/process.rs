@@ -3288,9 +3288,11 @@ pub async fn run() -> Result<Exit> {
 ///
 /// # Errors
 ///
-/// Returns an error when logging, configuration, registry validation, or the
-/// selected operation fails.
+/// Returns an error when the shutdown signal handlers, logging,
+/// configuration, registry validation, or the selected operation fails.
 pub async fn run_with_registry(registry: ProcessorRegistry) -> Result<Exit> {
+    #[cfg(unix)]
+    shutdown::guard_shutdown().context("install the shutdown signal handlers")?;
     let cli = Cli::parse();
     let log_filter = cli.log_filter.as_deref().unwrap_or({
         if matches!(cli.command, Command::Subscribe { .. }) {
