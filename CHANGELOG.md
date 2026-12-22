@@ -13,6 +13,10 @@ record, and documented RPC contracts.
   update its configured hash pin and rebuild its processor instance.
 - The tail of an archive node takes the finalized blocks the node followed
   from its own store and asks peers only for the others.
+- An archive node warns once a release is older than an hour, down from three
+  days, and when its archive ends more than 64 blocks before the newest
+  finalized block. Either warning repeats once an hour while it holds, where
+  the first used to repeat every minute.
 
 ### Fixed
 
