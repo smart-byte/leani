@@ -33,6 +33,9 @@ record, and documented RPC contracts.
   a node took up to an era of blocks from peers that the release already
   held before it served the blocks after the release, and kept no tail
   during the era of the Amsterdam fork.
+- A call on an archive node that reads `BLOCKHASH` of a block from before
+  the node started gets the archive's hash of it, for a block the archive
+  covers, where it used to fail with `block_hash_unavailable`.
 - `serve` and `archive serve` notice that their data directory is gone, for
   example when its disk is detached: the node logs
   `the data directory is gone` and exits with status 1. It used to keep
