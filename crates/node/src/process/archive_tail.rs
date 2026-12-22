@@ -112,15 +112,14 @@ pub(crate) fn rebase(
 }
 
 /// The base a tail continues on the release whose corpus `corpus` lists:
-/// its last whole era, before the runs of the era its publisher is writing.
+/// its newest file, a run of the era its publisher is writing included. A
+/// tail on the last whole era would take that era's blocks from peers a
+/// second time, and none while the era starts before Amsterdam.
 fn release_base(corpus: &leani_retro_bal::Manifest) -> Result<leani_retro_bal::ManifestBase> {
     let last = corpus
         .files
-        .iter()
-        .rfind(|file| {
-            file.last_block % leani_retro_bal::BLOCKS_PER_ERA == leani_retro_bal::BLOCKS_PER_ERA - 1
-        })
-        .context("the release lists no era through its last block")?;
+        .last()
+        .context("the release lists no corpus files")?;
     Ok(leani_retro_bal::ManifestBase {
         name: last.name.clone(),
         last_block: last.last_block,
@@ -486,7 +485,7 @@ mod tests {
         }
     }
 
-    /// The last block of a release: a release holds whole eras.
+    /// The last block of a release that ends with a whole era.
     const HEAD: u64 = leani_retro_bal::BLOCKS_PER_ERA - 1;
 
     /// A tail continuing release head `head` in `directory`.
@@ -790,6 +789,34 @@ mod tests {
         assert!(retro_block(&frame).expect("its header").is_some());
         frame.block.timestamp += 1;
         assert!(retro_block(&frame).is_err());
+    }
+
+    /// The tail of a release that publishes the runs of the era its
+    /// publisher is writing continues after the newest of them.
+    #[test]
+    fn a_tail_continues_the_newest_run_of_a_release() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let published = super::super::archive::tests::corpus(directory.path(), 1);
+        let release = leani_retro_bal::Manifest::read(&published)
+            .expect("manifest")
+            .expect("a corpus");
+        let newest = release.files.last().expect("a run").last_block;
+        assert!(
+            newest > HEAD,
+            "the release ends in the era after its whole one"
+        );
+        let kept = std::sync::OnceLock::new();
+        let archive = attach(
+            leani_archive::Archive::open(&published).expect("archive"),
+            &kept,
+            &directory.path().join("tail"),
+            &release,
+            1,
+            true,
+        )
+        .expect("attach");
+        assert_eq!(kept.get().expect("kept").next_block(), newest + 1);
+        assert_eq!(archive.head(), newest);
     }
 
     fn b256(frame: &BlockFrame) -> alloy_primitives::B256 {

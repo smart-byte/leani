@@ -613,6 +613,64 @@ fn a_tail_a_release_overtakes_leaves_no_gap_to_read() {
     );
 }
 
+/// A tail that continues a release ending inside an era follows the
+/// releases after it, each ending inside a file the tail wrote: across a
+/// restart and the era's end it reads on without a gap, as one corpus of
+/// all the blocks does.
+#[test]
+fn a_tail_follows_releases_that_end_inside_an_era() {
+    const START: u64 = BLOCKS_PER_ERA + 500;
+    const LAST: u64 = 2 * BLOCKS_PER_ERA + 700;
+    /// How far the tail is past each release that overtakes it.
+    const AHEAD: u64 = 90;
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = |name: &str| directory.path().join(name);
+    let whole = Archive::open(corpus_to(&path("whole"), LAST + AHEAD)).expect("whole");
+    let at = path("tail");
+    let first = corpus_to(&path("first"), START).to_owned();
+    let mut tail = Arc::new(Tail::open(&at, "mainnet", 1, &tail_base(&first)).expect("tail"));
+    assert_eq!(tail.next_block(), START + 1);
+    // Blocks from one release to the next: fewer than the tail is ahead,
+    // about a run, more than a run, and past the era's end.
+    let steps = [40, 40, 1_000, 2_500, 40, 3_000, 1_800];
+    let mut release = START;
+    for (round, step) in steps.into_iter().enumerate() {
+        release = (release + step).min(LAST);
+        let ahead = release + AHEAD;
+        for number in tail.next_block()..=ahead {
+            tail.push(&block(number)).expect("push");
+        }
+        let corpus = corpus_to(&path(&format!("release-{round}")), release).to_owned();
+        tail.rebase(
+            &tail_base(&corpus),
+            Archive::open(&corpus).expect("release").corpus(),
+        )
+        .expect("rebase");
+        if round == 4 {
+            drop(tail);
+            tail = Arc::new(Tail::open(&at, "mainnet", 1, &tail_base(&corpus)).expect("reopen"));
+            assert_eq!(tail.next_block(), ahead + 1, "round {round}: reopened");
+        }
+        let reading = Archive::open(&corpus)
+            .expect("release")
+            .with_tail(tail.clone());
+        assert_eq!(reading.head(), ahead, "round {round}");
+        for number in [release - 1, release, release + 1, ahead] {
+            assert_eq!(
+                reading.block_hash(number).expect("hash"),
+                whole.block_hash(number).expect("hash"),
+                "round {round}: block {number}'s hash"
+            );
+            assert_eq!(
+                reading.balance(EOA, At::block(number)).expect("balance"),
+                whole.balance(EOA, At::block(number)).expect("balance"),
+                "round {round}: balance at block {number}"
+            );
+        }
+    }
+    assert_eq!(release, LAST, "the releases passed the era's end");
+}
+
 /// A tail takes no release that ends before the release head it continues
 /// or names another block at it, nor one that does not hold that head
 /// under the tail's hash; a release at its own head moves nothing. A block

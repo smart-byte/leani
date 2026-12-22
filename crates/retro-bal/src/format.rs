@@ -202,7 +202,7 @@ impl Manifest {
     ///
     /// Returns an error for an unreadable or inconsistent manifest.
     pub fn read(directory: &Path) -> Result<Option<Self>, CorpusError> {
-        Self::read_as(directory, FORMAT)
+        Self::read_as(directory, FORMAT, false)
     }
 
     /// Read `directory`'s logs manifest, or `None` when it has none.
@@ -211,17 +211,32 @@ impl Manifest {
     ///
     /// As [`Self::read`], for the logs format.
     pub fn read_logs(directory: &Path) -> Result<Option<Self>, CorpusError> {
-        Self::read_as(directory, LOGS_FORMAT)
+        Self::read_as(directory, LOGS_FORMAT, false)
     }
 
-    fn read_as(directory: &Path, format: &str) -> Result<Option<Self>, CorpusError> {
+    /// Read `directory`'s manifest as a tail keeps it, or `None` when it has
+    /// none: its base may be any block, where a corpus's ends an era, since
+    /// a tail continues a release wherever that ends.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read`].
+    pub fn read_tail(directory: &Path) -> Result<Option<Self>, CorpusError> {
+        Self::read_as(directory, FORMAT, true)
+    }
+
+    fn read_as(
+        directory: &Path,
+        format: &str,
+        mid_era_base: bool,
+    ) -> Result<Option<Self>, CorpusError> {
         let path = directory.join(MANIFEST);
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(source) => return Err(CorpusError::Io { path, source }),
         };
-        Self::parse_as(text.as_bytes(), format).map(Some)
+        Self::parse_as(text.as_bytes(), format, mid_era_base).map(Some)
     }
 
     /// The manifest `bytes` hold, checked as [`Self::read`] checks a
@@ -232,7 +247,7 @@ impl Manifest {
     /// Returns an error for bytes that are no manifest, or a manifest of
     /// another format or whose files do not follow each other.
     pub fn parse(bytes: &[u8]) -> Result<Self, CorpusError> {
-        Self::parse_as(bytes, FORMAT)
+        Self::parse_as(bytes, FORMAT, false)
     }
 
     /// The logs manifest `bytes` hold, checked as [`Self::parse`] checks a
@@ -242,17 +257,42 @@ impl Manifest {
     ///
     /// As [`Self::parse`], for the logs format.
     pub fn parse_logs(bytes: &[u8]) -> Result<Self, CorpusError> {
-        Self::parse_as(bytes, LOGS_FORMAT)
+        Self::parse_as(bytes, LOGS_FORMAT, false)
     }
 
-    fn parse_as(bytes: &[u8], format: &str) -> Result<Self, CorpusError> {
+    fn parse_as(bytes: &[u8], format: &str, mid_era_base: bool) -> Result<Self, CorpusError> {
         let manifest: Self = serde_json::from_slice(bytes)
             .map_err(|error| CorpusError::Manifest(error.to_string()))?;
-        manifest.validate(format)?;
+        manifest.validate(format, mid_era_base)?;
         Ok(manifest)
     }
 
-    fn validate(&self, format: &str) -> Result<(), CorpusError> {
+    /// Refuse a base the first file does not follow, or one that ends
+    /// inside an era unless `mid_era_base` allows it.
+    fn check_base(&self, mid_era_base: bool) -> Result<(), CorpusError> {
+        let Some(base) = &self.base else {
+            return Ok(());
+        };
+        let ends_era = base.last_block % BLOCKS_PER_ERA == BLOCKS_PER_ERA - 1;
+        let followed = self
+            .files
+            .first()
+            .is_none_or(|file| Some(file.first_block) == base.last_block.checked_add(1));
+        if followed && (ends_era || mid_era_base) {
+            return Ok(());
+        }
+        Err(CorpusError::Manifest(format!(
+            "the base {} does not {}",
+            base.name,
+            if mid_era_base {
+                "end before the tail's first file"
+            } else {
+                "end an era before the corpus's first file"
+            }
+        )))
+    }
+
+    fn validate(&self, format: &str, mid_era_base: bool) -> Result<(), CorpusError> {
         if self.format != format {
             return Err(CorpusError::Manifest(format!(
                 "format {:?} is not {format}",
@@ -280,18 +320,7 @@ impl Manifest {
                 )));
             }
         }
-        if let Some(base) = &self.base
-            && (base.last_block % BLOCKS_PER_ERA != BLOCKS_PER_ERA - 1
-                || self
-                    .files
-                    .first()
-                    .is_some_and(|file| Some(file.first_block) != base.last_block.checked_add(1)))
-        {
-            return Err(CorpusError::Manifest(format!(
-                "the base {} does not end an era before the corpus's first file",
-                base.name
-            )));
-        }
+        self.check_base(mid_era_base)?;
         if self
             .bundles
             .iter()
@@ -1206,11 +1235,11 @@ mod tests {
     fn a_manifest_lists_no_more_bundles_than_its_count_bound() {
         let bundles = |count: u64| (0..count).map(|index| bundle(index, 1)).collect();
         let error = manifest(bundles(MAX_BUNDLES as u64 + 1))
-            .validate(FORMAT)
+            .validate(FORMAT, false)
             .expect_err("one bundle past the bound");
         assert!(error.to_string().contains("1025"), "{error}");
         manifest(bundles(MAX_BUNDLES as u64))
-            .validate(FORMAT)
+            .validate(FORMAT, false)
             .expect("the bound itself");
     }
 
@@ -1218,11 +1247,11 @@ mod tests {
     #[test]
     fn a_bundle_past_the_size_cap_is_refused() {
         let error = manifest(vec![bundle(0, MAX_BUNDLE_BYTES + 1)])
-            .validate(FORMAT)
+            .validate(FORMAT, false)
             .expect_err("a bundle over the cap");
         assert!(error.to_string().contains("bytes"), "{error}");
         manifest(vec![bundle(0, MAX_BUNDLE_BYTES)])
-            .validate(FORMAT)
+            .validate(FORMAT, false)
             .expect("a bundle at the cap");
     }
 
@@ -1230,7 +1259,7 @@ mod tests {
     #[test]
     fn a_normal_manifest_validates() {
         manifest(vec![bundle(0, 1 << 20), bundle(1, 1 << 30)])
-            .validate(FORMAT)
+            .validate(FORMAT, false)
             .expect("a normal manifest");
     }
 }
