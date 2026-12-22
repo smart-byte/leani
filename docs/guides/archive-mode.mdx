@@ -369,7 +369,10 @@ endpoint every address and slot it proves, so name your own for private
 reads. Peers keep the state of about the last 128 blocks. For the blocks
 between the archive's last and those, the node keeps a tail built from block
 access lists, up to the newest finalized block: those of the blocks it
-followed, and else the ones execution peers send.
+followed, and else the ones execution peers send. A read at a newer block
+starts from the archive with its tail and applies the access lists of the
+blocks the node holds after it, up to 1,024 of them, and asks peers only
+when one of those blocks is missing.
 Blocks before a chain's Amsterdam fork carry no such lists, so there these
 blocks have no state. `--relay` names
 where `eth_sendRawTransaction` sends signed transactions; without it the

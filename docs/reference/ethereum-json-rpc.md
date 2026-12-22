@@ -226,6 +226,10 @@ block up to its corpus's last: the key's last change at or before the block,
 from the corpus's era files, its periods and a base. Calls,
 gas estimates, access lists and traces at those blocks run on it too; see
 [Serve archive JSON-RPC from a corpus](/docs/guides/archive-mode/).
+A read at a newer block starts from the archive's last block and replays the
+block access lists of the blocks after it, when the node retains each of
+them with its list and they are at most 1,024. Such a read asks for no
+proof, so a node without peers and proof endpoints answers it too.
 
 A key neither place holds fails with `-32004` and reason `state_not_indexed`,
 `state_proof_unavailable`, or `block_not_retained`. It never reads as zero.
