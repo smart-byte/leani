@@ -6883,9 +6883,15 @@ pub(crate) async fn refresh_release(
     Ok(true)
 }
 
-/// How old the release a node reads may grow before each refresh warns
-/// that its publisher lags.
-const RELEASE_LAG_ALARM: Duration = Duration::from_hours(72);
+/// How old the release a node reads may grow before a refresh warns that
+/// its publisher lags, and how long a warning that still holds waits to be
+/// given again.
+const RELEASE_LAG_ALARM: Duration = Duration::from_hours(1);
+
+/// Finalized blocks the archive, its tail included, may end before the
+/// newest one until a refresh warns: two epochs. State after the archive is
+/// read from peers, which keep about 128 blocks of it.
+const GAP_LAG_ALARM_BLOCKS: u64 = 64;
 
 /// How long before `now` the release made at `created` was, both in Unix
 /// seconds, once that is past [`RELEASE_LAG_ALARM`].
@@ -6893,19 +6899,43 @@ fn release_lag(created: u64, now: u64) -> Option<Duration> {
     Some(Duration::from_secs(now.saturating_sub(created))).filter(|age| *age > RELEASE_LAG_ALARM)
 }
 
+/// How many blocks `archive_head` is before the block `finalized`, once
+/// that is more than [`GAP_LAG_ALARM_BLOCKS`].
+fn archive_gap(archive_head: u64, finalized: u64) -> Option<u64> {
+    finalized
+        .checked_sub(archive_head)
+        .filter(|behind| *behind > GAP_LAG_ALARM_BLOCKS)
+}
+
+/// Whether a warning last given at `given` is due: the first time, and then
+/// once every [`RELEASE_LAG_ALARM`], which this notes as given now.
+fn warning_due(given: &mut Option<tokio::time::Instant>) -> bool {
+    let due = given.is_none_or(|given| given.elapsed() >= RELEASE_LAG_ALARM);
+    if due {
+        *given = Some(tokio::time::Instant::now());
+    }
+    due
+}
+
 /// Refresh the archive `live` and the logs corpus `logs` reads every
 /// [`RELEASE_REFRESH`] until `cancellation`, keeping the ones it has when a
 /// refresh fails, and warn while the release it reads is past
-/// [`RELEASE_LAG_ALARM`].
+/// [`RELEASE_LAG_ALARM`], or the archive ends more than
+/// [`GAP_LAG_ALARM_BLOCKS`] before the newest block `anchors` names.
+#[allow(clippy::too_many_arguments)]
 async fn follow_releases(
     live: leani_archive::ArchiveHandle,
     logs: Option<Arc<LiveLogs>>,
     config: crate::config::ArchiveConfig,
     expected: leani_archive::Expected,
     kept: ArchiveLocal,
+    anchors: Option<
+        tokio::sync::watch::Receiver<Option<leani_finality_beacon_api::VerifiedFinalityAnchor>>,
+    >,
     on_release: Option<tokio::sync::watch::Sender<u64>>,
     cancellation: CancellationToken,
 ) {
+    let (mut lag_warned, mut gap_warned) = (None, None);
     loop {
         tokio::select! {
             () = tokio::time::sleep(RELEASE_REFRESH) => {}
@@ -6934,11 +6964,28 @@ async fn follow_releases(
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
-        if let Some(age) = created.and_then(|created| release_lag(created, now)) {
-            warn!(
-                hours = age.as_secs() / 3_600,
-                "the archive's newest release is older than three days: its publisher lags"
-            );
+        match created.and_then(|created| release_lag(created, now)) {
+            Some(age) if warning_due(&mut lag_warned) => warn!(
+                minutes = age.as_secs() / 60,
+                "the archive's newest release is older than an hour: its publisher lags"
+            ),
+            Some(_) => {}
+            None => lag_warned = None,
+        }
+        let archive_head = live.current().head();
+        let finalized = anchors
+            .as_ref()
+            .and_then(|anchors| *anchors.borrow())
+            .map(|anchor| anchor.execution_block_number);
+        match finalized.and_then(|finalized| archive_gap(archive_head, finalized)) {
+            Some(behind) if warning_due(&mut gap_warned) => warn!(
+                archive_head,
+                behind,
+                "the archive ends more than {GAP_LAG_ALARM_BLOCKS} blocks before the newest \
+                 finalized block: state after it is read from peers, which keep about 128 blocks"
+            ),
+            Some(_) => {}
+            None => gap_warned = None,
         }
     }
 }
@@ -7746,6 +7793,7 @@ async fn serve_config(
             archive_cfg,
             expected_chain(config.get()),
             kept.clone(),
+            follower.as_ref().and_then(|follower| follower.anchors()),
             pin_tracker.is_some().then_some(release_tx),
             cancellation.clone(),
         );
@@ -12148,8 +12196,6 @@ mod tests {
     use leani_processor_api::{ArtifactPolicyMode, Processor};
     use leani_testkit::{BlockLocalCounter, fixture_frame};
 
-    /// A release is late once it is more than three days old, and a clock
-    /// behind its making is not.
     /// A corpus built with `--contract` for an account keeps that account
     /// whole and nothing it holds in other contracts, so a processor that
     /// follows the account as an owner does not read it.
@@ -12208,8 +12254,10 @@ mod tests {
         assert_eq!(missing(&none, &none), None);
     }
 
+    /// A release is late once it is more than an hour old, and a clock
+    /// behind its making is not.
     #[test]
-    fn a_release_lags_past_three_days() {
+    fn a_release_lags_past_an_hour() {
         let created = 1_800_000_000;
         let alarm = super::RELEASE_LAG_ALARM.as_secs();
         assert_eq!(super::release_lag(created, created + alarm), None);
@@ -12218,6 +12266,16 @@ mod tests {
             Some(std::time::Duration::from_secs(alarm + 1))
         );
         assert_eq!(super::release_lag(created, created - 60), None);
+    }
+
+    /// An archive trails once it ends more than two epochs before the newest
+    /// finalized block, and a tail past that block does not.
+    #[test]
+    fn an_archive_trails_finality_past_two_epochs() {
+        let alarm = super::GAP_LAG_ALARM_BLOCKS;
+        assert_eq!(super::archive_gap(1_000, 1_000 + alarm), None);
+        assert_eq!(super::archive_gap(1_000, 1_001 + alarm), Some(alarm + 1));
+        assert_eq!(super::archive_gap(1_000, 999), None, "a tail past finality");
     }
 
     /// A Sepolia node has no default history source, so its history is
