@@ -11,6 +11,12 @@ record, and documented RPC contracts.
 - The build toolchain moves to Rust 1.100.1. Rebuilding the bundled Wasm
   processors changes their BLAKE3 hashes. When replacing an installed module,
   update its configured hash pin and rebuild its processor instance.
+- An archive node past a chain's Amsterdam fork reads state at blocks newer
+  than its archive from the archive itself: it starts at the archive's last
+  block, the tail included, and applies the block access lists of the up to
+  1,024 blocks it holds after it. Peers and proof endpoints are asked only
+  when one of those blocks is missing, and a node without either answers
+  such blocks too.
 - The tail of an archive node takes the finalized blocks the node followed
   from its own store and asks peers only for the others.
 - `eth_getLogs` over blocks an archive node reads from peers leaves out the

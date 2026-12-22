@@ -244,6 +244,9 @@ pub(crate) async fn ensure_canonical(
 const PROVEN_CACHE_ACCOUNTS: usize = 32_768;
 /// Blocks a cached account is replayed across at most.
 const MAX_REPLAY_BLOCKS: u64 = 64;
+/// Blocks an account is replayed across at most from the archive's head: as
+/// many as the chain adds in about three hours without finality.
+const MAX_ARCHIVE_REPLAY_BLOCKS: u64 = 1_024;
 /// Blocks below a block a proof falls back to: proofs need a block consensus
 /// attested, and endpoints a block or two behind leani cannot prove its
 /// newest blocks yet.
@@ -252,9 +255,9 @@ const PARENT_PROOF_BLOCKS: u64 = 8;
 const PROVEN_CACHE_CODES: usize = 1_024;
 /// Slots the cache keeps of one account at one block.
 const PROVEN_CACHE_SLOTS: usize = 4_096;
-/// Blocks the cache keeps, more than a proof is replayed across and falls
-/// back over together; a full cache starts over.
-const PROVEN_CACHE_BLOCKS: usize = 128;
+/// Blocks the cache keeps, as many as an account is replayed across from the
+/// archive's head; a full cache starts over.
+const PROVEN_CACHE_BLOCKS: usize = 1_024;
 /// Slots the cache keeps by storage root; a full cache starts over.
 const PROVEN_CACHE_ROOT_SLOTS: usize = 65_536;
 /// Whole storages the cache keeps, under a megabyte each; a full cache
@@ -1090,6 +1093,9 @@ pub(crate) async fn get_proof(state: &RpcState, params: Option<Value>) -> Result
     let selector = parse_state_selector(&values[2])?;
     let latest = matches!(selector, BlockSelector::Latest);
     let (mut number, mut expected) = state_block_number(state, selector).await?;
+    if !state.config.state.proves() {
+        return Err(RpcError::data_unavailable_reason("state_not_indexed"));
+    }
     let mut block = verified_block(state, number).await?;
     // A proof checks against an attested state root only, so `latest` names
     // the newest attested block while the head is not attested.
@@ -1507,12 +1513,13 @@ async fn indexed_code(state: &RpcState, hash: BlockHash) -> Result<Option<String
 }
 
 /// The retained canonical block `number` and its verified state root, once
-/// the node has peers or endpoints to prove its state.
+/// the node has peers or endpoints to prove its state, or an archive to
+/// bring its state on from.
 pub(crate) async fn verified_block(
     state: &RpcState,
     number: BlockNumber,
 ) -> Result<VerifiedBlock, RpcError> {
-    if !state.config.state.proves() {
+    if !state.config.state.proves() && state.config.state.archive.is_none() {
         return Err(RpcError::data_unavailable_reason("state_not_indexed"));
     }
     Ok(retained_block(state, number).await?.0)
@@ -1556,8 +1563,9 @@ pub(crate) async fn retained_block(
     Ok((block, header))
 }
 
-/// `address` and `slots` at `block`, from the first endpoint whose proof
-/// checks out against the block's state root.
+/// `address` and `slots` at `block`: brought to it from a proof the cache
+/// holds or from the archive's head, and else from the first endpoint whose
+/// proof checks out against the block's state root.
 pub(crate) async fn prove(
     state: &RpcState,
     address: AlloyAddress,
@@ -1566,6 +1574,12 @@ pub(crate) async fn prove(
 ) -> Result<ProvenAccount, RpcError> {
     if let Some(account) = replayed(state, address, slots, block).await? {
         return Ok(account);
+    }
+    if let Some(account) = Box::pin(replayed_from_archive(state, address, slots, block)).await? {
+        return Ok(account);
+    }
+    if !state.config.state.proves() {
+        return Err(RpcError::data_unavailable_reason("state_proof_unavailable"));
     }
     if block.attested
         && let Some(account) = proven_at(state, address, slots, block).await
@@ -2137,6 +2151,138 @@ async fn parents(state: &RpcState, block: &VerifiedBlock) -> Result<Vec<Verified
         child = parent;
     }
     Ok(parents)
+}
+
+/// The retained blocks after the archive's head up to `block`, oldest first,
+/// with the head's number and hash. `None` when `block` is not within
+/// [`MAX_ARCHIVE_REPLAY_BLOCKS`] past the head, one of them is not retained
+/// with its access list, or they do not extend the block the archive holds
+/// at its head.
+async fn archived_replay_chain(
+    state: &RpcState,
+    archive: &Arc<leani_archive::Archive>,
+    block: &VerifiedBlock,
+) -> Result<Option<(u64, B256, Vec<Arc<Retained>>)>, RpcError> {
+    let base_number = archive.head();
+    if block.number.0 <= base_number || block.number.0 - base_number > MAX_ARCHIVE_REPLAY_BLOCKS {
+        return Ok(None);
+    }
+    let mut blocks = Vec::new();
+    let mut hash = block.hash;
+    for _ in base_number..block.number.0 {
+        let Some(frame) = retained(state, hash).await? else {
+            return Ok(None);
+        };
+        if frame.list.is_none() {
+            return Ok(None);
+        }
+        hash = frame.parent;
+        blocks.push(frame);
+    }
+    let archive = archive.clone();
+    let base_hash = crate::archive::blocking(move |_| Ok(archive.block_hash(base_number)?)).await?;
+    if base_hash != Some(hash) {
+        return Ok(None);
+    }
+    blocks.reverse();
+    Ok(Some((base_number, hash, blocks)))
+}
+
+/// `address` and `slots` as the archive holds them at its head, brought to
+/// `block` by the block access lists of the retained blocks in between, as
+/// [`replayed`] brings a cached proof. `None` without an archive, for a
+/// block without its list, and when [`archived_replay_chain`] names no
+/// blocks.
+async fn replayed_from_archive(
+    state: &RpcState,
+    address: AlloyAddress,
+    slots: &[B256],
+    block: &VerifiedBlock,
+) -> Result<Option<ProvenAccount>, RpcError> {
+    if !block.listed {
+        return Ok(None);
+    }
+    let Some(archive) = state
+        .config
+        .state
+        .archive
+        .as_ref()
+        .map(leani_archive::ArchiveHandle::current)
+    else {
+        return Ok(None);
+    };
+    let Some((base_number, base_hash, blocks)) =
+        archived_replay_chain(state, &archive, block).await?
+    else {
+        return Ok(None);
+    };
+
+    let finalized_corpus = base_number <= archive.corpus().head();
+    let (balance, nonce, code) = if finalized_corpus
+        && let Some(cached) = state.proven.archived_account(address, base_number)
+    {
+        cached
+    } else {
+        let loaded = Box::pin(crate::archive::account_info_at(
+            archive.clone(),
+            address,
+            BlockNumber(base_number),
+        ))
+        .await?;
+        if finalized_corpus {
+            state
+                .proven
+                .remember_archived_account(address, base_number, loaded.clone());
+        }
+        loaded
+    };
+    let code_hash = if code.is_empty() {
+        KECCAK_EMPTY
+    } else {
+        let hash = keccak256(&code);
+        state.proven.insert_code(hash, code.to_vec());
+        hash
+    };
+    let words = futures::future::try_join_all(slots.iter().map(|&slot| {
+        Box::pin(state.proven.read_archived_slot(
+            archive.clone(),
+            address,
+            slot,
+            BlockNumber(base_number),
+        ))
+    }))
+    .await?;
+    let storage = slots.iter().copied().zip(words).collect();
+    let base = ProvenAt {
+        number: BlockNumber(base_number),
+        hash: base_hash,
+        account: ProvenAccount {
+            exists: !(balance.is_zero() && nonce == 0 && code_hash == KECCAK_EMPTY),
+            balance,
+            nonce,
+            code_hash,
+            storage,
+        },
+        storage_root: None,
+        steady: false,
+    };
+    let Some((account, codes)) = replay(&base, address, &blocks, block.hash) else {
+        return Ok(None);
+    };
+    for (hash, code) in codes {
+        state.proven.insert_code(hash, code);
+    }
+    state.proven.insert(
+        address,
+        ProvenAt {
+            number: block.number,
+            hash: block.hash,
+            account: account.clone(),
+            storage_root: None,
+            steady: false,
+        },
+    );
+    Ok(Some(account))
 }
 
 /// The cached proof of `address` brought to `block` by the block access lists
@@ -3765,5 +3911,118 @@ mod tests {
             let latest = index_cursor(&state).await.expect("cursor").is_some();
             assert_eq!(latest, answers, "latest with sampling {sampling:?}");
         }
+    }
+
+    /// A node without peers or proof endpoints answers a block past its
+    /// archive from the archive at its head and the access lists of the
+    /// retained blocks after it.
+    #[tokio::test]
+    async fn a_block_past_the_archive_is_replayed_from_its_head_without_peers() {
+        use std::collections::BTreeSet;
+
+        use leani_primitives::{
+            StateDiff,
+            alloy::eip7928::{
+                AccountChanges, BalanceChange, BlockAccessIndex, NonceChange, SlotChanges,
+                StorageChange,
+            },
+        };
+        use leani_retro_bal::{CorpusWriter, RetroBlock};
+
+        let address = AlloyAddress::repeat_byte(0x33);
+        let slot = B256::with_last_byte(7);
+        let directory = tempfile::tempdir().expect("tempdir");
+
+        // The archive ends at block 0: balance 100, nonce 1, slot 7 holds 5.
+        let mut init = AccountChanges::new(address);
+        init.balance_changes = vec![BalanceChange {
+            block_access_index: BlockAccessIndex(1),
+            post_balance: U256::from(100),
+        }];
+        init.nonce_changes = vec![NonceChange {
+            block_access_index: BlockAccessIndex(1),
+            new_nonce: 1,
+        }];
+        init.storage_changes = vec![SlotChanges {
+            slot: U256::from_be_bytes(slot.0),
+            changes: vec![StorageChange {
+                block_access_index: BlockAccessIndex(1),
+                new_value: U256::from(5),
+            }],
+        }];
+        let base_header = ConsensusHeader {
+            number: 0,
+            ..ConsensusHeader::default()
+        };
+        let base_hash = base_header.hash_slow();
+        let corpus_dir = directory.path().join("corpus");
+        let mut writer = CorpusWriter::open(
+            &corpus_dir,
+            "mainnet",
+            1,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            0,
+        )
+        .expect("writer");
+        writer
+            .push(&RetroBlock {
+                number: 0,
+                hash: BlockHash::new(base_hash.0),
+                parent_hash: BlockHash::ZERO,
+                timestamp: 1_700_000_000,
+                state_root: BlockHash::ZERO,
+                diffs: StateDiff::from_block_access_list(&alloy_rlp::encode(vec![init]))
+                    .expect("init diffs"),
+            })
+            .expect("push base block");
+        writer.flush().expect("flush");
+        let archive = leani_archive::ArchiveHandle::from(Arc::new(
+            leani_archive::Archive::open(&corpus_dir).expect("open archive"),
+        ));
+
+        // Retained block 1 leaves balance 250 and 9 in slot 7.
+        let (mut state, store, _store_dir) = crate::tests::test_state_and_store().await;
+        state.config.state.archive = Some(archive);
+        state.config.state.peers = None;
+        state.config.state.proofs.clear();
+
+        let next_header = ConsensusHeader {
+            number: 1,
+            parent_hash: base_hash,
+            ..ConsensusHeader::default()
+        };
+        let mut next_frame = crate::tests::rpc_frame_with_header(&next_header);
+        next_frame.finality = Finality::Attested;
+        let mut delta = AccountChanges::new(address);
+        delta.balance_changes = vec![BalanceChange {
+            block_access_index: BlockAccessIndex(1),
+            post_balance: U256::from(250),
+        }];
+        delta.storage_changes = vec![SlotChanges {
+            slot: U256::from_be_bytes(slot.0),
+            changes: vec![StorageChange {
+                block_access_index: BlockAccessIndex(1),
+                new_value: U256::from(9),
+            }],
+        }];
+        next_frame.state_diffs = Material::Complete(
+            StateDiff::from_block_access_list(&alloy_rlp::encode(vec![delta]))
+                .expect("delta diffs"),
+        );
+        store
+            .store_recent_frame(&next_frame)
+            .await
+            .expect("store recent frame");
+
+        let block = verified_block(&state, BlockNumber(1))
+            .await
+            .expect("block 1");
+        let account = prove(&state, address, &[slot], &block)
+            .await
+            .expect("replayed from the archive");
+        assert_eq!(account.balance, U256::from(250));
+        assert_eq!(account.nonce, 1);
+        assert_eq!(account.storage.get(&slot), Some(&U256::from(9)));
     }
 }
