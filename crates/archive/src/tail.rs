@@ -94,7 +94,7 @@ impl Tail {
         chain_id: u64,
         base: &ManifestBase,
     ) -> Result<Self, ArchiveError> {
-        let continued = match Manifest::read(directory)? {
+        let continued = match Manifest::read_tail(directory)? {
             None => {
                 std::fs::create_dir_all(directory).map_err(|source| {
                     ArchiveError::Invalid(format!("create {}: {source}", directory.display()))
@@ -259,8 +259,9 @@ impl Tail {
                     .iter()
                     .take_while(|file| file.first_block / crate::BLOCKS_PER_ERA == era)
                     .count();
-            let complete = manifest.files[end - 1].last_block % crate::BLOCKS_PER_ERA
-                == crate::BLOCKS_PER_ERA - 1;
+            let complete = manifest.files[start].first_block % crate::BLOCKS_PER_ERA == 0
+                && manifest.files[end - 1].last_block % crate::BLOCKS_PER_ERA
+                    == crate::BLOCKS_PER_ERA - 1;
             if !complete || end - start < 2 {
                 start = end;
                 continue;
@@ -322,7 +323,7 @@ impl Tail {
     }
 
     fn manifest(&self) -> Result<Manifest, ArchiveError> {
-        Manifest::read(&self.directory)?.ok_or_else(|| {
+        Manifest::read_tail(&self.directory)?.ok_or_else(|| {
             ArchiveError::Invalid(format!(
                 "the tail in {} lost its manifest",
                 self.directory.display()
@@ -331,7 +332,9 @@ impl Tail {
     }
 
     /// Continue `base`, the head of a newer release whose corpus is
-    /// `published`, and drop the files it covers. The release must hold the
+    /// `published`, and drop the files it covers. A file the release ends
+    /// inside stays, and the tail then continues the block before that
+    /// file, until a release covers it whole. The release must hold the
     /// tail's release head and the last block of the tail it covers under
     /// the tail's hashes, and each whole era of them with the changes the
     /// tail's file holds, preimages aside, as a file derived from block
@@ -354,10 +357,29 @@ impl Tail {
             return Ok(false);
         }
         let mut moved = self.manifest()?;
-        moved.base = Some(base.clone());
+        let last_dropped = moved
+            .files
+            .iter()
+            .rfind(|listed| listed.last_block <= base.last_block)
+            .cloned();
         moved
             .files
             .retain(|listed| listed.last_block > base.last_block);
+        // A manifest's first file follows its base: while the release ends
+        // inside the first file kept, the base is the block before that file.
+        let effective_base = match moved.files.first() {
+            Some(first) if first.first_block <= base.last_block => last_dropped.map_or_else(
+                || self.written().base.clone(),
+                |dropped| ManifestBase {
+                    name: dropped.name,
+                    last_block: dropped.last_block,
+                    last_hash: dropped.last_hash,
+                    content_root: dropped.content_root.unwrap_or(dropped.root),
+                },
+            ),
+            _ => base.clone(),
+        };
+        moved.base = Some(effective_base.clone());
         moved.write(&self.directory)?;
         let mut written = self.read.write().unwrap_or_else(PoisonError::into_inner);
         let (retired, files) = std::mem::take(&mut written.files)
@@ -365,9 +387,9 @@ impl Tail {
             .partition(|(listed, _)| listed.last_block <= base.last_block);
         written.files = files;
         written.retired = retired;
-        written.base = base.clone();
-        if written.head.0 <= base.last_block {
-            written.head = (base.last_block, base.last_hash);
+        written.base = effective_base.clone();
+        if written.head.0 <= effective_base.last_block {
+            written.head = (effective_base.last_block, effective_base.last_hash);
         }
         let retired: Vec<ManifestFile> = written
             .retired
@@ -424,7 +446,7 @@ impl Tail {
         Ok(moves)
     }
 
-    /// Refuse `published`, a release whose last whole era ends at `base`, at
+    /// Refuse `published`, a release that ends at `base`, at
     /// or after `continued`, the tail's release head, unless it holds that
     /// head and the last of the tail's blocks it covers, the runs of the era
     /// its publisher is writing included, under the tail's hashes and each
@@ -471,11 +493,14 @@ impl Tail {
             let whole = listed.first_block % crate::BLOCKS_PER_ERA == 0
                 && listed.last_block % crate::BLOCKS_PER_ERA == crate::BLOCKS_PER_ERA - 1;
             if !whole {
-                // A run of the era the tail is in, which the release overtook,
-                // is checked by the hash of the last block it covers.
-                if listed.first_block / crate::BLOCKS_PER_ERA
-                    == written.head.0 / crate::BLOCKS_PER_ERA
-                {
+                // A run of the era the tail started inside, or of the one it
+                // is in, has no file of the release to compare: the hash of
+                // the last block the release covers stands for its blocks.
+                let file_era = listed.first_block / crate::BLOCKS_PER_ERA;
+                let partial_leading = continued.last_block % crate::BLOCKS_PER_ERA
+                    != crate::BLOCKS_PER_ERA - 1
+                    && file_era == (continued.last_block + 1) / crate::BLOCKS_PER_ERA;
+                if partial_leading || file_era == written.head.0 / crate::BLOCKS_PER_ERA {
                     continue;
                 }
                 return Err(ArchiveError::Invalid(format!(
