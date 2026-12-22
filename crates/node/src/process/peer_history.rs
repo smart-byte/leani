@@ -10,8 +10,7 @@ use std::{
 
 use leani_finality_beacon_api::VerifiedFinalityAnchor;
 use leani_primitives::{
-    BlockHash, BlockNumber, BlockRange, BlockRef, Capability, CapabilitySet, ConsensusAnchor,
-    Finality,
+    BlockHash, BlockNumber, BlockRange, BlockRef, Capability, ConsensusAnchor, Finality,
 };
 use leani_source_api::{
     BlockFrameStream, DataRequest, HistorySource, SourceBudget, SourceChunk, SourceDescriptor,
@@ -140,10 +139,11 @@ impl HistorySource for PeerHistory {
     }
 
     async fn plan(&self, request: &DataRequest) -> Result<SourcePlan, SourceError> {
-        // Peers send a body's withdrawals only when asked, and a block answered
-        // with more than its header needs them.
+        // Peers send a body's withdrawals only when asked. A request for logs
+        // alone stays without them: peers then skip the blocks whose bloom
+        // rules its filter out.
         let mut request = request.clone();
-        if request.required != CapabilitySet::of(Capability::Header) {
+        if leani_rpc::needs_withdrawals(request.required) {
             request.required = request.required.with(Capability::Withdrawals);
         }
         self.anchored(request.range).await?.plan(&request).await
@@ -164,7 +164,7 @@ impl HistorySource for PeerHistory {
 
 #[cfg(test)]
 mod tests {
-    use leani_primitives::{ChainId, Finality, LogFieldSet};
+    use leani_primitives::{CapabilitySet, ChainId, Finality, LogFieldSet};
     use leani_source_api::{FieldProjection, FilterSet, VerificationPolicy};
     use leani_source_p2p::RethP2pConfig;
 
@@ -252,8 +252,28 @@ mod tests {
             Some(BlockNumber(49_000))
         );
         assert!(
-            planned.request.required.contains(Capability::Withdrawals),
+            !planned.request.required.contains(Capability::Withdrawals),
+            "receipts alone come without a body's withdrawals"
+        );
+        let mut body_request = request(49_000, 49_010);
+        body_request.required = CapabilitySet::of(Capability::Transactions);
+        let planned_body = peers.plan(&body_request).await.expect("body within reach");
+        assert!(
+            planned_body
+                .request
+                .required
+                .contains(Capability::Withdrawals),
             "a body comes with its withdrawals"
+        );
+        let mut log_request = request(49_000, 49_010);
+        log_request.required = CapabilitySet::of(Capability::Logs);
+        let planned_logs = peers.plan(&log_request).await.expect("logs within reach");
+        assert!(
+            !planned_logs
+                .request
+                .required
+                .contains(Capability::Withdrawals),
+            "logs alone come without them, so blooms can rule blocks out"
         );
     }
 }
