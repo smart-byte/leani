@@ -86,7 +86,7 @@ rustix = { version = "1.1.4", features = ["process"] }
 
 [dev-dependencies]
 alloy-trie = { workspace = true, features = ["ethereum"] }
-jsonschema = { version = "0.64.1", default-features = false }
+jsonschema = { version = "0.66.1", default-features = false }
 tokio = { workspace = true, features = ["test-util"] }
 wat.workspace = true
 
