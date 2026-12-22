@@ -948,6 +948,17 @@ fn frame_key(chain_id: ChainId, number: u64) -> alloy_primitives::B256 {
     ))
 }
 
+/// Whether a history request for `required` takes each block's withdrawals:
+/// one that takes a body, which is whole only with them. A request for
+/// headers, logs or receipts alone takes none, and a source that adds them
+/// loses what it can skip for such a request.
+#[must_use]
+pub fn needs_withdrawals(required: CapabilitySet) -> bool {
+    required.contains(Capability::Body)
+        || required.contains(Capability::Transactions)
+        || required.contains(Capability::Withdrawals)
+}
+
 fn historical_source_error(error: &SourceError) -> HistoricalRpcError {
     match error {
         SourceError::BudgetExceeded { .. } | SourceError::InvalidBudget => {
@@ -1003,9 +1014,8 @@ fn validate_historical_frames(
             return Err(HistoricalRpcError::Invalid);
         }
         // A block's body carries the withdrawals its header commits to, so
-        // block answers built from a frame are whole; a request for the
-        // header alone takes no body.
-        if request.required != CapabilitySet::of(Capability::Header)
+        // block answers built from a frame are whole.
+        if needs_withdrawals(request.required)
             && let Material::Complete(header) = &frame.header
             && header.withdrawals_root.is_some()
             && !matches!(frame.withdrawals, Material::Complete(_))
