@@ -11,6 +11,8 @@ record, and documented RPC contracts.
 - The build toolchain moves to Rust 1.100.1. Rebuilding the bundled Wasm
   processors changes their BLAKE3 hashes. When replacing an installed module,
   update its configured hash pin and rebuild its processor instance.
+- The tail of an archive node takes the finalized blocks the node followed
+  from its own store and asks peers only for the others.
 
 ### Fixed
 
