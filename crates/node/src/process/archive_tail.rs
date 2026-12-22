@@ -1,7 +1,8 @@
 //! The tail a node keeps past its archive's release: the blocks the chain
 //! finalized after the release's head, built from the block access lists
-//! execution peers send, so the node reads state between its release and
-//! the newest finalized block until a newer release covers them.
+//! of the blocks the node followed and of those execution peers send, so
+//! the node reads state between its release and the newest finalized block
+//! until a newer release covers them.
 
 use std::{sync::Arc, time::Duration};
 
@@ -275,21 +276,51 @@ pub(crate) fn amsterdam(chain: &leani_chain::Chain) -> Result<Option<u64>> {
     )
 }
 
-/// The finalized blocks execution peers send, each header chain proven
-/// back from the newest block the chain follower's verified finality named.
+/// The finalized blocks the node holds since it followed them, and else
+/// those execution peers send, each header chain proven back from the newest
+/// block the chain follower's verified finality named.
 pub(crate) struct PeerTailBlocks {
     pub(crate) source: Arc<leani_source_p2p::RethP2pSource>,
+    pub(crate) store: leani_store_sqlite::SqliteStore,
     pub(crate) anchors: tokio::sync::watch::Receiver<Option<VerifiedFinalityAnchor>>,
     pub(crate) chain_id: ChainId,
 }
 
-#[async_trait::async_trait]
-impl TailBlocks for PeerTailBlocks {
-    async fn finalized(&self) -> Result<Option<P2pHistoryAnchor>> {
-        Ok((*self.anchors.borrow()).map(super::chain_follower::history_anchor))
+/// The frames of `retained`, from block `start` on, that the tail takes as
+/// the store holds them: each finalized, the child of the one before, and
+/// with the access list its own header commits to. They end before the
+/// first that is not.
+fn verified_retained_prefix(retained: Vec<BlockFrame>, start: u64) -> Vec<BlockFrame> {
+    let mut prefix: Vec<BlockFrame> = Vec::new();
+    for (expected, frame) in (start..).zip(retained) {
+        let (Material::Complete(header), Material::Complete(diffs)) =
+            (&frame.header, &frame.state_diffs)
+        else {
+            break;
+        };
+        // A header from before Amsterdam commits to no list, so nothing
+        // checks the diffs its frame came with.
+        let Some(Some(committed)) = header.block_access_list_hash(&frame.block) else {
+            break;
+        };
+        if frame.block.number.0 != expected
+            || !frame.finality.satisfies(Finality::Finalized)
+            || prefix
+                .last()
+                .is_some_and(|parent| frame.block.parent_hash != parent.block.hash)
+            || alloy_primitives::keccak256(leani_primitives::StateDiff::block_access_list(diffs))
+                != committed
+        {
+            break;
+        }
+        prefix.push(frame);
     }
+    prefix
+}
 
-    async fn frames(
+impl PeerTailBlocks {
+    /// The frames of `range` peers send, as [`TailBlocks::frames`] gives them.
+    async fn peer_frames(
         &self,
         range: BlockRange,
         finalized: &P2pHistoryAnchor,
@@ -335,6 +366,48 @@ impl TailBlocks for PeerTailBlocks {
     }
 }
 
+#[async_trait::async_trait]
+impl TailBlocks for PeerTailBlocks {
+    async fn finalized(&self) -> Result<Option<P2pHistoryAnchor>> {
+        Ok((*self.anchors.borrow()).map(super::chain_follower::history_anchor))
+    }
+
+    async fn frames(
+        &self,
+        range: BlockRange,
+        finalized: &P2pHistoryAnchor,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<BlockFrame>> {
+        let mut frames = match self
+            .store
+            .recent_frames(self.chain_id, range, FEED_BUDGET.max_input_bytes)
+            .await
+        {
+            Ok(retained) => verified_retained_prefix(retained, range.start().0),
+            Err(error) => {
+                warn!(
+                    error = %error,
+                    start = range.start().0,
+                    "could not read the blocks the node holds for the archive's tail: asking peers"
+                );
+                Vec::new()
+            }
+        };
+        let Some(missing) = (range.start().0..=range.end().0).nth(frames.len()) else {
+            return Ok(frames);
+        };
+        let missing = BlockRange::new(BlockNumber(missing), range.end())?;
+        match self.peer_frames(missing, finalized, cancellation).await {
+            Ok(sent) => frames.extend(sent),
+            // The blocks the node held are taken: the round after asks peers
+            // again, and reports what they fail with.
+            Err(_) if !frames.is_empty() => {}
+            Err(error) => return Err(error),
+        }
+        Ok(frames)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -346,7 +419,9 @@ mod tests {
 
     /// A canonical RLP header of block `number` after `parent`, at its
     /// [`timestamp`], with the state root `[number as u8; 32]`.
-    fn header_rlp(number: u64, parent: BlockHash) -> Vec<u8> {
+    /// The header of block `number` after `parent`. With `list`, it commits
+    /// to the access list of that hash, as a header from Amsterdam on does.
+    fn header_rlp(number: u64, parent: BlockHash, list: Option<[u8; 32]>) -> Vec<u8> {
         let string = |bytes: &[u8]| -> Vec<u8> {
             match bytes {
                 [byte] if *byte < 0x80 => vec![*byte],
@@ -386,6 +461,20 @@ mod tests {
             string(&[0; 32]),
             string(&[0; 8]),
         ]
+        .into_iter()
+        // The fields London to Prague added come before the list's hash.
+        .chain(list.into_iter().flat_map(|list| {
+            [
+                integer(7),
+                string(&[0; 32]),
+                integer(0),
+                integer(0),
+                string(&[0; 32]),
+                string(&[0; 32]),
+                string(&list),
+            ]
+        }))
+        .collect::<Vec<_>>()
         .concat();
         let length = u16::try_from(fields.len()).expect("length").to_be_bytes();
         let mut header = vec![0xf9];
@@ -398,10 +487,14 @@ mod tests {
         1_700_000_000 + 12 * number
     }
 
-    /// Block `number`'s frame after `parent`: with its access list unless
-    /// `listed` is false.
+    /// An empty access list: its block changed nothing.
+    const EMPTY_LIST: [u8; 1] = [0xc0];
+
+    /// Block `number`'s frame after `parent`, whose header commits to an
+    /// empty access list: with that list unless `listed` is false.
     fn frame(number: u64, parent: BlockHash, listed: bool) -> BlockFrame {
-        let rlp = header_rlp(number, parent);
+        let committed = alloy_primitives::keccak256(EMPTY_LIST).0;
+        let rlp = header_rlp(number, parent, Some(committed));
         let block = BlockRef {
             number: BlockNumber(number),
             hash: BlockHash::new(alloy_primitives::keccak256(&rlp).0),
@@ -425,9 +518,8 @@ mod tests {
             transaction_count: None,
             consensus_size_bytes: None,
         });
-        // An empty access list: the block changed nothing.
         frame.state_diffs = if listed {
-            Material::Complete(StateDiff::from_block_access_list(&[0xc0]).expect("list"))
+            Material::Complete(StateDiff::from_block_access_list(&EMPTY_LIST).expect("list"))
         } else {
             Material::Missing(leani_primitives::MissingReason::TemporarilyUnavailable)
         };
@@ -729,12 +821,22 @@ mod tests {
             Attempt, ROOT, ScriptedFinality, anchor, finalized, follower, probes, until,
         };
 
+        // A paused clock runs out the wait for the store's first connection.
+        tokio::time::resume();
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store = leani_store_sqlite::SqliteStore::open(leani_store_sqlite::StoreConfig::new(
+            directory.path().join("leani.sqlite"),
+        ))
+        .await
+        .expect("store");
+        tokio::time::pause();
         let cancellation = CancellationToken::new();
         let (upstream, events) = ScriptedFinality::new(vec![Attempt::Events]);
         let (probe, answers, _) = probes(vec![upstream.clone()]);
         let follower = follower(probe, &cancellation);
         let blocks = PeerTailBlocks {
             source: follower.execution().clone(),
+            store,
             anchors: follower.anchors().expect("verified finality"),
             chain_id: ChainId(1),
         };
@@ -817,6 +919,54 @@ mod tests {
         .expect("attach");
         assert_eq!(kept.get().expect("kept").next_block(), newest + 1);
         assert_eq!(archive.head(), newest);
+    }
+
+    /// The tail takes the blocks the node holds while each is finalized,
+    /// follows the one before, and comes with the access list its header
+    /// commits to: not one of another list, nor one whose header commits to
+    /// none.
+    #[test]
+    fn a_held_block_is_taken_only_finalized_in_order_and_with_its_headers_list() {
+        let finalized = |number: u64, parent: BlockHash| {
+            let mut frame = frame(number, parent, true);
+            frame.finality = Finality::Finalized;
+            frame
+        };
+        let first = finalized(100, BlockHash::new([9; 32]));
+        let second = finalized(101, first.block.hash);
+        let third = finalized(102, second.block.hash);
+        let taken = |third: BlockFrame, start: u64| {
+            verified_retained_prefix(vec![first.clone(), second.clone(), third], start)
+                .iter()
+                .map(|frame| frame.block.number.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(taken(third.clone(), 100), [100, 101, 102]);
+        assert_eq!(taken(third.clone(), 99), [0_u64; 0], "another first block");
+
+        let mut attested = third.clone();
+        attested.finality = Finality::Attested;
+        assert_eq!(taken(attested, 100), [100, 101]);
+
+        assert_eq!(
+            taken(finalized(102, first.block.hash), 100),
+            [100, 101],
+            "a block of another parent"
+        );
+
+        // A frame of block 102 whose header commits to `list`.
+        let under = |list: Option<[u8; 32]>| {
+            let mut frame = third.clone();
+            let rlp = header_rlp(102, second.block.hash, list);
+            frame.block.hash = BlockHash::new(alloy_primitives::keccak256(&rlp).0);
+            let Material::Complete(header) = &mut frame.header else {
+                unreachable!("a frame comes with its header");
+            };
+            header.rlp = Some(rlp);
+            frame
+        };
+        assert_eq!(taken(under(Some([7; 32])), 100), [100, 101], "another list");
+        assert_eq!(taken(under(None), 100), [100, 101], "no list");
     }
 
     fn b256(frame: &BlockFrame) -> alloy_primitives::B256 {

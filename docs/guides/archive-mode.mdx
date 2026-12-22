@@ -367,8 +367,9 @@ its slots shows some 5,000 slots at most, and takes the answer only when it
 hashes to the storage root the account's proof named. Peers learn the hashed addresses and slots asked about, and an
 endpoint every address and slot it proves, so name your own for private
 reads. Peers keep the state of about the last 128 blocks. For the blocks
-between the archive's last and those, the node keeps a tail built from the
-block access lists execution peers send, up to the newest finalized block.
+between the archive's last and those, the node keeps a tail built from block
+access lists, up to the newest finalized block: those of the blocks it
+followed, and else the ones execution peers send.
 Blocks before a chain's Amsterdam fork carry no such lists, so there these
 blocks have no state. `--relay` names
 where `eth_sendRawTransaction` sends signed transactions; without it the

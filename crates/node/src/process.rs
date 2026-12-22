@@ -7778,6 +7778,7 @@ async fn serve_config(
             tail.clone(),
             Arc::new(archive_tail::PeerTailBlocks {
                 source: follower.execution().clone(),
+                store: store.clone(),
                 anchors,
                 chain_id: leani_primitives::ChainId(config.get().chain.chain_id),
             }),
