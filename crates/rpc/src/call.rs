@@ -1345,14 +1345,20 @@ async fn fetch(
     for number in misses.block_hashes {
         // A call asks only for the 256 blocks below its own, a simulated
         // block for the call's too: the one it builds on.
-        let hash = state
+        let kept = state
             .store
             .canonical_block(state.config.chain_id, BlockNumber(number))
             .await
             .map_err(|error| RpcError::store(&error))?
-            .filter(|_| number <= block.number.0)
-            .map(|(block, _)| B256::from(block.hash))
-            .ok_or_else(|| RpcError::data_unavailable_reason("block_hash_unavailable"))?;
+            .map(|(block, _)| B256::from(block.hash));
+        // A node holds the blocks since it started: the archive names an
+        // older one it covers.
+        let hash = match kept {
+            Some(hash) => Some(hash),
+            None => crate::archive::block_hash(state, BlockNumber(number)).await?,
+        }
+        .filter(|_| number <= block.number.0)
+        .ok_or_else(|| RpcError::data_unavailable_reason("block_hash_unavailable"))?;
         known.block_hashes.insert(number, hash);
         indexed = true;
     }
@@ -3448,5 +3454,65 @@ mod tests {
         let fee = |fraction| crate::get_blob_base_fee(excess, fraction).expect("blob base fee");
         assert_ne!(fee(fraction(timestamp)), fee(prague));
         assert_eq!(returned_word(&result), fee(fraction(timestamp)));
+    }
+
+    /// A call's `BLOCKHASH` of a block from before the node started is the
+    /// archive's hash of it, and none for a block neither holds.
+    #[tokio::test]
+    async fn a_block_hash_the_node_does_not_hold_is_the_archives() {
+        use leani_primitives::BlockHash;
+        use leani_retro_bal::{CorpusWriter, RetroBlock};
+
+        let genesis = ConsensusHeader::default();
+        let directory = tempfile::tempdir().expect("tempdir");
+        let empty = std::collections::BTreeSet::new();
+        let mut writer =
+            CorpusWriter::open(directory.path(), "mainnet", 1, &empty, &empty, 0).expect("writer");
+        writer
+            .push(&RetroBlock {
+                number: 0,
+                hash: BlockHash::new(genesis.hash_slow().0),
+                parent_hash: BlockHash::ZERO,
+                timestamp: 1_700_000_000,
+                state_root: BlockHash::ZERO,
+                diffs: Vec::new(),
+            })
+            .expect("push");
+        writer.flush().expect("flush");
+        let (mut state, store, _store_directory) = crate::tests::test_state_and_store().await;
+        state.config.state.archive = Some(leani_archive::ArchiveHandle::from(Arc::new(
+            leani_archive::Archive::open(directory.path()).expect("archive"),
+        )));
+        let header = ConsensusHeader {
+            number: 2,
+            ..ConsensusHeader::default()
+        };
+        store
+            .store_recent_frame(&crate::tests::rpc_frame_with_header(&header))
+            .await
+            .expect("frame");
+        let block = VerifiedBlock {
+            number: BlockNumber(2),
+            hash: header.hash_slow(),
+            state_root: B256::ZERO,
+            attested: true,
+            listed: false,
+        };
+        let hashes = |numbers: &[u64]| Keys {
+            block_hashes: numbers.iter().copied().collect(),
+            ..Keys::default()
+        };
+
+        let mut known = Known::default();
+        fetch(&state, &block, hashes(&[0]), &mut known)
+            .await
+            .expect("the archive's block");
+        assert_eq!(known.block_hashes.get(&0), Some(&genesis.hash_slow()));
+        assert!(
+            fetch(&state, &block, hashes(&[1]), &mut known)
+                .await
+                .is_err(),
+            "a block past the archive the node does not hold"
+        );
     }
 }
