@@ -336,14 +336,14 @@ impl ProcessorFactory for ChainCallFactory {
     }
 }
 
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
+fn main() -> std::process::ExitCode {
     let mut registry = ProcessorRegistry::standard();
     if let Err(error) = registry.register(ChainCallFactory) {
         eprintln!("error: {error}");
         return Exit::Failure.into();
     }
-    match run_with_registry(registry).await {
+    // A node's calls and traces need the stack of this runtime's threads.
+    match leani::runtime().and_then(|runtime| runtime.block_on(run_with_registry(registry))) {
         Ok(exit) => exit.into(),
         Err(error) => {
             eprintln!("error: {error:#}");

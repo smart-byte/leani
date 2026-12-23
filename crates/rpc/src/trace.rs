@@ -555,6 +555,72 @@ mod tests {
         }
     }
 
+    /// Reads a fresh slot, then calls itself with all but a little of its
+    /// gas: as deep a chain of calls as its block allows.
+    const CALLS_ITSELF: &[u8] = &[
+        0x5a, 0x54, 0x50, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x30, 0x61,
+        0x02, 0x00, 0x5a, 0x03, 0xf1, 0x00,
+    ];
+
+    /// State that holds `CONTRACT` with this code and zero in every slot,
+    /// and notes its reads of slots and how far into its thread's stack,
+    /// from `base` down, one ran.
+    struct Counted {
+        code: &'static [u8],
+        base: usize,
+        deepest: std::cell::Cell<usize>,
+        reads: std::cell::Cell<usize>,
+    }
+
+    impl Counted {
+        fn new(code: &'static [u8], base: usize) -> Self {
+            Self {
+                code,
+                base,
+                deepest: std::cell::Cell::new(0),
+                reads: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl DatabaseRef for Counted {
+        type Error = Infallible;
+
+        fn get_account(&self, address: &Address) -> Result<Option<AccountInfo>, Infallible> {
+            OneContract(Bytecode::new_raw(Bytes::from_static(self.code))).get_account(address)
+        }
+
+        fn get_code_by_hash(&self, _: &B256) -> Result<Bytecode, Infallible> {
+            Ok(Bytecode::default())
+        }
+
+        #[inline(never)]
+        fn get_storage(&self, _: &Address, _: &Word) -> Result<Word, Infallible> {
+            let here = 0_u8;
+            let at = std::hint::black_box(std::ptr::addr_of!(here)) as usize;
+            self.deepest
+                .set(self.deepest.get().max(self.base.saturating_sub(at)));
+            self.reads.set(self.reads.get() + 1);
+            Ok(Word::ZERO)
+        }
+
+        fn get_block_hash(&self, _: &Word) -> Result<B256, Infallible> {
+            Ok(B256::ZERO)
+        }
+    }
+
+    /// Run `work` on a thread with the stack of one that runs the EVM.
+    fn on_evm_stack<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(leani_primitives::EVM_STACK_BYTES)
+                .spawn_scoped(scope, work)
+                .expect("thread")
+                .join()
+                .expect("the stack holds")
+        })
+    }
+
     /// Trace a call of `TWO_LOGS` in a Mainnet block.
     fn trace_two_logs(
         tracer: &Tracer,
@@ -610,5 +676,54 @@ mod tests {
         assert_eq!(trace["structLogs"].as_array().map(Vec::len), Some(7));
         let error = trace_two_logs(&steps, 0, 3 * 48).expect_err("too large");
         assert_eq!(error.code, crate::LIMIT_EXCEEDED);
+    }
+
+    /// Before EIP-150 a call hands on all its gas, so calls nest 1,024 deep.
+    /// Such a chain, traced or not, takes less than half the stack of a
+    /// thread that runs the EVM, which leaves the rest to the state read at
+    /// its deepest call.
+    #[test]
+    fn the_deepest_chain_of_calls_fits_an_evm_threads_stack() {
+        let (reads, traced, deepest) = on_evm_stack(|| {
+            let top = 0_u8;
+            let base = std::hint::black_box(std::ptr::addr_of!(top)) as usize;
+            let db = Counted::new(CALLS_ITSELF, base);
+            let header = ConsensusHeader {
+                number: 1_000_000,
+                timestamp: 1_455_404_053,
+                gas_limit: 60_000_000,
+                ..ConsensusHeader::default()
+            };
+            let request = TransactionRequest {
+                to: Some(TxKind::Call(CONTRACT)),
+                ..TransactionRequest::default()
+            };
+            let rules = Rules::new(&reth_chainspec::MAINNET, &header);
+            assert!(
+                call::execute(&db, &rules, &request)
+                    .expect("runs")
+                    .is_success()
+            );
+            let plain = db.reads.get();
+            let (rules, tx) = rules.call(&request);
+            let calls = Tracer::Calls(CallConfig::default());
+            trace(
+                &db,
+                &rules,
+                &tx,
+                &calls,
+                TransactionInfo::default(),
+                0,
+                1 << 30,
+            )
+            .expect("traces");
+            (plain, db.reads.get() - plain, db.deepest.get())
+        });
+        assert_eq!(reads, 1_025, "the call and 1,024 below it");
+        assert_eq!(traced, 1_025, "traced as deep");
+        assert!(
+            deepest < leani_primitives::EVM_STACK_BYTES / 2,
+            "{deepest} bytes of stack"
+        );
     }
 }

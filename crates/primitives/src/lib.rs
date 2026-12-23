@@ -50,3 +50,9 @@ pub const PROJECT_NAME: &str = "leani";
 /// where an account without code would make it revert, so the run shows
 /// one contract a time. Such a run's answer is never the call's.
 pub const STAND_IN_CODE: [u8; 6] = [0x61, 0x04, 0x00, 0x60, 0x00, 0xf3];
+
+/// The stack of a thread that runs the EVM. The interpreter nests native
+/// frames per call depth, and a chain of calls is 1,024 deep at most before
+/// EIP-150: about 2 MiB in a release build and 6 MiB in a debug build, before
+/// the state read at the deepest call. A thread's default stack is 2 MiB.
+pub const EVM_STACK_BYTES: usize = 16 * 1_024 * 1_024;

@@ -1172,19 +1172,22 @@ pub fn simulate_call_range(
         let handles: Vec<_> = chunks
             .into_iter()
             .map(|chunk| {
-                scope.spawn(|| {
-                    stop.enter(|| {
-                        simulate_chunk(
-                            archive, chain, request, overrides, chunk, budget, stop, &failed,
-                        )
+                std::thread::Builder::new()
+                    .stack_size(leani_primitives::EVM_STACK_BYTES)
+                    .spawn_scoped(scope, || {
+                        stop.enter(|| {
+                            simulate_chunk(
+                                archive, chain, request, overrides, chunk, budget, stop, &failed,
+                            )
+                        })
                     })
-                })
             })
             .collect();
         handles
             .into_iter()
             .map(|h| {
-                h.join()
+                h.map_err(|_| RpcError::archive_failed("could not start a simulation worker"))?
+                    .join()
                     .map_err(|_| RpcError::archive_failed("simulation worker panicked"))?
             })
             .collect()

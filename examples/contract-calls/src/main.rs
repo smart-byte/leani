@@ -241,14 +241,14 @@ fn validate_cursor(cursor: &ProcessorCursor, delta: &EncodedDelta) -> Result<(),
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
+fn main() -> std::process::ExitCode {
     let mut registry = ProcessorRegistry::new();
     if let Err(error) = registry.register(ContractCallFactory) {
         eprintln!("error: {error}");
         return Exit::Failure.into();
     }
-    match run_with_registry(registry).await {
+    // A node's calls and traces need the stack of this runtime's threads.
+    match leani::runtime().and_then(|runtime| runtime.block_on(run_with_registry(registry))) {
         Ok(exit) => exit.into(),
         Err(error) => {
             eprintln!("error: {error:#}");

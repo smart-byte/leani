@@ -68,8 +68,11 @@ use leani::{ProcessorRegistry, run_with_registry};
 
 let mut processors = ProcessorRegistry::standard();
 processors.register(MyProcessorFactory)?;
-run_with_registry(processors).await?;
+leani::runtime()?.block_on(run_with_registry(processors))?;
 ```
+
+`leani::runtime()` builds the Tokio runtime whose threads have the stack
+calls and traces need. A default runtime's threads do not.
 
 `ProcessorRegistry::standard()` includes the checked-in blobs.money, ERC-20,
 Uniswap, and Wasm factories. `ProcessorRegistry::new()` starts empty, allowing a
