@@ -571,7 +571,10 @@ impl Pool {
         let workers = (0..workers)
             .map(|_| {
                 let (shared, work) = (shared.clone(), work.clone());
-                std::thread::spawn(move || work(&mut || shared.next()))
+                std::thread::Builder::new()
+                    .stack_size(leani_primitives::EVM_STACK_BYTES)
+                    .spawn(move || work(&mut || shared.next()))
+                    .expect("spawn a replay worker")
             })
             .collect();
         Self { shared, workers }

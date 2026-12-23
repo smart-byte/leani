@@ -22,7 +22,7 @@ pub use config::{Config, ConfigError, ProcessorConfig, ValidatedConfig};
 pub use leani_api::{
     ApiError, QueryContext, QueryExtension, QueryExtensionRegistration, QueryExtensionSummary,
 };
-pub use process::{Exit, run, run_cli_with_registry, run_with_registry};
+pub use process::{Exit, run, run_cli_with_registry, run_with_registry, runtime};
 pub use processors::{
     ProcessorAssembly, ProcessorComponents, ProcessorFactory, ProcessorFactoryContext,
     ProcessorFactoryError, ProcessorFactoryMetadata, ProcessorRegistry, ProcessorRegistryError,

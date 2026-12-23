@@ -36,6 +36,12 @@ record, and documented RPC contracts.
 - A call on an archive node that reads `BLOCKHASH` of a block from before
   the node started gets the archive's hash of it, for a block the archive
   covers, where it used to fail with `block_hash_unavailable`.
+- Calls and traces run on threads with a 16 MiB stack, and so do the
+  workers of a parallel history replay. A chain of 1,024 nested calls, which
+  blocks before EIP-150 allow, took most of the 2 MiB a thread had before
+  the state read at its deepest call. A binary that runs
+  `leani::run_with_registry` starts it on `leani::runtime()` in place of
+  `#[tokio::main]` to get these threads.
 - `serve` and `archive serve` notice that their data directory is gone, for
   example when its disk is detached: the node logs
   `the data directory is gone` and exits with status 1. It used to keep

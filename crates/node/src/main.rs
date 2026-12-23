@@ -13,10 +13,10 @@ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn main() -> ExitCode {
-    let runtime = match tokio::runtime::Runtime::new() {
+    let runtime = match leani::runtime() {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("error: start the async runtime: {error}");
+            eprintln!("error: {error:#}");
             return Exit::Failure.into();
         }
     };
