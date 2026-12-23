@@ -123,6 +123,17 @@ impl Index {
         Some(size)
     }
 
+    /// Leave the range at `path` to eviction as an unpinned one is.
+    fn unpin(&mut self, path: &Path) {
+        if self.pinned.remove(path)
+            && let Some(&(size, used)) = self.ranges.get(path)
+        {
+            self.pinned_order.remove(&used);
+            self.pinned_bytes -= size;
+            self.order.insert(used, path.to_owned());
+        }
+    }
+
     fn uncount(&mut self, path: &Path, size: u64) {
         self.bytes -= size;
         if is_whole(path) {
@@ -142,7 +153,9 @@ impl Index {
             _ => {
                 if let Some(directory) = path.parent() {
                     // Fails while the directory holds another range.
-                    let _ = fs::remove_dir(directory);
+                    if fs::remove_dir(directory).is_ok() {
+                        self.fetched.remove(directory);
+                    }
                 }
             }
         }
@@ -440,6 +453,30 @@ impl DiskCache {
         let mut index = self.lock();
         if let Some(size) = index.remove(path) {
             index.unlink(path.to_owned(), size);
+        }
+    }
+
+    /// Leave what the cache keeps pinned of the files with `roots` to
+    /// eviction, the least recently used first, as it leaves what was read
+    /// without a pin.
+    pub(crate) fn unpin(&self, roots: &HashSet<B256>) {
+        let directories: HashSet<PathBuf> = roots
+            .iter()
+            .map(|root| self.directory.join(format!("{root:x}")))
+            .collect();
+        let mut index = self.lock();
+        let ranges: Vec<PathBuf> = index
+            .pinned
+            .iter()
+            .filter(|range| {
+                range
+                    .parent()
+                    .is_some_and(|directory| directories.contains(directory))
+            })
+            .cloned()
+            .collect();
+        for range in ranges {
+            index.unpin(&range);
         }
     }
 
@@ -1942,6 +1979,25 @@ mod tests {
         assert_eq!(file.reads.load(Ordering::Relaxed), reads);
         cached.read_exact_at(&mut buffer, 16).expect("dropped");
         assert_eq!(file.reads.load(Ordering::Relaxed), reads + 1);
+    }
+
+    /// The count of the bytes fetched of a file goes with its last range.
+    #[test]
+    fn a_files_count_of_fetched_bytes_goes_with_its_last_range() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let cache = DiskCache::open(directory.path(), 16).expect("cache");
+        let mut buffer = [0; 16];
+        for root in [1, 2] {
+            cache
+                .wrap(B256::repeat_byte(root), counted())
+                .read_exact_at(&mut buffer, 0)
+                .expect("read");
+        }
+        assert_eq!(
+            cache.lock().fetched.len(),
+            1,
+            "the file whose range is kept"
+        );
     }
 
     /// Ranges written or touched inside [`crate::pinning`] stay in the cache

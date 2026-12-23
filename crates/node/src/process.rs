@@ -7136,7 +7136,7 @@ async fn follow_pinned_contracts(
             }
         }
 
-        tracker.set_syncing();
+        tracker.set_syncing(archive.corpus().roots());
         let current_logs = logs
             .as_ref()
             .filter(|_| tracker.pin_logs())

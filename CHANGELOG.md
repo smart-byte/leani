@@ -56,6 +56,11 @@ record, and documented RPC contracts.
   keeps when their digest is the same, and fetches only the others. It used
   to fetch every manifest at every release: on Mainnet 5.1 MB a release of
   which 4.8 MB had not changed, about 1.1 GB a day.
+- An archive node with pinned contracts stops pinning what it pinned of a
+  file once a release replaces it, as each release does the run of the open
+  era, and leaves those ranges to the disk cache's eviction. They used to
+  stay pinned while the node ran, so pinned data grew with each release
+  until it pushed everything else out of the disk cache.
 - `serve` and `archive serve` notice that their data directory is gone, for
   example when its disk is detached: the node logs
   `the data directory is gone` and exits with status 1. It used to keep
