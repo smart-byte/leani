@@ -765,10 +765,13 @@ impl<'a> Block<'a> {
             // One state for the block reads each key once for all its
             // transactions.
             let block_state = archive::BlockState::new(archive, number, stop.clone());
+            // The traces are held together: each gets what the ones before
+            // left of one response.
+            let mut left = max_response_bytes;
             traced
                 .iter()
                 .map(|(position, transaction, sender)| {
-                    trace::trace_transaction(
+                    let (trace, _) = trace::trace_transaction(
                         &block_state,
                         &rules,
                         *position,
@@ -777,9 +780,12 @@ impl<'a> Block<'a> {
                         &Tracer::Calls(CallConfig::default()),
                         hash,
                         0,
-                        max_response_bytes,
-                    )
-                    .map(|(trace, _)| (*position, trace))
+                        left,
+                    )?;
+                    left = left
+                        .checked_sub(trace.to_string().len())
+                        .ok_or_else(|| RpcError::over_response_budget(max_response_bytes))?;
+                    Ok((*position, trace))
                 })
                 .collect::<Result<Vec<_>, RpcError>>()
         })

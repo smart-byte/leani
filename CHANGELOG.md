@@ -36,6 +36,16 @@ record, and documented RPC contracts.
 - A call on an archive node that reads `BLOCKHASH` of a block from before
   the node started gets the archive's hash of it, for a block the archive
   covers, where it used to fail with `block_hash_unavailable`.
+- Traces answer `-32005` with reason `response_size_limit_exceeded` once
+  what they record passes `rpc.max_response_bytes`. A call trace or Parity
+  trace stops while it runs, counted by its calls with their inputs and
+  outputs, the logs it shows and, in a Parity trace, each call's trace
+  address; a prestate is measured before it is rendered. They used to be
+  recorded whole, whatever their size, and refused only when finished.
+  Struct logs count the storage and return data each step shows, which
+  grew with the square of the slots a contract read. `txlistinternal`
+  shares one limit among the transactions it traces, and a batch's calls
+  after a refused trace do not run.
 - Calls and traces run on threads with a 16 MiB stack, and so do the
   workers of a parallel history replay. A chain of 1,024 nested calls, which
   blocks before EIP-150 allow, took most of the 2 MiB a thread had before
