@@ -8,23 +8,27 @@ use alloy_consensus::{
     transaction::Recovered,
 };
 use alloy_eips::{BlockNumHash, eip2718::Decodable2718 as _};
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{Address, B256, Log, U256};
 use alloy_rpc_types_eth::TransactionInfo;
 use alloy_rpc_types_trace::{
     geth::{
-        CallConfig, GethDebugBuiltInTracerType, GethDebugTracerType, GethDebugTracingCallOptions,
-        GethDebugTracingOptions, GethDefaultTracingOptions, PreStateConfig,
+        AccountState, CallConfig, GethDebugBuiltInTracerType, GethDebugTracerType,
+        GethDebugTracingCallOptions, GethDebugTracingOptions, GethDefaultTracingOptions,
+        PreStateConfig, PreStateFrame,
     },
     parity::{RewardAction, RewardType},
 };
 use evm2::{
-    EvmTypes, ExecutionError, Inspector,
+    EvmTypes, ExecutionError, Inspector, InspectorConfig,
     block::ethereum::execution,
     ethereum::TxEnvelope,
     evm::{DatabaseRef, DbRef},
-    interpreter::Interpreter,
+    interpreter::{Interpreter, Message, MessageResult},
 };
-use evm2_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
+use evm2_inspectors::tracing::{
+    GethTraceBuilder, RawStructLogInspector, TraceLimitBehavior, TraceLimits, TracingInspector,
+    TracingInspectorConfig,
+};
 use leani_primitives::{BlockFrame, BlockNumber, Capability, CapabilitySet, TransactionHash};
 use serde_json::{Value, json};
 
@@ -51,15 +55,6 @@ pub(crate) enum Tracer {
 }
 
 impl Tracer {
-    fn config(&self) -> TracingInspectorConfig {
-        match self {
-            Self::Calls(config) => TracingInspectorConfig::from_geth_call_config(config),
-            Self::Prestate(config) => TracingInspectorConfig::from_geth_prestate_config(config),
-            Self::Steps(options) => TracingInspectorConfig::from_geth_config(options),
-            Self::Parity => TracingInspectorConfig::default_parity(),
-        }
-    }
-
     /// Whether the trace shows logs, which Geth numbers across the block.
     fn shows_logs(&self) -> bool {
         matches!(self, Self::Calls(config) if config.with_log == Some(true))
@@ -96,31 +91,115 @@ fn tracer_of(options: GethDebugTracingOptions) -> Result<Tracer, RpcError> {
     }
 }
 
-/// Stops a run whose struct logs would not fit in one response: the bytes
-/// of JSON each step's log takes at least, by its stack and its memory.
-struct StepBudget {
+/// Stops a run whose trace of calls would not fit in one response, so that
+/// no trace is held past that size: the bytes of JSON it takes at least.
+struct CallBudget {
     left: usize,
-    memory: bool,
+    /// Whether the trace shows logs.
+    logs: bool,
+    /// Whether each call names the calls above it, as Parity's traces do.
+    paths: bool,
     exceeded: bool,
 }
 
-impl<T: EvmTypes> Inspector<T> for StepBudget {
-    fn step(&mut self, interp: &mut Interpreter<'_, '_, T>) {
-        let memory = if self.memory {
-            2 * interp.memory().len()
+/// The bytes of JSON a call takes at least before its input and output.
+const CALL_BYTES: usize = 128;
+/// The bytes of JSON a log takes at least before its topics and data.
+const LOG_BYTES: usize = 96;
+
+impl CallBudget {
+    fn take(&mut self, bytes: usize) {
+        match self.left.checked_sub(bytes) {
+            Some(left) => self.left = left,
+            None => self.exceeded = true,
+        }
+    }
+
+    /// Take `bytes` for a call the run enters or leaves in `interp`, and
+    /// fail a run that is past the budget.
+    fn take_call<T: EvmTypes>(&mut self, bytes: usize, interp: &mut Interpreter<'_, '_, T>) {
+        self.take(bytes);
+        if self.exceeded {
+            let _ = interp.fail(ExecutionError::Fatal("the trace is too large".into()));
+        }
+    }
+
+    fn enter<T: EvmTypes>(&mut self, interp: &mut Interpreter<'_, '_, T>, message: &Message<T>) {
+        let path = if self.paths {
+            2 * usize::from(message.depth)
         } else {
             0
         };
-        if let Some(left) = self
-            .left
-            .checked_sub(48 + 4 * interp.stack().len() + memory)
-        {
-            self.left = left;
-        } else {
-            self.exceeded = true;
-            let stop = interp.fail(ExecutionError::Fatal("the trace is too large".into()));
-            interp.set_stop(stop);
+        self.take_call(CALL_BYTES + 2 * message.input.len() + path, interp);
+    }
+}
+
+impl<T: EvmTypes> Inspector<T> for CallBudget {
+    // The tracer beside it watches no steps either, and a run without step
+    // hooks is several times faster.
+    fn inspector_config(&self) -> InspectorConfig {
+        InspectorConfig::without_steps()
+    }
+
+    // A log has no frame to fail: the call that follows it stops the run.
+    fn log(&mut self, log: &Log, _: &mut T::Host<'_>) {
+        if self.logs {
+            self.take(LOG_BYTES + 68 * log.topics().len() + 2 * log.data.data.len());
         }
+    }
+
+    fn call(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, T>,
+        message: &mut Message<T>,
+    ) -> Option<MessageResult<T>> {
+        self.enter(interp, message);
+        None
+    }
+
+    fn call_end(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, T>,
+        _: &Message<T>,
+        result: &mut MessageResult<T>,
+    ) {
+        self.take_call(2 * result.output.len(), interp);
+    }
+
+    fn create(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, T>,
+        message: &mut Message<T>,
+    ) -> Option<MessageResult<T>> {
+        self.enter(interp, message);
+        None
+    }
+
+    fn create_end(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, T>,
+        _: &Message<T>,
+        result: &mut MessageResult<T>,
+    ) {
+        self.take_call(2 * result.output.len(), interp);
+    }
+}
+
+/// The bytes of JSON a prestate takes at least: its accounts, with their
+/// codes and storage slots in hex.
+fn prestate_bytes(frame: &PreStateFrame) -> usize {
+    let bytes = |accounts: &std::collections::BTreeMap<Address, AccountState>| -> usize {
+        accounts
+            .values()
+            .map(|account| {
+                48 + 2 * account.code.as_ref().map_or(0, |code| code.len())
+                    + 128 * account.storage.len()
+            })
+            .sum()
+    };
+    match frame {
+        PreStateFrame::Default(mode) => bytes(&mode.0),
+        PreStateFrame::Diff(diff) => bytes(&diff.pre) + bytes(&diff.post),
     }
 }
 
@@ -137,52 +216,76 @@ pub(crate) fn trace<DB: DatabaseRef>(
     logs: u64,
     max_response_bytes: usize,
 ) -> Result<(Value, u64), RpcError> {
-    let mut inspector = TracingInspector::new(tracer.config());
-    inspector.set_next_log_index(usize::try_from(logs).unwrap_or(usize::MAX));
-    let mut budget = match tracer {
-        Tracer::Steps(options) => Some(StepBudget {
-            left: max_response_bytes,
-            memory: options.is_memory_enabled(),
-            exceeded: false,
-        }),
-        _ => None,
-    };
-    let outcome = rules
-        .evm(db)
-        .transact_with_inspector(tx, &mut (&mut budget, &mut inspector))
-        .map(evm2::ExecutedTx::detach);
-    if budget.as_ref().is_some_and(|budget| budget.exceeded) {
-        return Err(RpcError::limit_exceeded(
-            crate::RESPONSE_SIZE_LIMIT_EXCEEDED,
-            max_response_bytes,
-        ));
-    }
-    let outcome = outcome.map_err(call::evm_failure)?;
-    let gas_used = outcome.result.tx_gas_used();
-    let trace = match tracer {
-        Tracer::Calls(config) => {
-            inspector.set_transaction_gas_limit(tx.gas_limit());
-            serde_json::to_value(inspector.geth_builder().geth_call_traces(*config, gas_used))
+    let over = || RpcError::over_response_budget(max_response_bytes);
+    let mut evm = rules.evm(db);
+    let (trace, outcome) = match tracer {
+        // The logger writes each step as the JSON it is answered in, and
+        // stops the run at the step that would not fit.
+        Tracer::Steps(options) => {
+            let mut logger = RawStructLogInspector::new(*options);
+            logger.set_limits(
+                TraceLimits::default()
+                    .set_max_recorded_bytes(Some(max_response_bytes))
+                    .set_behavior(TraceLimitBehavior::Halt),
+            );
+            let outcome = evm
+                .transact_with_inspector(tx, &mut logger)
+                .map(evm2::ExecutedTx::detach);
+            if logger.limit_exceeded() {
+                return Err(over());
+            }
+            let outcome = outcome.map_err(call::evm_failure)?;
+            let frame = logger.take_frame(&outcome.result);
+            (serde_json::to_value(frame), outcome)
         }
-        Tracer::Prestate(config) => serde_json::to_value(
-            inspector
-                .geth_builder()
+        // A prestate comes from the run's state, so nothing watches the run.
+        Tracer::Prestate(config) => {
+            let outcome = evm
+                .transact(tx)
+                .map(evm2::ExecutedTx::detach)
+                .map_err(call::evm_failure)?;
+            let prestate = GethTraceBuilder::new(Vec::new())
                 .geth_prestate_traces(&outcome, config, &mut DbRef::new(db))
-                .map_err(|error| call::database_failure(&error))?,
-        ),
-        Tracer::Steps(options) => serde_json::to_value(inspector.geth_builder().geth_traces(
-            gas_used,
-            !outcome.result.is_success(),
-            outcome.result.output.clone(),
-            *options,
-        )),
-        Tracer::Parity => serde_json::to_value(
-            inspector
-                .into_parity_builder()
-                .into_localized_transaction_traces(info),
-        ),
-    }
-    .map_err(|error| RpcError::call_failed(error.to_string()))?;
+                .map_err(|error| call::database_failure(&error))?;
+            if prestate_bytes(&prestate) > max_response_bytes {
+                return Err(over());
+            }
+            (serde_json::to_value(prestate), outcome)
+        }
+        Tracer::Calls(_) | Tracer::Parity => {
+            let mut inspector = TracingInspector::new(match tracer {
+                Tracer::Calls(config) => TracingInspectorConfig::from_geth_call_config(config),
+                _ => TracingInspectorConfig::default_parity(),
+            });
+            inspector.set_next_log_index(usize::try_from(logs).unwrap_or(usize::MAX));
+            let mut budget = CallBudget {
+                left: max_response_bytes,
+                logs: tracer.shows_logs(),
+                paths: matches!(tracer, Tracer::Parity),
+                exceeded: false,
+            };
+            let outcome = evm
+                .transact_with_inspector(tx, &mut (&mut budget, &mut inspector))
+                .map(evm2::ExecutedTx::detach);
+            if budget.exceeded {
+                return Err(over());
+            }
+            let outcome = outcome.map_err(call::evm_failure)?;
+            let trace = if let Tracer::Calls(config) = tracer {
+                inspector.set_transaction_gas_limit(tx.gas_limit());
+                let gas_used = outcome.result.tx_gas_used();
+                serde_json::to_value(inspector.geth_builder().geth_call_traces(*config, gas_used))
+            } else {
+                serde_json::to_value(
+                    inspector
+                        .into_parity_builder()
+                        .into_localized_transaction_traces(info),
+                )
+            };
+            (trace, outcome)
+        }
+    };
+    let trace = trace.map_err(|error| RpcError::call_failed(error.to_string()))?;
     Ok((trace, logs + outcome.result.logs.len() as u64))
 }
 
@@ -392,9 +495,9 @@ pub(crate) async fn trace_block(
                 logs,
                 left,
             )?;
-            left = left.checked_sub(trace.to_string().len()).ok_or_else(|| {
-                RpcError::limit_exceeded(crate::RESPONSE_SIZE_LIMIT_EXCEEDED, max_response_bytes)
-            })?;
+            left = left
+                .checked_sub(trace.to_string().len())
+                .ok_or_else(|| RpcError::over_response_budget(max_response_bytes))?;
             logs = counted;
             if parity {
                 answers.extend(trace.as_array().cloned().unwrap_or_default());
@@ -555,8 +658,120 @@ mod tests {
         }
     }
 
+    /// In a loop until its gas is spent, reads a fresh slot and calls `0xee`
+    /// with the 16 KiB of its memory as input.
+    const CALLS_WITH_INPUT: &[u8] = &[
+        0x60, 0x00, 0x61, 0x3f, 0xff, 0x53, 0x5b, 0x5a, 0x54, 0x50, 0x60, 0x00, 0x60, 0x00, 0x61,
+        0x40, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0xee, 0x60, 0x00, 0xf1, 0x50, 0x60, 0x06, 0x56,
+    ];
+
+    /// Called without input, reads a fresh slot and calls itself, in a loop
+    /// until its gas is spent; called with input, returns 16 KiB.
+    const CALLS_WITH_OUTPUT: &[u8] = &[
+        0x36, 0x60, 0x19, 0x57, 0x5b, 0x5a, 0x54, 0x50, 0x60, 0x00, 0x60, 0x00, 0x60, 0x01, 0x60,
+        0x00, 0x60, 0x00, 0x30, 0x5a, 0xf1, 0x50, 0x60, 0x04, 0x56, 0x5b, 0x61, 0x40, 0x00, 0x60,
+        0x00, 0xf3,
+    ];
+
+    /// Reads a fresh slot, then calls itself with all but a little of its
+    /// gas: as deep a chain of calls as its block allows.
+    const CALLS_ITSELF: &[u8] = &[
+        0x5a, 0x54, 0x50, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x30, 0x61,
+        0x02, 0x00, 0x5a, 0x03, 0xf1, 0x00,
+    ];
+
+    /// Reads a fresh slot in a loop until its gas is spent.
+    const READS_SLOTS: &[u8] = &[0x5b, 0x5a, 0x54, 0x50, 0x60, 0x00, 0x56];
+
+    /// Emits an empty log in a loop until its gas is spent.
+    const LOGS: &[u8] = &[0x5b, 0x5f, 0x5f, 0xa0, 0x60, 0x00, 0x56];
+
+    /// State that holds `CONTRACT` with this code and zero in every slot,
+    /// and notes its reads of slots and how far into its thread's stack,
+    /// from `base` down, one ran.
+    struct Counted {
+        code: &'static [u8],
+        base: usize,
+        deepest: std::cell::Cell<usize>,
+        reads: std::cell::Cell<usize>,
+    }
+
+    impl Counted {
+        fn new(code: &'static [u8], base: usize) -> Self {
+            Self {
+                code,
+                base,
+                deepest: std::cell::Cell::new(0),
+                reads: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl DatabaseRef for Counted {
+        type Error = Infallible;
+
+        fn get_account(&self, address: &Address) -> Result<Option<AccountInfo>, Infallible> {
+            OneContract(Bytecode::new_raw(Bytes::from_static(self.code))).get_account(address)
+        }
+
+        fn get_code_by_hash(&self, _: &B256) -> Result<Bytecode, Infallible> {
+            Ok(Bytecode::default())
+        }
+
+        #[inline(never)]
+        fn get_storage(&self, _: &Address, _: &Word) -> Result<Word, Infallible> {
+            let here = 0_u8;
+            let at = std::hint::black_box(std::ptr::addr_of!(here)) as usize;
+            self.deepest
+                .set(self.deepest.get().max(self.base.saturating_sub(at)));
+            self.reads.set(self.reads.get() + 1);
+            Ok(Word::ZERO)
+        }
+
+        fn get_block_hash(&self, _: &Word) -> Result<B256, Infallible> {
+            Ok(B256::ZERO)
+        }
+    }
+
+    /// Run `work` on a thread with the stack of one that runs the EVM.
+    fn on_evm_stack<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(leani_primitives::EVM_STACK_BYTES)
+                .spawn_scoped(scope, work)
+                .expect("thread")
+                .join()
+                .expect("the stack holds")
+        })
+    }
+
     /// Trace a call of `TWO_LOGS` in a Mainnet block.
     fn trace_two_logs(
+        tracer: &Tracer,
+        logs: u64,
+        max_response_bytes: usize,
+    ) -> Result<(Value, u64), RpcError> {
+        trace_code(TWO_LOGS, None, tracer, logs, max_response_bytes)
+    }
+
+    /// Trace a call of a contract with `code` in a Mainnet block, with `gas`
+    /// or the most a call may take.
+    fn trace_code(
+        code: &'static [u8],
+        gas: Option<u64>,
+        tracer: &Tracer,
+        logs: u64,
+        max_response_bytes: usize,
+    ) -> Result<(Value, u64), RpcError> {
+        let db = OneContract(Bytecode::new_raw(Bytes::from_static(code)));
+        trace_on(&db, gas, tracer, logs, max_response_bytes)
+    }
+
+    /// Trace a call of `CONTRACT` on `db` in a Mainnet block, with `gas` or
+    /// the most a call may take.
+    fn trace_on<DB: DatabaseRef>(
+        db: &DB,
+        gas: Option<u64>,
         tracer: &Tracer,
         logs: u64,
         max_response_bytes: usize,
@@ -572,11 +787,12 @@ mod tests {
         };
         let request = TransactionRequest {
             to: Some(TxKind::Call(CONTRACT)),
+            gas,
             ..TransactionRequest::default()
         };
         let (rules, tx) = Rules::new(&reth_chainspec::MAINNET, &header).call(&request);
         trace(
-            &OneContract(Bytecode::new_raw(Bytes::from_static(TWO_LOGS))),
+            db,
             &rules,
             &tx,
             tracer,
@@ -609,6 +825,132 @@ mod tests {
         let (trace, _) = trace_two_logs(&steps, 0, 1 << 20).expect("fits");
         assert_eq!(trace["structLogs"].as_array().map(Vec::len), Some(7));
         let error = trace_two_logs(&steps, 0, 3 * 48).expect_err("too large");
+        assert_eq!(error.code, crate::LIMIT_EXCEEDED);
+    }
+
+    /// A struct log shows the slots its contract read so far, so a trace of
+    /// reads grows with their square.
+    #[test]
+    fn struct_logs_count_the_storage_each_step_shows() {
+        let steps = Tracer::Steps(GethDefaultTracingOptions::default());
+        let error = trace_code(READS_SLOTS, Some(700_000), &steps, 0, 1 << 20)
+            .expect_err("megabytes of slots");
+        assert_eq!(error.code, crate::LIMIT_EXCEEDED);
+    }
+
+    /// A trace of calls is refused while it runs, once the inputs and
+    /// outputs it holds are past the response limit, and not when the
+    /// finished trace is measured: the run stops there.
+    #[test]
+    fn call_traces_past_the_response_limit_are_refused() {
+        const LIMIT: usize = 1 << 20;
+        for tracer in [Tracer::Calls(CallConfig::default()), Tracer::Parity] {
+            for code in [CALLS_WITH_INPUT, CALLS_WITH_OUTPUT] {
+                let run = |gas, limit| {
+                    let db = Counted::new(code, 0);
+                    (trace_on(&db, Some(gas), &tracer, 0, limit), db.reads.get())
+                };
+                let (refused, stopped) = run(1_000_000, LIMIT);
+                let error = refused.expect_err("megabytes of inputs or outputs");
+                assert_eq!(error.code, crate::LIMIT_EXCEEDED, "{tracer:?}");
+                let (whole, rounds) = run(1_000_000, usize::MAX);
+                whole.expect("without a limit");
+                assert!(2 * stopped < rounds, "{tracer:?}: {stopped} of {rounds}");
+                let (trace, _) = run(40_000, LIMIT);
+                let size = serde_json::to_vec(&trace.expect("fits").0)
+                    .expect("json")
+                    .len();
+                assert!(size < LIMIT, "{tracer:?}: {size}");
+            }
+        }
+    }
+
+    /// The logs a trace shows count against the response limit as its
+    /// calls do.
+    #[test]
+    fn call_traces_count_the_logs_they_show() {
+        let logs = |with_log| {
+            let tracer = Tracer::Calls(CallConfig {
+                with_log: Some(with_log),
+                ..CallConfig::default()
+            });
+            trace_code(LOGS, Some(100_000), &tracer, 0, 4_096)
+        };
+        logs(false).expect("fits without its logs");
+        assert_eq!(
+            logs(true).expect_err("too large").code,
+            crate::LIMIT_EXCEEDED
+        );
+    }
+
+    /// Each call of a Parity trace names the calls above it, so a deep
+    /// chain takes more of the response than its calls alone.
+    #[test]
+    fn parity_traces_count_the_path_of_each_call() {
+        const LIMIT: usize = 100 << 10;
+        let trace =
+            |tracer| on_evm_stack(move || trace_code(CALLS_ITSELF, None, &tracer, 0, LIMIT));
+        trace(Tracer::Calls(CallConfig::default())).expect("fits");
+        let error = trace(Tracer::Parity).expect_err("the paths are too large");
+        assert_eq!(error.code, crate::LIMIT_EXCEEDED);
+    }
+
+    /// Before EIP-150 a call hands on all its gas, so calls nest 1,024 deep.
+    /// Such a chain, traced or not, takes less than half the stack of a
+    /// thread that runs the EVM, which leaves the rest to the state read at
+    /// its deepest call.
+    #[test]
+    fn the_deepest_chain_of_calls_fits_an_evm_threads_stack() {
+        let (reads, traced, deepest) = on_evm_stack(|| {
+            let top = 0_u8;
+            let base = std::hint::black_box(std::ptr::addr_of!(top)) as usize;
+            let db = Counted::new(CALLS_ITSELF, base);
+            let header = ConsensusHeader {
+                number: 1_000_000,
+                timestamp: 1_455_404_053,
+                gas_limit: 60_000_000,
+                ..ConsensusHeader::default()
+            };
+            let request = TransactionRequest {
+                to: Some(TxKind::Call(CONTRACT)),
+                ..TransactionRequest::default()
+            };
+            let rules = Rules::new(&reth_chainspec::MAINNET, &header);
+            assert!(
+                call::execute(&db, &rules, &request)
+                    .expect("runs")
+                    .is_success()
+            );
+            let plain = db.reads.get();
+            let (rules, tx) = rules.call(&request);
+            let calls = Tracer::Calls(CallConfig::default());
+            trace(
+                &db,
+                &rules,
+                &tx,
+                &calls,
+                TransactionInfo::default(),
+                0,
+                1 << 30,
+            )
+            .expect("traces");
+            (plain, db.reads.get() - plain, db.deepest.get())
+        });
+        assert_eq!(reads, 1_025, "the call and 1,024 below it");
+        assert_eq!(traced, 1_025, "traced as deep");
+        assert!(
+            deepest < leani_primitives::EVM_STACK_BYTES / 2,
+            "{deepest} bytes of stack"
+        );
+    }
+
+    /// A prestate past the response limit is refused before it is rendered.
+    #[test]
+    fn a_prestate_past_the_response_limit_is_refused() {
+        let prestate = Tracer::Prestate(PreStateConfig::default());
+        let (trace, _) = trace_two_logs(&prestate, 0, 1 << 20).expect("fits");
+        assert!(trace.get(format!("{CONTRACT:#x}")).is_some(), "{trace}");
+        let error = trace_two_logs(&prestate, 0, 2 * TWO_LOGS.len() - 1).expect_err("too large");
         assert_eq!(error.code, crate::LIMIT_EXCEEDED);
     }
 }

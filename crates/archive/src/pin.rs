@@ -285,6 +285,10 @@ struct TrackerState {
     owned_slots_warmed: usize,
     log_units_warmed: usize,
     last_error: Option<String>,
+    /// The roots of the files the last pass ran on.
+    roots: HashSet<B256>,
+    /// The roots that pass found replaced since the pass before it.
+    replaced: HashSet<B256>,
 }
 
 impl PinTracker {
@@ -326,9 +330,21 @@ impl PinTracker {
         &self.contracts
     }
 
-    /// Mark a warming pass as in progress.
-    pub fn set_syncing(&self) {
+    /// Mark a warming pass as in progress, on an archive that reads the
+    /// files with `roots`, and stop pinning what earlier passes pinned of
+    /// files it no longer reads. A release replaces the run its publisher is
+    /// writing with a file of another root, so what was pinned of the
+    /// replaced one would stay pinned for good.
+    pub fn set_syncing(&self, roots: HashSet<B256>) {
         let mut guard = self.lock();
+        // A range the pass before asked for ahead may be kept, pinned, after
+        // its file was replaced, so a replaced file is unpinned at two passes.
+        let mut replaced = std::mem::take(&mut guard.replaced);
+        guard.replaced = guard.roots.difference(&roots).copied().collect();
+        replaced.extend(&guard.replaced);
+        replaced.retain(|root| !roots.contains(root));
+        self.cache.unpin(&replaced);
+        guard.roots = roots;
         guard.state = PinState::Syncing;
         guard.last_error = None;
     }

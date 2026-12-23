@@ -1,7 +1,7 @@
 //! The corpus side of a read: era files newest first, back to a floor.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, OnceLock, PoisonError,
@@ -9,7 +9,7 @@ use std::{
     },
 };
 
-use alloy_primitives::Address;
+use alloy_primitives::{Address, B256};
 use leani_retro_bal::{
     AddressIndex, BLOCKS_PER_ERA, ChangeValue, CorpusError, EraFile, FORMAT, Field, KeyIndex,
     Listing, Manifest, ManifestFile, RangeRead, RecordCache, Slots, StorageUnit,
@@ -973,6 +973,27 @@ impl Corpus {
     #[must_use]
     pub fn files(&self) -> &[ManifestFile] {
         &self.files
+    }
+
+    /// The root of every file the corpus reads: its files with their
+    /// sidecars and reads files, its periods and its indexes. A disk cache
+    /// keeps a file's ranges under its root.
+    #[must_use]
+    pub fn roots(&self) -> HashSet<B256> {
+        let periods = self.periods.values().map(|period| &period.listed);
+        let addresses = self.addresses.iter().map(|index| &index.listed);
+        let keys = self.keys.values().map(|index| &index.listed);
+        self.files
+            .iter()
+            .chain(periods)
+            .chain(addresses)
+            .chain(keys)
+            .flat_map(|file| {
+                let beside = [&file.sidecar, &file.reads].map(|beside| Some(beside.as_ref()?.root));
+                [Some(file.root)].into_iter().chain(beside)
+            })
+            .flatten()
+            .collect()
     }
 
     /// The cache of decoded records the corpus's reads share.

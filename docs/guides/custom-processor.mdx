@@ -86,7 +86,8 @@ The complete manifest also includes the serialization, Tokio, and Axum
 dependencies used below.
 
 The entry point registers the factory and hands command-line execution to
-`leani::run_with_registry`:
+`leani::run_with_registry`, on the runtime of `leani::runtime`: calls and
+traces need more stack than the threads of a default Tokio runtime have.
 
 <CodeExample example="custom-node-main" />
 

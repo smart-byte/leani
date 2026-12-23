@@ -3273,6 +3273,21 @@ impl From<Exit> for ExitCode {
     }
 }
 
+/// The async runtime to run a node on. Calls and traces run on its
+/// blocking threads, which take the stack the EVM needs for the deepest
+/// chain of calls; those of a default runtime do not.
+///
+/// # Errors
+///
+/// Returns an error when the runtime cannot start.
+pub fn runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(leani_primitives::EVM_STACK_BYTES)
+        .build()
+        .context("start the async runtime")
+}
+
 /// Parse process arguments, install logging, and execute the selected command.
 ///
 /// # Errors
@@ -7121,7 +7136,7 @@ async fn follow_pinned_contracts(
             }
         }
 
-        tracker.set_syncing();
+        tracker.set_syncing(archive.corpus().roots());
         let current_logs = logs
             .as_ref()
             .filter(|_| tracker.pin_logs())

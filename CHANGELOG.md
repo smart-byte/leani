@@ -36,6 +36,31 @@ record, and documented RPC contracts.
 - A call on an archive node that reads `BLOCKHASH` of a block from before
   the node started gets the archive's hash of it, for a block the archive
   covers, where it used to fail with `block_hash_unavailable`.
+- Traces answer `-32005` with reason `response_size_limit_exceeded` once
+  what they record passes `rpc.max_response_bytes`. A call trace or Parity
+  trace stops while it runs, counted by its calls with their inputs and
+  outputs, the logs it shows and, in a Parity trace, each call's trace
+  address; a prestate is measured before it is rendered. They used to be
+  recorded whole, whatever their size, and refused only when finished.
+  Struct logs count the storage and return data each step shows, which
+  grew with the square of the slots a contract read. `txlistinternal`
+  shares one limit among the transactions it traces, and a batch's calls
+  after a refused trace do not run.
+- Calls and traces run on threads with a 16 MiB stack, and so do the
+  workers of a parallel history replay. A chain of 1,024 nested calls, which
+  blocks before EIP-150 allow, took most of the 2 MiB a thread had before
+  the state read at its deepest call. A binary that runs
+  `leani::run_with_registry` starts it on `leani::runtime()` in place of
+  `#[tokio::main]` to get these threads.
+- An archive node takes the manifests of a newer release from the ones it
+  keeps when their digest is the same, and fetches only the others. It used
+  to fetch every manifest at every release: on Mainnet 5.1 MB a release of
+  which 4.8 MB had not changed, about 1.1 GB a day.
+- An archive node with pinned contracts stops pinning what it pinned of a
+  file once a release replaces it, as each release does the run of the open
+  era, and leaves those ranges to the disk cache's eviction. They used to
+  stay pinned while the node ran, so pinned data grew with each release
+  until it pushed everything else out of the disk cache.
 - `serve` and `archive serve` notice that their data directory is gone, for
   example when its disk is detached: the node logs
   `the data directory is gone` and exits with status 1. It used to keep

@@ -3118,6 +3118,70 @@ fn read_ahead_does_not_fetch_cold_units_with_a_serial_mirror() {
     );
 }
 
+/// Each release replaces the run of the era its publisher is writing with
+/// a file of another root. A node that stops pinning what a release
+/// replaced pins what a node that starts on that release pins, and still
+/// reads an old value of its contract offline.
+#[test]
+fn pins_of_a_replaced_run_go_with_it() {
+    use leani_retro_bal::BLOCKS_PER_ERA;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let offline = Arc::new(AtomicBool::new(false));
+    let pin = |archive: &Archive, after: Option<u64>| {
+        archive
+            .pin_contract(
+                CONTRACT,
+                after.map(|head| head + 1),
+                after.is_none(),
+                &Stop::default(),
+            )
+            .expect("pin");
+    };
+    let cache_dir = tempfile::tempdir().expect("cache");
+    let cache = DiskCache::open(cache_dir.path(), 64 << 20).expect("cache");
+    let tracker = crate::PinTracker::new(
+        crate::PinWindow::Full,
+        false,
+        Vec::new(),
+        vec![CONTRACT],
+        cache.clone(),
+    );
+    let mut before = None;
+    for release in 0..6_u64 {
+        let head = BLOCKS_PER_ERA + 200 + release * 25;
+        let corpus = tempfile::tempdir().expect("corpus");
+        corpus_to(corpus.path(), head);
+        let archive = open_switchable_archive(corpus.path(), offline.clone(), cache.clone());
+        tracker.set_syncing(archive.corpus().roots());
+        pin(&archive, before.map(|(synced, _)| synced));
+
+        let alone = tempfile::tempdir().expect("alone");
+        let fresh = DiskCache::open(alone.path(), 64 << 20).expect("fresh");
+        pin(
+            &open_switchable_archive(corpus.path(), offline.clone(), fresh.clone()),
+            None,
+        );
+        assert_eq!(
+            cache.pinned_bytes(),
+            fresh.pinned_bytes(),
+            "after release {release}"
+        );
+        before = Some((head, corpus));
+    }
+    let (_, corpus) = before.expect("a release");
+    let old = |archive: Archive| {
+        archive
+            .storage(CONTRACT, B256::from(U256::from(1)), At::block(14))
+            .expect("an old value")
+            .value
+    };
+    let held = old(Archive::open(corpus.path()).expect("archive"));
+    offline.store(true, Ordering::Release);
+    let cached = open_switchable_archive(corpus.path(), offline.clone(), cache.clone());
+    assert_eq!(old(cached), held, "offline");
+}
+
 /// Pinning a contract pre-fetches its archive ranges into the local disk
 /// cache, protects them from unpinned eviction, and lets a cold Archive
 /// instance answer historical and head queries even with the remote offline.
