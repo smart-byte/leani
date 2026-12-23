@@ -52,6 +52,10 @@ record, and documented RPC contracts.
   the state read at its deepest call. A binary that runs
   `leani::run_with_registry` starts it on `leani::runtime()` in place of
   `#[tokio::main]` to get these threads.
+- An archive node takes the manifests of a newer release from the ones it
+  keeps when their digest is the same, and fetches only the others. It used
+  to fetch every manifest at every release: on Mainnet 5.1 MB a release of
+  which 4.8 MB had not changed, about 1.1 GB a day.
 - `serve` and `archive serve` notice that their data directory is gone, for
   example when its disk is detached: the node logs
   `the data directory is gone` and exits with status 1. It used to keep

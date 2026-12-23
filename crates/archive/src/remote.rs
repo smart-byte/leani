@@ -729,9 +729,9 @@ impl Releases {
 /// The remote archive's release as [`read_release`] reads it when its
 /// sequence is past `after`, and `None` before its manifests are fetched
 /// when it is not; a server that gives none is an error here, not the kept
-/// release. It is checked against `releases` but not recorded: a node
-/// records it with [`VerifiedRelease::record`] once it opened what the
-/// release names.
+/// release. It is checked against `releases`, which also gives the
+/// manifests it keeps, but not recorded: a node records it with
+/// [`VerifiedRelease::record`] once it opened what the release names.
 ///
 /// # Errors
 ///
@@ -749,7 +749,7 @@ pub fn read_newer_release(
     if after.is_some_and(|after| signed.release.sequence <= after) {
         return Ok(None);
     }
-    read_parts(base, &server, signed, None).map(Some)
+    read_parts(base, &server, signed, releases).map(Some)
 }
 
 /// The release `releases` recorded as the newest of `trust` and the
@@ -886,8 +886,9 @@ fn signed(
     })
 }
 
-/// The manifests `release` names, fetched from `server` and checked
-/// against it.
+/// The manifests `release` names, each checked against it: taken from the
+/// bytes `releases` keeps with the release read before when they are the
+/// manifest's size and digest, and fetched from `server` otherwise.
 fn read_parts(
     base: &Url,
     server: &Server<'_>,
@@ -901,16 +902,14 @@ fn read_parts(
         key,
         mut kept,
     } = signed;
-    // A part the server does not give comes from the bytes kept with the
-    // release, checked as fetched bytes are.
+    // Most manifests of a release are those of the one before, and a
+    // release may follow every few minutes.
     let mut part = |part: &ReleasePart| -> Result<Vec<u8>, ArchiveError> {
         let name = format!("{}.part", alloy_primitives::hex::encode(part.digest));
-        let bytes = match server.part(part) {
+        let held = releases.and_then(|releases| releases.kept(&key, &name, MANIFEST_LIMIT));
+        let bytes = match server.checked(part, held) {
             Ok(bytes) => bytes,
-            Err(error) => {
-                let held = releases.and_then(|releases| releases.kept(&key, &name, MANIFEST_LIMIT));
-                server.checked(part, held).map_err(|_| error)?
-            }
+            Err(_) => server.part(part)?,
         };
         kept.0.push((name, bytes.clone()));
         Ok(bytes)
@@ -2683,6 +2682,84 @@ mod tests {
             answer(path, n).or_else(|| files.get(path).cloned())
         });
         (url, requests)
+    }
+
+    /// A node that kept a release takes a manifest of a newer one from the
+    /// bytes it kept when the digest is the same, and from the server when
+    /// those bytes are not that digest's.
+    #[test]
+    fn a_newer_release_fetches_only_the_manifests_the_node_does_not_keep() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let releases = Releases::open(&directory.path().join("releases.json")).expect("releases");
+        let published = Published::new();
+        let files = published.files.clone();
+        let (url, requests) = counting_server(BTreeMap::new(), move |path, _| {
+            files.lock().expect("files").get(path).cloned()
+        });
+        let trust = Trust {
+            signers: vec![signer(&[7; 32])],
+            threshold: 1,
+        };
+        let expected = crate::Expected {
+            chain_id: 1,
+            genesis_hash: Some(B256::repeat_byte(0xd4)),
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let newer = |after: u64| {
+            read_newer_release(
+                &url,
+                &trust,
+                expected,
+                runtime.handle(),
+                Some(&releases),
+                Some(after),
+            )
+            .expect("read")
+            .expect("a newer release")
+        };
+
+        published.release(10, &[[7; 32]], |_| {});
+        let first = read_release(&url, &trust, expected, runtime.handle(), Some(&releases))
+            .expect("the first release");
+        let corpus = format!("/{}", first.release.corpus.name);
+        let fetched = || requests.lock().expect("requests")[&corpus];
+        assert_eq!(fetched(), 1);
+
+        published.release(11, &[[7; 32]], |_| {});
+        let second = newer(10);
+        assert_eq!(second.release.corpus, first.release.corpus);
+        assert_eq!(fetched(), 1, "the corpus manifest the node keeps");
+
+        let kept = walk(&directory.path().join("releases.kept"))
+            .into_iter()
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "part")
+            })
+            .expect("the kept corpus manifest");
+        let mut other = std::fs::read(&kept).expect("read");
+        other[0] ^= 1;
+        std::fs::write(&kept, other).expect("write");
+        assert_eq!(newer(10).release.sequence, 11);
+        assert_eq!(fetched(), 2, "kept bytes of another digest");
+    }
+
+    /// Every file under `directory`.
+    fn walk(directory: &std::path::Path) -> Vec<PathBuf> {
+        std::fs::read_dir(directory)
+            .expect("directory")
+            .flat_map(|entry| {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    walk(&path)
+                } else {
+                    vec![path]
+                }
+            })
+            .collect()
     }
 
     /// A release published while its signature is another release's is
