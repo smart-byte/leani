@@ -202,7 +202,7 @@ async fn within<T>(
     DEADLINE
         .scope(deadline, tokio::time::timeout_at(deadline.into(), read))
         .await
-        .unwrap_or_else(|_| Err(RpcError::data_unavailable_reason("state_read_timeout")))
+        .unwrap_or_else(|_| Err(RpcError::state_read_timeout()))
 }
 
 tokio::task_local! {
