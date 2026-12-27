@@ -6,6 +6,12 @@ record, and documented RPC contracts.
 
 ## [Unreleased]
 
+### Added
+
+- `leani archive serve --max-response-bytes` raises or lowers the 16 MiB one
+  JSON-RPC response takes, as `rpc.max_response_bytes` does in a
+  configuration file.
+
 ### Changed
 
 - A state read or trace past its deadline fails with `"retryable": true` and

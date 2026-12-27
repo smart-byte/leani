@@ -1387,6 +1387,10 @@ pub struct ServeArchive {
     /// recently used first out.
     #[arg(long, value_name = "BYTES", default_value = "20GiB")]
     pub max_disk: crate::config::HumanBytes,
+    /// The most bytes one JSON-RPC response takes: a larger trace or list of
+    /// logs is refused. Each request at work may hold as much memory.
+    #[arg(long, value_name = "BYTES", default_value = "16MiB")]
+    pub max_response_bytes: crate::config::HumanBytes,
     /// Port of JSON-RPC (and optional `--account-api`) on 127.0.0.1.
     #[arg(long, default_value_t = 8545)]
     pub port: u16,

@@ -3120,6 +3120,18 @@
                 "possibleValues": []
               },
               {
+                "id": "max_response_bytes",
+                "long": "max-response-bytes",
+                "short": null,
+                "help": "The most bytes one JSON-RPC response takes: a larger trace or list of logs is refused. Each request at work may hold as much memory",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [
+                  "16MiB"
+                ],
+                "possibleValues": []
+              },
+              {
                 "id": "port",
                 "long": "port",
                 "short": null,
