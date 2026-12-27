@@ -4118,6 +4118,8 @@ fn archive_serve_configures_an_archive_only_node() {
         "archive",
         "serve",
         "--no-live",
+        "--max-response-bytes",
+        "64MiB",
         "--remote",
         "https://data.example.org/archive/",
         "--signer",
@@ -4146,6 +4148,7 @@ fn archive_serve_configures_an_archive_only_node() {
     );
     assert_eq!(archive.index, None);
     assert!(remote.index, "the node keeps the server's index bundles");
+    assert_eq!(config.rpc.max_response_bytes.bytes(), 64 << 20);
     assert_eq!(config.data_dir, Path::new("./data"));
     assert_eq!(config.rpc.http_bind.to_string(), "127.0.0.1:8545");
     assert_eq!(config.rpc.ws_bind.to_string(), "127.0.0.1:18546");

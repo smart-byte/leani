@@ -116,6 +116,7 @@ pub(super) fn archive_node_config(
         .rpc
         .allowed_origins
         .clone_from(&serve.allowed_origins);
+    config.rpc.max_response_bytes = serve.max_response_bytes;
     config.rpc.http_bind = SocketAddr::from((Ipv4Addr::LOCALHOST, serve.port));
     config.rpc.ws_bind = SocketAddr::from((Ipv4Addr::LOCALHOST, serve.ws_port));
     config.rpc.otterscan = serve.otterscan;

@@ -330,6 +330,8 @@ blocks past the archive up to two eras below the newest finalized one. `--port` 
 and `--ws-port` (18546) and `--api-port` (18080) the websocket and leani's own
 API, so a second node runs beside another on one machine.
 `--threshold` sets how many of several signers must have signed a release.
+A response takes up to 16 MiB; `--max-response-bytes 64MiB` lets a larger trace
+through, at as much memory for each request at work.
 
 A browser calls the node only from an origin it allows. A page served on
 this machine, such as an explorer on `http://localhost:5100`, always may. An
