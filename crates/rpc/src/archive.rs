@@ -40,11 +40,12 @@ static READS: Semaphore = Semaphore::const_new(32);
 
 /// The methods only an archive answers: traces, address activity, storage
 /// history, range calls and the archive's status.
-pub(crate) const METHODS: [&str; 9] = [
+pub(crate) const METHODS: [&str; 10] = [
     "debug_traceTransaction",
     "debug_traceBlockByNumber",
     "trace_transaction",
     "trace_block",
+    "trace_replayBlockTransactions",
     "leani_getAddressActivity",
     "leani_getContractDiffs",
     "leani_getStorageHistory",
@@ -66,9 +67,10 @@ pub(crate) async fn dispatch(
     crate::state::with_deadline(Box::pin(async {
         match method {
             "debug_traceTransaction" => trace::debug_trace_transaction(state, params).await,
-            "debug_traceBlockByNumber" => trace::trace_block(state, params, false).await,
+            "debug_traceBlockByNumber" => trace::debug_trace_block(state, params).await,
             "trace_transaction" => trace::parity_trace_transaction(state, params).await,
-            "trace_block" => trace::trace_block(state, params, true).await,
+            "trace_block" => trace::parity_trace_block(state, params).await,
+            "trace_replayBlockTransactions" => trace::replay_block(state, params).await,
             "leani_getAddressActivity" => address_activity(state, params).await,
             "leani_getContractDiffs" => contract_diffs(state, params).await,
             "leani_getStorageHistory" => storage_history(state, params).await,

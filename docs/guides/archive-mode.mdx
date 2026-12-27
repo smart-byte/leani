@@ -267,6 +267,7 @@ to the corpus's last:
 | `eth_createAccessList` | The accounts and slots the call touches, as Geth's access list tracer records them |
 | `debug_traceTransaction`, `debug_traceBlockByNumber`, `debug_traceCall` | `callTracer` (with `withLog`, `onlyTopCall`), `prestateTracer` (with `diffMode`) and, without a named tracer, the struct logger |
 | `trace_transaction`, `trace_block` | Parity's flat call traces |
+| `trace_replayBlockTransactions` | Each transaction's output, with its calls (`trace`) and the state it changed (`stateDiff`) |
 | `ots_*`, `erigon_getHeaderByNumber` | With `--otterscan`, [Otterscan](https://otterscan.io) API level 8 includes block details, calls, internal transfers, a contract's creator and an address's transactions |
 | `leani_getAddressActivity` | Every change of an address's balance, nonce, code and attributed slots, such as token balances |
 | `leani_getContractDiffs` | A contract's balance, nonce, code and storage changes with an optional slot filter |

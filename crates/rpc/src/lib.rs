@@ -3015,6 +3015,7 @@ fn capabilities(state: &RpcState) -> Value {
                 | "debug_traceBlockByNumber"
                 | "trace_transaction"
                 | "trace_block"
+                | "trace_replayBlockTransactions"
                 | "leani_callRange"
                 | "ots_traceTransaction"
                 | "ots_getInternalOperations"
@@ -12382,6 +12383,35 @@ mod tests {
         assert_eq!(alone["result"]["output"], word(2), "{alone}");
         assert_eq!(alone["result"]["logs"][0]["index"], "0x1", "{alone}");
 
+        // A replay gives each transaction's output, with the calls and the
+        // state differences it is asked for.
+        let replay = |types: Value| answer("trace_replayBlockTransactions", json!(["0x2", types]));
+        let whole = replay(json!(["trace", "stateDiff"])).await;
+        let replays = whole["result"].as_array().expect("replays");
+        assert_eq!(replays.len(), 2, "{whole}");
+        for ((replay, transaction), output) in replays.iter().zip(&calls).zip([1, 2]) {
+            assert_eq!(replay["output"], word(output), "{whole}");
+            assert_eq!(
+                replay["transactionHash"],
+                format!("{:#x}", transaction.tx_hash())
+            );
+            assert_eq!(replay["trace"][0]["action"]["callType"], "call");
+            assert_eq!(replay["trace"][0]["result"]["output"], word(output));
+            let sender = format!("{:#x}", transaction.recover_signer().expect("signer"));
+            assert_eq!(
+                replay["stateDiff"][sender]["nonce"],
+                json!({"+": "0x1"}),
+                "{whole}"
+            );
+            assert_eq!(replay["vmTrace"], Value::Null);
+        }
+        let output = replay(json!([])).await;
+        assert_eq!(output["result"][1]["output"], word(2), "{output}");
+        assert_eq!(output["result"][1]["trace"], json!([]), "{output}");
+        assert_eq!(output["result"][1]["stateDiff"], Value::Null, "{output}");
+        let refused = replay(json!(["vmTrace"])).await;
+        assert_eq!(refused["error"]["code"], INVALID_PARAMS, "{refused}");
+
         // A call traced at a transaction's index runs on the state before
         // it, not the block's end.
         let traced_at = |index: Option<u64>| {
@@ -14295,6 +14325,7 @@ mod tests {
             "debug_traceBlockByNumber",
             "trace_transaction",
             "trace_block",
+            "trace_replayBlockTransactions",
             "ots_traceTransaction",
             "ots_getInternalOperations",
             "leani_callRange",
