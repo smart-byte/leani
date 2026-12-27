@@ -4952,6 +4952,21 @@ impl RpcError {
         }
     }
 
+    /// A state read that ran past [`state::STATE_READ_DEADLINE`]. What it
+    /// fetched is kept, so the same request finds it there.
+    fn state_read_timeout() -> Self {
+        Self {
+            code: DATA_UNAVAILABLE,
+            message: Cow::Borrowed("Data unavailable"),
+            data: Some(json!({
+                "reason": "state_read_timeout",
+                "retryable": true,
+                "limit_seconds": state::STATE_READ_DEADLINE.as_secs(),
+            })),
+            over_budget: false,
+        }
+    }
+
     /// The chain's newest block is `age` old, or unknown: past what `latest`
     /// may name on a node that follows its chain.
     fn head_stale(age: Option<Duration>) -> Self {
@@ -6569,8 +6584,8 @@ mod tests {
         tokio::time::pause();
         let answer = answer.await.expect("request").1.expect("body");
         assert_eq!(
-            answer["error"]["data"]["reason"],
-            json!("state_read_timeout"),
+            answer["error"]["data"],
+            json!({"reason": "state_read_timeout", "retryable": true, "limit_seconds": 60}),
             "{answer}"
         );
     }

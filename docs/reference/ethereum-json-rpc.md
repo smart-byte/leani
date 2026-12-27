@@ -235,7 +235,11 @@ A key neither place holds fails with `-32004` and reason `state_not_indexed`,
 `state_proof_unavailable`, or `block_not_retained`. It never reads as zero.
 A read whose block a reorg replaces meanwhile fails with `block_reorged`.
 State reads, including those in range calls, have a 60-second deadline.
-On timeout they fail with `-32004` and reason `state_read_timeout`.
+On timeout they fail with `-32004`, reason `state_read_timeout`,
+`"retryable": true` and the deadline as `limit_seconds`. Send the same
+request again: it starts over, but finds the state the node fetched for it
+before. Give a client a longer timeout than the deadline, or it gives up
+before this answer.
 If the node cannot read a required file within the advertised range, finds
 invalid data or loses a read worker, it returns `-32603` with reason
 `archive_read_failed`. The `detail` field gives a short explanation. The

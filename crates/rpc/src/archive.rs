@@ -1804,7 +1804,7 @@ impl From<ArchiveError> for RpcError {
 impl From<&ArchiveError> for RpcError {
     fn from(error: &ArchiveError) -> Self {
         match error {
-            ArchiveError::Deadline => Self::data_unavailable_reason("state_read_timeout"),
+            ArchiveError::Deadline => Self::state_read_timeout(),
             ArchiveError::PastHead { .. } | ArchiveError::BeforeStart { .. } => {
                 Self::data_unavailable_reason("block_not_archived")
             }

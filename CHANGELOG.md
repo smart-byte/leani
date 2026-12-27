@@ -8,6 +8,9 @@ record, and documented RPC contracts.
 
 ### Changed
 
+- A state read or trace past its deadline fails with `"retryable": true` and
+  the deadline as `limit_seconds`: the node keeps the state it fetched, so
+  the same request finds it there. It used to say `"retryable": false`.
 - The build toolchain moves to Rust 1.100.1. Rebuilding the bundled Wasm
   processors changes their BLAKE3 hashes. When replacing an installed module,
   update its configured hash pin and rebuild its processor instance.
