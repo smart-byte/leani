@@ -26,8 +26,8 @@ use evm2::{
     interpreter::{Interpreter, Message, MessageResult},
 };
 use evm2_inspectors::tracing::{
-    GethTraceBuilder, RawStructLogInspector, TraceLimitBehavior, TraceLimits, TracingInspector,
-    TracingInspectorConfig,
+    DebugInspector, GethTraceBuilder, RawStructLogInspector, TraceLimitBehavior, TraceLimits,
+    TracingInspector, TracingInspectorConfig,
 };
 use leani_primitives::{BlockFrame, BlockNumber, Capability, CapabilitySet, TransactionHash};
 use serde_json::{Value, json};
@@ -99,6 +99,10 @@ struct CallBudget {
     logs: bool,
     /// Whether each call names the calls above it, as Parity's traces do.
     paths: bool,
+    /// How many calls deep the trace shows: one with `onlyTopCall`.
+    shown: usize,
+    /// The calls the run is in.
+    depth: usize,
     exceeded: bool,
 }
 
@@ -124,13 +128,33 @@ impl CallBudget {
         }
     }
 
+    /// Whether the trace leaves out what the run does in its current call.
+    const fn hidden(&self) -> bool {
+        self.depth > self.shown
+    }
+
     fn enter<T: EvmTypes>(&mut self, interp: &mut Interpreter<'_, '_, T>, message: &Message<T>) {
+        self.depth += 1;
+        if self.hidden() {
+            return;
+        }
         let path = if self.paths {
             2 * usize::from(message.depth)
         } else {
             0
         };
         self.take_call(CALL_BYTES + 2 * message.input.len() + path, interp);
+    }
+
+    fn leave<T: EvmTypes>(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, T>,
+        result: &MessageResult<T>,
+    ) {
+        if !self.hidden() {
+            self.take_call(2 * result.output.len(), interp);
+        }
+        self.depth = self.depth.saturating_sub(1);
     }
 }
 
@@ -143,7 +167,7 @@ impl<T: EvmTypes> Inspector<T> for CallBudget {
 
     // A log has no frame to fail: the call that follows it stops the run.
     fn log(&mut self, log: &Log, _: &mut T::Host<'_>) {
-        if self.logs {
+        if self.logs && !self.hidden() {
             self.take(LOG_BYTES + 68 * log.topics().len() + 2 * log.data.data.len());
         }
     }
@@ -163,7 +187,7 @@ impl<T: EvmTypes> Inspector<T> for CallBudget {
         _: &Message<T>,
         result: &mut MessageResult<T>,
     ) {
-        self.take_call(2 * result.output.len(), interp);
+        self.leave(interp, result);
     }
 
     fn create(
@@ -181,7 +205,17 @@ impl<T: EvmTypes> Inspector<T> for CallBudget {
         _: &Message<T>,
         result: &mut MessageResult<T>,
     ) {
-        self.take_call(2 * result.output.len(), interp);
+        self.leave(interp, result);
+    }
+}
+
+/// The recorder of a `callTracer` trace. With `onlyTopCall` it keeps nothing
+/// of the calls below the transaction's own, and still numbers its logs past
+/// theirs; the library makes that recorder only from a request's options.
+fn call_recorder(config: CallConfig) -> Result<TracingInspector, RpcError> {
+    match DebugInspector::new(GethDebugTracingOptions::call_tracer(config)) {
+        Ok(DebugInspector::CallTracer(inspector, _)) => Ok(inspector),
+        _ => Err(RpcError::invalid_params("tracerConfig is invalid")),
     }
 }
 
@@ -203,6 +237,23 @@ fn prestate_bytes(frame: &PreStateFrame) -> usize {
     }
 }
 
+/// A trace by `tracer` past the `limit` of response bytes.
+fn too_large(limit: usize, tracer: &Tracer) -> RpcError {
+    let mut error = RpcError::over_response_budget(limit);
+    if let Some(data) = &mut error.data {
+        data["detail"] = json!(match tracer {
+            Tracer::Calls(config) if config.only_top_call != Some(true) =>
+                "ask callTracer for onlyTopCall, or raise rpc.max_response_bytes \
+                 (leani archive serve --max-response-bytes)",
+            Tracer::Steps(_) =>
+                "use callTracer, or raise rpc.max_response_bytes \
+                 (leani archive serve --max-response-bytes)",
+            _ => "raise rpc.max_response_bytes (leani archive serve --max-response-bytes)",
+        });
+    }
+    error
+}
+
 /// Run `tx` on `db` under `rules` with `tracer` watching, and render its
 /// trace. `logs` is the number of logs the block's earlier transactions
 /// emitted, which Geth numbers this transaction's logs after.
@@ -216,7 +267,7 @@ pub(crate) fn trace<DB: DatabaseRef>(
     logs: u64,
     max_response_bytes: usize,
 ) -> Result<(Value, u64), RpcError> {
-    let over = || RpcError::over_response_budget(max_response_bytes);
+    let over = || too_large(max_response_bytes, tracer);
     let mut evm = rules.evm(db);
     let (trace, outcome) = match tracer {
         // The logger writes each step as the JSON it is answered in, and
@@ -253,15 +304,20 @@ pub(crate) fn trace<DB: DatabaseRef>(
             (serde_json::to_value(prestate), outcome)
         }
         Tracer::Calls(_) | Tracer::Parity => {
-            let mut inspector = TracingInspector::new(match tracer {
-                Tracer::Calls(config) => TracingInspectorConfig::from_geth_call_config(config),
-                _ => TracingInspectorConfig::default_parity(),
-            });
+            let mut inspector = match tracer {
+                Tracer::Calls(config) => call_recorder(*config)?,
+                _ => TracingInspector::new(TracingInspectorConfig::default_parity()),
+            };
             inspector.set_next_log_index(usize::try_from(logs).unwrap_or(usize::MAX));
             let mut budget = CallBudget {
                 left: max_response_bytes,
                 logs: tracer.shows_logs(),
                 paths: matches!(tracer, Tracer::Parity),
+                shown: match tracer {
+                    Tracer::Calls(config) if config.only_top_call == Some(true) => 1,
+                    _ => usize::MAX,
+                },
+                depth: 0,
                 exceeded: false,
             };
             let outcome = evm
@@ -497,7 +553,7 @@ pub(crate) async fn trace_block(
             )?;
             left = left
                 .checked_sub(trace.to_string().len())
-                .ok_or_else(|| RpcError::over_response_budget(max_response_bytes))?;
+                .ok_or_else(|| too_large(max_response_bytes, &tracer))?;
             logs = counted;
             if parity {
                 answers.extend(trace.as_array().cloned().unwrap_or_default());
@@ -863,6 +919,26 @@ mod tests {
                 assert!(size < LIMIT, "{tracer:?}: {size}");
             }
         }
+    }
+
+    /// With `onlyTopCall` neither the trace nor its limit takes in the calls
+    /// below the transaction's own.
+    #[test]
+    fn a_trace_of_the_top_call_leaves_out_the_calls_below_it() {
+        let calls = |only_top_call| {
+            let tracer = Tracer::Calls(CallConfig {
+                only_top_call: Some(only_top_call),
+                ..CallConfig::default()
+            });
+            trace_code(CALLS_WITH_INPUT, Some(1_000_000), &tracer, 0, 4_096)
+        };
+        let error = calls(false).expect_err("megabytes of inputs");
+        assert_eq!(error.code, crate::LIMIT_EXCEEDED);
+        let detail = error.data.expect("data")["detail"].to_string();
+        assert!(detail.contains("onlyTopCall"), "{detail}");
+        let (trace, _) = calls(true).expect("the top call alone");
+        assert_eq!(trace["type"], "CALL");
+        assert!(trace.get("calls").is_none(), "{trace}");
     }
 
     /// The logs a trace shows count against the response limit as its
