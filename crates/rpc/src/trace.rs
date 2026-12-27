@@ -3,6 +3,8 @@
 //! transaction of its block runs again; a call runs on the state `eth_call`
 //! runs on.
 
+use std::sync::Arc;
+
 use alloy_consensus::{
     EthereumTxEnvelope, Header as ConsensusHeader, Transaction as _, TxEip4844,
     transaction::Recovered,
@@ -29,6 +31,7 @@ use evm2_inspectors::tracing::{
     DebugInspector, GethTraceBuilder, RawStructLogInspector, TraceLimitBehavior, TraceLimits,
     TracingInspector, TracingInspectorConfig,
 };
+use leani_archive::{Archive, Stop};
 use leani_primitives::{BlockFrame, BlockNumber, Capability, CapabilitySet, TransactionHash};
 use serde_json::{Value, json};
 
@@ -40,6 +43,8 @@ use crate::{
 
 /// A block's transaction as its block holds it, without a blob sidecar.
 pub(crate) type BlockTransaction = EthereumTxEnvelope<TxEip4844>;
+/// A transaction with its position in its block and its sender.
+pub(crate) type BlockPlace = (usize, BlockTransaction, Address);
 
 /// What a trace reports.
 #[derive(Clone, Copy, Debug)]
@@ -345,13 +350,13 @@ pub(crate) fn trace<DB: DatabaseRef>(
     Ok((trace, logs + outcome.result.logs.len() as u64))
 }
 
-/// A block's transactions, decoded with their senders, in a frame that also
-/// holds the block's logs when `logs` asks for them.
+/// A block's transactions, decoded with their positions and senders, in a
+/// frame that also holds the block's logs when `logs` asks for them.
 async fn block_transactions(
     state: &RpcState,
     number: BlockNumber,
     logs: bool,
-) -> Result<(BlockFrame, Vec<(BlockTransaction, Address)>), RpcError> {
+) -> Result<(BlockFrame, Vec<BlockPlace>), RpcError> {
     let required = CapabilitySet::of(Capability::Header)
         .with(Capability::Transactions)
         .with(Capability::Withdrawals);
@@ -368,7 +373,8 @@ async fn block_transactions(
     .ok_or_else(|| RpcError::data_unavailable_reason("block_not_retained"))?;
     let transactions = crate::complete(&frame.transactions, "complete_transactions_not_retained")?
         .iter()
-        .map(|transaction| {
+        .enumerate()
+        .map(|(position, transaction)| {
             let encoded = transaction.encoded.as_deref().ok_or_else(|| {
                 RpcError::data_unavailable_reason("canonical_transaction_not_retained")
             })?;
@@ -376,43 +382,59 @@ async fn block_transactions(
                 RpcError::data_unavailable_reason("canonical_transaction_is_invalid")
             })?;
             let signer = crate::canonical_signer(&decoded)?;
-            Ok((decoded, signer))
+            Ok((position, decoded, signer))
         })
         .collect::<Result<Vec<_>, RpcError>>()?;
     Ok((frame, transactions))
 }
 
-/// The trace of the block's transaction `position`, run on the state right
-/// before it. Returns the trace and the logs counted through this
-/// transaction.
+/// The trace of each of `places`, transactions of `archive`'s block `number`,
+/// in order, each run on the state right before it. They share one response:
+/// each gets what the ones before left of `max_response_bytes`. `logs` is the
+/// number of logs the block's transactions before the first of them emitted.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn trace_transaction(
-    block_state: &BlockState,
+pub(crate) fn trace_transactions(
+    archive: Arc<Archive>,
+    stop: &Stop,
+    (number, hash): (u64, B256),
     rules: &Rules,
-    position: usize,
-    transaction: &BlockTransaction,
-    signer: Address,
+    places: &[BlockPlace],
     tracer: &Tracer,
-    block_hash: B256,
-    logs: u64,
+    mut logs: u64,
     max_response_bytes: usize,
-) -> Result<(Value, u64), RpcError> {
-    let info = TransactionInfo {
-        hash: Some(*transaction.tx_hash()),
-        index: Some(position as u64),
-        block_hash: Some(block_hash),
-        block_number: Some(block_state.number()),
-        ..TransactionInfo::default()
-    };
-    trace(
-        &BlockPosition::new(block_state, position as u64),
-        rules,
-        &Recovered::new_unchecked(TxEnvelope::from(transaction.clone()), signer),
-        tracer,
-        info,
-        logs,
-        max_response_bytes,
-    )
+) -> Result<Vec<Value>, RpcError> {
+    // One state for the block reads each key once for all its transactions.
+    let state = BlockState::new(archive, number, stop.clone());
+    let runs: Vec<_> = places
+        .iter()
+        .map(|(position, transaction, signer)| {
+            let transaction = TxEnvelope::from(transaction.clone());
+            (
+                *position as u64,
+                Recovered::new_unchecked(transaction, *signer),
+            )
+        })
+        .collect();
+    state.read_ahead(rules, &runs);
+    let over = || too_large(max_response_bytes, tracer);
+    let mut left = max_response_bytes;
+    let mut answers = Vec::with_capacity(runs.len());
+    for ((position, run), (_, transaction, _)) in runs.iter().zip(places) {
+        let info = TransactionInfo {
+            hash: Some(*transaction.tx_hash()),
+            index: Some(*position),
+            block_hash: Some(hash),
+            block_number: Some(number),
+            ..TransactionInfo::default()
+        };
+        let state = BlockPosition::new(&state, *position);
+        let (trace, counted) = trace(&state, rules, run, tracer, info, logs, left)
+            .map_err(|error| if error.over_budget { over() } else { error })?;
+        left = left.checked_sub(trace.to_string().len()).ok_or_else(over)?;
+        logs = counted;
+        answers.push(trace);
+    }
+    Ok(answers)
 }
 
 /// `debug_traceTransaction`.
@@ -470,9 +492,9 @@ async fn trace_by_hash(
     let (_, rules) = archive::block_rules(state, number).await?;
     let (frame, transactions) = block_transactions(state, number, tracer.shows_logs()).await?;
     let block_hash = B256::from(*frame.block.hash.as_array());
-    let (transaction, signer) = transactions
-        .get(position)
-        .cloned()
+    let place = transactions
+        .into_iter()
+        .nth(position)
         .ok_or_else(|| RpcError::data_unavailable_reason("transaction_index_not_retained"))?;
     let earlier_logs = if tracer.shows_logs() {
         crate::complete(&frame.logs, "complete_logs_not_retained")?
@@ -484,18 +506,17 @@ async fn trace_by_hash(
     };
     let max_response_bytes = state.config.max_response_bytes;
     archive::blocking(move |stop| {
-        trace_transaction(
-            &BlockState::new(archive, number.0, stop.clone()),
+        trace_transactions(
+            archive,
+            stop,
+            (number.0, block_hash),
             &rules,
-            position,
-            &transaction,
-            signer,
+            &[place],
             &tracer,
-            block_hash,
             earlier_logs,
             max_response_bytes,
         )
-        .map(|(trace, _)| trace)
+        .map(|traces| traces.into_iter().next().unwrap_or_default())
     })
     .await
 }
@@ -533,28 +554,18 @@ pub(crate) async fn trace_block(
     };
     let max_response_bytes = state.config.max_response_bytes;
     archive::blocking(move |stop| {
+        let answered = trace_transactions(
+            archive,
+            stop,
+            (number.0, block_hash),
+            &rules,
+            &transactions,
+            &tracer,
+            0,
+            max_response_bytes,
+        )?;
         let mut answers = Vec::new();
-        let mut logs = 0;
-        // The block's traces share one response: each gets what the ones
-        // before left of it.
-        let mut left = max_response_bytes;
-        let block_state = BlockState::new(archive, number.0, stop.clone());
-        for (position, (transaction, signer)) in transactions.iter().enumerate() {
-            let (trace, counted) = trace_transaction(
-                &block_state,
-                &rules,
-                position,
-                transaction,
-                *signer,
-                &tracer,
-                block_hash,
-                logs,
-                left,
-            )?;
-            left = left
-                .checked_sub(trace.to_string().len())
-                .ok_or_else(|| too_large(max_response_bytes, &tracer))?;
-            logs = counted;
+        for (trace, (_, transaction, _)) in answered.into_iter().zip(&transactions) {
             if parity {
                 answers.extend(trace.as_array().cloned().unwrap_or_default());
             } else {

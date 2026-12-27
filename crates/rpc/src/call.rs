@@ -1134,7 +1134,7 @@ pub(crate) fn read_failure<E: std::error::Error + 'static>(error: E) -> RpcError
 }
 
 /// Run `tx` on `db` under `rules`, keeping nothing it changed.
-fn transact(
+pub(crate) fn transact(
     db: impl DatabaseRef,
     rules: &Rules,
     tx: &Recovered<TxEnvelope>,

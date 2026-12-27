@@ -10,12 +10,15 @@ use std::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 
-use alloy_consensus::Header as ConsensusHeader;
+use alloy_consensus::{Header as ConsensusHeader, transaction::Recovered};
 use alloy_primitives::{Address as AlloyAddress, B256, Bytes, KECCAK256_EMPTY, U256, keccak256};
 use alloy_rpc_types_eth::{TransactionRequest, state::StateOverride};
-use evm2::{AccountInfo, bytecode::Bytecode, evm::DatabaseRef, interpreter::Word};
+use evm2::{
+    AccountInfo, bytecode::Bytecode, ethereum::TxEnvelope, evm::DatabaseRef, interpreter::Word,
+};
 use futures::{StreamExt as _, TryStreamExt as _};
 use leani_archive::{Archive, ArchiveError, At, ChangeValue, Changed, Field, Located, Stop};
 use leani_primitives::{
@@ -2426,6 +2429,20 @@ impl Misses {
             .collect()
     }
 
+    /// How many of these to load, after a round that loaded up to `keys` and
+    /// left out `left`.
+    fn next_round(&self, keys: usize, left: &HashSet<Miss>) -> usize {
+        if left.is_empty() {
+            return keys;
+        }
+        let again = self.order.iter().filter(|miss| left.contains(miss)).count();
+        if again * 2 >= left.len() {
+            keys.saturating_mul(ROUND_GROWTH).min(MAX_ROUND_KEYS)
+        } else {
+            FIRST_ROUND_KEYS
+        }
+    }
+
     /// The first `keys` of the misses, and the rest.
     fn split(mut self, keys: usize) -> (Self, Vec<Miss>) {
         let rest = self.order.split_off(keys.min(self.order.len()));
@@ -2504,18 +2521,7 @@ pub(crate) fn in_rounds<D: Rounds, T>(db: &D, mut run: impl FnMut(&D) -> T) -> T
         } else {
             demand.saturating_mul(ROUND_GROWTH).max(FEW_KEYS)
         };
-        if !left.is_empty() {
-            let again = misses
-                .order
-                .iter()
-                .filter(|miss| left.contains(miss))
-                .count();
-            keys = if again * 2 >= left.len() {
-                keys.saturating_mul(ROUND_GROWTH).min(MAX_ROUND_KEYS)
-            } else {
-                FIRST_ROUND_KEYS
-            };
-        }
+        keys = misses.next_round(keys, &left);
         if db.lacked(&misses).is_err() {
             break;
         }
@@ -2605,7 +2611,29 @@ fn read_held_first<T: Sync, R: Send>(
 
 /// One key's value before a block and its changes within it, by block
 /// access index.
-type KeyInBlock<T> = (T, Vec<(u64, T)>);
+type KeyInBlock = (Loaded, Vec<(u64, Loaded)>);
+
+/// `address`'s `field` before block `block` and its changes within it.
+fn key_in_block(
+    archive: &Archive,
+    address: AlloyAddress,
+    field: Field,
+    block: u64,
+) -> Result<KeyInBlock, ArchiveError> {
+    let before = point_value(archive, address, field, At::block(block.saturating_sub(1)))?;
+    let changes = archive
+        .block_changes(address, field, block)?
+        .into_iter()
+        .map(|(index, value)| {
+            let value = match value {
+                ChangeValue::Word(word) => Loaded::Word(U256::from_be_bytes(word)),
+                ChangeValue::Code(code) => Loaded::Code(code),
+            };
+            (index, value)
+        })
+        .collect();
+    Ok((before, changes))
+}
 
 /// The archive's state within one block, for the block's transactions: each
 /// key is read once, as it was before the block, with its changes in the
@@ -2614,9 +2642,10 @@ pub(crate) struct BlockState {
     archive: Arc<Archive>,
     block: u64,
     stop: Stop,
-    words: RefCell<HashMap<(AlloyAddress, Field), KeyInBlock<U256>>>,
-    code: RefCell<HashMap<AlloyAddress, KeyInBlock<Bytes>>>,
+    keys: RefCell<HashMap<(AlloyAddress, Field), KeyInBlock>>,
     hashes: RefCell<HashMap<u64, B256>>,
+    speculating: Cell<bool>,
+    misses: RefCell<Misses>,
 }
 
 impl BlockState {
@@ -2626,88 +2655,124 @@ impl BlockState {
             archive,
             block,
             stop,
-            words: RefCell::default(),
-            code: RefCell::default(),
+            keys: RefCell::default(),
             hashes: RefCell::default(),
+            speculating: Cell::new(false),
+            misses: RefCell::default(),
         }
     }
 
-    /// The block whose transactions run on this state.
-    pub(crate) const fn number(&self) -> u64 {
-        self.block
+    /// Read what `transactions`, each with its position in the block, read
+    /// of this state, side by side and in rounds: each round runs those that
+    /// lacked a key in the round before, defaults standing in for what is
+    /// not read yet, and reads the first keys each of them lacked, as many
+    /// as [`in_rounds`] would and [`MAX_ROUND_KEYS`] in all. After
+    /// [`MAX_ROUNDS`] the rounds go on until all runs so far took longer than
+    /// all reads. What no round read, or failed to, a run reads itself.
+    /// Nothing is read ahead from local files, where a read costs less than
+    /// the runs that would find it.
+    pub(crate) fn read_ahead(&self, rules: &Rules, transactions: &[(u64, Recovered<TxEnvelope>)]) {
+        if self.archive.corpus().prefetch() <= 1 {
+            return;
+        }
+        let mut lacking: Vec<_> = transactions
+            .iter()
+            .map(|transaction| (transaction, FIRST_ROUND_KEYS, HashSet::new()))
+            .collect();
+        let (mut running, mut reading) = (Duration::ZERO, Duration::ZERO);
+        for rounds in 0_usize.. {
+            if rounds >= MAX_ROUNDS && running > reading {
+                return;
+            }
+            let began = Instant::now();
+            let mut round = Misses::default();
+            self.speculating.set(true);
+            lacking.retain_mut(|((position, transaction), keys, left)| {
+                if self.stop.check().is_err() {
+                    return true;
+                }
+                // Only what the run lacked counts: it may fail on a default.
+                let _ = call::transact(BlockPosition::new(self, *position), rules, transaction);
+                let misses = self.misses.take();
+                *keys = misses.next_round(*keys, left);
+                let (first, rest) = misses.split(*keys);
+                *left = rest.into_iter().collect();
+                for miss in &first.order {
+                    round.note(*miss);
+                }
+                first.len() > 0
+            });
+            self.speculating.set(false);
+            let (round, _) = round.split(MAX_ROUND_KEYS);
+            running += began.elapsed();
+            let began = Instant::now();
+            if lacking.is_empty() || self.load(&round).is_err() {
+                return;
+            }
+            reading += began.elapsed();
+        }
     }
 
-    /// `field` of `address` after block access index `position`.
-    fn word(
+    /// Read the keys and hashes among `misses`, many at once.
+    fn load(&self, misses: &Misses) -> Result<(), ArchiveError> {
+        self.stop.check()?;
+        let (archive, block) = (&self.archive, self.block);
+        let keys = misses.words();
+        let loaded = read_at_once(&keys, |(address, field)| {
+            key_in_block(archive, *address, *field, block)
+        })?;
+        self.keys.borrow_mut().extend(keys.into_iter().zip(loaded));
+        let hashes = misses.hashes();
+        let loaded = read_at_once(&hashes, |number| archived_hash(archive, *number))?;
+        self.hashes
+            .borrow_mut()
+            .extend(hashes.into_iter().zip(loaded));
+        Ok(())
+    }
+
+    /// `read`, or while a run speculates, what it answers from memory: `None`
+    /// notes `miss`.
+    fn read<T>(
+        &self,
+        miss: Miss,
+        read: impl FnOnce() -> Result<T, ArchiveError>,
+    ) -> Result<Option<T>, ArchiveError> {
+        if self.speculating.get() {
+            let held = self.archive.from_memory(read);
+            if held.is_none() {
+                self.misses.borrow_mut().note(miss);
+            }
+            return Ok(held);
+        }
+        self.stop.check()?;
+        read().map(Some)
+    }
+
+    /// `field` of `address` after block access index `position`: `None` for
+    /// one a speculating run lacks.
+    fn value<T: TryFrom<Loaded, Error = ArchiveError>>(
         &self,
         address: AlloyAddress,
         field: Field,
         position: u64,
-    ) -> Result<U256, ArchiveError> {
-        if !self.words.borrow().contains_key(&(address, field)) {
-            self.stop.check()?;
-            let before = At::block(self.block.saturating_sub(1));
-            let base = match field {
-                Field::Balance => self.archive.balance(address, before)?.value,
-                Field::Nonce => U256::from(self.archive.nonce(address, before)?.value),
-                Field::Storage(slot) => {
-                    self.archive
-                        .storage(address, B256::new(slot), before)?
-                        .value
-                }
-                Field::Existence => U256::from(self.archive.exists_empty(address, before)?),
-                Field::Code => U256::ZERO,
+    ) -> Result<Option<T>, ArchiveError> {
+        if !self.keys.borrow().contains_key(&(address, field)) {
+            let read = || key_in_block(&self.archive, address, field, self.block);
+            let Some(key) = self.read(Miss::Word(address, field), read)? else {
+                return Ok(None);
             };
-            let changes = self
-                .archive
-                .block_changes(address, field, self.block)?
-                .into_iter()
-                .filter_map(|(index, value)| match value {
-                    leani_archive::ChangeValue::Word(word) => {
-                        Some((index, U256::from_be_bytes(word)))
-                    }
-                    leani_archive::ChangeValue::Code(_) => None,
-                })
-                .collect();
-            self.words
-                .borrow_mut()
-                .insert((address, field), (base, changes));
+            self.keys.borrow_mut().insert((address, field), key);
         }
-        let words = self.words.borrow();
-        let (base, changes) = &words[&(address, field)];
-        Ok(changes
+        let keys = self.keys.borrow();
+        let (before, changes) = &keys[&(address, field)];
+        changes
             .iter()
             .rev()
             .find(|(index, _)| *index <= position)
-            .map_or(*base, |(_, value)| *value))
-    }
-
-    /// The code of `address` after block access index `position`.
-    fn code(&self, address: AlloyAddress, position: u64) -> Result<Bytes, ArchiveError> {
-        if !self.code.borrow().contains_key(&address) {
-            self.stop.check()?;
-            let base = self
-                .archive
-                .code(address, At::block(self.block.saturating_sub(1)))?
-                .value;
-            let changes = self
-                .archive
-                .block_changes(address, Field::Code, self.block)?
-                .into_iter()
-                .filter_map(|(index, value)| match value {
-                    leani_archive::ChangeValue::Code(code) => Some((index, code)),
-                    leani_archive::ChangeValue::Word(_) => None,
-                })
-                .collect();
-            self.code.borrow_mut().insert(address, (base, changes));
-        }
-        let code = self.code.borrow();
-        let (base, changes) = &code[&address];
-        Ok(changes
-            .iter()
-            .rev()
-            .find(|(index, _)| *index <= position)
-            .map_or_else(|| base.clone(), |(_, code)| code.clone()))
+            .map_or(before, |(_, value)| value)
+            .clone()
+            .try_into()
+            .map(Some)
     }
 }
 
@@ -2729,16 +2794,25 @@ impl DatabaseRef for BlockPosition<'_> {
 
     fn get_account(&self, address: &AlloyAddress) -> Result<Option<AccountInfo>, ArchiveError> {
         let address = *address;
-        let balance = self.state.word(address, Field::Balance, self.position)?;
-        let nonce = u64::try_from(self.state.word(address, Field::Nonce, self.position)?)
+        // A slot the run lacks reads zero. Where the slot names a contract,
+        // the run calls the zero address in its place.
+        if address.is_zero() && self.state.misses.borrow().len() > 0 {
+            return Ok(Some(call::stand_in()));
+        }
+        let balance = self.state.value(address, Field::Balance, self.position)?;
+        let nonce = self.state.value(address, Field::Nonce, self.position)?;
+        let code = self.state.value(address, Field::Code, self.position)?;
+        let (Some(balance), Some(nonce), Some(code)) = (balance, nonce, code) else {
+            return Ok(call::stands_in(&address, None).then(call::stand_in));
+        };
+        let (balance, nonce, code): (U256, U256, Bytes) = (balance, nonce, code);
+        let nonce = u64::try_from(nonce)
             .map_err(|_| ArchiveError::Invalid(format!("{address}'s nonce is past 64 bits")))?;
-        let code = self.state.code(address, self.position)?;
         if balance.is_zero() && nonce == 0 && code.is_empty() {
+            let exists: Option<U256> =
+                self.state.value(address, Field::Existence, self.position)?;
             return Ok(empty_account(
-                !self
-                    .state
-                    .word(address, Field::Existence, self.position)?
-                    .is_zero(),
+                exists.is_some_and(|exists| !exists.is_zero()),
             ));
         }
         let code = Bytecode::from_stored(code);
@@ -2757,8 +2831,9 @@ impl DatabaseRef for BlockPosition<'_> {
     }
 
     fn get_storage(&self, address: &AlloyAddress, index: &Word) -> Result<Word, ArchiveError> {
-        self.state
-            .word(*address, Field::Storage(index.to_be_bytes()), self.position)
+        let slot = Field::Storage(index.to_be_bytes());
+        let value = self.state.value(*address, slot, self.position)?;
+        Ok(value.unwrap_or_default())
     }
 
     fn get_block_hash(&self, number: &Word) -> Result<B256, ArchiveError> {
@@ -2766,11 +2841,10 @@ impl DatabaseRef for BlockPosition<'_> {
         if let Some(hash) = self.state.hashes.borrow().get(&number) {
             return Ok(*hash);
         }
-        self.state.stop.check()?;
-        let hash =
-            self.state.archive.block_hash(number)?.ok_or_else(|| {
-                ArchiveError::Invalid(format!("the archive holds no block {number}"))
-            })?;
+        let read = || archived_hash(&self.state.archive, number);
+        let Some(hash) = self.state.read(Miss::Hash(number), read)? else {
+            return Ok(B256::ZERO);
+        };
         self.state.hashes.borrow_mut().insert(number, hash);
         Ok(hash)
     }
@@ -3726,6 +3800,79 @@ pub(crate) mod tests {
         let (db, slot, account) = run();
         assert_eq!((slot, account), (held(1_000), false));
         assert_eq!(db.misses().len(), 0);
+    }
+
+    /// Over the network, what a block's transactions read is read before
+    /// they run, a chain of slots and more of them than one round reads
+    /// included: none of them reads anything then. Files on disk are read as
+    /// the transactions run.
+    #[test]
+    fn a_blocks_transactions_find_their_keys_read_ahead() {
+        use alloy_consensus::{SignableTransaction as _, TxLegacy};
+        use leani_primitives::alloy::eip7928::{
+            AccountChanges, BlockAccessIndex, CodeChange, SlotChanges, StorageChange,
+        };
+
+        // PUSH0 SLOAD SLOAD SLOAD PUSH0 MSTORE PUSH1 0x20 PUSH0 RETURN
+        let chain: &[u8] = &[0x5f, 0x54, 0x54, 0x54, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3];
+        // PUSH0 JUMPDEST DUP1 SLOAD POP PUSH1 1 ADD DUP1 PUSH2 300 GT
+        // PUSH1 1 JUMPI STOP
+        let many: &[u8] = &[
+            0x5f, 0x5b, 0x80, 0x54, 0x50, 0x60, 0x01, 0x01, 0x80, 0x61, 0x01, 0x2c, 0x11, 0x60,
+            0x01, 0x57, 0x00,
+        ];
+        let rules = call::Rules::new(
+            &reth_chainspec::MAINNET,
+            &ConsensusHeader {
+                number: 24_000_000,
+                timestamp: 1_770_000_000,
+                gas_limit: 60_000_000,
+                base_fee_per_gas: Some(0),
+                excess_blob_gas: Some(0),
+                ..ConsensusHeader::default()
+            },
+        );
+        let runs = [0x51, 0x52].map(|sender| {
+            let call = TxLegacy {
+                chain_id: Some(1),
+                gas_limit: 1_000_000,
+                to: alloy_primitives::TxKind::Call(CONTRACT),
+                ..TxLegacy::default()
+            };
+            let call = call.into_signed(alloy_primitives::Signature::test_signature());
+            let call = TxEnvelope::from(trace::BlockTransaction::Legacy(call));
+            (
+                0,
+                Recovered::new_unchecked(call, AlloyAddress::repeat_byte(sender)),
+            )
+        });
+        let first = BlockAccessIndex(1);
+        for (code, output) in [(chain, 42), (many, 0)] {
+            let mut contract = AccountChanges::new(CONTRACT);
+            contract.code_changes = vec![CodeChange::new(first, Bytes::from_static(code))];
+            contract.storage_changes = [(0, 5), (5, 9), (9, 42)]
+                .map(|(slot, value)| {
+                    let change = StorageChange::new(first, U256::from(value));
+                    SlotChanges::new(U256::from(slot), vec![change])
+                })
+                .to_vec();
+            let (directory, local) = archive_of(vec![contract]);
+            let network = Arc::new(networked(&directory));
+            for (archive, over_network) in [(network, true), (local, false)] {
+                let stop = Stop::at(None);
+                let state = BlockState::new(archive, 3, stop.clone());
+                state.read_ahead(&rules, &runs);
+                assert_eq!(state.keys.borrow().is_empty(), !over_network);
+                if over_network {
+                    stop.stop();
+                }
+                for (position, run) in &runs {
+                    let result = call::transact(BlockPosition::new(&state, *position), &rules, run)
+                        .expect("reads nothing past the stop");
+                    assert_eq!(U256::from_be_slice(&result.output), U256::from(output));
+                }
+            }
+        }
     }
 
     /// A run that lacks many slots of one contract has the contract read

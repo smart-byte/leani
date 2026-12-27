@@ -39,7 +39,7 @@ use serde_json::{Value, json};
 
 use crate::{
     BlockSelector, RpcError, RpcState, archive,
-    trace::{self, BlockTransaction, Tracer},
+    trace::{self, BlockPlace, BlockTransaction, Tracer},
 };
 
 /// Entries one answer holds at most, as Etherscan caps `page` × `offset`.
@@ -753,7 +753,7 @@ impl<'a> Block<'a> {
         &self,
         state: &RpcState,
         archive: &Arc<Archive>,
-        traced: Vec<(usize, BlockTransaction, Address)>,
+        traced: Vec<BlockPlace>,
     ) -> Result<Vec<(usize, Value)>, RpcError> {
         if traced.is_empty() {
             return Ok(Vec::new());
@@ -762,32 +762,18 @@ impl<'a> Block<'a> {
         let (archive, number, hash) = (archive.clone(), self.header.number, self.hash);
         let max_response_bytes = state.config.max_response_bytes;
         archive::blocking(move |stop| {
-            // One state for the block reads each key once for all its
-            // transactions.
-            let block_state = archive::BlockState::new(archive, number, stop.clone());
-            // The traces are held together: each gets what the ones before
-            // left of one response.
-            let mut left = max_response_bytes;
-            traced
-                .iter()
-                .map(|(position, transaction, sender)| {
-                    let (trace, _) = trace::trace_transaction(
-                        &block_state,
-                        &rules,
-                        *position,
-                        transaction,
-                        *sender,
-                        &Tracer::Calls(CallConfig::default()),
-                        hash,
-                        0,
-                        left,
-                    )?;
-                    left = left
-                        .checked_sub(trace.to_string().len())
-                        .ok_or_else(|| RpcError::over_response_budget(max_response_bytes))?;
-                    Ok((*position, trace))
-                })
-                .collect::<Result<Vec<_>, RpcError>>()
+            let calls = trace::trace_transactions(
+                archive,
+                stop,
+                (number, hash),
+                &rules,
+                &traced,
+                &Tracer::Calls(CallConfig::default()),
+                0,
+                max_response_bytes,
+            )?;
+            let positions = traced.iter().map(|(position, ..)| *position);
+            Ok(positions.zip(calls).collect())
         })
         .await
     }
