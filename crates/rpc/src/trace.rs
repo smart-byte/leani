@@ -18,10 +18,13 @@ use alloy_rpc_types_trace::{
         GethDebugTracingCallOptions, GethDebugTracingOptions, GethDefaultTracingOptions,
         PreStateConfig, PreStateFrame,
     },
-    parity::{RewardAction, RewardType},
+    parity::{
+        RewardAction, RewardType, StateDiff, TraceResults, TraceResultsWithTransactionHash,
+        TraceType, TransactionTrace,
+    },
 };
 use evm2::{
-    EvmTypes, ExecutionError, Inspector, InspectorConfig,
+    EvmTypes, ExecutionError, Inspector, InspectorConfig, TxResultWithState,
     block::ethereum::execution,
     ethereum::TxEnvelope,
     evm::{DatabaseRef, DbRef},
@@ -29,7 +32,7 @@ use evm2::{
 };
 use evm2_inspectors::tracing::{
     DebugInspector, GethTraceBuilder, RawStructLogInspector, TraceLimitBehavior, TraceLimits,
-    TracingInspector, TracingInspectorConfig,
+    TracingInspector, TracingInspectorConfig, parity::populate_state_diff,
 };
 use leani_archive::{Archive, Stop};
 use leani_primitives::{BlockFrame, BlockNumber, Capability, CapabilitySet, TransactionHash};
@@ -57,6 +60,9 @@ pub(crate) enum Tracer {
     Steps(GethDefaultTracingOptions),
     /// Parity's flat call traces (`trace_*`).
     Parity,
+    /// Parity's replay: the output, with the call traces and the state
+    /// differences it asks for.
+    Replay { trace: bool, state_diff: bool },
 }
 
 impl Tracer {
@@ -308,7 +314,19 @@ pub(crate) fn trace<DB: DatabaseRef>(
             }
             (serde_json::to_value(prestate), outcome)
         }
-        Tracer::Calls(_) | Tracer::Parity => {
+        // State differences come from the run's state, as a prestate does.
+        Tracer::Replay {
+            trace: false,
+            state_diff,
+        } => {
+            let outcome = evm
+                .transact(tx)
+                .map(evm2::ExecutedTx::detach)
+                .map_err(call::evm_failure)?;
+            let replayed = replayed(db, &outcome, Vec::new(), *state_diff, info)?;
+            (replayed, outcome)
+        }
+        Tracer::Calls(_) | Tracer::Parity | Tracer::Replay { .. } => {
             let mut inspector = match tracer {
                 Tracer::Calls(config) => call_recorder(*config)?,
                 _ => TracingInspector::new(TracingInspectorConfig::default_parity()),
@@ -317,7 +335,7 @@ pub(crate) fn trace<DB: DatabaseRef>(
             let mut budget = CallBudget {
                 left: max_response_bytes,
                 logs: tracer.shows_logs(),
-                paths: matches!(tracer, Tracer::Parity),
+                paths: matches!(tracer, Tracer::Parity | Tracer::Replay { .. }),
                 shown: match tracer {
                     Tracer::Calls(config) if config.only_top_call == Some(true) => 1,
                     _ => usize::MAX,
@@ -332,22 +350,53 @@ pub(crate) fn trace<DB: DatabaseRef>(
                 return Err(over());
             }
             let outcome = outcome.map_err(call::evm_failure)?;
-            let trace = if let Tracer::Calls(config) = tracer {
-                inspector.set_transaction_gas_limit(tx.gas_limit());
-                let gas_used = outcome.result.tx_gas_used();
-                serde_json::to_value(inspector.geth_builder().geth_call_traces(*config, gas_used))
-            } else {
-                serde_json::to_value(
+            let trace = match tracer {
+                Tracer::Calls(config) => {
+                    inspector.set_transaction_gas_limit(tx.gas_limit());
+                    let gas_used = outcome.result.tx_gas_used();
+                    let trace = inspector.geth_builder().geth_call_traces(*config, gas_used);
+                    serde_json::to_value(trace)
+                }
+                Tracer::Replay { state_diff, .. } => {
+                    let calls = inspector.into_parity_builder().into_transaction_traces();
+                    replayed(db, &outcome, calls, *state_diff, info)?
+                }
+                _ => serde_json::to_value(
                     inspector
                         .into_parity_builder()
                         .into_localized_transaction_traces(info),
-                )
+                ),
             };
             (trace, outcome)
         }
     };
     let trace = trace.map_err(|error| RpcError::call_failed(error.to_string()))?;
     Ok((trace, logs + outcome.result.logs.len() as u64))
+}
+
+/// The replay of a transaction that ran on `db` to `outcome`, with the calls
+/// it made as `trace`, and the state it changed when `state_diff` asks for it.
+fn replayed<DB: DatabaseRef>(
+    db: &DB,
+    outcome: &TxResultWithState,
+    trace: Vec<TransactionTrace>,
+    state_diff: bool,
+    info: TransactionInfo,
+) -> Result<serde_json::Result<Value>, RpcError> {
+    let mut changed = StateDiff::default();
+    if state_diff {
+        populate_state_diff(&mut changed, &mut DbRef::new(db), &outcome.pending_state)
+            .map_err(|error| call::database_failure(&error))?;
+    }
+    Ok(serde_json::to_value(TraceResultsWithTransactionHash {
+        full_trace: TraceResults {
+            output: outcome.result.output.clone(),
+            trace,
+            vm_trace: None,
+            state_diff: state_diff.then_some(changed),
+        },
+        transaction_hash: info.hash.unwrap_or_default(),
+    }))
 }
 
 /// A block's transactions, decoded with their positions and senders, in a
@@ -521,23 +570,14 @@ async fn trace_by_hash(
     .await
 }
 
-/// `debug_traceBlockByNumber`, and with `parity`, `trace_block`.
-pub(crate) async fn trace_block(
+/// The header and hash of the block `selector` names, and the trace of each
+/// of its transactions with the transaction's hash.
+async fn trace_block(
     state: &RpcState,
-    params: Option<Value>,
-    parity: bool,
-) -> Result<Value, RpcError> {
-    let values = params
-        .as_ref()
-        .and_then(Value::as_array)
-        .filter(|values| (1..=2).contains(&values.len()))
-        .ok_or_else(|| RpcError::invalid_params("expected a block number and options"))?;
-    let tracer = if parity {
-        Tracer::Parity
-    } else {
-        parse_tracer(values.get(1))?
-    };
-    let BlockSelector::Number(number) = crate::state::parse_state_selector(&values[0])? else {
+    selector: &Value,
+    tracer: Tracer,
+) -> Result<(ConsensusHeader, B256, Vec<(B256, Value)>), RpcError> {
+    let BlockSelector::Number(number) = crate::state::parse_state_selector(selector)? else {
         return Err(RpcError::invalid_params(
             "a traced block is named by its number",
         ));
@@ -546,36 +586,91 @@ pub(crate) async fn trace_block(
         .ok_or_else(|| RpcError::data_unavailable_reason("block_not_archived"))?;
     let (header, rules) = archive::block_rules(state, number).await?;
     let (frame, transactions) = block_transactions(state, number, false).await?;
-    let block_hash = B256::from(*frame.block.hash.as_array());
-    let rewards = if parity {
-        rewards(state, &header, block_hash).await?
-    } else {
-        Vec::new()
-    };
+    let hash = B256::from(*frame.block.hash.as_array());
     let max_response_bytes = state.config.max_response_bytes;
-    archive::blocking(move |stop| {
-        let answered = trace_transactions(
+    let answers = archive::blocking(move |stop| {
+        let answers = trace_transactions(
             archive,
             stop,
-            (number.0, block_hash),
+            (number.0, hash),
             &rules,
             &transactions,
             &tracer,
             0,
             max_response_bytes,
         )?;
-        let mut answers = Vec::new();
-        for (trace, (_, transaction, _)) in answered.into_iter().zip(&transactions) {
-            if parity {
-                answers.extend(trace.as_array().cloned().unwrap_or_default());
-            } else {
-                answers.push(json!({ "txHash": transaction.tx_hash(), "result": trace }));
-            }
-        }
-        answers.extend(rewards);
-        Ok(Value::Array(answers))
+        let hashes = transactions
+            .iter()
+            .map(|(_, transaction, _)| *transaction.tx_hash());
+        Ok(hashes.zip(answers).collect())
     })
-    .await
+    .await?;
+    Ok((header, hash, answers))
+}
+
+/// The parameters of a method that traces a block: the block, and options.
+fn block_params(params: Option<&Value>) -> Result<&[Value], RpcError> {
+    params
+        .and_then(Value::as_array)
+        .filter(|values| (1..=2).contains(&values.len()))
+        .map(Vec::as_slice)
+        .ok_or_else(|| RpcError::invalid_params("expected a block number and options"))
+}
+
+/// `debug_traceBlockByNumber`.
+pub(crate) async fn debug_trace_block(
+    state: &RpcState,
+    params: Option<Value>,
+) -> Result<Value, RpcError> {
+    let values = block_params(params.as_ref())?;
+    let tracer = parse_tracer(values.get(1))?;
+    let (_, _, answers) = trace_block(state, &values[0], tracer).await?;
+    Ok(answers
+        .into_iter()
+        .map(|(hash, trace)| json!({ "txHash": hash, "result": trace }))
+        .collect())
+}
+
+/// `trace_block`.
+pub(crate) async fn parity_trace_block(
+    state: &RpcState,
+    params: Option<Value>,
+) -> Result<Value, RpcError> {
+    let values = block_params(params.as_ref())?;
+    let (header, hash, traces) = trace_block(state, &values[0], Tracer::Parity).await?;
+    let mut answers = Vec::new();
+    for (_, trace) in traces {
+        if let Value::Array(calls) = trace {
+            answers.extend(calls);
+        }
+    }
+    answers.extend(rewards(state, &header, hash).await?);
+    Ok(Value::Array(answers))
+}
+
+/// `trace_replayBlockTransactions`.
+pub(crate) async fn replay_block(
+    state: &RpcState,
+    params: Option<Value>,
+) -> Result<Value, RpcError> {
+    let values = params
+        .as_ref()
+        .and_then(Value::as_array)
+        .filter(|values| values.len() == 2)
+        .ok_or_else(|| RpcError::invalid_params("expected a block number and trace types"))?;
+    let types: Vec<TraceType> = serde_json::from_value(values[1].clone())
+        .map_err(|_| RpcError::invalid_params("expected a list of trace types"))?;
+    if types.contains(&TraceType::VmTrace) {
+        return Err(RpcError::invalid_params(
+            "only the trace types trace and stateDiff are supported",
+        ));
+    }
+    let tracer = Tracer::Replay {
+        trace: types.contains(&TraceType::Trace),
+        state_diff: types.contains(&TraceType::StateDiff),
+    };
+    let (_, _, answers) = trace_block(state, &values[0], tracer).await?;
+    Ok(answers.into_iter().map(|(_, replay)| replay).collect())
 }
 
 /// The rewards `trace_block` lists after a block's transactions, none for

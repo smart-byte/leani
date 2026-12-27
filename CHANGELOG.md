@@ -8,6 +8,9 @@ record, and documented RPC contracts.
 
 ### Added
 
+- An archive node answers `trace_replayBlockTransactions`: each transaction's
+  output, with its calls (`trace`) and the state it changed (`stateDiff`) as
+  asked. `vmTrace` is refused.
 - `leani archive serve --max-response-bytes` raises or lowers the 16 MiB one
   JSON-RPC response takes, as `rpc.max_response_bytes` does in a
   configuration file.

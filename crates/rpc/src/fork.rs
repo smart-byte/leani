@@ -87,6 +87,7 @@ pub(crate) fn pin_params(method: &str, params: &mut Value, fork_block: u64) {
         | "eth_getRawTransactionByBlockNumberAndIndex"
         | "debug_traceBlockByNumber"
         | "trace_block"
+        | "trace_replayBlockTransactions"
         | "erigon_getHeaderByNumber"
         | "ots_getBlockDetails"
         | "ots_getBlockTransactions" => (Some(0), method == "eth_getBlockByNumber"),
