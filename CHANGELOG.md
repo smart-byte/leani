@@ -17,6 +17,10 @@ record, and documented RPC contracts.
 - A state read or trace past its deadline fails with `"retryable": true` and
   the deadline as `limit_seconds`: the node keeps the state it fetched, so
   the same request finds it there. It used to say `"retryable": false`.
+- A `callTracer` trace with `onlyTopCall` counts only the transaction's own
+  call against the response limit. The error of a trace past the limit names
+  the setting that raises it and what takes less: `onlyTopCall` for
+  `callTracer`, and `callTracer` for the struct logger.
 - The build toolchain moves to Rust 1.100.1. Rebuilding the bundled Wasm
   processors changes their BLAKE3 hashes. When replacing an installed module,
   update its configured hash pin and rebuild its processor instance.
