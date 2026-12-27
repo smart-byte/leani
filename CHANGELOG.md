@@ -14,6 +14,10 @@ record, and documented RPC contracts.
 
 ### Changed
 
+- Traces on an archive read over the network fetch the state their
+  transactions read side by side before they run, as `eth_call` does. They
+  used to fetch one key after another, so the trace of a large transaction or
+  block the node had not read before could end at the 60-second deadline.
 - A state read or trace past its deadline fails with `"retryable": true` and
   the deadline as `limit_seconds`: the node keeps the state it fetched, so
   the same request finds it there. It used to say `"retryable": false`.
