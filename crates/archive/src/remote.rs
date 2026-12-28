@@ -6,7 +6,7 @@
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, mpsc::RecvTimeoutError},
     time::Duration,
 };
 
@@ -123,18 +123,20 @@ impl HttpFile {
         if !crate::waits() {
             return Err(crate::would_wait());
         }
-        // The request's timeout needs the runtime as it is built.
-        let _entered = self.runtime.enter();
-        let work = async {
+        let stop = crate::Stop::current();
+        let (clients, requests) = (self.clients.clone(), self.requests.clone());
+        let (url, range, stopping) = (url.clone(), range.to_owned(), stop.clone());
+        let work = async move {
             let mut attempt = 1;
             loop {
-                let started = self.requests.start().await?;
-                let answer = Self::request(&self.clients, &started, url, range, limit).await;
+                let started = requests.start().await?;
+                let answer = Self::request(&clients, &started, &url, &range, limit).await;
                 drop(started);
                 match answer {
                     Ok(answer) => return Ok(answer),
                     Err(Failure::Again(_))
-                        if attempt < ATTEMPTS && crate::Stop::check_current().is_ok() =>
+                        if attempt < ATTEMPTS
+                            && stopping.as_ref().is_none_or(|stop| stop.check().is_ok()) =>
                     {
                         tokio::time::sleep(RETRY_AFTER * attempt).await;
                         attempt += 1;
@@ -143,20 +145,28 @@ impl HttpFile {
                 }
             }
         };
-        let mut work = std::pin::pin!(work);
-        let Some(stop) = crate::Stop::current() else {
-            return self.runtime.block_on(work);
-        };
-        // Polled in slices, so a stalled request is given up once the
+        // A runtime that shuts down drops its tasks, where a timer polled on
+        // this thread would panic.
+        let (answer, answered) = std::sync::mpsc::sync_channel(1);
+        let work = self.runtime.spawn(async move {
+            let _ = answer.send(work.await);
+        });
+        // Waited for in slices, so a stalled request is given up once the
         // thread's stop says so, dropping it and its permit.
-        self.runtime.block_on(async {
-            loop {
-                match tokio::time::timeout(STOP_CHECK, &mut work).await {
-                    Ok(answer) => return answer,
-                    Err(_) => stop.check().map_err(std::io::Error::other)?,
+        loop {
+            match answered.recv_timeout(STOP_CHECK) {
+                Ok(answer) => return answer,
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some(Err(error)) = stop.as_ref().map(crate::Stop::check) {
+                        work.abort();
+                        return Err(std::io::Error::other(error));
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(std::io::Error::other("the runtime dropped the request"));
                 }
             }
-        })
+        }
     }
 
     async fn request(
@@ -1522,6 +1532,41 @@ mod tests {
                 panic!("{url} is refused");
             };
             assert!(!error.to_string().contains("secret"), "{error}");
+        }
+    }
+
+    /// A node that exits drops its runtime while threads still read: their
+    /// requests fail, with a stop to watch or without.
+    #[test]
+    fn a_read_the_runtime_shuts_down_under_fails() {
+        use std::io::Read as _;
+
+        for stop in [None, Some(crate::Stop::at(None))] {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+            let address = listener.local_addr().expect("address");
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(60))
+                .build()
+                .expect("client");
+            let file = HttpFile::new(
+                Clients::of(client),
+                Url::parse(&format!("http://{address}/file")).expect("url"),
+                runtime.handle().clone(),
+                Requests::new(),
+            );
+            let reading = std::thread::spawn(move || {
+                let read = || file.read_exact_at(&mut [0; 4], 0);
+                stop.map_or_else(read, |stop| stop.enter(read))
+            });
+            let (mut asked, _) = listener.accept().expect("connection");
+            asked.read_exact(&mut [0; 16]).expect("a request");
+            runtime.shutdown_background();
+            let read = reading.join().expect("the read ends without a panic");
+            assert!(read.is_err());
         }
     }
 

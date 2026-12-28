@@ -81,6 +81,9 @@ record, and documented RPC contracts.
   era, and leaves those ranges to the disk cache's eviction. They used to
   stay pinned while the node ran, so pinned data grew with each release
   until it pushed everything else out of the disk cache.
+- A node that stops while it downloads from its archive ends the download.
+  It used to log a thread's panic, `A Tokio 1.x context was found, but it is
+  being shutdown`.
 - `serve` and `archive serve` notice that their data directory is gone, for
   example when its disk is detached: the node logs
   `the data directory is gone` and exits with status 1. It used to keep
