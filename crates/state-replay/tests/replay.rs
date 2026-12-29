@@ -358,6 +358,30 @@ fn a_block_committing_to_its_access_list_carries_its_preimages() {
     assert_eq!(kept(&committed), kept(&uncommitted));
 }
 
+/// The precompile that checks blob proofs accepts a right one and refuses a
+/// wrong value.
+#[test]
+fn a_blob_proof_holds_for_its_value_alone() {
+    use alloy_primitives::hex;
+    use evm2::{interpreter::GasTracker, precompiles::kzg_point_evaluation};
+
+    // `verify_kzg_proof_case_correct_proof_4_4` of the consensus tests.
+    let input = [
+        &hex!("01e798154708fe7789429634053cbf9f99b619f9f084048927333fce637f549b")[..],
+        &hex!("73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000"),
+        &hex!("1522a4a7f34e1ea350ae07c29c96c7e79655aa926122e95fe69fcbd932ca49e9"),
+        &hex!("8f59a8d2a1a625a17f3fea0fe5eb8c896db3764f3185481bc22f91b4aaffcca2"),
+        &hex!("5f26936857bc3a7c2539ea8ec3a952b7"),
+        &hex!("a62ad71d14c5719385c0686f1871430475bf3a00f0aa3f7b8dd99a9abc216074"),
+        &hex!("4faf0070725e00b60ad9a026a15b1a8c"),
+    ]
+    .concat();
+    kzg_point_evaluation::run(&input, &mut GasTracker::new(50_000)).expect("a right proof");
+    let mut wrong = input;
+    wrong[95] ^= 1;
+    kzg_point_evaluation::run(&wrong, &mut GasTracker::new(50_000)).expect_err("a wrong value");
+}
+
 /// A legacy call from the synthetic blocks' sender.
 fn call(to: Address, nonce: u64, input: &'static [u8]) -> TransactionSigned {
     use alloy_consensus::{Signed, TxLegacy};

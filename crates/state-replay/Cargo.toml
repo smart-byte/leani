@@ -13,9 +13,10 @@ publish = false
 alloy-consensus.workspace = true
 alloy-eip7928.workspace = true
 alloy-primitives.workspace = true
-# The native precompiles Reth's own builds use, which the pure Rust ones match:
-# libsecp256k1 for ECRECOVER, c-kzg and blst for KZG and BLS.
-evm2 = { workspace = true, features = ["secp256k1", "c-kzg", "blst", "portable"] }
+# Native precompiles, which the pure Rust ones match: libsecp256k1 for
+# ECRECOVER and blst for BLS and KZG. c-kzg would take over KZG and prepare
+# 100 MB of tables for two seconds at the first proof it checks.
+evm2 = { workspace = true, features = ["secp256k1", "blst", "portable"] }
 alloy-rlp.workspace = true
 leani-primitives = { path = "../primitives" }
 reth-chainspec.workspace = true
