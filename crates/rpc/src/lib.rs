@@ -1303,7 +1303,13 @@ fn rpc_router(
         "a query that names its contracts spans at least any other's range"
     );
     let max_request_bytes = config.max_request_bytes;
-    let state = RpcState::new(store, progress, blob_schedule, config, committed_events);
+    let state = Arc::new(RpcState::new(
+        store,
+        progress,
+        blob_schedule,
+        config,
+        committed_events,
+    ));
     let route = if websocket {
         get(websocket_upgrade)
     } else {
@@ -1367,7 +1373,7 @@ async fn fork_health(Path(raw_block): Path<String>) -> Response {
 }
 
 async fn handle_fork(
-    State(state): State<RpcState>,
+    State(state): State<Arc<RpcState>>,
     Path(raw_block): Path<String>,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
@@ -1385,7 +1391,10 @@ async fn handle_fork(
     handle_with_fork(state, body, Some(block)).await
 }
 
-async fn websocket_upgrade(State(state): State<RpcState>, upgrade: WebSocketUpgrade) -> Response {
+async fn websocket_upgrade(
+    State(state): State<Arc<RpcState>>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
     let Ok(connection) = state.websocket_connections.clone().try_acquire_owned() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1417,7 +1426,11 @@ const WEBSOCKET_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Serve one WebSocket connection. `_connection` holds its connection slot
 /// until the connection closes; its subscriptions and unsent messages go
 /// with it. The node's shutdown closes it as going away.
-async fn websocket_session(socket: WebSocket, state: RpcState, _connection: OwnedSemaphorePermit) {
+async fn websocket_session(
+    socket: WebSocket,
+    state: Arc<RpcState>,
+    _connection: OwnedSemaphorePermit,
+) {
     let (mut sink, stream) = socket.split();
     let (outbox, mut queue) = Outbox::with_budget(
         state.config.max_subscription_event_bytes,
@@ -2059,12 +2072,15 @@ fn unavailable_close(error: &RpcError) -> CloseFrame {
     }
 }
 
-async fn handle(State(state): State<RpcState>, body: Result<Bytes, BytesRejection>) -> Response {
+async fn handle(
+    State(state): State<Arc<RpcState>>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
     handle_with_fork(state, body, None).await
 }
 
 async fn handle_with_fork(
-    state: RpcState,
+    state: Arc<RpcState>,
     body: Result<Bytes, BytesRejection>,
     fork_block: Option<u64>,
 ) -> Response {

@@ -1,7 +1,7 @@
 //! Checks that keep a web page from calling JSON-RPC through the visitor's
 //! browser.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use axum::{
     extract::{Request, State},
@@ -21,7 +21,7 @@ use crate::RpcState;
 /// An origin that may call may read the answer: its preflight is granted
 /// and every response names it, as a page's `fetch` requires.
 pub(crate) async fn guard_browser_requests(
-    State(state): State<RpcState>,
+    State(state): State<Arc<RpcState>>,
     request: Request,
     next: Next,
 ) -> Response {
@@ -71,7 +71,7 @@ pub(crate) async fn guard_browser_requests(
 /// refuse it by. An IP address passes, since no rebinding produces one.
 /// Mirrors the native API's policy.
 pub(crate) async fn guard_host(
-    State(state): State<RpcState>,
+    State(state): State<Arc<RpcState>>,
     request: Request,
     next: Next,
 ) -> Response {
