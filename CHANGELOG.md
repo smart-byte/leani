@@ -55,6 +55,8 @@ record, and documented RPC contracts.
 - Calls, range calls and traces on an archive keep the contract codes they
   ran, up to 64 MiB, with each code's hash and jump destinations. Every call,
   every block of a range and every transaction of a trace found those again.
+- An archive node downloads the server's index bundles 16 at a time, where it
+  used to take one after the other, and logs their progress as one download.
 
 ### Fixed
 

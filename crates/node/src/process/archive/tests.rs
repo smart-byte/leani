@@ -4394,6 +4394,103 @@ fn archive_serve_trusts_only_its_default_archives_publisher() {
     assert_eq!(erae(&config), erae(&mainnet), "Mainnet's mirror");
 }
 
+/// The server's index bundles download side by side, so a node's first start
+/// does not wait for a round trip per bundle.
+#[tokio::test]
+async fn index_bundles_download_side_by_side() {
+    const LISTED: usize = 4;
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let valid = directory.path().join("valid.bundle");
+    leani_archive::write_bundle(&[], &valid).expect("bundle");
+    let bytes = fs::read(&valid).expect("bytes");
+    // Answers no request before all of them are in.
+    let all = Arc::new(tokio::sync::Barrier::new(LISTED));
+    let router = axum::Router::new().route(
+        "/archive/{name}",
+        axum::routing::get({
+            let bytes = bytes.clone();
+            move || async move {
+                all.wait().await;
+                bytes
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let remote = Url::parse(&format!("http://{address}/archive/")).expect("url");
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let listed: Vec<_> = (0..LISTED)
+        .map(|n| leani_retro_bal::ManifestBundle {
+            name: format!("mainnet-index-{n:05}-aaaa.bundle"),
+            bytes: bytes.len() as u64,
+            hash: B256::from(*blake3::hash(&bytes).as_bytes()),
+            first_block: n as u64 * BUNDLE_BLOCKS,
+            last_block: (n as u64 + 1) * BUNDLE_BLOCKS - 1,
+        })
+        .collect();
+    let held = directory.path().join("index");
+
+    let kept = tokio::time::timeout(
+        Duration::from_secs(10),
+        server_bundles(&remote, &held, &listed),
+    )
+    .await
+    .expect("every bundle is asked for before the first is answered");
+
+    assert_eq!(kept, Some(held.clone()));
+    for bundle in &listed {
+        assert_eq!(fs::read(held.join(&bundle.name)).expect("kept"), bytes);
+    }
+    server.abort();
+}
+
+/// A bundle listed for two ranges downloads once: two downloads side by side
+/// would write the same file.
+#[tokio::test]
+async fn an_index_bundle_listed_twice_downloads_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let valid = directory.path().join("valid.bundle");
+    leani_archive::write_bundle(&[], &valid).expect("bundle");
+    let bytes = fs::read(&valid).expect("bytes");
+    let requests = Arc::new(AtomicUsize::new(0));
+    let router = axum::Router::new().route(
+        "/archive/{name}",
+        axum::routing::get({
+            let (bytes, requests) = (bytes.clone(), requests.clone());
+            move || async move {
+                requests.fetch_add(1, Ordering::SeqCst);
+                bytes
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let remote = Url::parse(&format!("http://{address}/archive/")).expect("url");
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let listed = [0, 1].map(|n| leani_retro_bal::ManifestBundle {
+        name: "mainnet-index-aaaa.bundle".to_owned(),
+        bytes: bytes.len() as u64,
+        hash: B256::from(*blake3::hash(&bytes).as_bytes()),
+        first_block: n * BUNDLE_BLOCKS,
+        last_block: (n + 1) * BUNDLE_BLOCKS - 1,
+    });
+    let held = directory.path().join("index");
+
+    let kept = server_bundles(&remote, &held, &listed).await;
+
+    assert_eq!(kept, Some(held.clone()));
+    assert_eq!(fs::read(held.join(&listed[0].name)).expect("kept"), bytes);
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
 /// Each bundle the manifest lists is downloaded once per listing and kept
 /// only when it is the listed one; one the manifest no longer lists is
 /// removed.
@@ -4844,18 +4941,18 @@ fn archive_serve_follows_the_chain_unless_told_not_to() {
 fn a_progress_line_shows_the_share_downloaded() {
     let seconds = Duration::from_secs;
     assert_eq!(
-        progress_line(94_500_000, Some(189_000_000), seconds(8)),
+        progress_line(94_500_000, 189_000_000, seconds(8)),
         "███████████████░░░░░░░░░░░░░░░  50%  95 of 189 MB  12 MB/s"
     );
     assert_eq!(
-        progress_line(200_000_000, Some(189_000_000), seconds(10)),
+        progress_line(200_000_000, 189_000_000, seconds(10)),
         "██████████████████████████████ 100%  189 of 189 MB  20 MB/s",
         "more than the server announced fills the bar once"
     );
     assert_eq!(
-        progress_line(94_500_000, None, seconds(8)),
-        "95 MB  12 MB/s",
-        "no bar without a size"
+        progress_line(0, 0, seconds(1)),
+        "░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░   0%  0 of 0 MB  0 MB/s",
+        "nothing to download"
     );
 }
 

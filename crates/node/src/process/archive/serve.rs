@@ -2,14 +2,17 @@
 //! archive, the releases it trusts and the index bundles it downloads.
 
 use std::{
+    collections::BTreeSet,
     fs,
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
 use alloy_primitives::B256;
 use anyhow::{Context, Result, anyhow, ensure};
+use futures::StreamExt as _;
 use leani_retro_bal::ManifestBundle;
 use tracing::{info, warn};
 use url::Url;
@@ -229,33 +232,106 @@ pub(in crate::process) async fn server_bundles(
         warn!(directory = %directory.display(), %error, "the index bundles are left out");
         return None;
     }
-    let mut held = 0;
-    for bundle in listed {
-        let kept = directory.join(&bundle.name);
-        if is_listed(&kept, bundle) {
-            held += 1;
-            continue;
-        }
-        let url = match remote.join(&bundle.name) {
-            Ok(url) => url,
+    // A name once: two downloads of one would write the same file.
+    let mut names = BTreeSet::new();
+    let missing: Vec<&ManifestBundle> = listed
+        .iter()
+        .filter(|bundle| names.insert(bundle.name.as_str()))
+        .filter(|bundle| !is_listed(&directory.join(&bundle.name), bundle))
+        .collect();
+    let mut held = names.len() - missing.len();
+    if !missing.is_empty() {
+        match download_bundles(remote, directory, &missing).await {
+            Ok(downloaded) => held += downloaded,
             Err(error) => {
-                warn!(name = %bundle.name, %error, "an index bundle of the server is left out");
-                continue;
-            }
-        };
-        let partial = kept.with_extension("partial");
-        match download_bundle(&url, &partial, &kept, bundle).await {
-            Ok(true) => held += 1,
-            Ok(false) => {
-                info!(%url, "the server publishes no such index bundle: its files open over the network");
-            }
-            Err(error) => {
-                let _ = fs::remove_file(&partial);
-                warn!(%url, error = format!("{error:#}"), "an index bundle of the server is left out");
+                warn!(%remote, error = format!("{error:#}"), "the index bundles are left out");
             }
         }
     }
     (held > 0).then(|| directory.to_owned())
+}
+
+/// How many index bundles download at once: a published archive lists about
+/// a hundred of a few megabytes, whose round trips would add up.
+const BUNDLE_DOWNLOADS: usize = 16;
+
+/// Download the `missing` bundles from `remote` into `directory`, and how
+/// many of them it then holds.
+async fn download_bundles(
+    remote: &Url,
+    directory: &Path,
+    missing: &[&ManifestBundle],
+) -> Result<usize> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let total: u64 = missing.iter().map(|bundle| bundle.bytes).sum();
+    let started = Instant::now();
+    info!(
+        %remote,
+        bundles = missing.len(),
+        bytes = total,
+        "downloading the server's index bundles: optional, they save round trips on cold reads; \
+         --no-index does without them"
+    );
+    let progress = Mutex::new((0, Progress::on_terminal(total, started)));
+    let received = |bytes: u64| {
+        let (sum, line) = &mut *progress.lock().unwrap_or_else(PoisonError::into_inner);
+        *sum += bytes;
+        if let Some(line) = line {
+            line.show(*sum);
+        }
+    };
+    let downloads: Vec<_> = missing
+        .iter()
+        .map(|bundle| keep_bundle(&client, remote, directory, bundle, &received))
+        .collect();
+    let downloaded = futures::stream::iter(downloads)
+        .buffer_unordered(BUNDLE_DOWNLOADS)
+        .filter(|kept| std::future::ready(*kept))
+        .count()
+        .await;
+    drop(progress);
+    info!(
+        bundles = downloaded,
+        took = %format_args!("{:.1} s", started.elapsed().as_secs_f64()),
+        "downloaded the server's index bundles"
+    );
+    Ok(downloaded)
+}
+
+/// Download `bundle` from `remote` into `directory`; `false`, with a line in
+/// the log that says why, when the node goes without it.
+async fn keep_bundle(
+    client: &reqwest::Client,
+    remote: &Url,
+    directory: &Path,
+    bundle: &ManifestBundle,
+    received: &(impl Fn(u64) + Sync),
+) -> bool {
+    let kept = directory.join(&bundle.name);
+    let partial = kept.with_extension("partial");
+    let url = match remote.join(&bundle.name) {
+        Ok(url) => url,
+        Err(error) => {
+            warn!(name = %bundle.name, %error, "an index bundle of the server is left out");
+            return false;
+        }
+    };
+    match download_bundle(client, &url, &partial, &kept, bundle, received).await {
+        Ok(true) => true,
+        Ok(false) => {
+            info!(%url, "the server publishes no such index bundle: its files open over the network");
+            false
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&partial);
+            warn!(%url, error = format!("{error:#}"), "an index bundle of the server is left out");
+            false
+        }
+    }
 }
 
 /// Remove the index bundles in `directory` that `listed` does not name:
@@ -310,12 +386,15 @@ pub(in crate::process) fn held_bundles(
 }
 
 /// Download the bundle at `url` to `partial` and keep it at `kept` once it
-/// is the one `listed` names and parses; `false` when the server has none.
+/// is the one `listed` names and parses, telling `received` of the bytes as
+/// they come in; `false` when the server has none.
 async fn download_bundle(
+    client: &reqwest::Client,
     url: &Url,
     partial: &Path,
     kept: &Path,
     listed: &ManifestBundle,
+    received: &(impl Fn(u64) + Sync),
 ) -> Result<bool> {
     use tokio::io::AsyncWriteExt as _;
 
@@ -325,34 +404,20 @@ async fn download_bundle(
         listed.bytes,
         leani_archive::MAX_BUNDLE_BYTES
     );
-    // A minute, and as long again as 256 KiB a second takes for the bundle.
-    let total = Duration::from_secs(60 + listed.bytes / (256 << 10));
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(30))
-        .read_timeout(Duration::from_secs(60))
-        .timeout(total)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-    let response = client.get(url.clone()).send().await?;
+    // A minute, and as long again as 256 KiB a second, shared by the
+    // downloads side by side, takes for the bundle.
+    let total = Duration::from_secs(60 + listed.bytes * BUNDLE_DOWNLOADS as u64 / (256 << 10));
+    let response = client.get(url.clone()).timeout(total).send().await?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(false);
     }
     let mut response = response.error_for_status()?;
-    let started = std::time::Instant::now();
-    let note = "downloading the server's index bundle: optional, it saves round trips on cold reads; \
-                --no-index does without it";
-    if let Some(bytes) = response.content_length() {
-        info!(%url, bytes, "{note}");
-    } else {
-        info!(%url, "{note}");
-    }
     if let Some(parent) = kept.parent() {
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     let mut file = tokio::fs::File::create(partial)
         .await
         .with_context(|| format!("create {}", partial.display()))?;
-    let mut progress = Progress::on_terminal(response.content_length(), started);
     let mut bytes = 0;
     let mut hasher = blake3::Hasher::new();
     while let Some(chunk) = response.chunk().await? {
@@ -364,11 +429,8 @@ async fn download_bundle(
         );
         hasher.update(&chunk);
         file.write_all(&chunk).await?;
-        if let Some(progress) = &mut progress {
-            progress.show(bytes);
-        }
+        received(chunk.len() as u64);
     }
-    drop(progress);
     // A tokio file finishes its writes on another thread.
     file.flush().await?;
     drop(file);
@@ -378,12 +440,6 @@ async fn download_bundle(
     );
     leani_archive::Bundle::read(partial)?;
     fs::rename(partial, kept).with_context(|| format!("write {}", kept.display()))?;
-    info!(
-        %url,
-        bytes,
-        took = %format_args!("{:.1} s", started.elapsed().as_secs_f64()),
-        "downloaded the server's index bundle"
-    );
     Ok(true)
 }
 
@@ -396,14 +452,14 @@ const PROGRESS_BAR: u64 = 30;
 /// A download's progress line on a terminal: redrawn in place, and cleared
 /// when the download ends, however it ends.
 struct Progress {
-    total: Option<u64>,
+    total: u64,
     started: Instant,
     drawn: Option<Instant>,
 }
 
 impl Progress {
     /// `None` unless stderr, where the logs go, is a terminal.
-    fn on_terminal(total: Option<u64>, started: Instant) -> Option<Self> {
+    fn on_terminal(total: u64, started: Instant) -> Option<Self> {
         use std::io::IsTerminal as _;
         std::io::stderr().is_terminal().then_some(Self {
             total,
@@ -433,27 +489,23 @@ impl Drop for Progress {
 }
 
 /// The progress line of a download of `total` bytes with `bytes` in after
-/// `elapsed`; `bytes` stays within [`leani_archive::MAX_BUNDLE_BYTES`].
-pub(super) fn progress_line(bytes: u64, total: Option<u64>, elapsed: Duration) -> String {
+/// `elapsed`; `total` stays within what the bundles a manifest may list hold,
+/// each at most [`leani_archive::MAX_BUNDLE_BYTES`].
+pub(super) fn progress_line(bytes: u64, total: u64, elapsed: Duration) -> String {
     const MB: u128 = 1_000_000;
     let mb = |bytes: u128| (bytes + MB / 2) / MB;
     let rate = mb(u128::from(bytes) * 1000 / elapsed.as_millis().max(1));
-    match total.filter(|&total| total > 0) {
-        Some(total) => {
-            let bytes = bytes.min(total);
-            let filled = bytes * PROGRESS_BAR / total;
-            let bar: String = (0..PROGRESS_BAR)
-                .map(|cell| if cell < filled { '█' } else { '░' })
-                .collect();
-            format!(
-                "{bar} {:>3}%  {} of {} MB  {rate} MB/s",
-                bytes * 100 / total,
-                mb(bytes.into()),
-                mb(total.into())
-            )
-        }
-        None => format!("{} MB  {rate} MB/s", mb(bytes.into())),
-    }
+    let bytes = bytes.min(total);
+    let filled = bytes * PROGRESS_BAR / total.max(1);
+    let bar: String = (0..PROGRESS_BAR)
+        .map(|cell| if cell < filled { '█' } else { '░' })
+        .collect();
+    format!(
+        "{bar} {:>3}%  {} of {} MB  {rate} MB/s",
+        bytes * 100 / total.max(1),
+        mb(bytes.into()),
+        mb(total.into())
+    )
 }
 
 /// Estimate compressed download size for pinned presets/addresses using only
