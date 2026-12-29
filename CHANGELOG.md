@@ -41,6 +41,8 @@ record, and documented RPC contracts.
   from its own store and asks peers only for the others.
 - `eth_getLogs` over blocks an archive node reads from peers leaves out the
   blocks whose bloom rules the filter out.
+- An archive node looks a value up once among the tail's blocks it holds in
+  memory, where it used to search up to 1,024 of them one by one.
 - An archive node warns once a release is older than an hour, down from three
   days, and when its archive ends more than 64 blocks before the newest
   finalized block. Either warning repeats once an hour while it holds, where
