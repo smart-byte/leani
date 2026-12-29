@@ -10,8 +10,8 @@ use std::{
 
 use alloy_primitives::{Address, B256, U256};
 use leani_retro_bal::{
-    ChangeValue, EraFile, Field, Manifest, ManifestBase, ManifestFile, ReadsFile, RecordCache,
-    RetroBlock, RunWriter, merge_runs,
+    Change, ChangeValue, EraFile, Field, Manifest, ManifestBase, ManifestFile, ReadsFile,
+    RecordCache, RetroBlock, RunWriter, merge_runs,
 };
 
 use crate::{ArchiveError, At};
@@ -46,8 +46,12 @@ struct Written {
     head: (u64, B256),
     /// The files written, oldest first.
     files: Vec<(ManifestFile, Arc<EraFile>)>,
-    /// The blocks since the last write, oldest first.
-    recent: Vec<Recent>,
+    /// The blocks since the last write and their hashes, oldest first,
+    /// without a gap up to the head.
+    recent: Vec<(u64, B256)>,
+    /// What those blocks change, by account and value, oldest first: one
+    /// lookup a read, however many blocks there are.
+    changes: HashMap<(Address, Field), Vec<Change>>,
     /// The files the last [`Tail::rebase`] dropped, oldest first: open, so
     /// a read through the release before it still finds their blocks.
     retired: Vec<(ManifestFile, Arc<EraFile>)>,
@@ -142,6 +146,7 @@ impl Tail {
                 base: continued,
                 files: Vec::new(),
                 recent: Vec::new(),
+                changes: HashMap::new(),
                 retired: Vec::new(),
             }),
             cache: RecordCache::new(CACHE_BYTES),
@@ -193,7 +198,15 @@ impl Tail {
         let pushed = run.push(block).map_err(ArchiveError::from).and_then(|()| {
             let mut written = self.read.write().unwrap_or_else(PoisonError::into_inner);
             written.head = (block.number, recent.hash);
-            written.recent.push(recent);
+            written.recent.push((recent.number, recent.hash));
+            for (key, changes) in recent.changes {
+                let changes = changes.into_iter().map(|(index, value)| Change {
+                    block: recent.number,
+                    index,
+                    value,
+                });
+                written.changes.entry(key).or_default().extend(changes);
+            }
             let due = written.recent.len() >= TAIL_WRITE_BLOCKS;
             drop(written);
             if due || era_ended {
@@ -564,21 +577,12 @@ impl Tail {
                 head: corpus_head,
             });
         }
-        for block in written
-            .recent
-            .iter()
-            .rev()
-            .filter(|block| corpus_head < block.number && block.number <= at.block)
-        {
-            let limit = (block.number == at.block).then_some(at.index).flatten();
-            if let Some((index, value)) = block.changes.get(&(address, field)).and_then(|changes| {
-                changes
-                    .iter()
-                    .rev()
-                    .find(|(index, _)| limit.is_none_or(|limit| *index <= limit))
-            }) {
-                return Ok(Some((block.number, *index, value.clone())));
-            }
+        let recent = written.changes.get(&(address, field)).and_then(|changes| {
+            let end = changes.partition_point(|change| at.includes(change.block, change.index));
+            changes[..end].last()
+        });
+        if let Some(change) = recent.filter(|change| corpus_head < change.block) {
+            return Ok(Some((change.block, change.index, change.value.clone())));
         }
         let account = leani_primitives::Address::new(address.into_array());
         for (listed, era) in written
@@ -625,6 +629,7 @@ impl Tail {
         *run = RunWriter::new(&self.network, self.chain_id);
         let mut written = self.read.write().unwrap_or_else(PoisonError::into_inner);
         written.recent.clear();
+        written.changes = HashMap::new();
         // The files it holds, whether or not the manifest reads again.
         written.head = written.files.last().map_or(
             (written.base.last_block, written.base.last_hash),
@@ -658,9 +663,15 @@ impl Tail {
         }
         if let Some((last, _)) = files.last() {
             let last_block = last.last_block;
-            written.recent.retain(|block| block.number > last_block);
+            written.recent.retain(|(number, _)| *number > last_block);
             if written.recent.is_empty() {
+                written.changes = HashMap::new();
                 written.head = (last.last_block, last.last_hash);
+            } else {
+                written.changes.retain(|_, changes| {
+                    changes.retain(|change| change.block > last_block);
+                    !changes.is_empty()
+                });
             }
         }
         written.files = files;
@@ -673,13 +684,10 @@ impl Written {
     /// head; past the head when it holds none there, as after a release that
     /// overtook it.
     fn held_from(&self) -> u64 {
-        let mut next = self.head.0 + 1;
-        for block in self.recent.iter().rev() {
-            if block.number + 1 != next {
-                return next;
-            }
-            next = block.number;
-        }
+        let mut next = self
+            .recent
+            .first()
+            .map_or(self.head.0 + 1, |(number, _)| *number);
         for (listed, _) in self.files.iter().rev().chain(self.retired.iter().rev()) {
             if listed.last_block + 1 != next {
                 return next;
@@ -691,8 +699,8 @@ impl Written {
 
     /// The hash of block `number`, `None` for one the tail does not hold.
     fn hash(&self, number: u64, cache: &RecordCache) -> Result<Option<B256>, ArchiveError> {
-        if let Some(block) = self.recent.iter().find(|block| block.number == number) {
-            return Ok(Some(block.hash));
+        if let Some((_, hash)) = self.recent.iter().find(|(recent, _)| *recent == number) {
+            return Ok(Some(*hash));
         }
         let Some((_, era)) = self
             .files
