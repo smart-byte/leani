@@ -3485,6 +3485,69 @@ mod tests {
     }
 
     #[test]
+    fn each_transaction_of_a_block_names_its_own_sender() {
+        use alloy_consensus::transaction::SignerRecoverable as _;
+
+        let source =
+            EraeSource::new(EraeConfig::public_mainnet().expect("config")).expect("source");
+        let objects = parse_catalog(
+            &source.config.network,
+            &source.config.base_url,
+            catalog_text(&[ERA_ZERO]).as_bytes(),
+        )
+        .expect("catalog");
+        // One signature over different payloads recovers to different senders.
+        let transactions: Vec<_> = (0..64)
+            .map(|nonce| {
+                reth_ethereum_primitives::TransactionSigned::Legacy(
+                    alloy_consensus::Signed::new_unhashed(
+                        alloy_consensus::TxLegacy {
+                            nonce,
+                            ..alloy_consensus::TxLegacy::default()
+                        },
+                        alloy_primitives::Signature::test_signature(),
+                    ),
+                )
+            })
+            .collect();
+        let senders: Vec<_> = transactions
+            .iter()
+            .map(|transaction| transaction.recover_signer().expect("signer").0.0)
+            .collect();
+        assert_eq!(senders.iter().collect::<BTreeSet<_>>().len(), 64);
+        let header = Header {
+            number: 1,
+            transactions_root: calculate_transaction_root(&transactions),
+            ..Header::default()
+        };
+        let frame = normalize_block(
+            &source,
+            &objects[0],
+            &header,
+            Some(&BlockBody {
+                transactions,
+                ..BlockBody::default()
+            }),
+            None,
+            0,
+            false,
+            &EraeProjection::from_request(&request(
+                range(1, 1),
+                headers_and_bodies().with(Capability::Senders),
+            )),
+        )
+        .expect("frame");
+        let named: Vec<_> = frame
+            .transactions
+            .as_complete()
+            .expect("transactions")
+            .iter()
+            .map(|transaction| *transaction.from.expect("sender").as_array())
+            .collect();
+        assert_eq!(named, senders);
+    }
+
+    #[test]
     fn frames_label_self_computed_hashes_and_unverified_digests_honestly() {
         let source =
             EraeSource::new(EraeConfig::public_mainnet().expect("config")).expect("source");
@@ -4645,6 +4708,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A sender filter has no say over a header, so an unrecoverable
+    /// signature in the body does not matter to one.
+    #[tokio::test]
+    async fn a_block_size_takes_no_sender_from_a_sender_filter() {
+        let directory = tempfile::tempdir().expect("directory");
+        let body = BlockBody {
+            transactions: vec![
+                alloy_consensus::TxEnvelope::Legacy(alloy_consensus::Signed::new_unhashed(
+                    alloy_consensus::TxLegacy::default(),
+                    alloy_primitives::Signature::new(U256::ZERO, U256::ZERO, false),
+                ))
+                .into(),
+            ],
+            ..BlockBody::default()
+        };
+        let (source, number) = one_execution_block(directory.path(), &body, None);
+        let mut request = request(
+            BlockRange::single(number),
+            CapabilitySet::of(Capability::Header).with(Capability::BlockSize),
+        );
+        request.allow_filtered = true;
+        request.filters.scope.senders = vec![Address::new([1; 20])];
+        let plan = source.plan(&request).await.expect("plan");
+        let frames = source
+            .open(
+                &plan.chunks[0],
+                budget(1 << 20, 1 << 20),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("open")
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("no sender is recovered");
+        assert!(
+            frames[0]
+                .header
+                .as_complete()
+                .expect("header")
+                .size_bytes
+                .is_some()
+        );
     }
 
     #[tokio::test]

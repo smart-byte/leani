@@ -72,6 +72,7 @@ use leani_source_api::{
     SourceBudget, SourceError, VerificationPolicy, select_source,
 };
 use leani_store_sqlite::{SqliteStore, StoreError};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -3607,7 +3608,14 @@ async fn rpc_block_with_uncles(
         .iter()
         .map(ConsensusHeader::hash_slow)
         .collect::<Vec<_>>();
-    rpc_block(frame, full, Some(&uncles))
+    if !full {
+        return rpc_block(frame, false, Some(&uncles));
+    }
+    // Recovering every sender takes milliseconds of all the pool's threads.
+    let frame = frame.clone();
+    tokio::task::spawn_blocking(move || rpc_block(&frame, true, Some(&uncles)))
+        .await
+        .map_err(|_| RpcError::data_unavailable_reason("block_worker_stopped"))?
 }
 
 /// The uncle headers of the block `header` heads, none when it commits to
@@ -3651,9 +3659,14 @@ fn rpc_block(frame: &BlockFrame, full: bool, uncles: Option<&[B256]>) -> Result<
     let transactions = complete(&frame.transactions, "complete_transactions_not_retained")?;
     let block_transactions = if full {
         BlockTransactions::Full(
+            // The error of the first transaction that has one, whichever
+            // thread finds one first.
             (0..transactions.len())
+                .into_par_iter()
                 .map(|index| rpc_transaction(frame, index))
-                .collect::<Result<Vec<_>, _>>()?,
+                .collect::<Vec<_>>()
+                .into_iter()
+                .collect::<Result<_, _>>()?,
         )
     } else {
         BlockTransactions::Hashes(
@@ -6544,6 +6557,36 @@ mod tests {
             transaction_count: Some(0),
         });
         frame
+    }
+
+    /// A block's transactions are read side by side, and its answer names
+    /// what is wrong with the first of them that has something wrong.
+    #[test]
+    fn a_whole_block_fails_as_its_first_bad_transaction_does() {
+        use alloy_eips::eip2718::Encodable2718 as _;
+
+        let mut frame = blob_receipt_frame(1_746_612_311, 0);
+        let unsigned = TxEnvelope::Legacy(alloy_consensus::Signed::new_unhashed(
+            alloy_consensus::TxLegacy::default(),
+            alloy_primitives::Signature::new(U256::ZERO, U256::ZERO, false),
+        ));
+        let Material::Complete(transactions) = &mut frame.transactions else {
+            unreachable!()
+        };
+        let missing = transactions[0].clone();
+        transactions[0].hash = TransactionHash::new(unsigned.tx_hash().0);
+        transactions[0].encoded = Some(unsigned.encoded_2718());
+        transactions.extend((1..64).map(|index| leani_primitives::TransactionEnvelope {
+            index,
+            ..missing.clone()
+        }));
+
+        let error = rpc_block(&frame, true, None).expect_err("no transaction reads");
+
+        assert_eq!(
+            error.data.expect("a reason")["reason"],
+            "transaction_signer_recovery_failed"
+        );
     }
 
     /// `eth_feeHistory` runs under the state read deadline: a source too

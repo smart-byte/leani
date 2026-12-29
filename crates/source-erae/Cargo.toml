@@ -19,6 +19,7 @@ hex.workspace = true
 leani-primitives = { path = "../primitives" }
 leani-source-api = { path = "../source-api" }
 postcard.workspace = true
+rayon.workspace = true
 reqwest.workspace = true
 reth-era.workspace = true
 reth-ethereum-primitives.workspace = true

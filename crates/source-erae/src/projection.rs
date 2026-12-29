@@ -12,7 +12,8 @@ use leani_primitives::{
     Withdrawal,
 };
 use leani_source_api::{DataRequest, SourceError};
-use reth_ethereum_primitives::BlockBody;
+use rayon::prelude::*;
+use reth_ethereum_primitives::{BlockBody, TransactionSigned};
 use serde::{Deserialize, Serialize};
 
 use super::{CatalogObject, EraeSource, address, quantity};
@@ -106,13 +107,10 @@ pub(super) fn normalize_block(
     } else {
         0
     };
-    for index in 0..transaction_count {
-        let transaction = body.transactions.get(index);
-        let transaction_index = u32::try_from(index)
-            .map_err(|_| SourceError::CorruptFrame("transaction index overflow".to_owned()))?;
-        // Without a body, only a scope that leaves transactions open matches;
-        // `needs_body` reads the body for any other.
-        let preliminary_match = scope.is_none_or(|scope| {
+    // Without a body, only a scope that leaves transactions open matches;
+    // `needs_body` reads the body for any other.
+    let preliminary_match = |transaction: Option<&TransactionSigned>| {
+        scope.is_none_or(|scope| {
             scope.matches_block(number)
                 && transaction.map_or(!scope.constrains_transactions(), |transaction| {
                     scope.matches_transaction(
@@ -121,26 +119,43 @@ pub(super) fn normalize_block(
                         || TransactionHash::new(transaction.tx_hash().0),
                     )
                 })
-        });
-        let sender = if preliminary_match
-            && (projection
-                .required
-                .with_derivable()
-                .contains(Capability::Senders)
-                || scope.is_some_and(|scope| !scope.senders.is_empty()))
-        {
-            Some(
-                transaction
-                    .ok_or_else(|| {
-                        SourceError::CorruptFrame("eraE sender requires a body".to_owned())
-                    })?
+        })
+    };
+    let senders_requested = projection
+        .required
+        .with_derivable()
+        .contains(Capability::Senders)
+        || scope.is_some_and(|scope| !scope.senders.is_empty());
+    // The sender of each transaction that matches so far.
+    let senders = if senders_requested && transaction_count > 0 {
+        body.transactions
+            .par_iter()
+            .map(|transaction| {
+                preliminary_match(Some(transaction))
                     // Blocks before Homestead hold high-`s` signatures,
                     // which EIP-2 refuses only from Homestead on.
-                    .recover_signer_unchecked()
-                    .map_err(|error| SourceError::CorruptFrame(error.to_string()))?,
-            )
-        } else {
-            None
+                    .then(|| transaction.recover_signer_unchecked())
+                    .transpose()
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| SourceError::CorruptFrame(error.to_string()))?
+    } else {
+        Vec::new()
+    };
+    for index in 0..transaction_count {
+        let transaction = body.transactions.get(index);
+        let transaction_index = u32::try_from(index)
+            .map_err(|_| SourceError::CorruptFrame("transaction index overflow".to_owned()))?;
+        let (preliminary_match, sender) = match senders.get(index) {
+            Some(sender) => (sender.is_some(), *sender),
+            None if senders_requested && preliminary_match(transaction) => {
+                return Err(SourceError::CorruptFrame(
+                    "eraE sender requires a body".to_owned(),
+                ));
+            }
+            None => (preliminary_match(transaction), None),
         };
         let transaction_matches = preliminary_match
             && scope.is_none_or(|scope| scope.matches_sender(sender.map(address).as_ref()));
