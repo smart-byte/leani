@@ -40,6 +40,7 @@ pub struct ScriptedHistorySource {
     descriptor: SourceDescriptor,
     chunks: Arc<Vec<ScriptedChunk>>,
     ommers: BTreeMap<u64, Vec<u8>>,
+    matching_logs: Option<Vec<BlockFrame>>,
     plan_calls: Arc<AtomicUsize>,
     open_calls: Arc<AtomicUsize>,
 }
@@ -51,6 +52,7 @@ impl ScriptedHistorySource {
             descriptor,
             chunks: Arc::new(chunks),
             ommers: BTreeMap::new(),
+            matching_logs: None,
             plan_calls: Arc::new(AtomicUsize::new(0)),
             open_calls: Arc::new(AtomicUsize::new(0)),
         }
@@ -62,6 +64,14 @@ impl ScriptedHistorySource {
     #[must_use]
     pub fn with_ommers(mut self, number: BlockNumber, list: Vec<u8>) -> Self {
         self.ommers.insert(number.0, list);
+        self
+    }
+
+    /// Answer every [`HistorySource::matching_logs`] with `frames`, whether or
+    /// not they are what it asks for.
+    #[must_use]
+    pub fn with_matching_logs(mut self, frames: Vec<BlockFrame>) -> Self {
+        self.matching_logs = Some(frames);
         self
     }
 
@@ -122,6 +132,16 @@ impl HistorySource for ScriptedHistorySource {
         Ok((chain_id == self.descriptor.chain_id)
             .then(|| self.ommers.get(&number.0).cloned())
             .flatten())
+    }
+
+    async fn matching_logs(
+        &self,
+        _request: &DataRequest,
+        _most: usize,
+        _budget: SourceBudget,
+        _cancellation: CancellationToken,
+    ) -> Result<Option<Vec<BlockFrame>>, SourceError> {
+        Ok(self.matching_logs.clone())
     }
 
     async fn plan(&self, request: &DataRequest) -> Result<SourcePlan, SourceError> {

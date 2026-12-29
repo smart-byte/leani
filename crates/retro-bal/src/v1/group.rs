@@ -15,9 +15,9 @@ use super::{
     Strict, position, put_bytes, put_varint,
 };
 
-const DERIVED: u8 = 1 << 6;
-const CONTINUATION: u8 = 1 << 7;
-const KIND_BITS: u8 = DERIVED - 1;
+pub(super) const DERIVED: u8 = 1 << 6;
+pub(super) const CONTINUATION: u8 = 1 << 7;
+pub(super) const KIND_BITS: u8 = DERIVED - 1;
 /// Preimages a group keeps at most. Each is at most [`PREIMAGE_BYTES`], so
 /// a group keeps at most 8 KiB of them.
 pub(crate) const PREIMAGES_KEPT: usize = 32;
@@ -25,7 +25,7 @@ pub(crate) const PREIMAGES_KEPT: usize = 32;
 const PREIMAGE_BYTES: usize = 256;
 /// The fewest bytes a change takes: its block step, its block access index
 /// and its value's length.
-const CHANGE_BYTES: usize = 3;
+pub(super) const CHANGE_BYTES: usize = 3;
 
 /// One change of a key: its block's offset in the file, its block access
 /// index and its value (a word without leading zeros, or bytes).

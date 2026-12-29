@@ -570,6 +570,28 @@ pub trait HistorySource: Send + Sync {
         Ok(None)
     }
 
+    /// The logs `request` takes, for a query, which needs no hash of the
+    /// blocks without one: in order a frame of each block of its range that
+    /// holds a log, of the range's first and last block, and of any other
+    /// whose hash the source has those it leaves out follow. Where the range
+    /// holds more than `most` logs, the first `most` by block and log index
+    /// and one more: the answer ends with that one's block. `None` from a
+    /// source that would read every block, which [`Self::open`] then does.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::open`] does, whose `budget` holds for the whole
+    /// answer.
+    async fn matching_logs(
+        &self,
+        _request: &DataRequest,
+        _most: usize,
+        _budget: SourceBudget,
+        _cancellation: CancellationToken,
+    ) -> Result<Option<Vec<BlockFrame>>, SourceError> {
+        Ok(None)
+    }
+
     /// Resolve one canonical transaction hash when this source has a
     /// compatible locator. `None` means the hash is not covered by this source.
     async fn transaction_by_hash(

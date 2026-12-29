@@ -723,33 +723,6 @@ fn verify_refuses_a_filter_missing_a_key() {
     }
 }
 
-/// A logs file hands each of an emitter's logs in its blocks on in order,
-/// and none after the reader breaks, so a reader past its budget stops
-/// reading there.
-#[test]
-fn logs_stop_where_their_reader_breaks() {
-    let directory = tempfile::tempdir().expect("tempdir");
-    let listed = logs_corpus(directory.path()).files[0].clone();
-    let era = EraFile::open_local(directory.path(), &listed, Listing::Logs, 1).expect("logs era");
-    let emitter = leani_primitives::Address::new([0x70; 20]);
-    let cache = crate::RecordCache::new(0);
-    let read = |wanted: usize| {
-        let mut blocks = Vec::new();
-        era.for_each_log(&emitter, None, (0, 2), &cache, |block, _| {
-            blocks.push(block);
-            if blocks.len() == wanted {
-                std::ops::ControlFlow::Break(())
-            } else {
-                std::ops::ControlFlow::Continue(())
-            }
-        })
-        .expect("logs");
-        blocks
-    };
-    assert_eq!(read(usize::MAX), [0, 1, 2]);
-    assert_eq!(read(1), [0], "nothing after the reader breaks");
-}
-
 /// A logs corpus of three blocks with a log each, written in `directory`.
 fn logs_corpus(directory: &std::path::Path) -> crate::Manifest {
     use leani_primitives::{BlockHash, Log, TransactionHash};

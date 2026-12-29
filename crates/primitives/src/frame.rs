@@ -243,9 +243,16 @@ impl Log {
     /// its topics and its data.
     #[must_use]
     pub fn estimated_heap_bytes(&self) -> u64 {
+        Self::heap_bytes_with(self.topics.len(), self.data.len())
+    }
+
+    /// The [`Self::estimated_heap_bytes`] of a log with `topics` topics and
+    /// `data` bytes of data, before it is built.
+    #[must_use]
+    pub fn heap_bytes_with(topics: usize, data: usize) -> u64 {
         vector_elements::<Self>(1)
-            .saturating_add(vector_elements::<[u8; 32]>(self.topics.len()))
-            .saturating_add(dynamic_bytes(self.data.len()))
+            .saturating_add(vector_elements::<[u8; 32]>(topics))
+            .saturating_add(dynamic_bytes(data))
     }
 }
 
