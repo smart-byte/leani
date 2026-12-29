@@ -43,6 +43,9 @@ record, and documented RPC contracts.
   blocks whose bloom rules the filter out.
 - An archive node looks a value up once among the tail's blocks it holds in
   memory, where it used to search up to 1,024 of them one by one.
+- The senders of a block's transactions are recovered side by side on several
+  threads: for blocks read from eraE, and for `eth_getBlockByNumber` and
+  `eth_getBlockByHash` with whole transactions.
 - An archive node warns once a release is older than an hour, down from three
   days, and when its archive ends more than 64 blocks before the newest
   finalized block. Either warning repeats once an hour while it holds, where
