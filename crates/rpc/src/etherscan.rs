@@ -128,7 +128,7 @@ struct Touched {
 
 /// `GET /api` and `GET /v2/api`.
 pub(crate) async fn handle(
-    State(state): State<RpcState>,
+    State(state): State<Arc<RpcState>>,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {

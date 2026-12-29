@@ -45,6 +45,8 @@ record, and documented RPC contracts.
   days, and when its archive ends more than 64 blocks before the newest
   finalized block. Either warning repeats once an hour while it holds, where
   the first used to repeat every minute.
+- JSON-RPC requests share the listener's state instead of copying it for each
+  of them, which took a good part of a small read's CPU time.
 
 ### Fixed
 
