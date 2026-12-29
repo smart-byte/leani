@@ -8,29 +8,36 @@
 //! sources behind it.
 
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
 use async_trait::async_trait;
 use futures::stream;
 use leani_primitives::{
-    BlockFrame, BlockHash, BlockNumber, BlockRange, BlockRef, Capability, CapabilitySet, ChainId,
-    Completeness, FilterScope, Finality, Log, Material, MissingReason, ObjectIdentity, Provenance,
-    SourceId, SourceKind, TrustModel, VerificationCheck, VerificationReport,
+    Address, BlockFrame, BlockHash, BlockNumber, BlockRange, BlockRef, Capability, CapabilitySet,
+    ChainId, Completeness, FilterScope, Finality, Log, Material, MissingReason, ObjectIdentity,
+    Provenance, SourceId, SourceKind, TrustModel, VerificationCheck, VerificationReport,
 };
 use leani_source_api::{
     BlockFrameStream, DataRequest, FinalityModel, HistorySource, Partitioning, SourceBudget,
     SourceChunk, SourceDescriptor, SourceError, SourcePlan,
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     BLOCKS_PER_ERA, CorpusError, EraFile, LOGS_FORMAT, MANIFEST, Manifest, ManifestFile, RangeRead,
-    RecordCache, keys::EraContent,
+    RecordCache,
+    keys::EraContent,
+    v1::{HEADER_CHUNK_BLOCKS, LogUnit},
 };
 
 /// One block's logs, as a logs corpus takes them.
@@ -378,6 +385,26 @@ const CACHE_BYTES: u64 = 64 << 20;
 /// oldest again.
 pub const LOGS_OPEN_FILES: usize = 1_024;
 
+/// Eras one query looks at side by side at most.
+const ERAS_AT_ONCE: usize = 64;
+/// Keys one query looks up before it keeps the units they share once.
+const KEYS_AT_ONCE: usize = 1 << 14;
+/// Key units one query reads before it looks at what they held.
+const UNITS_AT_ONCE: usize = 256;
+
+/// The fewest reads of local files worth a thread of their own: fewer are
+/// done before one wakes.
+const LOCAL_READS_OF_A_THREAD: usize = 16;
+/// The threads all queries read on where reads wait for a mirror, so there
+/// are more of them than cores.
+static READERS: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(ERAS_AT_ONCE)
+        .thread_name(|index| format!("logs-{index}"))
+        .build()
+        .ok()
+});
+
 /// A logs corpus as a history source of logs.
 #[derive(Clone)]
 pub struct LogsSource {
@@ -385,6 +412,8 @@ pub struct LogsSource {
     manifest: Arc<Manifest>,
     location: PathBuf,
     opener: Arc<LogsOpener>,
+    /// Whether the files are on this machine's disk.
+    local: bool,
     cache: Arc<RecordCache>,
     /// The files opened so far, by their place in the manifest: an opened
     /// file keeps its footer, index top and chunk hashes.
@@ -415,7 +444,7 @@ impl LogsSource {
                 SourceError::InvalidPlan(format!("{} has no {MANIFEST}", directory.display()))
             })?;
         let base = directory.to_owned();
-        Self::with_files(
+        let source = Self::with_files(
             id,
             manifest,
             directory.to_owned(),
@@ -424,7 +453,11 @@ impl LogsSource {
                 Ok(file)
             }),
             priority,
-        )
+        )?;
+        Ok(Self {
+            local: true,
+            ..source
+        })
     }
 
     /// The logs corpus `manifest` lists, its files opened by `opener` and
@@ -468,6 +501,7 @@ impl LogsSource {
             manifest: Arc::new(manifest),
             location,
             opener: Arc::from(opener),
+            local: false,
             cache: Arc::new(RecordCache::new(CACHE_BYTES)),
             opened: Arc::new(std::sync::Mutex::new(crate::Lru::new(LOGS_OPEN_FILES))),
         })
@@ -603,7 +637,6 @@ impl LogsSource {
     }
 
     fn open_era(&self, file: &ManifestFile) -> Result<EraFile, SourceError> {
-        let corrupt = |error: CorpusError| SourceError::CorruptFrame(error.to_string());
         let opener = |name: &str| (self.opener)(name);
         let era = EraFile::open_listed(
             &opener,
@@ -632,62 +665,44 @@ impl LogsSource {
         cancellation: &CancellationToken,
         sender: &tokio::sync::mpsc::Sender<BlockFrame>,
     ) -> Result<(), SourceError> {
-        let corrupt = |error: CorpusError| SourceError::CorruptFrame(error.to_string());
         let scope = &partition.scope;
         let era = self.era(partition.index, file)?;
         let stopped = || cancellation.is_cancelled() || sender.is_closed();
         let (from, to) = (range.start().0, range.end().0);
-        let first_topics = scope
-            .topics
-            .iter()
-            .find(|topic| topic.position == 0)
-            .map(|topic| topic.alternatives.clone());
-        // Each log the scope takes counts toward the budget as it is read,
-        // so an emitter's logs past it are never held.
-        let (mut logs, mut held) = (Vec::new(), 0_u64);
-        let topics: Vec<Option<Option<[u8; 32]>>> = match &first_topics {
-            Some(alternatives) => alternatives
-                .iter()
-                .map(|topic| Some(Some(*topic)))
-                .collect(),
-            None => vec![None],
-        };
-        let (resource, limit) = if budget.max_resident_bytes < budget.max_input_bytes {
-            ("resident_bytes", budget.max_resident_bytes)
-        } else {
-            ("input_bytes", budget.max_input_bytes)
-        };
-        for address in &scope.addresses {
-            for topic in &topics {
+        let (mut logs, held) = (Vec::new(), Held::within(budget));
+        let keys = Keys::of(scope);
+        let mut last: Option<LogUnit> = None;
+        for key in 0..keys.len() {
+            if stopped() {
+                return Err(SourceError::Cancelled);
+            }
+            let (emitter, topic) = keys.get(key);
+            let units = era
+                .log_units(emitter, topic, (from, to), &self.cache)
+                .map_err(corrupt)?;
+            for unit in units {
+                // A unit two keys share holds the logs of both.
+                if last.as_ref().is_some_and(|last| last.is(&unit)) {
+                    continue;
+                }
                 if stopped() {
                     return Err(SourceError::Cancelled);
                 }
-                era.for_each_log(address, *topic, (from, to), &self.cache, |block, log| {
-                    if stopped() {
-                        return std::ops::ControlFlow::Break(());
-                    }
-                    if takes(scope, &log) {
-                        held = held.saturating_add(log.estimated_heap_bytes());
-                        if held > limit {
-                            return std::ops::ControlFlow::Break(());
-                        }
-                        logs.push((block, log));
-                    }
-                    std::ops::ControlFlow::Continue(())
-                })
-                .map_err(corrupt)?;
-                if held > limit {
-                    return Err(SourceError::BudgetExceeded {
-                        resource,
-                        limit,
-                        observed: held,
-                    });
-                }
+                let read = era
+                    .logs_in(
+                        &unit,
+                        Some(&self.cache),
+                        |emitter, topic| keys.hold(emitter, topic),
+                        |topics, data| takes(scope, topics) && held.take_log(topics, data),
+                    )
+                    .map_err(corrupt)?;
+                held.check()?;
+                logs.extend(read);
+                last = Some(unit);
             }
         }
-        logs.sort_unstable_by_key(|(block, log)| (*block, log.log_index));
-        logs.dedup_by_key(|(block, log)| (*block, log.log_index));
-        let mut input_bytes = 0_u64;
+        in_order(file, &mut logs)?;
+        let mut sent = Sent { budget, bytes: 0 };
         let mut logs = logs.into_iter().peekable();
         for number in from..=to {
             if stopped() {
@@ -700,9 +715,7 @@ impl LogsSource {
             let (hash, parent_hash, timestamp) = era
                 .block(number, &self.cache)
                 .map_err(corrupt)?
-                .ok_or_else(|| {
-                SourceError::CorruptFrame(format!("{} lacks block {number}", file.name))
-            })?;
+                .ok_or_else(|| lacks_block(file, number))?;
             let frame = self.frame(
                 file,
                 range,
@@ -711,22 +724,7 @@ impl LogsSource {
                 (hash, parent_hash, timestamp),
                 block_logs,
             );
-            let bytes = frame.estimated_heap_bytes();
-            if bytes > budget.max_frame_bytes {
-                return Err(SourceError::BudgetExceeded {
-                    resource: "frame_bytes",
-                    limit: budget.max_frame_bytes,
-                    observed: bytes,
-                });
-            }
-            input_bytes = input_bytes.saturating_add(bytes);
-            if input_bytes > budget.max_input_bytes {
-                return Err(SourceError::BudgetExceeded {
-                    resource: "input_bytes",
-                    limit: budget.max_input_bytes,
-                    observed: input_bytes,
-                });
-            }
+            sent.add(&frame)?;
             if sender.blocking_send(frame).is_err() {
                 return Ok(());
             }
@@ -791,15 +789,158 @@ impl LogsSource {
     }
 }
 
-/// Whether `scope`, a request's, takes `log`, of one of its emitters: its
-/// topics match each position the scope constrains. A log without a topic
-/// at a constrained position does not match.
-fn takes(scope: &FilterScope, log: &Log) -> bool {
+/// Whether `scope`, a request's, takes a log with `topics` of one of its
+/// emitters: they match each position the scope constrains. A log without a
+/// topic at a constrained position does not match.
+fn takes(scope: &FilterScope, topics: &[[u8; 32]]) -> bool {
     scope.topics.iter().all(|topic| {
-        log.topics
+        topics
             .get(usize::from(topic.position))
             .is_some_and(|value| topic.alternatives.contains(value))
     })
+}
+
+/// What a scope takes by a logs file's keys, in their order: each emitter it
+/// names with every first topic it takes.
+struct Keys {
+    emitters: Vec<Address>,
+    /// None takes any, and logs without one.
+    topics: Option<Vec<[u8; 32]>>,
+}
+
+impl Keys {
+    fn of(scope: &FilterScope) -> Self {
+        fn sorted<T: Copy + Ord>(of: &[T]) -> Vec<T> {
+            let mut of = of.to_vec();
+            of.sort_unstable();
+            of.dedup();
+            of
+        }
+        let first = scope.topics.iter().find(|topic| topic.position == 0);
+        Self {
+            emitters: sorted(&scope.addresses),
+            topics: first.map(|topic| sorted(&topic.alternatives)),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.emitters.len() * self.topics.as_ref().map_or(1, Vec::len)
+    }
+
+    fn get(&self, at: usize) -> (&Address, Option<&[u8; 32]>) {
+        match &self.topics {
+            Some(topics) => (
+                &self.emitters[at / topics.len()],
+                Some(&topics[at % topics.len()]),
+            ),
+            None => (&self.emitters[at], None),
+        }
+    }
+
+    fn hold(&self, emitter: &Address, topic: Option<&[u8; 32]>) -> bool {
+        self.emitters.binary_search(emitter).is_ok()
+            && (self.topics.as_ref())
+                .is_none_or(|topics| topic.is_some_and(|topic| topics.binary_search(topic).is_ok()))
+    }
+}
+
+/// The bytes of logs a read holds, against those it may.
+struct Held {
+    resource: &'static str,
+    limit: u64,
+    bytes: AtomicU64,
+}
+
+impl Held {
+    fn within(budget: SourceBudget) -> Self {
+        let (resource, limit) = if budget.max_resident_bytes < budget.max_input_bytes {
+            ("resident_bytes", budget.max_resident_bytes)
+        } else {
+            ("input_bytes", budget.max_input_bytes)
+        };
+        Self {
+            resource,
+            limit,
+            bytes: AtomicU64::new(0),
+        }
+    }
+
+    /// Whether the read may hold `bytes` more. Once it may not,
+    /// [`Self::check`] fails.
+    fn take(&self, bytes: u64) -> bool {
+        let before = self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        before.saturating_add(bytes) <= self.limit
+    }
+
+    fn take_log(&self, topics: &[[u8; 32]], data: &[u8]) -> bool {
+        self.take(Log::heap_bytes_with(topics.len(), data.len()))
+    }
+
+    fn give_back(&self, logs: impl Iterator<Item = (u64, Log)>) {
+        let bytes = logs.map(|(_, log)| log.estimated_heap_bytes()).sum();
+        self.bytes.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
+    fn check(&self) -> Result<(), SourceError> {
+        let observed = self.bytes.load(Ordering::Relaxed);
+        if observed > self.limit {
+            return Err(SourceError::BudgetExceeded {
+                resource: self.resource,
+                limit: self.limit,
+                observed,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The bytes of the frames a read hands on, against its budget.
+struct Sent {
+    budget: SourceBudget,
+    bytes: u64,
+}
+
+impl Sent {
+    fn add(&mut self, frame: &BlockFrame) -> Result<(), SourceError> {
+        let bytes = frame.estimated_heap_bytes();
+        self.bytes = self.bytes.saturating_add(bytes);
+        for (resource, limit, observed) in [
+            ("frame_bytes", self.budget.max_frame_bytes, bytes),
+            ("input_bytes", self.budget.max_input_bytes, self.bytes),
+        ] {
+            if observed > limit {
+                return Err(SourceError::BudgetExceeded {
+                    resource,
+                    limit,
+                    observed,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Where a log is in a chain, as no other is.
+fn place((block, log): &(u64, Log)) -> (u64, u32) {
+    (*block, log.log_index)
+}
+
+/// Put `logs`, `file`'s, in the chain's order.
+fn in_order(file: &ManifestFile, logs: &mut [(u64, Log)]) -> Result<(), SourceError> {
+    logs.sort_unstable_by_key(place);
+    let twice = logs
+        .windows(2)
+        .find(|pair| place(&pair[0]) == place(&pair[1]));
+    match twice {
+        Some(pair) => {
+            let (block, index) = place(&pair[0]);
+            Err(SourceError::CorruptFrame(format!(
+                "{} holds two logs {index} of block {block}",
+                file.name
+            )))
+        }
+        None => Ok(()),
+    }
 }
 
 /// What one chunk reads: its file and the request's scope.
@@ -867,25 +1008,333 @@ impl LogsSource {
     }
 }
 
+impl LogsSource {
+    /// The fewest reads a query gives a thread of their own.
+    fn reads_of_a_thread(&self) -> usize {
+        if self.local {
+            LOCAL_READS_OF_A_THREAD
+        } else {
+            1
+        }
+    }
+
+    /// The files that hold `range`, by their place in the manifest, each
+    /// with its part of the range.
+    fn parts(&self, range: BlockRange) -> Result<Vec<(usize, BlockRange)>, SourceError> {
+        let part = |first, last| {
+            BlockRange::new(BlockNumber(first), BlockNumber(last))
+                .map_err(|error| SourceError::InvalidPlan(error.to_string()))
+        };
+        let files = self.manifest.files.iter().enumerate();
+        let mut next = range.start().0;
+        let mut parts = Vec::new();
+        for (index, file) in files.skip_while(|(_, file)| file.last_block < range.start().0) {
+            if file.first_block > next {
+                break;
+            }
+            let last = file.last_block.min(range.end().0);
+            parts.push((index, part(next, last)?));
+            if last == range.end().0 {
+                return Ok(parts);
+            }
+            next = last + 1;
+        }
+        Err(SourceError::MissingRange(part(next, range.end().0)?))
+    }
+
+    /// The frames [`HistorySource::matching_logs`] answers with.
+    fn find(
+        &self,
+        request: &DataRequest,
+        most: usize,
+        budget: SourceBudget,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<BlockFrame>, SourceError> {
+        let scope = self.scope(request)?;
+        let query = Query {
+            source: self,
+            keys: Keys::of(&scope),
+            scope,
+            range: request.range,
+            held: Held::within(budget),
+            cancellation,
+        };
+        let parts = self.parts(request.range)?;
+        let (mut parts, mut next) = (parts.as_slice(), 2);
+        let (mut frames, mut found) = (Vec::new(), 0);
+        let (mut sent, mut before) = (Sent { budget, bytes: 0 }, None);
+        while !parts.is_empty() && found <= most {
+            let (now, later) = parts.split_at(parts.len().min(next));
+            // The longer the query finds little, the more eras it looks at.
+            (parts, next) = (later, (next * 4).min(ERAS_AT_ONCE));
+            let eras: Vec<QueryEra> = now
+                .par_iter()
+                .with_min_len(self.reads_of_a_thread())
+                .map(|(index, range)| {
+                    query.running()?;
+                    let file = &self.manifest.files[*index];
+                    let logs = self.era(*index, file)?;
+                    Ok(QueryEra {
+                        file,
+                        range: *range,
+                        logs,
+                    })
+                })
+                .collect::<Result<_, SourceError>>()?;
+            for QueryEra { file, logs, .. } in &eras {
+                let parent = logs.first_parent();
+                if (before.replace(file.last_hash)).is_some_and(|before| before != parent) {
+                    return Err(SourceError::CorruptFrame(format!(
+                        "{} does not follow the file before it",
+                        file.name
+                    )));
+                }
+            }
+            let mut blocks = Vec::new();
+            for (era, mut logs) in eras.iter().zip(query.logs(&eras, most - found)?) {
+                if found > most {
+                    break;
+                }
+                in_order(era.file, &mut logs)?;
+                logs.truncate((most - found).saturating_add(1));
+                found += logs.len();
+                let mut by_block: BTreeMap<u64, Vec<Log>> = BTreeMap::new();
+                if era.range.start() == request.range.start() {
+                    by_block.insert(era.range.start().0, Vec::new());
+                }
+                // A file's last block vouches for all of its blocks.
+                if found <= most {
+                    by_block.insert(era.range.end().0, Vec::new());
+                }
+                for (block, log) in logs {
+                    by_block.entry(block).or_default().push(log);
+                }
+                blocks.extend((by_block.into_iter()).map(|(number, logs)| (era, number, logs)));
+            }
+            for frame in query.frames(blocks)? {
+                sent.add(&frame)?;
+                frames.push(frame);
+            }
+        }
+        query.running()?;
+        Ok(frames)
+    }
+}
+
+/// An era a query looks at, with the part of the query's range it holds.
+struct QueryEra<'a> {
+    file: &'a ManifestFile,
+    range: BlockRange,
+    logs: Arc<EraFile>,
+}
+
+/// An era and a key of a query, by their order in it.
+type Place = (usize, usize);
+
+/// A query for matching logs, with what it took so far.
+struct Query<'a> {
+    source: &'a LogsSource,
+    scope: FilterScope,
+    keys: Keys,
+    range: BlockRange,
+    /// The logs it took and its frames' copies of the scope.
+    held: Held,
+    cancellation: &'a CancellationToken,
+}
+
+impl Query<'_> {
+    fn running(&self) -> Result<(), SourceError> {
+        if self.cancellation.is_cancelled() {
+            return Err(SourceError::Cancelled);
+        }
+        Ok(())
+    }
+
+    /// The units of `eras` that may hold logs the query takes, each once,
+    /// with its era and the last key that asks for it, by era and key: the
+    /// units of a first topic come in block order.
+    fn units(&self, eras: &[QueryEra<'_>]) -> Result<Vec<(Place, LogUnit)>, SourceError> {
+        let range = (self.range.start().0, self.range.end().0);
+        let pairs = eras.len() * self.keys.len();
+        let mut units: Vec<(Place, LogUnit)> = Vec::new();
+        for first in (0..pairs).step_by(KEYS_AT_ONCE) {
+            let found = (first..pairs.min(first + KEYS_AT_ONCE))
+                .into_par_iter()
+                .with_min_len(self.source.reads_of_a_thread())
+                .map(|at| {
+                    self.running()?;
+                    let (era, key) = (at / self.keys.len(), at % self.keys.len());
+                    let (emitter, topic) = self.keys.get(key);
+                    let units = (eras[era].logs)
+                        .log_units(emitter, topic, range, &self.source.cache)
+                        .map_err(corrupt)?;
+                    Ok(((era, key), units))
+                })
+                .collect::<Result<Vec<_>, SourceError>>()?;
+            for (place, unit) in found
+                .into_iter()
+                .flat_map(|(place, units)| units.into_iter().map(move |unit| (place, unit)))
+            {
+                // Keys next to each other share a unit.
+                match units.last_mut() {
+                    Some((last, same)) if last.0 == place.0 && same.is(&unit) => *last = place,
+                    _ => units.push((place, unit)),
+                }
+            }
+        }
+        Ok(units)
+    }
+
+    /// The logs `eras` hold for the query, in no order, of the first eras
+    /// that hold more than `most` of them or of all. An era may lack logs
+    /// that come after its first `most` and one more.
+    fn logs(
+        &self,
+        eras: &[QueryEra<'_>],
+        most: usize,
+    ) -> Result<Vec<Vec<(u64, Log)>>, SourceError> {
+        let units = self.units(eras)?;
+        // A scan of many units would push out everything else kept.
+        let cache = (units.len() <= UNITS_AT_ONCE).then_some(&*self.source.cache);
+        let mut logs: Vec<Vec<(u64, Log)>> = vec![Vec::new(); eras.len()];
+        let mut left = units.as_slice();
+        let (mut current, mut taken) = ((0, 0), 0);
+        loop {
+            // Later units of a first topic hold later blocks' logs: past
+            // `most` of them the rest changes nothing.
+            if taken > most {
+                let same = left.partition_point(|(place, _)| *place <= current);
+                left = &left[same..];
+            }
+            let Some(((next, _), _)) = left.first() else {
+                break;
+            };
+            if logs[..*next].iter().map(Vec::len).sum::<usize>() > most {
+                logs.truncate(*next);
+                break;
+            }
+            let (now, later) = left.split_at(left.len().min(UNITS_AT_ONCE));
+            left = later;
+            let read = now
+                .par_iter()
+                .with_min_len(self.source.reads_of_a_thread())
+                .map(|(place, unit)| {
+                    self.running()?;
+                    let logs = (eras[place.0].logs)
+                        .logs_in(
+                            unit,
+                            cache,
+                            |emitter, topic| self.keys.hold(emitter, topic),
+                            |topics, data| {
+                                takes(&self.scope, topics) && self.held.take_log(topics, data)
+                            },
+                        )
+                        .map_err(corrupt)?;
+                    self.held.check()?;
+                    Ok((*place, logs))
+                })
+                .collect::<Result<Vec<_>, SourceError>>()?;
+            for (place, read) in read {
+                if place != current {
+                    (current, taken) = (place, 0);
+                }
+                if let (emitter, Some(topic)) = self.keys.get(place.1) {
+                    taken += (read.iter())
+                        .filter(|(_, log)| {
+                            log.address == *emitter && log.topics.first() == Some(topic)
+                        })
+                        .count();
+                }
+                let logs = &mut logs[place.0];
+                logs.extend(read);
+                // The first ones by block and log index are all it takes.
+                if most < logs.len() / 2 {
+                    logs.select_nth_unstable_by_key(most, self::place);
+                    self.held.give_back(logs.drain(most + 1..));
+                }
+            }
+        }
+        Ok(logs)
+    }
+
+    /// A frame of each of `blocks`, by era and number, with its logs.
+    fn frames(
+        &self,
+        blocks: Vec<(&QueryEra<'_>, u64, Vec<Log>)>,
+    ) -> Result<Vec<BlockFrame>, SourceError> {
+        let topics = self.scope.topics.iter();
+        let scope = 20 * self.scope.addresses.len()
+            + 32 * topics.map(|topic| topic.alternatives.len()).sum::<usize>();
+        self.held.take((blocks.len() * scope) as u64);
+        self.held.check()?;
+        // Of blocks that share a chunk of headers one brings it in.
+        let chunk = |(era, number, _): &(&QueryEra<'_>, u64, _)| {
+            let first = era.file.first_block;
+            (first, (number - first) / HEADER_CHUNK_BLOCKS as u64)
+        };
+        let chunks: Vec<_> = blocks
+            .chunk_by(|one, other| chunk(one) == chunk(other))
+            .collect();
+        let headers = chunks
+            .par_iter()
+            .with_min_len(self.source.reads_of_a_thread())
+            .map(|blocks| {
+                self.running()?;
+                let header = |(era, number, _): &(&QueryEra<'_>, u64, _)| {
+                    let header = era.logs.block(*number, &self.source.cache);
+                    (header.map_err(corrupt)?).ok_or_else(|| lacks_block(era.file, *number))
+                };
+                blocks.iter().map(header).collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Result<Vec<_>, SourceError>>()?;
+        Ok((blocks.into_iter().zip(headers.into_iter().flatten()))
+            .map(|((era, number, logs), header)| {
+                (self.source).frame(era.file, era.range, &self.scope, number, header, logs)
+            })
+            .collect())
+    }
+}
+
+#[expect(clippy::needless_pass_by_value, reason = "a `map_err` argument")]
+fn corrupt(error: CorpusError) -> SourceError {
+    SourceError::CorruptFrame(error.to_string())
+}
+
+fn lacks_block(file: &ManifestFile, number: u64) -> SourceError {
+    SourceError::CorruptFrame(format!("{} lacks block {number}", file.name))
+}
+
 #[async_trait]
 impl HistorySource for LogsSource {
     fn descriptor(&self) -> &SourceDescriptor {
         &self.descriptor
     }
 
+    async fn matching_logs(
+        &self,
+        request: &DataRequest,
+        most: usize,
+        budget: SourceBudget,
+        cancellation: CancellationToken,
+    ) -> Result<Option<Vec<BlockFrame>>, SourceError> {
+        let budget = budget.validate()?;
+        let (source, request) = (self.clone(), request.clone());
+        let find = move || source.find(&request, most, budget, &cancellation);
+        let readers = if self.local { None } else { READERS.as_ref() };
+        tokio::task::spawn_blocking(move || match readers {
+            Some(readers) => readers.install(find),
+            None => find(),
+        })
+        .await
+        .map_err(|error| SourceError::Unavailable(error.to_string()))?
+        .map(Some)
+    }
+
     async fn plan(&self, request: &DataRequest) -> Result<SourcePlan, SourceError> {
         let scope = self.scope(request)?;
         let mut chunks = Vec::new();
         let mut estimated_bytes = 0_u64;
-        let mut next = request.range.start().0;
-        for (index, file) in self.manifest.files.iter().enumerate() {
-            if file.last_block < next || file.first_block > request.range.end().0 {
-                continue;
-            }
-            if file.first_block > next {
-                break;
-            }
-            let end = file.last_block.min(request.range.end().0);
+        for (index, range) in self.parts(request.range)? {
             let partition = postcard::to_allocvec(&Partition {
                 index,
                 scope: scope.clone(),
@@ -893,24 +1342,13 @@ impl HistorySource for LogsSource {
             .map_err(|error| SourceError::InvalidPlan(format!("logs chunk: {error}")))?;
             chunks.push(SourceChunk {
                 source_id: self.descriptor.id.clone(),
-                range: BlockRange::new(BlockNumber(next), BlockNumber(end))
-                    .map_err(|error| SourceError::InvalidPlan(error.to_string()))?,
+                range,
                 partition,
                 schema_version: self.descriptor.schema_version.clone(),
                 expected_parent: None,
                 estimated_bytes: None,
             });
-            estimated_bytes = estimated_bytes.saturating_add(file.bytes / 64);
-            next = end + 1;
-            if next > request.range.end().0 {
-                break;
-            }
-        }
-        if next <= request.range.end().0 {
-            return Err(SourceError::MissingRange(
-                BlockRange::new(BlockNumber(next), request.range.end())
-                    .map_err(|error| SourceError::InvalidPlan(error.to_string()))?,
-            ));
+            estimated_bytes = estimated_bytes.saturating_add(self.manifest.files[index].bytes / 64);
         }
         let plan = SourcePlan {
             source_id: self.descriptor.id.clone(),
@@ -982,5 +1420,43 @@ impl HistorySource for LogsSource {
                 Ok(None)
             },
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two groups may each hold a log at one place, which no chain has.
+    #[test]
+    fn a_file_with_two_logs_at_one_place_is_refused() {
+        let file = ManifestFile {
+            name: "logs".to_owned(),
+            first_block: 0,
+            last_block: 9,
+            last_hash: alloy_primitives::B256::ZERO,
+            bytes: 1,
+            root: alloy_primitives::B256::ZERO,
+            content_root: None,
+            sidecar: None,
+            reads: None,
+        };
+        let log = |emitter: u8, log_index| Log {
+            address: Address::new([emitter; 20]),
+            topics: Vec::new(),
+            data: Vec::new(),
+            transaction_hash: None,
+            transaction_index: 0,
+            log_index,
+        };
+        let mut logs = vec![(2, log(1, 0)), (1, log(1, 1)), (1, log(2, 0))];
+        in_order(&file, &mut logs).expect("each at its own place");
+        assert_eq!(
+            logs.iter().map(place).collect::<Vec<_>>(),
+            [(1, 0), (1, 1), (2, 0)]
+        );
+        logs.push((1, log(3, 1)));
+        let refused = in_order(&file, &mut logs).expect_err("two at one place");
+        assert!(refused.to_string().contains("two logs 1 of block 1"));
     }
 }

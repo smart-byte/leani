@@ -8,7 +8,8 @@ use leani_primitives::{
 };
 use leani_retro_bal::{BLOCKS_PER_ERA, LogBlock, LogsSource, LogsWriter};
 use leani_source_api::{
-    DataRequest, FieldProjection, FilterSet, HistorySource as _, SourceBudget, VerificationPolicy,
+    DataRequest, FieldProjection, FilterSet, HistorySource as _, SourceBudget, SourceError,
+    VerificationPolicy,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -97,26 +98,54 @@ fn request(from: u64, to: u64, scope: FilterScope) -> DataRequest {
     }
 }
 
+const BUDGET: SourceBudget = SourceBudget {
+    max_input_bytes: 64 << 20,
+    max_frame_bytes: 1 << 20,
+    max_frames: 1_024,
+    max_buffered_frames: 16,
+    max_in_flight_requests: 1,
+    temporary_disk_bytes: 1,
+    max_resident_bytes: 64 << 20,
+};
+
 async fn frames(source: &LogsSource, request: &DataRequest) -> Vec<BlockFrame> {
     let plan = source.plan(request).await.expect("plan");
     let mut frames = Vec::new();
     for chunk in &plan.chunks {
-        let budget = SourceBudget {
-            max_input_bytes: 64 << 20,
-            max_frame_bytes: 1 << 20,
-            max_frames: 1_024,
-            max_buffered_frames: 16,
-            max_in_flight_requests: 1,
-            temporary_disk_bytes: 1,
-            max_resident_bytes: 64 << 20,
-        };
         let stream = source
-            .open(chunk, budget, CancellationToken::new())
+            .open(chunk, BUDGET, CancellationToken::new())
             .await
             .expect("open");
         frames.extend(stream.try_collect::<Vec<_>>().await.expect("frames"));
     }
+    let ends = [request.range.start(), request.range.end()];
+    let told: Vec<_> = (frames.iter())
+        .filter(|frame| {
+            let number = frame.block.number;
+            ends.contains(&number)
+                || (number.0 + 1).is_multiple_of(BLOCKS_PER_ERA)
+                || !logs_of(&[(*frame).clone()]).is_empty()
+        })
+        .cloned()
+        .collect();
+    assert_eq!(
+        matching(source, request, usize::MAX, BUDGET)
+            .await
+            .expect("matching"),
+        told,
+        "a query's answer is the frames that hold a match, the ends and each file's last"
+    );
     frames
+}
+
+async fn matching(
+    source: &LogsSource,
+    request: &DataRequest,
+    most: usize,
+    budget: SourceBudget,
+) -> Result<Vec<BlockFrame>, SourceError> {
+    let frames = source.matching_logs(request, most, budget, CancellationToken::new());
+    Ok(frames.await?.expect("a logs corpus answers queries"))
 }
 
 fn logs_of(frames: &[BlockFrame]) -> Vec<(u64, Log)> {
@@ -191,7 +220,7 @@ async fn logs_enforce_the_frame_count_frame_size_and_resident_budgets() {
             Err(error) => Err(error),
         };
         assert!(
-            matches!(result, Err(leani_source_api::SourceError::BudgetExceeded {
+            matches!(result, Err(SourceError::BudgetExceeded {
             resource: actual, limit, observed
         }) if actual == resource && observed > limit),
             "{resource}: {result:?}"
@@ -212,7 +241,7 @@ async fn logs_enforce_the_frame_count_frame_size_and_resident_budgets() {
     cancel.cancel();
     assert!(matches!(
         stream.try_collect::<Vec<_>>().await,
-        Err(leani_source_api::SourceError::Cancelled)
+        Err(SourceError::Cancelled)
     ));
 }
 
@@ -309,11 +338,190 @@ async fn a_logs_corpus_answers_an_emitters_logs_across_eras() {
     );
 }
 
-/// A file read through it counts the bytes it takes.
+/// A block's logs for [`a_query_ends_at_its_limits`]: one that fills a unit,
+/// so one key's take more units than a query reads at once, and in some
+/// blocks two small ones.
+fn mixed_logs(number: u64) -> Vec<Log> {
+    let log = |address, topic, data, index| Log {
+        address,
+        topics: vec![topic],
+        data,
+        transaction_hash: Some(TransactionHash::new(word(number))),
+        transaction_index: 0,
+        log_index: index,
+    };
+    let mut logs = vec![log(TOKEN, TRANSFER, vec![7; 16 << 10], 0)];
+    if number.is_multiple_of(3) {
+        logs.push(log(TOKEN, SWAP, Vec::new(), 1));
+    }
+    if number.is_multiple_of(5) {
+        logs.push(log(POOL, SWAP, Vec::new(), 2));
+    }
+    logs
+}
+
+/// A query stops after the logs it may answer with and one more, the first
+/// ones by block, whichever key and era hold them, and before it holds more
+/// bytes than it may.
+#[tokio::test]
+async fn a_query_ends_at_its_limits() {
+    let (first, last) = (BLOCKS_PER_ERA - 300, BLOCKS_PER_ERA + 300);
+    let directory = tempfile::tempdir().expect("directory");
+    let mut writer = LogsWriter::open(directory.path(), "mainnet", 1).expect("writer");
+    for number in first..=last {
+        writer
+            .push(&LogBlock {
+                number,
+                hash: hash(number),
+                parent_hash: hash(number - 1),
+                timestamp: number,
+                state_root: BlockHash::ZERO,
+                logs: mixed_logs(number),
+            })
+            .expect("push");
+    }
+    writer.flush().expect("flush");
+    let source =
+        LogsSource::open(SourceId::new("logs").expect("id"), directory.path(), 1).expect("source");
+    let scope = |addresses: &[Address], topics: &[[u8; 32]]| FilterScope {
+        addresses: addresses.to_vec(),
+        topics: (!topics.is_empty())
+            .then(|| TopicFilter {
+                position: 0,
+                alternatives: topics.to_vec(),
+            })
+            .into_iter()
+            .collect(),
+        ..FilterScope::default()
+    };
+    let (from, to) = (first + 7, last - 7);
+    for scope in [
+        scope(&[TOKEN], &[TRANSFER]),
+        scope(&[TOKEN], &[]),
+        scope(&[POOL, TOKEN], &[SWAP, TRANSFER]),
+        scope(&[POOL, TOKEN], &[SWAP]),
+    ] {
+        let all: Vec<(u64, Log)> = (from..=to)
+            .flat_map(|number| mixed_logs(number).into_iter().map(move |log| (number, log)))
+            .filter(|(_, log)| {
+                scope.addresses.contains(&log.address)
+                    && (scope.topics.iter())
+                        .all(|topic| topic.alternatives.contains(&log.topics[0]))
+            })
+            .collect();
+        let query = request(from, to, scope.clone());
+        for most in [0, 1, 100, 270, 400, all.len() - 1, all.len(), usize::MAX] {
+            let answered = matching(&source, &query, most, BUDGET)
+                .await
+                .expect("answer");
+            let expected = &all[..all.len().min(most.saturating_add(1))];
+            assert!(logs_of(&answered) == expected, "{scope:?} up to {most}");
+            let ends = answered.last().expect("a frame").block.number.0;
+            let stopped = expected.get(most).map_or(to, |(number, _)| *number);
+            assert_eq!(ends, stopped, "{scope:?} up to {most}: the last block");
+        }
+        let limit = 1 << 14;
+        for (resource, budget) in [
+            (
+                "resident_bytes",
+                SourceBudget {
+                    max_resident_bytes: limit,
+                    ..BUDGET
+                },
+            ),
+            (
+                "input_bytes",
+                SourceBudget {
+                    max_input_bytes: limit,
+                    ..BUDGET
+                },
+            ),
+        ] {
+            assert!(
+                matches!(
+                    matching(&source, &query, usize::MAX, budget).await,
+                    Err(SourceError::BudgetExceeded { resource: of, observed, .. })
+                        if of == resource && observed > limit
+                ),
+                "{scope:?}: {resource}"
+            );
+        }
+    }
+    // One block's logs pass a frame's budget, not the answer's.
+    let query = request(from, from, scope(&[TOKEN], &[TRANSFER]));
+    let budget = SourceBudget {
+        max_frame_bytes: 1 << 14,
+        ..BUDGET
+    };
+    assert!(matches!(
+        matching(&source, &query, usize::MAX, budget).await,
+        Err(SourceError::BudgetExceeded {
+            resource: "frame_bytes",
+            ..
+        })
+    ));
+    let past = request(first, last + 1, scope(&[TOKEN], &[]));
+    assert!(matches!(
+        matching(&source, &past, 1, BUDGET).await,
+        Err(SourceError::MissingRange(range)) if range == BlockRange::single(BlockNumber(last + 1))
+    ));
+}
+
+/// Keys next to each other share a unit, which a query reads and counts
+/// once: one that names many contracts and topics without a log is no larger
+/// for them.
+#[tokio::test]
+async fn a_unit_many_keys_share_is_read_once() {
+    let directory = tempfile::tempdir().expect("directory");
+    let mut writer = LogsWriter::open(directory.path(), "mainnet", 1).expect("writer");
+    // Data that does not compress, so the unit takes as many bytes.
+    let data: Vec<u8> = (0..512)
+        .flat_map(|n| alloy_primitives::keccak256(word(n)).0)
+        .collect();
+    writer
+        .push(&LogBlock {
+            number: 1,
+            hash: hash(1),
+            parent_hash: hash(0),
+            timestamp: 1,
+            state_root: BlockHash::ZERO,
+            logs: vec![Log {
+                address: TOKEN,
+                topics: vec![TRANSFER],
+                data,
+                transaction_hash: Some(TransactionHash::new(word(1))),
+                transaction_index: 0,
+                log_index: 0,
+            }],
+        })
+        .expect("push");
+    writer.flush().expect("flush");
+    let source =
+        LogsSource::open(SourceId::new("logs").expect("id"), directory.path(), 1).expect("source");
+    let other = |n: u16| {
+        let mut address = [0; 20];
+        address[..2].copy_from_slice(&n.to_be_bytes());
+        Address::new(address)
+    };
+    let scope = FilterScope {
+        addresses: (0..300).map(other).chain([TOKEN]).collect(),
+        topics: vec![TopicFilter {
+            position: 0,
+            alternatives: (0..250).map(word).chain([TRANSFER]).collect(),
+        }],
+        ..FilterScope::default()
+    };
+    let answered = matching(&source, &request(1, 1, scope), usize::MAX, BUDGET).await;
+    assert_eq!(logs_of(&answered.expect("answer")).len(), 1);
+}
+
+/// A file read through it counts the bytes it takes, and cancels a query
+/// once it took more than `most`.
 #[derive(Debug)]
 struct Counted {
     file: std::fs::File,
     bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    cancels: Option<(u64, CancellationToken)>,
 }
 
 impl leani_retro_bal::RangeRead for Counted {
@@ -322,10 +530,46 @@ impl leani_retro_bal::RangeRead for Counted {
     }
 
     fn read_exact_at(&self, buffer: &mut [u8], offset: u64) -> std::io::Result<()> {
-        self.bytes
+        let before = self
+            .bytes
             .fetch_add(buffer.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        if let Some((most, query)) = &self.cancels
+            && before + buffer.len() as u64 > *most
+        {
+            query.cancel();
+        }
         leani_retro_bal::RangeRead::read_exact_at(&self.file, buffer, offset)
     }
+}
+
+/// The logs corpus in `directory` read through [`Counted`] files, and the
+/// bytes they took so far.
+fn counted(
+    directory: &std::path::Path,
+    cancels: Option<(u64, CancellationToken)>,
+) -> (LogsSource, std::sync::Arc<std::sync::atomic::AtomicU64>) {
+    let manifest = leani_retro_bal::Manifest::read_logs(directory)
+        .expect("manifest")
+        .expect("a manifest");
+    let bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (base, counter) = (directory.to_owned(), bytes.clone());
+    let source = LogsSource::with_files(
+        SourceId::new("logs").expect("id"),
+        manifest,
+        directory.to_owned(),
+        Box::new(move |name| {
+            let file: std::sync::Arc<dyn leani_retro_bal::RangeRead> =
+                std::sync::Arc::new(Counted {
+                    file: std::fs::File::open(base.join(name))?,
+                    bytes: counter.clone(),
+                    cancels: cancels.clone(),
+                });
+            Ok(file)
+        }),
+        1,
+    )
+    .expect("source");
+    (source, bytes)
 }
 
 /// An emitter whose logs fill many units answers a query for one block's
@@ -363,24 +607,7 @@ async fn a_busy_emitters_logs_of_one_block_take_its_fragments_only() {
             .expect("push");
     }
     writer.flush().expect("flush");
-    let manifest = writer.manifest().clone();
-    let bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let (base, counter) = (directory.path().to_owned(), bytes.clone());
-    let source = LogsSource::with_files(
-        SourceId::new("logs").expect("id"),
-        manifest,
-        directory.path().to_owned(),
-        Box::new(move |name| {
-            let file: std::sync::Arc<dyn leani_retro_bal::RangeRead> =
-                std::sync::Arc::new(Counted {
-                    file: std::fs::File::open(base.join(name))?,
-                    bytes: counter.clone(),
-                });
-            Ok(file)
-        }),
-        1,
-    )
-    .expect("source");
+    let (source, bytes) = counted(directory.path(), None);
     let block = first + 1_234;
     let only = request(
         block,
@@ -407,6 +634,175 @@ async fn a_busy_emitters_logs_of_one_block_take_its_fragments_only() {
         read * 10 < file_bytes,
         "one block's logs took {read} of the corpus's {file_bytes} bytes"
     );
+}
+
+/// A query reads on only as long as it may answer with more, and not once
+/// its caller is gone.
+#[tokio::test]
+async fn a_query_reads_no_more_than_its_answer_takes() {
+    let directory = tempfile::tempdir().expect("directory");
+    let mut writer = LogsWriter::open(directory.path(), "mainnet", 1).expect("writer");
+    // The end of an era, a whole one and the start of a third, with a log
+    // that fills a unit in every thirteenth block.
+    let (first, last) = (BLOCKS_PER_ERA - 80, 2 * BLOCKS_PER_ERA + 80);
+    let marked = |number: u64| number.is_multiple_of(13);
+    for number in first..=last {
+        let mut state = number;
+        let data = std::iter::repeat_with(|| {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            u32::try_from(state >> 32).expect("half").to_be_bytes()
+        });
+        let log = marked(number).then(|| Log {
+            address: TOKEN,
+            topics: vec![TRANSFER],
+            data: data.take(4 << 10).flatten().collect(),
+            transaction_hash: Some(TransactionHash::new(word(number))),
+            transaction_index: 0,
+            log_index: 0,
+        });
+        writer
+            .push(&LogBlock {
+                number,
+                hash: hash(number),
+                parent_hash: hash(number - 1),
+                timestamp: number,
+                state_root: BlockHash::ZERO,
+                logs: log.into_iter().collect(),
+            })
+            .expect("push");
+    }
+    writer.flush().expect("flush");
+    let query = request(
+        first,
+        last,
+        FilterScope {
+            addresses: vec![TOKEN],
+            topics: vec![TopicFilter {
+                position: 0,
+                alternatives: vec![TRANSFER],
+            }],
+            ..FilterScope::default()
+        },
+    );
+    let log_bytes = 16 << 10;
+    let all = (first..=last).filter(|number| marked(*number)).count();
+    for (most, units) in [(3, 300), (300, 560), (usize::MAX, 700)] {
+        let (source, bytes) = counted(directory.path(), None);
+        let answered = matching(&source, &query, most, BUDGET).await;
+        let logs = logs_of(&answered.expect("answer")).len();
+        assert_eq!(logs, all.min(most.saturating_add(1)));
+        let read = bytes.load(std::sync::atomic::Ordering::Relaxed) / log_bytes;
+        assert!(
+            (logs as u64..units).contains(&read),
+            "{read} units' bytes for {logs} logs"
+        );
+    }
+
+    let caller = CancellationToken::new();
+    let (source, bytes) = counted(directory.path(), Some((20 * log_bytes, caller.clone())));
+    assert!(matches!(
+        source
+            .matching_logs(&query, usize::MAX, BUDGET, caller)
+            .await,
+        Err(SourceError::Cancelled)
+    ));
+    let read = bytes.load(std::sync::atomic::Ordering::Relaxed) / log_bytes;
+    assert!(read < 300, "{read} units' bytes after its caller left");
+
+    let later = &writer.manifest().files[2].name;
+    std::fs::remove_file(directory.path().join(later)).expect("the last era goes away");
+    let (source, _) = counted(directory.path(), None);
+    assert!(matching(&source, &query, 300, BUDGET).await.is_ok());
+    assert!(matches!(
+        matching(&source, &query, usize::MAX, BUDGET).await,
+        Err(SourceError::Unavailable(_))
+    ));
+}
+
+/// What a query leaves out is vouched for by the files' ends, so files that
+/// do not follow one another answer none that spans both.
+#[tokio::test]
+async fn files_of_two_chains_answer_no_query_across_them() {
+    let one = tempfile::tempdir().expect("directory");
+    let mut manifest = {
+        corpus(one.path());
+        leani_retro_bal::Manifest::read_logs(one.path())
+            .expect("manifest")
+            .expect("a manifest")
+    };
+    let other = tempfile::tempdir().expect("directory");
+    let mut writer = LogsWriter::open(other.path(), "mainnet", 1).expect("writer");
+    writer
+        .push(&LogBlock {
+            number: BLOCKS_PER_ERA,
+            hash: hash(BLOCKS_PER_ERA),
+            parent_hash: hash(1),
+            timestamp: 1,
+            state_root: BlockHash::ZERO,
+            logs: logs(BLOCKS_PER_ERA),
+        })
+        .expect("push");
+    writer.flush().expect("flush");
+    manifest.files[1] = writer.manifest().files[0].clone();
+    let directories = [one.path().to_owned(), other.path().to_owned()];
+    let source = LogsSource::with_files(
+        SourceId::new("logs").expect("id"),
+        manifest,
+        one.path().to_owned(),
+        Box::new(move |name| {
+            let file = (directories.iter()).find_map(|at| std::fs::File::open(at.join(name)).ok());
+            let file: std::sync::Arc<dyn leani_retro_bal::RangeRead> =
+                std::sync::Arc::new(file.ok_or(std::io::ErrorKind::NotFound)?);
+            Ok(file)
+        }),
+        1,
+    )
+    .expect("source");
+    let scope = FilterScope {
+        addresses: vec![TOKEN],
+        ..FilterScope::default()
+    };
+    let query = |from, to| request(from, to, scope.clone());
+    for (from, to) in [
+        (BLOCKS_PER_ERA, BLOCKS_PER_ERA),
+        (FIRST, BLOCKS_PER_ERA - 1),
+    ] {
+        let answered = matching(&source, &query(from, to), usize::MAX, BUDGET).await;
+        assert!(!logs_of(&answered.expect("one file's")).is_empty());
+    }
+    let across = matching(&source, &query(FIRST, BLOCKS_PER_ERA), usize::MAX, BUDGET).await;
+    assert!(
+        matches!(&across, Err(SourceError::CorruptFrame(reason)) if reason.contains("does not follow")),
+        "{across:?}"
+    );
+}
+
+/// A corpus may list any block a number names.
+#[tokio::test]
+async fn a_query_may_end_at_the_last_block_of_all() {
+    let directory = tempfile::tempdir().expect("directory");
+    corpus(directory.path());
+    let mut manifest = leani_retro_bal::Manifest::read_logs(directory.path())
+        .expect("manifest")
+        .expect("a manifest");
+    manifest.files[1].last_block = u64::MAX;
+    let source = LogsSource::with_files(
+        SourceId::new("logs").expect("id"),
+        manifest,
+        directory.path().to_owned(),
+        Box::new(|_| Err(std::io::ErrorKind::NotFound.into())),
+        1,
+    )
+    .expect("source");
+    let query = request(
+        LAST,
+        u64::MAX,
+        FilterScope {
+            addresses: vec![TOKEN],
+            ..FilterScope::default()
+        },
+    );
+    assert_eq!(source.plan(&query).await.expect("plan").chunks.len(), 1);
 }
 
 /// The writer refuses a block that does not continue the one before it,

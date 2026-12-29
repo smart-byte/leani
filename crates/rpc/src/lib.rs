@@ -158,6 +158,8 @@ pub const DEFAULT_MAX_LOG_RESULTS: usize = 10_000;
 pub const DEFAULT_MAX_LOG_ADDRESSES: usize = 1_000;
 /// Default maximum alternatives at one topic position of a log filter.
 pub const DEFAULT_MAX_LOG_TOPIC_ALTERNATIVES: usize = 1_000;
+/// Chunks of block hashes one request holds against the pins at once.
+const PINS_AT_ONCE: usize = 16;
 /// Default maximum live subscriptions on one WebSocket connection.
 pub const DEFAULT_MAX_SUBSCRIPTIONS_PER_CONNECTION: usize = 128;
 /// Default maximum concurrently open WebSocket connections.
@@ -582,20 +584,31 @@ impl HistoricalRpc {
         let Some(pins) = self.pins.clone() else {
             return Ok(true);
         };
-        let frames = frames.to_vec();
-        archive::blocking(move |_| {
-            for (number, hash) in frames {
-                let pinned = pins
-                    .pinned(number)
-                    .map_err(|error| RpcError::archive_failed(&error))?;
-                if pinned.is_some_and(|pinned| pinned.0 != hash.0) {
-                    return Ok(false);
-                }
+        // Neighbours share a chunk of the archive's headers, which over a
+        // mirror is a wait each.
+        let chunks = frames.chunk_by(|one, next| one.0 / 256 == next.0 / 256);
+        let mut checks = futures::stream::iter(chunks.map(<[_]>::to_vec))
+            .map(|frames| {
+                let pins = pins.clone();
+                archive::blocking(move |_| {
+                    for (number, hash) in frames {
+                        let pinned = pins
+                            .pinned(number)
+                            .map_err(|error| RpcError::archive_failed(&error))?;
+                        if pinned.is_some_and(|pinned| pinned.0 != hash.0) {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                })
+            })
+            .buffered(PINS_AT_ONCE);
+        while let Some(check) = checks.next().await {
+            if !check.map_err(|_| HistoricalRpcError::Source)? {
+                return Ok(false);
             }
-            Ok(true)
-        })
-        .await
-        .map_err(|_| HistoricalRpcError::Source)
+        }
+        Ok(true)
     }
 
     fn supports(&self, chain_id: ChainId, required: CapabilitySet) -> bool {
@@ -855,33 +868,47 @@ impl HistoricalRpc {
         required: CapabilitySet,
         filters: FilterSet,
     ) -> Result<Vec<BlockFrame>, HistoricalRpcError> {
-        self.fetch_within(chain_id, range, required, filters, self.config.max_range)
+        let request = self.data_request(chain_id, range, required, filters);
+        self.fetch_within(&request, self.config.max_range, None)
             .await
     }
 
-    /// As [`Self::fetch`], of a range of `max_range` blocks at most: a
-    /// caller that bounds its ranges by what it asks, as `eth_getLogs` does
-    /// a query that names its contracts, passes its own bound.
-    async fn fetch_within(
+    /// What `eth_getLogs` needs of a range of `max_range` blocks at most,
+    /// which it bounds by what a query asks, to answer it with up to `most`
+    /// logs: the frame of each block of `range` that may hold a log
+    /// `filters` take, up to `most` logs and one more.
+    async fn fetch_logs(
         &self,
         chain_id: ChainId,
         range: BlockRange,
-        required: CapabilitySet,
         filters: FilterSet,
         max_range: u64,
+        most: usize,
     ) -> Result<Vec<BlockFrame>, HistoricalRpcError> {
-        if range.len() > max_range {
+        let required = CapabilitySet::of(Capability::Logs);
+        let request = self.data_request(chain_id, range, required, filters);
+        self.fetch_within(&request, max_range, Some(most)).await
+    }
+
+    async fn fetch_within(
+        &self,
+        request: &DataRequest,
+        max_range: u64,
+        most_logs: Option<usize>,
+    ) -> Result<Vec<BlockFrame>, HistoricalRpcError> {
+        if request.range.len() > max_range {
             return Err(HistoricalRpcError::RangeLimit);
         }
-        let request = self.data_request(chain_id, range, required, filters);
         let cancellation = CancellationToken::new();
+        // Reads on threads of their own stop with the request.
+        let _stops = cancellation.clone().drop_guard();
         let result = tokio::time::timeout(self.config.timeout, async {
             let _permit = self
                 .request_slots
                 .acquire()
                 .await
                 .map_err(|_| HistoricalRpcError::Unavailable)?;
-            if let Some(frames) = self.kept(&request).await {
+            if let Some(frames) = self.kept(request).await {
                 // A frame kept before the pins reached its block is held to
                 // them like a fresh one: the sources are asked again
                 // otherwise.
@@ -893,16 +920,12 @@ impl HistoricalRpc {
                     return Ok(frames);
                 }
             }
-            let frames = self.fetch_inner(&request, cancellation.clone()).await?;
-            self.keep(&request, &frames).await;
+            let frames = self.fetch_inner(request, most_logs, cancellation).await?;
+            self.keep(request, &frames).await;
             Ok(frames)
         })
         .await;
-        let Ok(result) = result else {
-            cancellation.cancel();
-            return Err(HistoricalRpcError::Timeout);
-        };
-        result
+        result.unwrap_or(Err(HistoricalRpcError::Timeout))
     }
 
     /// What a fetch of `range` asks its sources.
@@ -933,6 +956,7 @@ impl HistoricalRpc {
     async fn fetch_inner(
         &self,
         request: &DataRequest,
+        most_logs: Option<usize>,
         cancellation: CancellationToken,
     ) -> Result<Vec<BlockFrame>, HistoricalRpcError> {
         let mut candidates = self.sources.iter().cloned().collect::<Vec<_>>();
@@ -961,7 +985,7 @@ impl HistoricalRpc {
                 .ok_or(HistoricalRpcError::Invalid)?;
             let source = candidates.remove(position);
             match self
-                .fetch_from_source(source.as_ref(), request, cancellation.clone())
+                .fetch_from_source(source.as_ref(), request, most_logs, cancellation.clone())
                 .await
             {
                 Ok(frames) => return Ok(frames),
@@ -975,8 +999,28 @@ impl HistoricalRpc {
         &self,
         source: &dyn HistorySource,
         request: &DataRequest,
+        most_logs: Option<usize>,
         cancellation: CancellationToken,
     ) -> Result<Vec<BlockFrame>, HistoricalRpcError> {
+        let frame_limit = request.range.len();
+        let budget = SourceBudget {
+            max_input_bytes: self.config.max_input_bytes,
+            max_frame_bytes: self.config.max_frame_bytes,
+            max_frames: frame_limit,
+            max_buffered_frames: self.config.max_buffered_frames,
+            max_in_flight_requests: self.config.max_in_flight_requests,
+            temporary_disk_bytes: self.config.temporary_disk_bytes,
+            max_resident_bytes: self.config.max_input_bytes,
+        };
+        if let Some(most) = most_logs
+            && let Some(frames) = source
+                .matching_logs(request, most, budget, cancellation.clone())
+                .await
+                .map_err(|error| historical_source_error(&error))?
+        {
+            validate_matching_logs(&frames, request, most)?;
+            return self.held_to_pins(frames).await;
+        }
         let plan = source
             .plan(request)
             .await
@@ -989,16 +1033,6 @@ impl HistoricalRpc {
         {
             return Err(HistoricalRpcError::Budget);
         }
-        let frame_limit = request.range.len();
-        let budget = SourceBudget {
-            max_input_bytes: self.config.max_input_bytes,
-            max_frame_bytes: self.config.max_frame_bytes,
-            max_frames: frame_limit,
-            max_buffered_frames: self.config.max_buffered_frames,
-            max_in_flight_requests: self.config.max_in_flight_requests,
-            temporary_disk_bytes: self.config.temporary_disk_bytes,
-            max_resident_bytes: self.config.max_input_bytes,
-        };
         let mut frames = Vec::with_capacity(
             usize::try_from(frame_limit).map_err(|_| HistoricalRpcError::Invalid)?,
         );
@@ -1018,6 +1052,14 @@ impl HistoricalRpc {
             }
         }
         validate_historical_frames(&frames, request)?;
+        self.held_to_pins(frames).await
+    }
+
+    /// `frames` whose blocks carry the hashes the pins name for them.
+    async fn held_to_pins(
+        &self,
+        frames: Vec<BlockFrame>,
+    ) -> Result<Vec<BlockFrame>, HistoricalRpcError> {
         let hashes: Vec<(u64, BlockHash)> = frames
             .iter()
             .map(|frame| (frame.block.number.0, frame.block.hash))
@@ -1132,6 +1174,48 @@ fn validate_historical_frames(
         }
     }
     Ok(())
+}
+
+/// Refuses `frames` unless they are what [`HistorySource::matching_logs`]
+/// may answer a query of up to `most` logs for `request` with.
+fn validate_matching_logs(
+    frames: &[BlockFrame],
+    request: &DataRequest,
+    most: usize,
+) -> Result<(), HistoricalRpcError> {
+    let (range, scope) = (request.range, &request.filters.scope);
+    let mut found = 0_usize;
+    for frame in frames {
+        let logs = logs_cover(frame, scope, request.allow_filtered)
+            .filter(|_| {
+                frame.chain_id == request.chain_id
+                    && frame.finality.satisfies(request.minimum_finality)
+                    && frame.validate_shape().is_ok()
+            })
+            .ok_or(HistoricalRpcError::Invalid)?;
+        let taken = logs
+            .iter()
+            .filter(|log| scope.matches_log(&log.address, &log.topics));
+        found += taken.count();
+    }
+    let follow = frames.windows(2).all(|pair| {
+        let (one, next) = (&pair[0].block, &pair[1].block);
+        one.number < next.number
+            && (one.number.0 + 1 != next.number.0 || one.hash == next.parent_hash)
+    });
+    let ends = match (frames.first(), frames.last()) {
+        (Some(first), Some(last)) => {
+            first.block.number == range.start()
+                && last.block.number <= range.end()
+                && (last.block.number == range.end() || found > most)
+        }
+        _ => false,
+    };
+    if follow && ends {
+        Ok(())
+    } else {
+        Err(HistoricalRpcError::Invalid)
+    }
 }
 
 /// All logs matching `filter`, including explicitly trusted dataset
@@ -4297,10 +4381,15 @@ async fn log_page(
     }
     let range = BlockRange::new(from, to)
         .map_err(|_| RpcError::invalid_params("fromBlock must not exceed toBlock"))?;
+    // The logs of the first block that a page skips are found as well.
+    let skipped = (position.as_ref())
+        .and_then(|position| position.resume)
+        .map_or(0, |(_, index)| usize::try_from(index).unwrap_or(usize::MAX));
     let frames = resolve_log_frames(
         state,
         range,
         &filter,
+        state.config.max_log_results.saturating_add(skipped),
         recent_bounds.map(BlockRange::start),
         recent_bounds.map(BlockRange::end),
     )
@@ -4396,10 +4485,13 @@ async fn log_range_bound(
     }
 }
 
+/// The frames of `range`'s blocks that may hold a log `filter` takes, in
+/// order, up to `most` logs and one more.
 async fn resolve_log_frames(
     state: &RpcState,
     range: BlockRange,
     filter: &ParsedLogFilter,
+    most: usize,
     recent_earliest: Option<BlockNumber>,
     recent_latest: Option<BlockNumber>,
 ) -> Result<Vec<BlockFrame>, RpcError> {
@@ -4438,18 +4530,22 @@ async fn resolve_log_frames(
         let historical_range = BlockRange::new(range.start(), history_end)
             .map_err(|_| RpcError::data_unavailable_reason("historical_log_range_invalid"))?;
         history
-            .fetch_within(
+            .fetch_logs(
                 state.config.chain_id,
                 historical_range,
-                CapabilitySet::of(Capability::Logs),
                 historical_log_filters(historical_range, filter),
                 max_range,
+                most,
             )
             .await
             .map_err(RpcError::history)?
     } else {
         Vec::new()
     };
+    // An answer that ends before its range holds more than `most` logs.
+    if (frames.last()).is_some_and(|last| last.block.number < history_end) {
+        return Ok(frames);
+    }
     if let (Some(earliest), Some(latest)) = (recent_earliest, recent_latest) {
         let recent_start = BlockNumber(range.start().0.max(earliest.0));
         let recent_end = BlockNumber(range.end().0.min(latest.0));
@@ -4461,6 +4557,7 @@ async fn resolve_log_frames(
             )
             .await?;
             if let (Some(prior), Some(next)) = (frames.last(), recent.first())
+                && next.block.number.0 == prior.block.number.0 + 1
                 && next.block.parent_hash != prior.block.hash
             {
                 return Err(RpcError::data_unavailable_reason(
@@ -4477,16 +4574,17 @@ async fn resolve_log_frames(
         let suffix_range = BlockRange::new(start, range.end())
             .map_err(|_| RpcError::data_unavailable_reason("historical_log_range_invalid"))?;
         let suffix = history
-            .fetch_within(
+            .fetch_logs(
                 state.config.chain_id,
                 suffix_range,
-                CapabilitySet::of(Capability::Logs),
                 historical_log_filters(suffix_range, filter),
                 max_range,
+                most,
             )
             .await
             .map_err(RpcError::history)?;
         if let (Some(prior), Some(next)) = (frames.last(), suffix.first())
+            && next.block.number.0 == prior.block.number.0 + 1
             && next.block.parent_hash != prior.block.hash
         {
             return Err(RpcError::data_unavailable_reason(
@@ -4494,11 +4592,6 @@ async fn resolve_log_frames(
             ));
         }
         frames.extend(suffix);
-    }
-    if u64::try_from(frames.len()).unwrap_or(u64::MAX) != range.len() {
-        return Err(RpcError::data_unavailable_reason(
-            "historical_log_range_incomplete",
-        ));
     }
     Ok(frames)
 }
@@ -5389,6 +5482,27 @@ mod tests {
             },
         )
         .expect("historical RPC")
+    }
+
+    /// A logs corpus of `frames`' logs, written in `directory`.
+    fn logs_corpus(directory: &std::path::Path, frames: &[BlockFrame]) -> Arc<dyn HistorySource> {
+        let mut writer =
+            leani_retro_bal::LogsWriter::open(directory, "mainnet", 1).expect("writer");
+        for BlockFrame { block, logs, .. } in frames {
+            writer
+                .push(&leani_retro_bal::LogBlock {
+                    number: block.number.0,
+                    hash: block.hash,
+                    parent_hash: block.parent_hash,
+                    timestamp: block.timestamp,
+                    state_root: BlockHash::ZERO,
+                    logs: logs.as_present().expect("logs").clone(),
+                })
+                .expect("push");
+        }
+        writer.flush().expect("flush");
+        let id = leani_primitives::SourceId::new("archive-logs").expect("id");
+        Arc::new(leani_retro_bal::LogsSource::open(id, directory, 0).expect("logs source"))
     }
 
     fn with_log(mut frame: BlockFrame, marker: u8) -> BlockFrame {
@@ -6455,29 +6569,11 @@ mod tests {
             parent = frame.block.hash;
             frames.push(frame);
         }
-        let corpus = directory.path().join("logs");
-        let mut writer = leani_retro_bal::LogsWriter::open(&corpus, "mainnet", 1).expect("writer");
-        for frame in &frames {
-            let marker = 0xc0 + u8::try_from(frame.block.number.0).expect("marker");
-            writer
-                .push(&leani_retro_bal::LogBlock {
-                    number: frame.block.number.0,
-                    hash: frame.block.hash,
-                    parent_hash: frame.block.parent_hash,
-                    timestamp: frame.block.timestamp,
-                    state_root: BlockHash::ZERO,
-                    logs: vec![leani_primitives::Log {
-                        address: Address::new([0x11; 20]),
-                        topics: vec![[0x22; 32]],
-                        data: vec![marker],
-                        transaction_hash: Some(TransactionHash::new([marker; 32])),
-                        transaction_index: 0,
-                        log_index: 0,
-                    }],
-                })
-                .expect("push");
-        }
-        writer.flush().expect("flush");
+        let marked: Vec<_> = (0xc1..)
+            .zip(&frames)
+            .map(|(marker, frame)| with_log(frame.clone(), marker))
+            .collect();
+        let corpus = logs_corpus(&directory.path().join("logs"), &marked);
         state.config.history = Some(test_history(vec![
             history_source(
                 "receipts",
@@ -6486,14 +6582,7 @@ mod tests {
                 5,
                 frames,
             ),
-            Arc::new(
-                leani_retro_bal::LogsSource::open(
-                    leani_primitives::SourceId::new("archive-logs").expect("id"),
-                    &corpus,
-                    0,
-                )
-                .expect("logs source"),
-            ),
+            corpus,
         ]));
         let router = configured_router(state, false, |_| {});
         let logs = |filter: Value| {
@@ -6524,6 +6613,138 @@ mod tests {
             ["0x01", "0x02", "0x03", "0x04"],
             "from the receipts"
         );
+    }
+
+    /// A logs corpus tells a query's first logs and one more, so a refused
+    /// query names the range that fits, and a page goes on where the last
+    /// one ended, also within a block.
+    #[tokio::test]
+    async fn a_logs_corpus_answers_page_by_page() {
+        let (mut state, _store, directory) = test_state_and_store().await;
+        let mut frames = vec![frame_with_logs(1, BlockHash::ZERO, 1, 1)];
+        for number in 2..=4 {
+            let parent = frames[frames.len() - 1].block.hash;
+            frames.push(frame_with_logs(
+                number,
+                parent,
+                if number == 2 { 3 } else { 1 },
+                1,
+            ));
+        }
+        let corpus = logs_corpus(&directory.path().join("logs"), &frames);
+        state.config.history = Some(test_history(vec![corpus]));
+        let query = |from: u64| {
+            let contract = hex_bytes(&[0x11; 20]);
+            Some(json!([{"fromBlock": hex_quantity(from), "toBlock": "0x4", "address": contract}]))
+        };
+        let all = eth_get_logs(&state, query(1), 1 << 20).await.expect("logs");
+        assert_eq!(all.as_array().expect("logs").len(), 6);
+        for most in 1..=6 {
+            state.config.max_log_results = most;
+            let answer = eth_get_logs(&state, query(1), 1 << 20).await;
+            match most {
+                1 => {
+                    let refused = answer.expect_err("more than one log").data.expect("data");
+                    assert_eq!(refused, json!({"from": "0x1", "to": "0x1", "limit": 1}));
+                }
+                2..=5 => assert!(answer.is_err(), "up to {most}"),
+                _ => assert_eq!(answer.expect("every log"), all),
+            }
+            let mut position = LogPosition {
+                next: 1,
+                resume: None,
+            };
+            let mut paged = Vec::new();
+            while position.next <= 4 {
+                let page = log_page(&state, query(position.next), 1 << 20, Some(&mut position));
+                let Value::Array(page) = page.await.expect("page") else {
+                    panic!("a page is a list");
+                };
+                assert!((1..=most).contains(&page.len()), "up to {most}");
+                paged.extend(page);
+            }
+            assert_eq!(Value::Array(paged), all, "pages of up to {most}");
+        }
+    }
+
+    /// The sources behind a logs corpus that fails answer its queries, also
+    /// over more blocks than any other query spans.
+    #[tokio::test]
+    async fn a_failing_logs_corpus_leaves_its_queries_to_other_sources() {
+        let (mut state, _store, directory) = test_state_and_store().await;
+        let mut frames = vec![frame_with_logs(1, BlockHash::ZERO, 1, 1)];
+        for number in 2..=4 {
+            let parent = frames[frames.len() - 1].block.hash;
+            frames.push(frame_with_logs(number, parent, 1, 1));
+        }
+        let place = directory.path().join("logs");
+        let corpus = logs_corpus(&place, &frames);
+        std::fs::remove_dir_all(&place).expect("the corpus goes away");
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(4)).expect("range");
+        let logs = CapabilitySet::of(Capability::Logs);
+        let receipts = history_source("receipts", range, logs, 5, frames);
+        state.config.history = Some(test_history(vec![corpus, receipts]));
+        state.config.max_contract_log_range = 4;
+        state.config.max_log_range = 2;
+        let contract = hex_bytes(&[0x11; 20]);
+        let query = json!([{"fromBlock": "0x1", "toBlock": "0x4", "address": contract}]);
+        let answer = eth_get_logs(&state, Some(query), 1 << 20).await;
+        assert_eq!(answer.expect("logs").as_array().map(Vec::len), Some(4));
+    }
+
+    /// An answer that leaves blocks out is taken when it is of the query's
+    /// range, ends where it may, and its neighbours follow one another.
+    #[tokio::test]
+    async fn a_sources_answer_to_a_query_is_checked_before_use() {
+        let (mut state, _store, _directory) = test_state_and_store().await;
+        let mut frames = vec![frame_with_logs(1, BlockHash::ZERO, 1, 1)];
+        for number in 2..=5 {
+            let parent = frames[frames.len() - 1].block.hash;
+            frames.push(frame_with_logs(number, parent, 1, 1));
+        }
+        let with = |change: &dyn Fn(&mut Vec<BlockFrame>)| {
+            let mut frames = frames.clone();
+            change(&mut frames);
+            frames
+        };
+        let taken = [
+            (with(&|_| {}), 5),
+            (with(&|frames| drop(frames.remove(2))), 4),
+            (with(&|frames| drop(frames.drain(1..4))), 2),
+        ];
+        let refused = [
+            with(&Vec::clear),
+            with(&|frames| drop(frames.remove(0))),
+            with(&|frames| drop(frames.pop())),
+            with(&|frames| frames.swap(1, 2)),
+            with(&|frames| frames[2].block.parent_hash = BlockHash::ZERO),
+            with(&|frames| frames[2].chain_id = ChainId(5)),
+            with(&|frames| frames[2].finality = Finality::Unattested),
+            with(&|frames| {
+                frames[2].logs = Material::Missing(leani_primitives::MissingReason::Unsupported);
+            }),
+        ];
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(5)).expect("range");
+        let contract = hex_bytes(&[0x11; 20]);
+        let query = json!([{"fromBlock": "0x1", "toBlock": "0x5", "address": contract}]);
+        let mut ask = async |answer| {
+            let mut descriptor = fixture_source_descriptor("answering", range);
+            descriptor.capabilities = CapabilitySet::of(Capability::Logs);
+            descriptor.complete_capabilities = descriptor.capabilities;
+            let source = ScriptedHistorySource::new(descriptor, Vec::new());
+            let source = Arc::new(source.with_matching_logs(answer));
+            state.config.history = Some(test_history(vec![source.clone()]));
+            let answer = eth_get_logs(&state, Some(query.clone()), 1 << 20).await;
+            assert_eq!(source.plan_calls(), 0, "nor is it asked for the blocks");
+            answer
+        };
+        for (frames, logs) in taken {
+            let answer = ask(frames).await.expect("logs");
+            assert_eq!(answer.as_array().map(Vec::len), Some(logs));
+        }
+        for (case, frames) in refused.into_iter().enumerate() {
+            assert!(ask(frames).await.is_err(), "case {case}");
+        }
     }
 
     #[tokio::test]

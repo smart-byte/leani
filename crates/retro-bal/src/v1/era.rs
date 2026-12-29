@@ -19,16 +19,13 @@ use leani_primitives::{
 };
 
 use super::{
-    BALANCE, CODE, EXISTENCE, FileKind, Key, LOG, Location, NONCE, STORAGE, Strict,
+    BALANCE, CODE, EXISTENCE, FileKind, Key, Location, NONCE, STORAGE,
     group::{Group, GroupChange, cap_preimages},
     key, position,
     read::File,
     write::{Header, KEY_UNIT, Span, Written, write_era},
 };
 use crate::{CorpusError, RangeRead, RecordCache, RetroBlock};
-
-/// A logs file's logs of an emitter without topics.
-const LOG0: u8 = LOG + 1;
 
 /// A key's value after one of its changes.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1008,6 +1005,8 @@ impl EraFile {
                         let _ = self.file.code(&hash, cache)?;
                     }
                 }
+            } else if self.file.kind() == FileKind::Logs {
+                let _ = self.file.decoded_cached(unit.at, KEY_UNIT, cache)?;
             } else {
                 let _ = self.file.groups_cached(unit.at, cache)?;
             }
@@ -1592,81 +1591,6 @@ impl EraFile {
             })
             .collect())
     }
-
-    /// Hand `each` the logs `emitter` emitted in blocks `from..=to` that a
-    /// logs file holds, with their blocks: only those whose first topic is
-    /// `topic0` when it is given, and `Some(None)` for those without topics.
-    /// They come by first topic, each topic's in block and log order, until
-    /// `each` breaks.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::changes`], and for a log the file does not encode as a
-    /// logs file does.
-    pub fn for_each_log(
-        &self,
-        emitter: &Address,
-        topic0: Option<Option<[u8; 32]>>,
-        (from, to): (u64, u64),
-        cache: &RecordCache,
-        mut each: impl FnMut(u64, leani_primitives::Log) -> std::ops::ControlFlow<()>,
-    ) -> Result<(), CorpusError> {
-        if to < self.first_block() || from > self.last_block() {
-            return Ok(());
-        }
-        let (low, high) = (self.offset_of(from), self.offset_of(to));
-        let (first, last) = match topic0 {
-            Some(Some(topic)) => (key(&emitter.0, LOG, &topic), key(&emitter.0, LOG, &topic)),
-            Some(None) => (
-                key(&emitter.0, LOG0, &[0; 32]),
-                key(&emitter.0, LOG0, &[0; 32]),
-            ),
-            None => (
-                key(&emitter.0, LOG, &[0; 32]),
-                key(&emitter.0, LOG0, &[u8::MAX; 32]),
-            ),
-        };
-        let units =
-            self.file
-                .key_units_between(&position(&first, low), &position(&last, high), cache)?;
-        for (at, unit) in units.iter().enumerate() {
-            // A unit between two separators of the same key holds only that
-            // key's positions between them: skip it when they miss the range.
-            if let Some(next) = units.get(at + 1)
-                && unit.separator.len() >= super::KEY_BYTES
-                && next.separator.len() >= super::KEY_BYTES
-                && unit.separator[..super::KEY_BYTES] == next.separator[..super::KEY_BYTES]
-            {
-                let key: Key = unit.separator[..super::KEY_BYTES]
-                    .try_into()
-                    .unwrap_or([0; super::KEY_BYTES]);
-                if next.separator.as_slice() <= position(&key, low).as_slice()
-                    || unit.separator.as_slice() > position(&key, high).as_slice()
-                {
-                    continue;
-                }
-            }
-            for (group, _) in self.file.groups_cached(unit.at, cache)?.iter() {
-                if group.key < first || group.key > last {
-                    continue;
-                }
-                let topic =
-                    (group.key[20] == LOG).then(|| group.key[21..].try_into().unwrap_or_default());
-                for change in group
-                    .changes
-                    .iter()
-                    .filter(|change| (low..=high).contains(&change.offset))
-                {
-                    let log = decode_log(*emitter, topic, change.index, &change.value)
-                        .ok_or_else(|| self.file.invalid("a log is malformed"))?;
-                    if each(self.first_block() + u64::from(change.offset), log).is_break() {
-                        return Ok(());
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 /// The version record and the tail a file's open reads, merged when they
@@ -1693,40 +1617,6 @@ fn value_of(kind: u8, value: &[u8]) -> ChangeValue {
     } else {
         ChangeValue::Word(padded(value))
     }
-}
-
-/// The log at `index` of `emitter` with first topic `topic`, from its value
-/// in a logs file, or `None` for a malformed one.
-fn decode_log(
-    emitter: Address,
-    topic: Option<[u8; 32]>,
-    index: u64,
-    payload: &[u8],
-) -> Option<leani_primitives::Log> {
-    let mut reader = Strict::new(payload);
-    let transaction_index = u32::try_from(reader.varint()?).ok()?;
-    let hash: [u8; 32] = reader.array()?;
-    let mut topics: Vec<[u8; 32]> = topic.into_iter().collect();
-    // A log has at most four topics.
-    let further = reader.varint()?;
-    if further > 3 {
-        return None;
-    }
-    for _ in 0..further {
-        topics.push(reader.array()?);
-    }
-    let data = reader.bytes()?.to_vec();
-    if !reader.done() || (topic.is_none() && !topics.is_empty()) {
-        return None;
-    }
-    Some(leani_primitives::Log {
-        address: emitter,
-        topics,
-        data,
-        transaction_hash: Some(leani_primitives::TransactionHash::new(hash)),
-        transaction_index,
-        log_index: u32::try_from(index).ok()?,
-    })
 }
 
 /// Why a rebuild stopped.

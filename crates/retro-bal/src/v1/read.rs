@@ -428,7 +428,7 @@ impl File {
         Ok(payload.to_vec())
     }
 
-    fn decoded(&self, at: Location, kind: [u8; 2]) -> Result<Vec<u8>, CorpusError> {
+    pub(super) fn decoded(&self, at: Location, kind: [u8; 2]) -> Result<Vec<u8>, CorpusError> {
         self.decode(&self.record(at, kind)?)
     }
 

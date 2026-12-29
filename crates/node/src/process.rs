@@ -6709,6 +6709,18 @@ impl leani_source_api::HistorySource for LiveLogs {
         self.current().plan(request).await
     }
 
+    async fn matching_logs(
+        &self,
+        request: &leani_source_api::DataRequest,
+        most: usize,
+        budget: leani_source_api::SourceBudget,
+        cancellation: CancellationToken,
+    ) -> Result<Option<Vec<leani_primitives::BlockFrame>>, leani_source_api::SourceError> {
+        self.current()
+            .matching_logs(request, most, budget, cancellation)
+            .await
+    }
+
     async fn open(
         &self,
         chunk: &leani_source_api::SourceChunk,

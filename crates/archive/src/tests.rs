@@ -344,6 +344,18 @@ fn block_windows_match_point_state_through_deployments_deletions_and_rewrites() 
     ));
 }
 
+/// A file's last block has the hash the file is listed with, which takes no
+/// read.
+#[test]
+fn a_files_last_hash_comes_from_its_listing() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let archive = archive(directory.path());
+    std::fs::remove_dir_all(directory.path().join("corpus")).expect("the files go away");
+    let last = archive.block_hash(LAST).expect("the listed hash");
+    assert_eq!(last, Some(B256::from(hash(LAST).0)));
+    assert!(archive.block_hash(LAST - 1).is_err());
+}
+
 /// The base a tail continuing the corpus in `directory` names: its last
 /// file and block.
 fn tail_base(directory: &Path) -> leani_retro_bal::ManifestBase {

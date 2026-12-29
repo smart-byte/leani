@@ -455,6 +455,10 @@ impl Archive {
         let Some(position) = self.corpus.file_of(number) else {
             return self.corpus.base_hash(number);
         };
+        let listed = &self.corpus.files()[position];
+        if number == listed.last_block {
+            return Ok(Some(listed.last_hash));
+        }
         Ok(self
             .corpus
             .file(position)?

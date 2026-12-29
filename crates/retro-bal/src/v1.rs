@@ -31,6 +31,7 @@ mod index;
 mod lean;
 mod read;
 mod reads;
+mod scan;
 #[cfg(test)]
 mod tests_files;
 mod unit;
@@ -52,7 +53,8 @@ pub(crate) use self::{
     lean::{LeanRecord, LeanSlot},
     read::{DecodedUnits, File, UnitStream},
     reads::{ReadsWriter, merge_reads, push_canonical, put_canonical},
-    write::{FileWriter, Header, Span, Units, Written, write_era},
+    scan::LogUnit,
+    write::{FileWriter, HEADER_CHUNK_BLOCKS, Header, Span, Units, Written, write_era},
 };
 
 /// Bytes of a key: an address, a kind and a slot, zero for kinds without one.
