@@ -6576,6 +6576,7 @@ mod tests {
                 vec![source.clone()],
                 HistoricalRpcConfig {
                     timeout: 4 * crate::state::STATE_READ_DEADLINE,
+                    max_in_flight_requests: 4,
                     ..HistoricalRpcConfig::default()
                 },
             )
@@ -6592,10 +6593,10 @@ mod tests {
             router,
             rpc_call("eth_feeHistory", json!(["0x4", "0x4", []])),
         ));
-        // The clock is paused only once the request waits for its first
-        // block, with every read of the store behind it: a paused clock runs
-        // ahead to the store pool's timeout while a read is under way.
-        while source.open_calls() == 0 {
+        // The clock is paused only once the request waits for every block,
+        // with every read of the store behind it: a paused clock runs ahead
+        // to the store pool's timeout while a read is under way.
+        while source.open_calls() < 4 {
             tokio::task::yield_now().await;
         }
         tokio::time::pause();
