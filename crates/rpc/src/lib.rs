@@ -11641,8 +11641,9 @@ mod tests {
     /// A corpus of Sepolia blocks `0..=last` in which `reader`, whose code
     /// returns its slot 0, holds 1 from block 0, 5 from block 5, 12 from
     /// block 12 and 99 from block `last`, `reverter`, whose code reverts,
-    /// has code from block 10 on, and [`NUMBERER`] returns the block's
-    /// number.
+    /// has code from block 10 on, [`NUMBERER`] returns the block's number
+    /// and [`CONTEXT`] all it reads of the block. The blocks' headers are
+    /// those of [`range_header`].
     fn range_corpus(
         directory: &std::path::Path,
         reader: alloy_primitives::Address,
@@ -11665,6 +11666,13 @@ mod tests {
         // `NUMBER PUSH0 MSTORE PUSH1 32 PUSH0 RETURN`.
         let numbers =
             alloy_primitives::Bytes::from_static(&[0x43, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]);
+        // `NUMBER`, `TIMESTAMP`, `COINBASE`, `PREVRANDAO`, `GASLIMIT`,
+        // `BASEFEE`, `BLOBBASEFEE` and the hash of the block before, each
+        // stored in the word after the last, and `PUSH2 256 PUSH0 RETURN`.
+        let context = alloy_primitives::hex!(
+            "435f52 42602052 41604052 44606052 45608052 4860a052 4a60c052"
+            "600143034060e052 6101005ff3"
+        );
         let corpus = directory.join("range-corpus");
         let mut writer = CorpusWriter::open(
             &corpus,
@@ -11705,9 +11713,11 @@ mod tests {
                 diffs.push(StateDiff::retro_account(reverting, &[]));
             }
             if number == 0 {
-                let mut numbering = AccountChanges::new(NUMBERER);
-                numbering.code_changes = vec![CodeChange::new(at, numbers.clone())];
-                diffs.push(StateDiff::retro_account(numbering, &[]));
+                for (address, code) in [(NUMBERER, numbers.clone()), (CONTEXT, context.into())] {
+                    let mut deployed = AccountChanges::new(address);
+                    deployed.code_changes = vec![CodeChange::new(at, code)];
+                    diffs.push(StateDiff::retro_account(deployed, &[]));
+                }
             }
             diffs.sort_by_key(|diff| diff.address);
             writer
@@ -11715,7 +11725,7 @@ mod tests {
                     number,
                     hash: hash(number),
                     parent_hash: number.checked_sub(1).map_or(BlockHash::ZERO, hash),
-                    timestamp: number,
+                    timestamp: range_header(number).timestamp,
                     state_root: BlockHash::ZERO,
                     diffs,
                 })
@@ -11727,6 +11737,76 @@ mod tests {
 
     /// Returns the number of the block it runs in.
     const NUMBERER: alloy_primitives::Address = alloy_primitives::Address::repeat_byte(0x30);
+    /// Returns what the EVM tells of the block it runs in.
+    const CONTEXT: alloy_primitives::Address = alloy_primitives::Address::repeat_byte(0x31);
+
+    /// The header of block `number` of a [`range_corpus`], which a block
+    /// after Cancun has.
+    fn range_header(number: u64) -> ConsensusHeader {
+        ConsensusHeader {
+            number,
+            timestamp: 1_710_000_000 + 12 * number,
+            beneficiary: alloy_primitives::Address::repeat_byte(0x77),
+            mix_hash: B256::repeat_byte(0x88),
+            gas_limit: 30_000_000 + number,
+            base_fee_per_gas: Some(7),
+            withdrawals_root: Some(alloy_consensus::EMPTY_ROOT_HASH),
+            blob_gas_used: Some(0),
+            excess_blob_gas: Some(10_000_000),
+            parent_beacon_block_root: Some(B256::ZERO),
+            ..Default::default()
+        }
+    }
+
+    /// Write a pack of the whole eras of the corpus in `corpus`, whose
+    /// blocks have the headers `header` gives, and list it.
+    fn pack_corpus(corpus: &std::path::Path, header: impl Fn(u64) -> ConsensusHeader) {
+        use leani_archive::{
+            BLOCKS_PER_ERA, BlockFields, PACKS_DIRECTORY, PACKS_FORMAT, PACKS_MANIFEST, Packs,
+        };
+        use leani_retro_bal::{EraFile, Listing, Manifest, PackSource, RecordCache, build_pack};
+
+        let manifest = Manifest::read(corpus).expect("manifest").expect("listed");
+        let chain_id = manifest.chain_id;
+        let eras: Vec<EraFile> = (manifest.files.iter())
+            .filter(|file| file.last_block - file.first_block + 1 == BLOCKS_PER_ERA)
+            .map(|file| EraFile::open_local(corpus, file, Listing::Corpus, chain_id).expect("era"))
+            .collect();
+        let mut fields = |era: &EraFile| {
+            let cache = RecordCache::new(1 << 20);
+            (era.first_block()..=era.last_block())
+                .map(|number| {
+                    let header = header(number);
+                    let (hash, ..) = era.header(number, &cache)?.expect("a header");
+                    Ok(BlockFields {
+                        hash: hash.0.into(),
+                        beneficiary: header.beneficiary,
+                        mix_hash: header.mix_hash,
+                        timestamp: header.timestamp,
+                        gas_limit: header.gas_limit,
+                        difficulty: header.difficulty,
+                        base_fee_per_gas: header.base_fee_per_gas,
+                        excess_blob_gas: header.excess_blob_gas,
+                        slot_number: header.slot_number,
+                    })
+                })
+                .collect()
+        };
+        let directory = corpus.join(PACKS_DIRECTORY);
+        std::fs::create_dir(&directory).expect("directory");
+        let sources: Vec<_> = eras.iter().map(PackSource::Era).collect();
+        let pack = build_pack(&sources, &mut fields, &directory, "pack", 3, 1).expect("pack");
+        let packs = Packs {
+            format: PACKS_FORMAT.to_owned(),
+            chain_id,
+            sequence: 1,
+            piece_bytes: None,
+            whole: vec![pack.name.clone()],
+            files: vec![pack],
+        };
+        let listing = serde_json::to_vec(&packs).expect("json");
+        std::fs::write(directory.join(PACKS_MANIFEST), listing).expect("listing");
+    }
 
     /// A range's state reads what point reads at each block read, whether
     /// it loads each key's history once or reads every block's values.
@@ -12089,6 +12169,213 @@ mod tests {
             1,
             "samples close together take their headers in one fetch"
         );
+    }
+
+    /// A call on packs that come over the network reads first what every call
+    /// does, all at once: its block's fields, its sender and its contract.
+    #[test]
+    fn a_call_on_packs_first_reads_what_every_call_does() {
+        use std::{fs::File, path::Path, sync::atomic::AtomicBool};
+
+        use evm2::evm::DatabaseRef as _;
+        use leani_archive::{
+            Archive, At, BLOCKS_PER_ERA, Corpus, Opener, PACKS_DIRECTORY, PackSet, Packs, Stop,
+        };
+
+        #[derive(Debug)]
+        struct Networked(File, Arc<AtomicBool>);
+        impl leani_retro_bal::RangeRead for Networked {
+            fn size(&self) -> std::io::Result<u64> {
+                self.0.size()
+            }
+            fn read_exact_at(&self, buffer: &mut [u8], offset: u64) -> std::io::Result<()> {
+                if self.1.load(Ordering::Relaxed) {
+                    return Err(std::io::Error::other("offline"));
+                }
+                leani_retro_bal::RangeRead::read_exact_at(&self.0, buffer, offset)
+            }
+        }
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let reader = alloy_primitives::Address::repeat_byte(0x10);
+        let reverter = alloy_primitives::Address::repeat_byte(0x20);
+        range_corpus(directory.path(), reader, reverter, BLOCKS_PER_ERA + 1);
+        let path = directory.path().join("range-corpus");
+        pack_corpus(&path, range_header);
+        let offline = Arc::new(AtomicBool::new(true));
+        let opener = |files: &Path| -> Box<Opener> {
+            let (files, offline) = (files.to_owned(), offline.clone());
+            Box::new(move |name| {
+                let file = File::open(files.join(name))?;
+                Ok(Arc::new(Networked(file, offline.clone())))
+            })
+        };
+        let manifest = leani_retro_bal::Manifest::read(&path)
+            .expect("manifest")
+            .expect("corpus");
+        let corpus =
+            Corpus::with_manifest(manifest, path.clone(), opener(&path)).expect("remote corpus");
+        let files = path.join(PACKS_DIRECTORY);
+        let packs = Packs::read(&files).expect("packs");
+        let opener = opener(&files);
+        let packs = PackSet::new(packs, &corpus, files, opener, |_| false, Arc::default());
+        let archive = Arc::new(Archive::new(corpus).with_packs(Some(packs.expect("packs"))));
+        archive.block_fields(12).expect_err("nothing read yet");
+
+        offline.store(false, Ordering::Relaxed);
+        let state = archive::ArchiveState::new(archive.clone(), At::block(12), Stop::default());
+        state.begin(&alloy_rpc_types_eth::TransactionRequest {
+            to: Some(reader.into()),
+            ..Default::default()
+        });
+        offline.store(true, Ordering::Relaxed);
+        assert!(archive.block_fields(12).expect("from memory").is_some());
+        let sender = state.get_account(&alloy_primitives::Address::ZERO);
+        assert!(sender.expect("from memory").is_none());
+        let contract = state.get_account(&reader).expect("from memory");
+        assert!(contract.expect("deployed").code.is_some());
+    }
+
+    /// Packs change no answer: reads, calls and ranges of blocks they span,
+    /// past their end and across it are those the era files give, and those
+    /// after a block they span need neither its header nor its era's file.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn an_archive_with_packs_answers_as_one_without() {
+        const SEPOLIA: u64 = 11_155_111;
+        const PACKED: u64 = leani_archive::BLOCKS_PER_ERA - 1;
+        const LAST: u64 = PACKED + 20;
+        let (state, _store, directory) = test_state_and_store().await;
+        let reader = alloy_primitives::Address::repeat_byte(0x10);
+        let reverter = alloy_primitives::Address::repeat_byte(0x20);
+        let plain = range_corpus(directory.path(), reader, reverter, LAST);
+        let frames = (0..=LAST)
+            .map(|number| {
+                let mut frame = rpc_frame_with_header(&range_header(number));
+                frame.chain_id = ChainId(SEPOLIA);
+                frame
+            })
+            .collect();
+        let mut descriptor = leani_testkit::fixture_source_descriptor(
+            "headers",
+            BlockRange::new(BlockNumber(0), BlockNumber(LAST)).expect("range"),
+        );
+        descriptor.chain_id = ChainId(SEPOLIA);
+        descriptor.capabilities = CapabilitySet::of(Capability::Header);
+        descriptor.complete_capabilities = descriptor.capabilities;
+        let headers = Arc::new(ScriptedHistorySource::from_frames(descriptor, frames));
+        let router = |archive: Arc<leani_archive::Archive>, headers: Option<Arc<_>>| {
+            let mut state = state.clone();
+            state.config.history =
+                headers.map(|headers| test_history(vec![headers as Arc<dyn HistorySource>]));
+            configured_router(state, false, move |config| {
+                config.chain_id = ChainId(SEPOLIA);
+                config.state.archive = Some(archive.into());
+                config.state.chain_spec = Some(reth_chainspec::SEPOLIA.clone());
+            })
+        };
+        let ask = |router: &Router, (method, params): &(&'static str, Value)| {
+            let (router, method, params) = (router.clone(), *method, params.clone());
+            async move {
+                let request =
+                    json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+                call(router, request).await.1.expect("body")
+            }
+        };
+        let hex = |number: u64| json!(format!("{number:#x}"));
+        let after = |block: u64| {
+            [reader, reverter, NUMBERER, CONTEXT]
+                .into_iter()
+                .flat_map(move |to| {
+                    [
+                        ("eth_call", json!([{"to": to}, hex(block)])),
+                        ("eth_getCode", json!([to, hex(block)])),
+                        ("eth_getStorageAt", json!([to, "0x0", hex(block)])),
+                        ("eth_getBalance", json!([to, hex(block)])),
+                        ("eth_getTransactionCount", json!([to, hex(block)])),
+                    ]
+                })
+                .chain([
+                    ("eth_estimateGas", json!([{"to": reader}, hex(block)])),
+                    ("eth_createAccessList", json!([{"to": reader}, hex(block)])),
+                    // One that pays for its gas sees the base fee.
+                    (
+                        "eth_call",
+                        json!([{"to": CONTEXT, "gasPrice": "0x9"}, hex(block)]),
+                    ),
+                ])
+        };
+        let alone: Vec<_> = [0, 1, 4, 5, 9, 10, 12, 300, PACKED]
+            .into_iter()
+            .flat_map(after)
+            .collect();
+        let (first, last) = (PACKED - 3, hex(LAST));
+        let others: Vec<_> = (after(PACKED + 1).chain(after(LAST)))
+            .chain([
+                (
+                    "leani_callRange",
+                    json!([{"to": reader}, "0x0", "0xe", "0x1"]),
+                ),
+                (
+                    "leani_callRange",
+                    json!([{"to": CONTEXT}, hex(first), last, "0x1"]),
+                ),
+                (
+                    "leani_getStorageHistory",
+                    json!([reader, "0x0", "0x0", last]),
+                ),
+                (
+                    "leani_getStorageHistory",
+                    json!([reader, "0x0", "0x6", last, {"step": "0x3e8"}]),
+                ),
+                (
+                    "eth_simulateV1",
+                    json!([{"blockStateCalls": [{"calls": [{"to": CONTEXT}]}]}, hex(9)]),
+                ),
+            ])
+            .collect();
+
+        let mut answers = Vec::new();
+        let unpacked = router(plain, Some(headers.clone()));
+        for request in alone.iter().chain(&others) {
+            answers.push(ask(&unpacked, request).await);
+        }
+        let word = |at: usize, value: &Value| {
+            let output = (value["result"].as_str()).unwrap_or_else(|| panic!("{value}"));
+            U256::from_str_radix(&output[2 + 64 * at..][..64], 16).expect("word")
+        };
+        let paying = &answers[alone.len() - 1];
+        assert_eq!(word(5, paying), U256::from(7), "{paying}");
+        let context = &answers[alone.len() - 8];
+        assert_eq!(word(0, context), U256::from(PACKED), "{context}");
+        assert_eq!(
+            word(1, context),
+            U256::from(range_header(PACKED).timestamp),
+            "{context}"
+        );
+        assert_eq!(
+            word(7, context),
+            U256::from(PACKED),
+            "the block before's hash"
+        );
+
+        let corpus = directory.path().join("range-corpus");
+        pack_corpus(&corpus, range_header);
+        let open = || Arc::new(leani_archive::Archive::open(&corpus).expect("archive"));
+        let packed = router(open(), Some(headers));
+        for (request, answer) in alone.iter().chain(&others).zip(&answers) {
+            assert_eq!(&ask(&packed, request).await, answer, "{request:?}");
+        }
+        for entry in std::fs::read_dir(&corpus).expect("corpus") {
+            let path = entry.expect("entry").path();
+            if path.is_file() && path.to_string_lossy().contains("-00000-") {
+                std::fs::remove_file(&path).expect("remove");
+            }
+        }
+        let without = router(open(), None);
+        for (request, answer) in alone.iter().zip(&answers) {
+            assert_eq!(&ask(&without, request).await, answer, "{request:?}");
+        }
     }
 
     /// A history source's block at or below the archive's last block counts
@@ -12937,13 +13224,21 @@ mod tests {
         )
         .expect("writer");
         let hash = |number: u64| BlockHash::new(B256::from(U256::from(number + 1)).0);
+        let header = |number| ConsensusHeader {
+            number,
+            timestamp: 1_700_000_000 + number,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(0),
+            ..Default::default()
+        };
         let slot = |value: u64| {
             SlotChanges::new(
                 U256::ZERO,
                 vec![StorageChange::new(BlockAccessIndex(1), U256::from(value))],
             )
         };
-        for number in 0..=3_u64 {
+        // A whole era, which packs can hold.
+        for number in 0..leani_archive::BLOCKS_PER_ERA {
             let mut changes = AccountChanges::new(contract);
             match number {
                 0 => {
@@ -12959,7 +13254,7 @@ mod tests {
                     number,
                     hash: hash(number),
                     parent_hash: number.checked_sub(1).map_or(BlockHash::ZERO, hash),
-                    timestamp: number,
+                    timestamp: header(number).timestamp,
                     state_root: BlockHash::ZERO,
                     diffs: if matches!(number, 0 | 2) {
                         vec![StateDiff::retro_account(changes, &[])]
@@ -12971,13 +13266,7 @@ mod tests {
         }
         writer.flush().expect("flush");
 
-        let mut frame = rpc_frame_with_header(&ConsensusHeader {
-            number: 2,
-            timestamp: 1_700_000_002,
-            gas_limit: 30_000_000,
-            base_fee_per_gas: Some(0),
-            ..Default::default()
-        });
+        let mut frame = rpc_frame_with_header(&header(2));
         frame.chain_id = ChainId(SEPOLIA);
         let calls = [0x01, 0x02].map(|key| {
             let call = TxLegacy {
@@ -13036,19 +13325,26 @@ mod tests {
             .store_recent_frame(&frame)
             .await
             .expect("recent frame");
-        let archive = Arc::new(leani_archive::Archive::open(&corpus).expect("archive"));
-        let router = configured_router(state, false, |config| {
-            config.chain_id = ChainId(SEPOLIA);
-            config.state.archive = Some(archive.into());
-            config.state.chain_spec = Some(reth_chainspec::SEPOLIA.clone());
-        });
+        let open = || {
+            let archive = Arc::new(leani_archive::Archive::open(&corpus).expect("archive"));
+            configured_router(state.clone(), false, |config| {
+                config.chain_id = ChainId(SEPOLIA);
+                config.state.archive = Some(archive.into());
+                config.state.chain_spec = Some(reth_chainspec::SEPOLIA.clone());
+            })
+        };
+        let plain = open();
+        pack_corpus(&corpus, header);
+        let packed = open();
+        // Packs hold the state after each block, not within one: traces
+        // read both, and answer the same.
         let answer = |method: &'static str, params: Value| {
-            let router = router.clone();
+            let ask = |router: &Router| call(router.clone(), rpc_call(method, params.clone()));
+            let (plain, packed) = (ask(&plain), ask(&packed));
             async move {
-                call(router, rpc_call(method, params))
-                    .await
-                    .1
-                    .expect("body")
+                let answer = plain.await.1.expect("body");
+                assert_eq!(packed.await.1.expect("body"), answer, "{method} with packs");
+                answer
             }
         };
         let with_log = json!({"tracer": "callTracer", "tracerConfig": {"withLog": true}});

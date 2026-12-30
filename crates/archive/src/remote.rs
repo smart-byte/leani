@@ -17,7 +17,8 @@ use tokio::runtime::Handle;
 use url::Url;
 
 use crate::{
-    ArchiveError, Bundle, Corpus, DiskCache, Locator, LocatorManifest, Opener, Periods, STOP_CHECK,
+    ArchiveError, Bundle, Corpus, DiskCache, Locator, LocatorManifest, Opener, PACKS_DIRECTORY,
+    PackCache, PackSet, Packs, Periods, STOP_CHECK,
     clients::Clients,
     release::{RELEASE, Release, ReleasePart, Releases, VerifiedRelease},
     requests::{Request, Requests},
@@ -46,7 +47,7 @@ pub const PIECE_BYTES: u64 = 256 << 20;
 /// The piece sizes a manifest may name: a request reads within one piece.
 const PIECE_SIZES: std::ops::RangeInclusive<u64> = (1 << 20)..=(4 << 30);
 /// The pieces a file may take: their names have four digits.
-const MAX_PIECES: u64 = 10_000;
+pub const MAX_PIECES: u64 = 10_000;
 
 /// The piece size a manifest naming `listed` stores its `files` in.
 fn piece_bytes(listed: Option<u64>, files: &[ManifestFile]) -> Result<u64, ArchiveError> {
@@ -397,7 +398,7 @@ pub fn manifest_signers(manifest: &[u8], signatures: &str) -> Vec<Address> {
 /// checked against the signed manifests alike.
 #[derive(Debug, Default)]
 pub struct LocalCopies {
-    /// Era files of the corpus.
+    /// Era files of the corpus, and its packs in `packs/`.
     pub corpus: Option<PathBuf>,
     /// Period files.
     pub periods: Option<PathBuf>,
@@ -405,6 +406,8 @@ pub struct LocalCopies {
     pub index: Option<Arc<Bundle>>,
     /// Where what reads fetch over the network is kept, within a size.
     pub cache: Option<Arc<DiskCache>>,
+    /// What reads of packs keep in memory.
+    pub pack_cache: Arc<PackCache>,
 }
 
 /// Sign `manifest`'s bytes as an EIP-191 message with the secp256k1 secret
@@ -946,13 +949,22 @@ fn read_parts(
                 .map_err(|reason| ArchiveError::Invalid(format!("{base}{}: {reason}", listed.name)))
         })
         .transpose()?;
+    let packs = release
+        .packs
+        .as_ref()
+        .map(|listed| {
+            Packs::parse(&part(listed)?)
+                .map_err(|reason| ArchiveError::Invalid(format!("{base}{}: {reason}", listed.name)))
+        })
+        .transpose()?;
     let open = release
         .open
         .as_ref()
         .map(|listed| Ok::<_, ArchiveError>(Manifest::parse(&part(listed)?)?))
         .transpose()?;
-    let verified =
-        VerifiedRelease::new(release, corpus, periods, logs, locator, open, digest, kept)?;
+    let verified = VerifiedRelease::new(
+        release, corpus, periods, logs, locator, packs, open, digest, kept,
+    )?;
     if let Some(head) = previous {
         verified.check_previous_head(head)?;
     }
@@ -1101,10 +1113,52 @@ pub fn open_remote(
     )
 }
 
+/// The packs `release` names of its corpus, which is `corpus`, in its
+/// archive's `packs/` directory at `base`: those `local` holds are read from
+/// there. `None` when the release names none.
+///
+/// # Errors
+///
+/// Returns an error when the packs are not the corpus's or cannot be sized
+/// for the server's pieces.
+pub fn open_remote_packs(
+    base: &Url,
+    release: &VerifiedRelease,
+    corpus: &Corpus,
+    runtime: &Handle,
+    local: &LocalCopies,
+) -> Result<Option<PackSet>, ArchiveError> {
+    let Some(packs) = release.packs.clone() else {
+        return Ok(None);
+    };
+    let server = Server::new(base, runtime)?;
+    let directory = server.join("packs/")?;
+    let held = (local.corpus.as_ref()).map(|corpus| corpus.join(PACKS_DIRECTORY));
+    let files = server.files(
+        directory.clone(),
+        &packs.files,
+        held.clone(),
+        local.index.clone(),
+        local.cache.clone(),
+        Requests::new(),
+        piece_bytes(packs.piece_bytes, &packs.files)?,
+    );
+    PackSet::new(
+        packs,
+        corpus,
+        PathBuf::from(directory.as_str()),
+        Box::new(move |name| files.open(name)),
+        |name| held.as_ref().is_some_and(|held| held.join(name).is_file()),
+        local.pack_cache.clone(),
+    )
+    .map(Some)
+}
+
 /// Where a publisher keeps what a server serves at its root: the corpus,
 /// and the periods, logs corpus and locator it serves in `periods/`, `logs/`
 /// and `locator/`, which are the corpus's own `periods`, `logs` and
-/// `locator` unless named.
+/// `locator` unless named. The packs it serves in `packs/` are always the
+/// corpus's own.
 #[derive(Clone, Copy, Debug)]
 pub struct Layout<'a> {
     /// The corpus, at the server's root.
@@ -1159,6 +1213,7 @@ impl Layout<'_> {
         };
         let same = |of: &std::path::Path| std::fs::canonicalize(of).is_ok_and(|of| of == directory);
         same(self.corpus)
+            || same(&self.corpus.join(PACKS_DIRECTORY))
             || self.periods.is_some_and(same)
             || self.logs.is_some_and(same)
             || self.locator.is_some_and(same)
@@ -1366,6 +1421,15 @@ pub fn published(local: Layout<'_>) -> Result<Vec<(String, u64)>, ArchiveError> 
             piece_bytes(logs.piece_bytes, &logs.files)?,
         );
     }
+    if let Some(part) = &release.packs {
+        let packs = Packs::parse(&read(&part.name)?)
+            .map_err(|reason| ArchiveError::Invalid(format!("{}: {reason}", part.name)))?;
+        listed(
+            "packs/",
+            &packs.files,
+            piece_bytes(packs.piece_bytes, &packs.files)?,
+        );
+    }
     let locator = release
         .locator
         .as_ref()
@@ -1388,6 +1452,7 @@ pub fn published(local: Layout<'_>) -> Result<Vec<(String, u64)>, ArchiveError> 
             .into_iter()
             .chain(logs.map(|(name, _)| name))
             .chain(locator.map(|(name, _)| name))
+            .chain(release.packs.map(|part| part.name))
             .chain(release.open.map(|part| part.name))
             .chain(corpus.bundles.into_iter().map(|bundle| bundle.name))
             .map(|name| (name, whole)),
@@ -1472,7 +1537,9 @@ impl RemoteFiles {
             }
         }
         let file: Arc<dyn RangeRead> = Arc::new(file);
+        let pack = std::path::Path::new(name).extension() == Some("pack".as_ref());
         let file = match (&self.cache, self.roots.get(name)) {
+            (Some(cache), Some(root)) if pack => cache.wrap_pack(*root, file),
             (Some(cache), Some(root)) => cache.wrap(*root, file),
             _ => Arc::new(crate::disk_cache::Cached::transient(file)),
         };
@@ -2287,6 +2354,7 @@ mod tests {
                 periods: None,
                 logs: None,
                 locator: None,
+                packs: None,
                 open: None,
                 open_blocks: Vec::new(),
                 provenance: BTreeMap::new(),
@@ -2376,6 +2444,7 @@ mod tests {
             periods: None,
             logs: None,
             locator: None,
+            packs: None,
             open: None,
             open_blocks: Vec::new(),
             provenance: BTreeMap::new(),

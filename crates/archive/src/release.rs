@@ -13,7 +13,7 @@ use alloy_primitives::{Address, B256};
 use leani_retro_bal::{BLOCKS_PER_ERA, Manifest, ManifestFile, RUN_BLOCKS, digest};
 use serde::{Deserialize, Serialize};
 
-use crate::{ArchiveError, LocatorManifest, Periods};
+use crate::{ArchiveError, LocatorManifest, Packs, Periods};
 
 /// The release file at a remote archive's root, next to its signature.
 pub const RELEASE: &str = "release.json";
@@ -42,6 +42,9 @@ pub struct Release {
     /// in `locator/`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locator: Option<ReleasePart>,
+    /// The packs of the corpus's whole eras, published in `packs/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packs: Option<ReleasePart>,
     /// The era its publisher is writing, through the newest block it
     /// anchored: a corpus manifest of the era's runs that continues the
     /// corpus's last file, published beside the corpus's.
@@ -119,6 +122,7 @@ pub enum PartKind {
     Periods,
     Logs,
     Locator,
+    Packs,
     Open,
 }
 
@@ -134,6 +138,7 @@ impl PartKind {
             Self::Periods => format!("periods/periods-{digest}.json"),
             Self::Logs => format!("logs/manifest-{digest}.json"),
             Self::Locator => format!("locator/manifest-{digest}.json"),
+            Self::Packs => format!("packs/packs-{digest}.json"),
             Self::Open => format!("open-{digest}.json"),
         }
     }
@@ -168,6 +173,7 @@ impl Release {
             (PartKind::Periods, release.periods.as_ref()),
             (PartKind::Logs, release.logs.as_ref()),
             (PartKind::Locator, release.locator.as_ref()),
+            (PartKind::Packs, release.packs.as_ref()),
             (PartKind::Open, release.open.as_ref()),
         ];
         for (kind, part) in parts {
@@ -195,6 +201,7 @@ pub struct VerifiedRelease {
     pub periods: Option<Periods>,
     pub logs: Option<Manifest>,
     pub locator: Option<LocatorManifest>,
+    pub packs: Option<Packs>,
     /// The digest of the release's bytes, as [`Releases`] records it.
     pub digest: B256,
     /// The bytes it was read from, which [`Self::record`] keeps.
@@ -228,9 +235,9 @@ fn listed_hash(manifest: &Manifest, block: u64) -> Option<B256> {
 }
 
 impl VerifiedRelease {
-    /// Check that `corpus`, `periods` and `logs`, fetched by the parts of
-    /// `release` with its `locator`, are of its chain and end at its head,
-    /// and that `open`, the runs of the era being written, continues the
+    /// Check that `corpus`, `periods`, `logs` and `packs`, fetched by the
+    /// parts of `release` with its `locator`, are of its chain and end at its
+    /// head or before, and that `open`, the runs of the era being written, continues the
     /// corpus's last file for the accounts it keeps: `corpus` then lists
     /// those runs after its own files.
     ///
@@ -244,6 +251,7 @@ impl VerifiedRelease {
         periods: Option<Periods>,
         logs: Option<Manifest>,
         locator: Option<LocatorManifest>,
+        packs: Option<Packs>,
         open: Option<Manifest>,
         digest: B256,
         kept: KeptFiles,
@@ -294,6 +302,9 @@ impl VerifiedRelease {
                 ));
             }
         }
+        if let Some(packs) = &packs {
+            packs.check_corpus(corpus.chain_id, &corpus.files)?;
+        }
         if !release.open_blocks.is_empty()
             && open.as_ref().map(|open| open.files.len()) != Some(release.open_blocks.len())
         {
@@ -337,6 +348,7 @@ impl VerifiedRelease {
             periods,
             logs,
             locator,
+            packs,
             digest,
             kept,
         })
@@ -367,6 +379,7 @@ impl VerifiedRelease {
                 .periods
                 .iter()
                 .flat_map(|periods| &periods.files)
+                .chain(self.packs.iter().flat_map(|packs| &packs.files))
                 .any(|file| file.last_block == previous.block && file.last_hash != previous.hash)
         {
             return Err(ArchiveError::Invalid(format!(

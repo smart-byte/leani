@@ -12,6 +12,11 @@
 //! own and its ranges then read from that copy: a filter file that many
 //! keys' reads cross costs a request per read otherwise. Whole files are
 //! checked, counted and dropped as ranges are.
+//!
+//! The ranges of a pack are far smaller, so those of each [`PART_BYTES`] of
+//! it share a file, a [`Part`], which is counted and dropped as one range.
+
+mod part;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -24,6 +29,7 @@ use std::{
 use alloy_primitives::B256;
 use leani_retro_bal::RangeRead;
 
+use self::part::{HEADER_BYTES, PART_BYTES, Part};
 use crate::STOP_CHECK;
 
 /// The bytes of a file fetched in ranges before it is fetched whole: about
@@ -37,6 +43,11 @@ const WHOLE_MAX_BYTES: u64 = 64 << 20;
 const WHOLE_PART_BYTES: u64 = 4 << 20;
 /// The name of a file's whole copy in the directory of its ranges.
 const WHOLE: &str = "whole";
+/// What the name of a pack's part starts with, before its number.
+const PART: &str = "part-";
+/// The ranges of parts listed in memory at once, some forty bytes each: past
+/// them the parts no read is at are listed again when a read needs them.
+const LISTED_RANGES: usize = 1 << 20;
 
 /// The ranges kept on disk, and which to drop first.
 #[derive(Debug)]
@@ -75,6 +86,10 @@ struct Index {
     /// directory of its ranges.
     fetched: HashMap<PathBuf, u64>,
     clock: u64,
+    /// The kept parts of packs whose ranges are listed in memory.
+    parts: HashMap<PathBuf, Arc<Mutex<Part>>>,
+    /// The ranges listed there, or more.
+    listed: usize,
 }
 
 /// Whether `path` names a file's whole copy.
@@ -113,6 +128,7 @@ impl Index {
     /// Stop counting the range at `path`; its size, if it was kept.
     fn remove(&mut self, path: &Path) -> Option<u64> {
         let (size, used) = self.ranges.remove(path)?;
+        self.parts.remove(path);
         if self.pinned.remove(path) {
             self.pinned_order.remove(&used);
             self.pinned_bytes -= size;
@@ -139,6 +155,17 @@ impl Index {
         if is_whole(path) {
             self.whole_bytes -= size;
         }
+    }
+
+    /// Count `ranges` more listed in memory, making room for them first.
+    fn list(&mut self, ranges: usize) {
+        if self.listed + ranges > LISTED_RANGES {
+            // A part in use may have a write on its way that its file does
+            // not tell of yet.
+            self.parts.retain(|_, part| Arc::strong_count(part) > 1);
+            self.listed = 0;
+        }
+        self.listed += ranges;
     }
 
     /// Remove the file of a dropped range of `size` bytes, or keep it
@@ -195,12 +222,13 @@ impl DiskCache {
                     Some(stem) => (stem, true),
                     None => (name, false),
                 };
+                let is_number =
+                    |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
                 let ours = stem == WHOLE
-                    || stem.split_once('-').is_some_and(|(offset, length)| {
-                        [offset, length].iter().all(|part| {
-                            !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
-                        })
-                    });
+                    || stem.strip_prefix(PART).is_some_and(is_number)
+                    || stem
+                        .split_once('-')
+                        .is_some_and(|(offset, length)| is_number(offset) && is_number(length));
                 let metadata = range.metadata()?;
                 if !ours || !metadata.is_file() {
                     continue;
@@ -234,19 +262,27 @@ impl DiskCache {
     /// `file`, the archive file whose root is `root`, read through the cache.
     #[must_use]
     pub fn wrap(self: &Arc<Self>, root: B256, file: Arc<dyn RangeRead>) -> Arc<dyn RangeRead> {
-        Arc::new(self.cached(root, file))
+        Arc::new(self.cached(root, file, false))
     }
 
-    fn cached(self: &Arc<Self>, root: B256, file: Arc<dyn RangeRead>) -> Cached {
+    /// `file`, the pack whose root is `root`, read through the cache, which
+    /// keeps its ranges in parts.
+    #[must_use]
+    pub fn wrap_pack(self: &Arc<Self>, root: B256, file: Arc<dyn RangeRead>) -> Arc<dyn RangeRead> {
+        Arc::new(self.cached(root, file, true))
+    }
+
+    fn cached(self: &Arc<Self>, root: B256, file: Arc<dyn RangeRead>, in_parts: bool) -> Cached {
         let directory = self.directory.join(format!("{root:x}"));
         Cached {
             file,
-            disk: Some(Copies {
+            disk: Some(Arc::new(Copies {
                 whole: directory.join(WHOLE),
                 whole_file: std::sync::RwLock::new(None),
                 directory,
+                in_parts,
                 cache: self.clone(),
-            }),
+            })),
             asked: Arc::default(),
         }
     }
@@ -448,6 +484,68 @@ impl DiskCache {
         }
     }
 
+    /// The part kept at `path`, if any, its ranges listed from its file
+    /// unless they are in memory.
+    fn part(&self, path: &Path) -> Option<Arc<Mutex<Part>>> {
+        {
+            let index = self.lock();
+            if !index.ranges.contains_key(path) {
+                return None;
+            }
+            if let Some(part) = index.parts.get(path) {
+                return Some(part.clone());
+            }
+        }
+        let read = Part::read(path);
+        let mut index = self.lock();
+        if !index.ranges.contains_key(path) {
+            return None;
+        }
+        index.list(read.len());
+        let part = index.parts.entry(path.to_owned());
+        Some(part.or_insert_with(|| Arc::new(Mutex::new(read))).clone())
+    }
+
+    /// Keep `bytes`, those at `at` of a pack's part, in the part at `path`,
+    /// counted and given room as [`Self::put`] does.
+    fn put_in_part(&self, path: &Path, at: u32, bytes: &[u8], pin: bool, answer: Option<&Answer>) {
+        let size = (HEADER_BYTES + bytes.len()) as u64;
+        let Ok(length) = u32::try_from(bytes.len()) else {
+            return;
+        };
+        if size > self.max_bytes {
+            return;
+        }
+        let part = self.part(path).unwrap_or_else(|| {
+            let mut index = self.lock();
+            index.touch(path, 0, pin);
+            index.parts.entry(path.to_owned()).or_default().clone()
+        });
+        let mut part = part.lock().unwrap_or_else(PoisonError::into_inner);
+        if part.find(at, length).is_some() || answer.is_some_and(|answer| !answer.holds()) {
+            return;
+        }
+        {
+            let mut index = self.lock();
+            index.touch(path, part.bytes() + size, pin);
+            index.list(1);
+        }
+        self.trim();
+        let written = path
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| part.keep(path, at, bytes));
+        let mut index = self.lock();
+        if written.is_err() {
+            if let Some(size) = index.remove(path) {
+                index.unlink(path.to_owned(), size);
+            }
+        } else if !index.ranges.contains_key(path) {
+            // A trim dropped it to make room while it was written.
+            index.unlink(path.to_owned(), part.bytes());
+        }
+    }
+
     /// Drop the range kept at `path`, if any.
     fn forget(&self, path: &Path) {
         let mut index = self.lock();
@@ -499,11 +597,7 @@ impl DiskCache {
             let Some((_, path)) = next else {
                 break;
             };
-            if let Some((size, _)) = index.ranges.remove(&path) {
-                if index.pinned.remove(&path) {
-                    index.pinned_bytes -= size;
-                }
-                index.uncount(&path, size);
+            if let Some(size) = index.remove(&path) {
                 index.unlink(path, size);
             }
         }
@@ -526,15 +620,11 @@ impl DiskCache {
                     .name("archive-cache-writer".to_owned())
                     .spawn(move || {
                         for keep in kept {
-                            if keep.answering.answer.holds() {
-                                keep.cache.put(
-                                    &keep.path,
-                                    &keep.bytes,
-                                    keep.pin,
-                                    Some(&keep.answering.answer),
-                                );
-                                keep.cache
-                                    .fetched(&keep.directory, &keep.file, keep.bytes.len());
+                            let answer = &keep.answering.answer;
+                            if answer.holds() {
+                                let (offset, bytes) = (keep.offset, &keep.bytes);
+                                keep.disk.keep(offset, bytes, keep.pin, answer);
+                                keep.disk.fetched(&keep.file, bytes.len());
                             }
                         }
                     });
@@ -573,7 +663,7 @@ impl DiskCache {
 #[derive(Debug)]
 pub(super) struct Cached {
     file: Arc<dyn RangeRead>,
-    disk: Option<Copies>,
+    disk: Option<Arc<Copies>>,
     asked: Arc<Mutex<Asked>>,
 }
 
@@ -585,6 +675,9 @@ struct Copies {
     whole: PathBuf,
     /// The whole copy, open while it is kept.
     whole_file: std::sync::RwLock<Option<Arc<fs::File>>>,
+    /// Whether the ranges are kept in parts, and the file never whole: a
+    /// pack's.
+    in_parts: bool,
     cache: Arc<DiskCache>,
 }
 
@@ -706,10 +799,9 @@ impl Drop for Answering {
 /// The bytes of a range asked for ahead, on their way to disk. The range
 /// stays listed, and its reads take these bytes, until they are kept.
 struct Keep {
-    cache: Arc<DiskCache>,
-    path: PathBuf,
-    directory: PathBuf,
+    disk: Arc<Copies>,
     file: Arc<dyn RangeRead>,
+    offset: u64,
     bytes: Arc<Vec<u8>>,
     pin: bool,
     answering: Answering,
@@ -720,9 +812,91 @@ impl Copies {
         self.directory.join(format!("{offset}-{length}"))
     }
 
+    /// The parts that may hold what is at `offset`, and where in each it
+    /// would be: the part it is in, and the one before, whose last range may
+    /// go on past its end.
+    fn parts(&self, offset: u64) -> impl Iterator<Item = (PathBuf, u32)> {
+        let own = offset / PART_BYTES;
+        [Some(own), own.checked_sub(1)]
+            .into_iter()
+            .flatten()
+            .filter_map(move |part| {
+                let at = u32::try_from(offset - part * PART_BYTES).ok()?;
+                Some((self.directory.join(format!("{PART}{part}")), at))
+            })
+    }
+
+    /// The part that keeps the range, and where in its file; its use is
+    /// counted.
+    fn in_part(&self, offset: u64, length: usize) -> Option<(PathBuf, u64)> {
+        let length = u32::try_from(length).ok()?;
+        self.parts(offset).find_map(|(path, at)| {
+            let part = self.cache.part(&path)?;
+            let part = part.lock().unwrap_or_else(PoisonError::into_inner);
+            let position = part.find(at, length)?;
+            drop(part);
+            self.cache.used(&path).then_some((path, position))
+        })
+    }
+
+    /// Whether the range is kept, which counts as a use of it.
+    fn holds(&self, offset: u64, length: usize) -> bool {
+        if self.in_parts {
+            return self.in_part(offset, length).is_some();
+        }
+        self.cache.used(&self.range(offset, length))
+    }
+
+    /// The bytes kept of the range, which counts as a use of it.
+    fn get(&self, offset: u64, length: usize) -> Option<Vec<u8>> {
+        if !self.in_parts {
+            return self.cache.get(&self.range(offset, length), length);
+        }
+        let (path, position) = self.in_part(offset, length)?;
+        let mut bytes = vec![0; length];
+        let file = fs::File::open(path).ok()?;
+        file.read_exact_at(&mut bytes, position).ok()?;
+        Some(bytes)
+    }
+
+    /// Keep `bytes`, those at `offset`, unless `answer`, which brought them,
+    /// holds no more.
+    fn keep(&self, offset: u64, bytes: &[u8], pin: bool, answer: &Answer) {
+        if !self.in_parts {
+            let path = self.range(offset, bytes.len());
+            self.cache.put(&path, bytes, pin, Some(answer));
+        } else if let Some((path, at)) = self.parts(offset).next() {
+            self.cache.put_in_part(&path, at, bytes, pin, Some(answer));
+        }
+    }
+
+    /// Count `bytes` of `file` as fetched, as [`DiskCache::fetched`] does.
+    fn fetched(&self, file: &Arc<dyn RangeRead>, bytes: usize) {
+        if !self.in_parts {
+            self.cache.fetched(&self.directory, file, bytes);
+        }
+    }
+
+    /// Drop what may hold the range.
+    fn forget(&self, offset: u64, length: usize) {
+        if self.in_parts {
+            for (path, _) in self.parts(offset) {
+                self.cache.forget(&path);
+            }
+            return;
+        }
+        self.cache.forget(&self.range(offset, length));
+        // The whole copy may be where the bytes came from.
+        self.cache.forget(&self.whole);
+        self.drop_whole();
+    }
+
     /// Fill `buffer` from the file's whole copy; `false` when none is kept.
     /// A copy that does not read is dropped.
     fn read_whole(&self, buffer: &mut [u8], offset: u64) -> bool {
+        if self.in_parts {
+            return false;
+        }
         if !self.cache.used(&self.whole) {
             self.drop_whole();
             return false;
@@ -740,9 +914,7 @@ impl Copies {
                 .unwrap_or_else(PoisonError::into_inner) = Some(copy.clone());
             Some(copy)
         });
-        let read = copy.is_some_and(|copy| {
-            std::os::unix::fs::FileExt::read_exact_at(copy.as_ref(), buffer, offset).is_ok()
-        });
+        let read = copy.is_some_and(|copy| copy.read_exact_at(buffer, offset).is_ok());
         if !read {
             self.cache.forget(&self.whole);
             self.drop_whole();
@@ -861,13 +1033,8 @@ impl RangeRead for Cached {
         let Some(mut answering) = self.demand(buffer, offset)? else {
             return Ok(());
         };
-        let copy = self
-            .disk
-            .as_ref()
-            .map(|disk| (disk, disk.range(offset, buffer.len())));
-        if let Some((disk, path)) = &copy
-            && let Some(bytes) = disk.cache.get(path, buffer.len())
-        {
+        let kept = (self.disk.as_ref()).and_then(|disk| disk.get(offset, buffer.len()));
+        if let Some(bytes) = kept {
             buffer.copy_from_slice(&bytes);
             answering.answer.tell(Come::Bytes(Arc::new(bytes)));
             return Ok(());
@@ -881,12 +1048,10 @@ impl RangeRead for Cached {
             return Err(std::io::Error::new(error.kind(), error));
         }
         self.publish(&mut answering, buffer);
-        if let Some((disk, path)) = copy {
-            disk.cache
-                .put(&path, buffer, crate::is_pinning(), Some(&answering.answer));
+        if let Some(disk) = &self.disk {
+            disk.keep(offset, buffer, crate::is_pinning(), &answering.answer);
             drop(answering);
-            disk.cache
-                .fetched(&disk.directory, &self.file, buffer.len());
+            disk.fetched(&self.file, buffer.len());
         }
         Ok(())
     }
@@ -913,18 +1078,13 @@ impl RangeRead for Cached {
         if asked().contains_key(&range) {
             return true;
         }
-        let path = disk.range(offset, length);
-        if disk.cache.used(&disk.whole) || disk.cache.used(&path) {
+        if disk.cache.used(&disk.whole) || disk.holds(offset, length) {
             return true;
         }
         let Ok(answering) = self.start(range) else {
             return true;
         };
-        let (cache, directory, file) = (
-            disk.cache.clone(),
-            disk.directory.clone(),
-            self.file.clone(),
-        );
+        let (disk, file) = (disk.clone(), self.file.clone());
         let writer = disk.cache.writer();
         let pin = crate::is_pinning();
         // The answer comes on a thread that must not wait: the waiting
@@ -939,10 +1099,9 @@ impl RangeRead for Cached {
                 let bytes = Arc::new(bytes);
                 answering.answer.tell(Come::Bytes(bytes.clone()));
                 let _ = writer.try_send(Keep {
-                    cache,
-                    path,
-                    directory,
+                    disk,
                     file,
+                    offset,
                     bytes,
                     pin,
                     answering,
@@ -962,10 +1121,7 @@ impl RangeRead for Cached {
             }
         }
         if let Some(disk) = &self.disk {
-            disk.cache.forget(&disk.range(offset, length));
-            // The whole copy may be where the bytes came from.
-            disk.cache.forget(&disk.whole);
-            disk.drop_whole();
+            disk.forget(offset, length);
         }
         self.file.forget(offset, length);
     }
@@ -1253,7 +1409,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("tempdir");
         let file = Arc::new(Held::default());
         let cache = DiskCache::open(directory.path(), 1 << 20).expect("cache");
-        let cached = cache.cached(B256::repeat_byte(1), file.clone());
+        let cached = cache.cached(B256::repeat_byte(1), file.clone(), false);
         assert_shared(&file, &cached, &cached.asked);
     }
 
@@ -1306,7 +1462,7 @@ mod tests {
     fn a_reader_arriving_during_the_disk_write_gets_the_completed_answer() {
         let directory = tempfile::tempdir().expect("tempdir");
         let cache = DiskCache::open(directory.path(), 1 << 20).expect("cache");
-        let cached = cache.cached(B256::repeat_byte(1), Arc::new(Later::default()));
+        let cached = cache.cached(B256::repeat_byte(1), Arc::new(Later::default()), false);
         let mut leader = cached.start((32, 8)).expect("first caller");
         let bytes = Later::bytes(32, 8);
         cached.publish(&mut leader, &bytes);
@@ -1363,7 +1519,7 @@ mod tests {
         });
         let shared = cache.map_or_else(
             || Cached::transient(file.clone()),
-            |cache| cache.cached(B256::repeat_byte(1), file.clone()),
+            |cache| cache.cached(B256::repeat_byte(1), file.clone(), false),
         );
         let first = shared.start((32, 8)).expect("prefetch");
         let completed = AtomicUsize::new(0);
@@ -1609,7 +1765,7 @@ mod tests {
             }
             self.reads.fetch_add(1, Ordering::Relaxed);
             for (at, byte) in (offset..).zip(buffer) {
-                *byte = (at % 251) as u8;
+                *byte = pattern(at);
             }
             Ok(())
         }
@@ -2061,5 +2217,167 @@ mod tests {
         });
         assert!(cache.bytes() <= cache.max_bytes());
         assert!(cache.pinned_bytes() <= cache.max_bytes());
+    }
+
+    /// The byte at `at` of a [`Patterned`] file.
+    fn pattern(at: u64) -> u8 {
+        (at % 251) as u8
+    }
+
+    /// `file` as a pack that `cache` reads.
+    fn pack(cache: &Arc<DiskCache>, file: &Arc<Patterned>) -> Arc<dyn RangeRead> {
+        cache.wrap_pack(B256::repeat_byte(4), file.clone())
+    }
+
+    /// The names of the files kept of the pack [`pack`] reads.
+    fn kept_parts(directory: &Path) -> Vec<String> {
+        let directory = directory.join(format!("{:x}", B256::repeat_byte(4)));
+        let mut names: Vec<_> = fs::read_dir(directory)
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.expect("entry").file_name().into_string())
+            .map(|name| name.expect("a name"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The ranges of a pack that start in one part of it share a file, from
+    /// which they are read after a restart too; a range within one that was
+    /// read is none of its own, wherever the part ends.
+    #[test]
+    fn ranges_of_a_pack_share_the_file_of_their_part() {
+        const LENGTH: usize = 1_000;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let file = patterned(3 * usize::try_from(PART_BYTES).expect("length"));
+        let cache = DiskCache::open(directory.path(), 1 << 30).expect("cache");
+        let read = |file: &Arc<dyn RangeRead>, offset: u64, length: usize| {
+            let mut buffer = vec![0; length];
+            file.read_exact_at(&mut buffer, offset).expect("read");
+            let expected: Vec<_> = (offset..).take(length).map(pattern).collect();
+            assert!(buffer == expected, "{length} bytes at {offset}");
+        };
+        let ranges = [
+            (5_000, LENGTH),
+            (0, LENGTH),
+            (9_000, LENGTH),
+            // Holds the third, and goes on into the next part.
+            (8_000, 4 * LENGTH),
+            (PART_BYTES - 1_500, 4 * LENGTH),
+            (2 * PART_BYTES + 7, LENGTH),
+        ];
+        let within = [
+            (9_000, LENGTH),
+            (11_000, LENGTH),
+            (PART_BYTES - 1_500, LENGTH),
+            (PART_BYTES - 500, LENGTH),
+            (PART_BYTES + 1_500, LENGTH),
+        ];
+        let cached = pack(&cache, &file);
+        for (offset, length) in ranges {
+            read(&cached, offset, length);
+        }
+        assert_eq!(file.reads(), ranges.len());
+        let bytes: usize = ranges.iter().map(|(_, length)| length + HEADER_BYTES).sum();
+        assert_eq!(cache.bytes(), bytes as u64);
+        assert_eq!(kept_parts(directory.path()), ["part-0", "part-2"]);
+        let reopened = DiskCache::open(directory.path(), 1 << 30).expect("cache");
+        assert_eq!(reopened.bytes(), bytes as u64);
+        for cached in [cached, pack(&reopened, &file)] {
+            for (offset, length) in ranges.into_iter().chain(within) {
+                read(&cached, offset, length);
+            }
+        }
+        assert_eq!(file.reads(), ranges.len(), "every range was kept");
+        read(&pack(&reopened, &file), PART_BYTES + 5_000, LENGTH);
+        assert_eq!(file.reads(), ranges.len() + 1, "one no range holds");
+        read(&pack(&reopened, &file), 5_500, LENGTH);
+        assert_eq!(file.reads(), ranges.len() + 2, "one held in part");
+    }
+
+    /// Past the ranges it lists at once a cache forgets the parts nobody
+    /// uses: a write on its way to another is not in its file yet.
+    #[test]
+    fn a_part_in_use_stays_listed() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let cache = DiskCache::open(directory.path(), 1 << 20).expect("cache");
+        let used = Arc::default();
+        let mut index = cache.lock();
+        index.parts.insert("used".into(), Arc::clone(&used));
+        index.parts.insert("idle".into(), Arc::default());
+        index.list(LISTED_RANGES + 1);
+        assert!(index.parts.keys().eq([Path::new("used")]));
+    }
+
+    /// A part whose last write a stop interrupted holds the ranges before
+    /// it, and takes others in its place.
+    #[test]
+    fn a_part_cut_short_keeps_its_whole_ranges() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let file = patterned(usize::try_from(PART_BYTES).expect("length"));
+        let read = |cached: &Arc<dyn RangeRead>, offset| {
+            let mut buffer = [0; 100];
+            cached.read_exact_at(&mut buffer, offset).expect("read");
+            let expected: Vec<_> = (offset..).take(100).map(pattern).collect();
+            assert_eq!(buffer[..], expected);
+        };
+        let open = || DiskCache::open(directory.path(), 1 << 20).expect("cache");
+        let cached = pack(&open(), &file);
+        for offset in [0, 200, 400] {
+            read(&cached, offset);
+        }
+        let path = directory
+            .path()
+            .join(format!("{:x}", B256::repeat_byte(4)))
+            .join("part-0");
+        let part = fs::File::options().write(true).open(path).expect("part");
+        part.set_len(3 * 108 - 50).expect("cut");
+        let cached = pack(&open(), &file);
+        for offset in [0, 200] {
+            read(&cached, offset);
+        }
+        assert_eq!(file.reads(), 3);
+        for offset in [400, 600] {
+            read(&cached, offset);
+        }
+        assert_eq!(file.reads(), 5);
+        let cached = pack(&open(), &file);
+        for offset in [0, 200, 400, 600] {
+            read(&cached, offset);
+        }
+        assert_eq!(file.reads(), 5, "all kept");
+    }
+
+    /// Past its size the cache drops whole parts, the least recently used
+    /// first and pinned ones last; one whose bytes failed their check goes
+    /// too.
+    #[test]
+    fn parts_go_as_ranges_do() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let file = patterned(3 * usize::try_from(PART_BYTES).expect("length"));
+        let entry = 100 + HEADER_BYTES as u64;
+        let cache = DiskCache::open(directory.path(), 4 * entry).expect("cache");
+        let cached = pack(&cache, &file);
+        let mut buffer = [0; 100];
+        let mut read = |offset| cached.read_exact_at(&mut buffer, offset).expect("read");
+        crate::pinning(|| read(0));
+        read(PART_BYTES);
+        read(PART_BYTES + 500);
+        read(2 * PART_BYTES);
+        assert_eq!((cache.bytes(), cache.pinned_bytes()), (4 * entry, entry));
+        read(PART_BYTES);
+        read(2 * PART_BYTES + 500);
+        assert_eq!(kept_parts(directory.path()), ["part-0", "part-2"]);
+        assert_eq!(cache.bytes(), 3 * entry);
+        let reads = file.reads();
+        for offset in [0, 2 * PART_BYTES, 2 * PART_BYTES + 500] {
+            read(offset);
+        }
+        assert_eq!(file.reads(), reads);
+        cached.forget(0, 100);
+        assert_eq!(kept_parts(directory.path()), ["part-2"]);
+        read(0);
+        read(0);
+        assert_eq!(file.reads(), reads + 1, "kept again");
     }
 }

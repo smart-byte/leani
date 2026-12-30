@@ -6541,6 +6541,8 @@ pub(crate) struct ArchiveLocal {
     /// The eraE source that reads the blocks of the release's open era: the
     /// node's first one.
     blocks: Arc<std::sync::OnceLock<leani_source_erae::EraeSource>>,
+    /// What reads of packs keep in memory from one release to the next.
+    pack_cache: Arc<leani_archive::PackCache>,
 }
 
 impl ArchiveLocal {
@@ -6606,6 +6608,7 @@ fn archive_local(config: &Config) -> Result<ArchiveLocal> {
         tail_directory: Some(directory.join("tail")),
         tail: Arc::default(),
         blocks: Arc::default(),
+        pack_cache: Arc::default(),
     })
 }
 
@@ -6944,6 +6947,24 @@ fn warning_due(given: &mut Option<tokio::time::Instant>) -> bool {
     due
 }
 
+/// Keep the first level of the index of `archive`'s packs on disk. Without
+/// it a cold read only waits on the server once more.
+async fn warm_pack_roots(archive: Arc<leani_archive::Archive>, cancellation: &CancellationToken) {
+    let stop = leani_archive::Stop::default();
+    let reads = stop.clone();
+    let mut warming = tokio::task::spawn_blocking(move || archive.warm_pack_roots(&reads));
+    let warmed = tokio::select! {
+        warmed = &mut warming => warmed,
+        () = cancellation.cancelled() => {
+            stop.stop();
+            warming.await
+        }
+    };
+    if let Ok(Err(error)) = warmed {
+        debug!(%error, "could not read the index of the archive's packs ahead");
+    }
+}
+
 /// Refresh the archive `live` and the logs corpus `logs` reads every
 /// [`RELEASE_REFRESH`] until `cancellation`, keeping the ones it has when a
 /// refresh fails, and warn while the release it reads is past
@@ -6964,6 +6985,9 @@ async fn follow_releases(
 ) {
     let (mut lag_warned, mut gap_warned) = (None, None);
     loop {
+        if kept.managed_index.is_some() {
+            warm_pack_roots(live.current(), &cancellation).await;
+        }
         tokio::select! {
             () = tokio::time::sleep(RELEASE_REFRESH) => {}
             () = cancellation.cancelled() => return,
@@ -7063,15 +7087,26 @@ fn pinned_targets(
     Ok((local.pin_window, local.pin_logs, presets, addresses))
 }
 
-/// Run one blocking warming pass over `contracts` for the current archive
-/// release and optional logs corpus, stopping promptly when `cancellation`
-/// fires.
+/// What the last completed pass over the pinned contracts keeps.
+struct Pinned {
+    /// The block it kept the state from, `None` for all of it. Later passes
+    /// do too: a file that replaces others holds their blocks again.
+    since: Option<u64>,
+    /// The archive's head it kept them through.
+    head: u64,
+    /// The roots of the files it read them from.
+    roots: std::collections::HashSet<alloy_primitives::B256>,
+}
+
+/// Run one blocking warming pass over `contracts` from block `since` for the
+/// current archive release and optional logs corpus, of what `pinned` lacks,
+/// stopping promptly when `cancellation` fires.
 async fn pin_contracts_once(
     archive: Arc<leani_archive::Archive>,
     logs: Option<Arc<leani_retro_bal::LogsSource>>,
     contracts: Vec<alloy_primitives::Address>,
-    from_block: Option<u64>,
-    warm_base: bool,
+    since: Option<u64>,
+    pinned: Option<Arc<Pinned>>,
     cancellation: &CancellationToken,
 ) -> Result<(leani_archive::PinReport, usize)> {
     let stop = leani_archive::Stop::default();
@@ -7087,14 +7122,18 @@ async fn pin_contracts_once(
             ..leani_archive::PinReport::default()
         };
         let mut log_units = 0_usize;
+        let none = std::collections::HashSet::new();
+        let (roots, logs_from) = pinned.as_ref().map_or((&none, since), |pinned| {
+            (&pinned.roots, Some(pinned.head.saturating_add(1)))
+        });
         for &address in &contracts {
             stop.check()?;
-            let report = archive.pin_contract(address, from_block, warm_base, &stop)?;
+            let report = archive.pin_contract(address, since, roots, &stop)?;
             combined.merge(report);
             if let Some(logs_source) = &logs {
                 let addr = leani_primitives::Address::new(address.into_array());
                 let (matched, units) = leani_archive::pinning(|| {
-                    logs_source.warm_address(&addr, from_block, || stop.check().is_err())
+                    logs_source.warm_address(&addr, logs_from, || stop.check().is_err())
                 })
                 .map_err(|error| anyhow::anyhow!("warm logs for {address:#x}: {error}"))?;
                 combined.files_matched += matched;
@@ -7121,22 +7160,22 @@ async fn follow_pinned_contracts(
 ) {
     let contracts = tracker.contracts().to_vec();
     let window = tracker.window();
-    let mut synced_head: Option<u64> = None;
+    let mut pinned: Option<Arc<Pinned>> = None;
 
     loop {
         if cancellation.is_cancelled() {
             return;
         }
         let archive = live.current();
-        let current_head = archive.corpus().head();
-        let warm_base = synced_head.is_none();
-        let from_block = match synced_head {
-            Some(head) => Some(head.saturating_add(1)),
-            None => window.from_block(current_head, 12),
-        };
+        let roots = archive.roots();
+        let since = pinned.as_ref().map_or_else(
+            || window.from_block(archive.corpus().head(), 12),
+            |pinned| pinned.since,
+        );
 
-        // Skip redundant work if this release head is already synced.
-        if synced_head.is_some_and(|head| current_head <= head) {
+        // Skip redundant work if this release's files are already synced: it
+        // may name a new file, as a pack, at an unchanged head.
+        if (pinned.as_ref()).is_some_and(|pinned| roots.is_subset(&pinned.roots)) {
             tokio::select! {
                 changed = on_release.changed() => {
                     if changed.is_err() {
@@ -7148,7 +7187,7 @@ async fn follow_pinned_contracts(
             }
         }
 
-        tracker.set_syncing(archive.corpus().roots());
+        tracker.set_syncing(roots.clone());
         let current_logs = logs
             .as_ref()
             .filter(|_| tracker.pin_logs())
@@ -7157,8 +7196,8 @@ async fn follow_pinned_contracts(
             archive,
             current_logs,
             contracts.clone(),
-            from_block,
-            warm_base,
+            since,
+            pinned.clone(),
             &cancellation,
         )
         .await
@@ -7168,7 +7207,8 @@ async fn follow_pinned_contracts(
                 let files_matched = report.files_matched;
                 let units_warmed = report.units_warmed;
                 let owned_slots_warmed = report.owned_slots_warmed;
-                synced_head = Some(head);
+                let incremental = pinned.is_some();
+                pinned = Some(Arc::new(Pinned { since, head, roots }));
                 tracker.record_synced(report, log_units);
                 let status = tracker.snapshot();
                 info!(
@@ -7182,7 +7222,7 @@ async fn follow_pinned_contracts(
                     log_units_warmed = log_units,
                     pinned_bytes = status.pinned_bytes,
                     max_disk_bytes = status.max_disk_bytes,
-                    incremental = !warm_base,
+                    incremental,
                     "pinned contracts warmed in local archive cache"
                 );
                 if status.budget_exceeded {
@@ -7333,6 +7373,7 @@ fn open_archive_on(
     let chain_id = expected.chain_id;
     // The locator the release publishes, read when none is held locally.
     let mut published = None;
+    let packs;
     let corpus = if let (Some(remote), Some((release, _))) = (&config.remote, release) {
         warn_if_stale(&remote.url, &release.release);
         let index = config
@@ -7347,8 +7388,10 @@ fn open_archive_on(
             periods: config.periods.clone(),
             index,
             cache: kept.cache.clone(),
+            pack_cache: kept.pack_cache.clone(),
         };
         let corpus = leani_archive::open_remote(&remote.url, release, runtime, &local)?;
+        packs = leani_archive::open_remote_packs(&remote.url, release, &corpus, runtime, &local)?;
         if config.locator.is_none() {
             published = leani_archive::open_remote_locator(
                 &remote.url,
@@ -7364,6 +7407,7 @@ fn open_archive_on(
             .as_deref()
             .context("[archive] names neither a corpus nor a remote corpus")?;
         let corpus = leani_archive::Corpus::open(directory)?;
+        packs = leani_archive::PackSet::of_corpus(directory, &corpus)?;
         match &config.periods {
             Some(periods) => {
                 corpus.with_periods(periods, leani_archive::Periods::read(periods)?)?
@@ -7376,7 +7420,7 @@ fn open_archive_on(
         "the archive's corpus is of chain {}, not the node's chain {chain_id}",
         corpus.chain_id()
     );
-    let mut archive = leani_archive::Archive::new(corpus);
+    let mut archive = leani_archive::Archive::new(corpus).with_packs(packs);
     if let (Some((release, moved)), Some(directory)) = (release, kept.tail_directory.as_deref()) {
         archive = archive_tail::attach(
             archive,

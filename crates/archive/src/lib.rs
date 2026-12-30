@@ -17,6 +17,7 @@ mod clients;
 mod corpus;
 mod disk_cache;
 mod locator;
+mod packs;
 mod pin;
 mod presets;
 mod release;
@@ -25,11 +26,14 @@ mod requests;
 mod tail;
 mod window;
 
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, keccak256};
 use leani_retro_bal::CorpusError;
-pub use leani_retro_bal::{BLOCKS_PER_ERA, Change, ChangeValue, Field};
+pub use leani_retro_bal::{BLOCKS_PER_ERA, BlockFields, Change, ChangeValue, Field};
 use thiserror::Error;
 
 pub use bundle::{Bundle, BundleFile, MAX_BUNDLE_BYTES, write_bundle};
@@ -38,6 +42,7 @@ pub use disk_cache::DiskCache;
 pub use locator::{
     Adding, LOCATOR_FORMAT, Located, Locator, LocatorManifest, LocatorSegment, levels as era_levels,
 };
+pub use packs::{PACKS_DIRECTORY, PACKS_FORMAT, PACKS_MANIFEST, PackCache, PackSet, Packs};
 pub use pin::{PinEstimate, PinReport, PinState, PinStatus, PinTracker, PinWindow};
 pub use presets::{
     PIN_PRESETS, PinPreset, PresetContract, pin_preset, pin_preset_names, resolve_pin_preset,
@@ -47,10 +52,10 @@ pub use release::{
     VerifiedRelease,
 };
 pub use remote::{
-    Expected, Layout, LocalCopies, PIECE_BYTES, RELEASE_LIMIT, SIGNATURE_LIMIT, SIGNATURE_SUFFIX,
-    Trust, compare_served, holds_secret, locator_bucket, manifest_signers, open_remote,
-    open_remote_locator, open_remote_logs, piece_name, published, read_kept_release,
-    read_newer_release, read_release, sign_manifest, stage,
+    Expected, Layout, LocalCopies, MAX_PIECES, PIECE_BYTES, RELEASE_LIMIT, SIGNATURE_LIMIT,
+    SIGNATURE_SUFFIX, Trust, compare_served, holds_secret, locator_bucket, manifest_signers,
+    open_remote, open_remote_locator, open_remote_logs, open_remote_packs, piece_name, published,
+    read_kept_release, read_newer_release, read_release, sign_manifest, stage,
 };
 pub use tail::{TAIL_WRITE_BLOCKS, Tail};
 pub use window::BlockWindow;
@@ -299,10 +304,13 @@ enum FilterOrder {
 /// Where a value came from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Source {
-    /// The corpus's change at this block and block access index.
+    /// The corpus's change at this block and block access index. A pack
+    /// tells the value alone: its index is `u64::MAX`, and its block may be
+    /// the one before the pack's first, when the last change is that or an
+    /// earlier one.
     Change { block: u64, index: u64 },
     /// No change in the corpus from genesis on, or a last change to zero,
-    /// which a base leaves out: the chain's default.
+    /// which a base and a whole pack leave out: the chain's default.
     Unwritten,
 }
 
@@ -359,22 +367,25 @@ impl From<std::sync::Arc<Archive>> for ArchiveHandle {
     }
 }
 
-/// A corpus, with its periods and bases, that answers state reads.
+/// A corpus, with its periods and bases or its packs, that answers state
+/// reads.
 #[derive(Debug)]
 pub struct Archive {
     corpus: Corpus,
+    packs: Option<PackSet>,
     locator: Option<Locator>,
     tail: Option<std::sync::Arc<Tail>>,
 }
 
 impl Archive {
-    /// Open the corpus in `corpus`.
+    /// Open the corpus in `corpus`, with the packs it keeps.
     ///
     /// # Errors
     ///
-    /// Returns an error when the corpus's manifest cannot be read.
+    /// Returns an error when the corpus's or its packs' manifest cannot be
+    /// read, or when the packs are not the corpus's.
     pub fn open(corpus: &Path) -> Result<Self, ArchiveError> {
-        Ok(Self::new(Corpus::open(corpus)?))
+        Self::with_kept_packs(corpus, Corpus::open(corpus)?)
     }
 
     /// Open as [`Self::open`] does, reading across the periods and bases
@@ -384,17 +395,33 @@ impl Archive {
     ///
     /// As [`Self::open`], and when the periods do not fit the corpus.
     pub fn open_with_periods(corpus: &Path, periods: &Path) -> Result<Self, ArchiveError> {
-        let corpus = Corpus::open(corpus)?.with_periods(periods, Periods::read(periods)?)?;
-        Ok(Self::new(corpus))
+        let read = Corpus::open(corpus)?.with_periods(periods, Periods::read(periods)?)?;
+        Self::with_kept_packs(corpus, read)
+    }
+
+    /// `corpus`, which is in `directory`, with the packs it keeps there.
+    fn with_kept_packs(directory: &Path, corpus: Corpus) -> Result<Self, ArchiveError> {
+        let packs = PackSet::of_corpus(directory, &corpus)?;
+        Ok(Self::new(corpus).with_packs(packs))
     }
 
     #[must_use]
     pub const fn new(corpus: Corpus) -> Self {
         Self {
             corpus,
+            packs: None,
             locator: None,
             tail: None,
         }
+    }
+
+    /// Read the state after the blocks `packs` holds from there, in place of
+    /// the era files, periods and bases. A pack that cannot be read fails
+    /// the read: without the packs the other files answer it.
+    #[must_use]
+    pub fn with_packs(mut self, packs: Option<PackSet>) -> Self {
+        self.packs = packs;
+        self
     }
 
     /// Find transactions and blocks by hash through `locator`.
@@ -432,6 +459,15 @@ impl Archive {
         &self.corpus
     }
 
+    /// The root of every file the archive reads the state from: its packs'
+    /// and those [`Corpus::roots`] gives.
+    #[must_use]
+    pub fn roots(&self) -> HashSet<B256> {
+        let mut roots = self.corpus.roots();
+        roots.extend(self.packs.iter().flat_map(PackSet::roots));
+        roots
+    }
+
     /// What `read` answers on this thread from what the node holds in
     /// memory: `None` when it would wait for a request to the archive's
     /// server or for the disk cache, or failed otherwise. `None` without
@@ -442,8 +478,9 @@ impl Archive {
             .flatten()
     }
 
-    /// The hash of block `number`, from the corpus's headers, or for a
-    /// block before them from the window of the base the corpus continues.
+    /// The hash of block `number`, from the pack that spans it or the
+    /// corpus's headers, or for a block before them from the window of the
+    /// base the corpus continues.
     ///
     /// # Errors
     ///
@@ -451,6 +488,9 @@ impl Archive {
     pub fn block_hash(&self, number: u64) -> Result<Option<B256>, ArchiveError> {
         if let Some(tail) = self.tail.as_ref().filter(|_| number > self.corpus.head()) {
             return tail.block_hash(number, self.corpus.head());
+        }
+        if let Some(fields) = self.block_fields(number)? {
+            return Ok(Some(fields.hash));
         }
         let Some(position) = self.corpus.file_of(number) else {
             return self.corpus.base_hash(number);
@@ -483,12 +523,100 @@ impl Archive {
             .map(|(_, timestamp, _)| timestamp))
     }
 
+    /// Whether packs hold the state at `at`, each account's fields side by
+    /// side: reading one takes as long as reading all.
+    #[must_use]
+    pub fn reads_packs(&self, at: At) -> bool {
+        self.packed(at).is_some()
+    }
+
+    /// Whether what a read at `at` lacks comes over the network, where many
+    /// reads at once take the time of one.
+    #[must_use]
+    pub fn waits_at(&self, at: At) -> bool {
+        // A read the packs do not answer alone goes on in them.
+        self.packs
+            .as_ref()
+            .is_some_and(|packs| !packs.local(at.block.min(packs.last_block())))
+            || (self.packed(at).is_none() && self.corpus.prefetch() > 1)
+    }
+
+    /// The packs that hold the whole state at `at`, if it is after a block.
+    fn packed(&self, at: At) -> Option<&PackSet> {
+        self.packs
+            .as_ref()
+            .filter(|packs| at.index.is_none() && packs.holds(at.block))
+    }
+
+    /// Bring what answers `keys` at `at` into memory, all of them side by
+    /// side, as far as packs hold it, and with them [`Self::block_fields`] of
+    /// the block: reads of them then wait for nothing. A [`Field::Code`]
+    /// brings the account's code.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a pack cannot be read.
+    pub fn fetch(&self, keys: &[(Address, Field)], at: At) -> Result<(), ArchiveError> {
+        let Some(packs) = &self.packs else {
+            return Ok(());
+        };
+        let packed = packs.last_block();
+        packs.fetch(
+            keys,
+            if at.block > packed {
+                At::block(packed)
+            } else {
+                at
+            },
+        )
+    }
+
+    /// Read the first level of the index of each pack that comes over the
+    /// network, some 20 MB of Mainnet's, for the cache on disk to keep: a
+    /// read it holds nothing else of then waits on the network twice in a
+    /// row, not three times. An archive opened with the same
+    /// [`PackCache`] as an earlier one reads only that of new packs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArchiveError::Deadline`] if `stop` fires, or an error when a
+    /// pack cannot be read.
+    pub fn warm_pack_roots(&self, stop: &Stop) -> Result<(), ArchiveError> {
+        stop.enter(|| self.packs.as_ref().map_or(Ok(()), PackSet::warm_roots))
+    }
+
+    /// Whether [`Self::block_fields`] has any of block `number`.
+    #[must_use]
+    pub fn holds_fields(&self, number: u64) -> bool {
+        let packs = self.packs.as_ref();
+        packs.is_some_and(|packs| packs.spans(number))
+    }
+
+    /// What a call reads of block `number`'s header; `None` for a block no
+    /// pack holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a pack cannot be read.
+    pub fn block_fields(&self, number: u64) -> Result<Option<BlockFields>, ArchiveError> {
+        self.packs
+            .as_ref()
+            .map_or(Ok(None), |packs| packs.block_fields(number))
+    }
+
     /// `address`'s balance, nonce and code hash at `at`.
     ///
     /// # Errors
     ///
     /// Returns an error past the head or when a file cannot be read.
     pub fn account(&self, address: Address, at: At) -> Result<Read<Account>, ArchiveError> {
+        if let Some(packs) = self.packed(at) {
+            let (value, _, block) = packs.account(address, at.block, false)?;
+            return Ok(Read {
+                value,
+                source: held_since(block),
+            });
+        }
         let read = self.account_with_code(address, at)?;
         Ok(Read {
             value: read.value.0,
@@ -507,6 +635,13 @@ impl Archive {
         address: Address,
         at: At,
     ) -> Result<Read<(Account, Bytes)>, ArchiveError> {
+        if let Some(packs) = self.packed(at) {
+            let (account, code, block) = packs.account(address, at.block, true)?;
+            return Ok(Read {
+                value: (account, code),
+                source: held_since(block),
+            });
+        }
         let fields = [Some(Field::Balance), Some(Field::Nonce), None];
         let field = |field: &Option<Field>| match field {
             Some(field) => self
@@ -617,7 +752,8 @@ impl Archive {
     /// slot the answer lacks is zero. `None` for a storage the archive does
     /// not read whole, whose slots are read one by one with
     /// [`Self::storage`]: a large one, one at a position within a block,
-    /// and one past the corpus's last block or before its first.
+    /// one past the corpus's last block or before its first, and one that
+    /// packs hold, where a slot costs a page or two.
     ///
     /// # Errors
     ///
@@ -653,7 +789,7 @@ impl Archive {
         limits: &corpus::WholeStorage,
     ) -> Result<Option<HashMap<U256, U256>>, ArchiveError> {
         let held = self.corpus.first_block()..=self.corpus.head();
-        if at.index.is_some() || !held.contains(&at.block) {
+        if at.index.is_some() || !held.contains(&at.block) || self.reads_packs(at) {
             return Ok(None);
         }
         let slots = self.corpus.whole_storage(address, at, limits)?;
@@ -711,7 +847,11 @@ impl Archive {
             return Ok(Vec::new());
         };
         let account = leani_primitives::Address::new(address.into_array());
-        if !self.corpus.may_contain(position, account)? {
+        let changed = match &self.packs {
+            Some(packs) if packs.holds(block) => packs.changed_in(address, field, block)?,
+            _ => self.corpus.may_contain(position, account)?,
+        };
+        if !changed {
             return Ok(Vec::new());
         }
         let era = self.corpus.file(position)?;
@@ -755,7 +895,7 @@ impl Archive {
         &self,
         address: Address,
         field: Field,
-        at: At,
+        mut at: At,
         order: FilterOrder,
     ) -> Result<Option<(u64, u64, ChangeValue)>, ArchiveError> {
         if at.block > self.head() {
@@ -772,14 +912,45 @@ impl Archive {
         }
         let head = self.corpus.head();
         if let Some(tail) = self.tail.as_ref().filter(|_| at.block > head) {
-            return match tail.last_change(address, field, at, head)? {
-                Some(change) => Ok(Some(change)),
-                None => self
-                    .corpus
-                    .last_change(address, field, At::block(head), order),
-            };
+            if let Some(change) = tail.last_change(address, field, at, head)? {
+                return Ok(Some(change));
+            }
+            at = At::block(head);
         }
-        self.corpus.last_change(address, field, at, order)
+        let Some(packs) = &self.packs else {
+            return self.corpus.last_change(address, field, at, None, order);
+        };
+        let packed = packs.last_block();
+        if at.block > packed {
+            // A key such a base lacks is zero, whatever it was in the packs.
+            let based = self.corpus.based_at(at).is_some_and(|base| base > packed);
+            let after = (!based).then_some(packed);
+            let change = (self.corpus).last_change(address, field, at, after, order)?;
+            if based || change.is_some() {
+                return Ok(change);
+            }
+            at = At::block(packed);
+        }
+        if let Some(index) = at.index {
+            let within = self.block_changes(address, field, at.block)?;
+            if let Some((index, value)) = within.into_iter().rfind(|(at, _)| *at <= index) {
+                return Ok(Some((at.block, index, value)));
+            }
+        }
+        packs.last_change(address, field, at)
+    }
+
+    /// The first block of the whole pack, or the last one of the base, that
+    /// a read after `block` ends at. It leaves out what was zero there, so a
+    /// read that found no change says nothing of those before it.
+    fn copied_at(&self, block: u64) -> Option<u64> {
+        let base = self.corpus.based_at(At::block(block));
+        match &self.packs {
+            Some(packs) if base.is_none_or(|base| base <= packs.last_block()) => {
+                packs.whole_from(block)
+            }
+            _ => base,
+        }
     }
 }
 
@@ -1017,7 +1188,11 @@ impl Archive {
             stop.check()?;
             let prev = self.code(address, At::block(cursor - 1))?;
             match prev.source {
-                Source::Unwritten => return Ok(Some(earliest)),
+                Source::Unwritten => match self.copied_at(cursor - 1) {
+                    // Code deleted before the copy is looked for before it.
+                    Some(copied) if copied > start && copied < cursor => cursor = copied,
+                    _ => return Ok(Some(earliest)),
+                },
                 Source::Change { block, .. } => {
                     if block <= start {
                         return if prev.value.is_empty() {
@@ -1432,6 +1607,14 @@ impl Archive {
         first(&mut era_changes, 0);
         Ok(era_changes)
     }
+}
+
+/// The source of a value a pack holds from `block` on.
+fn held_since(block: Option<u64>) -> Source {
+    block.map_or(Source::Unwritten, |block| Source::Change {
+        block,
+        index: u64::MAX,
+    })
 }
 
 /// Orders sources by how recent the value they gave is.

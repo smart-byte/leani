@@ -175,7 +175,7 @@ mod thread_tests {
         let unwaited = || crate::without_waiting(|| opened.get_or(|| unreachable!("an open")));
         assert!(unwaited().is_err());
         opened.get_or(|| Ok(7_u8)).expect("opened");
-        assert_eq!(*unwaited().expect("opened before"), 7);
+        assert_eq!(**unwaited().expect("opened before"), 7);
     }
 
     /// A file two reads need at once is opened by one of them: the other
@@ -202,10 +202,7 @@ mod thread_tests {
             *gate.0.lock().expect("gate") = true;
             gate.1.notify_all();
             let [first, second] = readers.map(|reader| reader.join().expect("reader"));
-            assert!(Arc::ptr_eq(
-                &first.expect("first"),
-                &second.expect("second")
-            ));
+            assert!(Arc::ptr_eq(first.expect("first"), second.expect("second")));
         });
         assert_eq!(opens.load(Ordering::Relaxed), 1);
     }
@@ -376,7 +373,8 @@ fn unopened() -> ArchiveError {
 /// A file opened by the first read that needs it. Reads that need it
 /// meanwhile wait for that open: over a network an open reads the file's
 /// end, megabytes of a period's, which each would fetch again.
-struct Opened<T> {
+#[derive(Debug)]
+pub(crate) struct Opened<T> {
     file: OnceLock<Arc<T>>,
     opening: Mutex<bool>,
     changed: Condvar,
@@ -406,14 +404,19 @@ impl<T> Default for Opened<T> {
 }
 
 impl<T> Opened<T> {
+    /// Whether a read opened the file.
+    pub(crate) fn is_open(&self) -> bool {
+        self.file.get().is_some()
+    }
+
     /// The file, which `open` opens unless a read did before. A failed
     /// open leaves it to the next read.
-    fn get_or(
+    pub(crate) fn get_or(
         &self,
         open: impl FnOnce() -> Result<T, ArchiveError>,
-    ) -> Result<Arc<T>, ArchiveError> {
+    ) -> Result<&Arc<T>, ArchiveError> {
         if let Some(file) = self.file.get() {
-            return Ok(file.clone());
+            return Ok(file);
         }
         if !crate::waits() {
             return Err(unopened());
@@ -422,7 +425,7 @@ impl<T> Opened<T> {
         loop {
             crate::Stop::check_current()?;
             if let Some(file) = self.file.get() {
-                return Ok(file.clone());
+                return Ok(file);
             }
             if !*opening {
                 *opening = true;
@@ -438,7 +441,7 @@ impl<T> Opened<T> {
         drop(opening);
         let _opening = Opening(self);
         let file = open()?;
-        Ok(self.file.get_or_init(|| Arc::new(file)).clone())
+        Ok(self.file.get_or_init(|| Arc::new(file)))
     }
 }
 
@@ -476,12 +479,13 @@ impl Period {
         chain_id: u64,
         check: impl FnOnce(&ManifestFile, &EraFile) -> Result<(), ArchiveError>,
     ) -> Result<Arc<EraFile>, ArchiveError> {
-        self.opened.get_or(|| {
+        let file = self.opened.get_or(|| {
             let era =
                 EraFile::open_listed(opener, location, &self.listed, Listing::Periods, chain_id)?;
             check(&self.listed, &era)?;
             Ok(era)
-        })
+        });
+        file.cloned()
     }
 }
 
@@ -759,7 +763,7 @@ impl Corpus {
     /// The segment `indexed` of the address index, opened and checked
     /// against the corpus files it is listed for.
     fn address_index(&self, indexed: &Indexed) -> Result<Arc<AddressIndex>, ArchiveError> {
-        indexed.opened.get_or(|| {
+        let opened = indexed.opened.get_or(|| {
             let (location, opener) = self.period_files.as_ref().ok_or_else(|| {
                 ArchiveError::Invalid("an address index without its files".to_owned())
             })?;
@@ -783,7 +787,8 @@ impl Corpus {
                 )));
             }
             Ok(index)
-        })
+        });
+        opened.cloned()
     }
 
     /// Take `segments`, the address index a periods manifest lists.
@@ -967,6 +972,11 @@ impl Corpus {
             return Err(ArchiveError::BeforeStart { block, first });
         }
         Ok(())
+    }
+
+    /// The base the corpus continues.
+    pub(crate) fn base(&self) -> Option<&leani_retro_bal::ManifestBase> {
+        self.base.as_ref()
     }
 
     /// The files of the corpus, in block order.
@@ -1288,7 +1298,7 @@ impl Corpus {
                 slot
             }
         };
-        slot.get_or(|| {
+        let opened = slot.get_or(|| {
             Ok(EraFile::open_listed(
                 self.opener.as_ref(),
                 &self.location,
@@ -1296,7 +1306,8 @@ impl Corpus {
                 Listing::Corpus,
                 self.chain_id,
             )?)
-        })
+        });
+        opened.cloned()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, OpenEras> {
@@ -1468,29 +1479,42 @@ impl Corpus {
             .block_end_changes(&account, field, blocks, &self.cache)?)
     }
 
-    /// The last change of `address`'s `field` at or before `at`, with its
-    /// block and block access index: from the files after the newest base
-    /// `at` includes, newest first, else from the base.
-    pub(crate) fn last_change(
-        &self,
-        address: Address,
-        field: Field,
-        at: At,
-        order: crate::FilterOrder,
-    ) -> Result<Option<(u64, u64, ChangeValue)>, ArchiveError> {
-        let account = leani_primitives::Address::new(address.into_array());
-        // A base mostly ends inside a period, which the walk crosses whole:
-        // the walk stops at the files the base holds instead of landing on it.
-        let base = self
-            .periods
+    /// The newest base `at` includes.
+    fn newest_base(&self, at: At) -> Option<&Period> {
+        self.periods
             .range(..=at.block)
             .rev()
             .find_map(|(_, period)| {
                 (period.listed.first_block == 0 && at.includes(period.listed.last_block, u64::MAX))
                     .then_some(period)
-            });
+            })
+    }
+
+    /// The last block of the newest base `at` includes: a read there ends at
+    /// the base, which leaves out what is zero.
+    pub(crate) fn based_at(&self, at: At) -> Option<u64> {
+        self.newest_base(at).map(|base| base.listed.last_block)
+    }
+
+    /// The last change of `address`'s `field` at or before `at`, with its
+    /// block and block access index: from the files after the newest base
+    /// `at` includes, newest first, else from the base. With `after`, the
+    /// last one past that block, where a file ends, and no base is read.
+    pub(crate) fn last_change(
+        &self,
+        address: Address,
+        field: Field,
+        at: At,
+        after: Option<u64>,
+        order: crate::FilterOrder,
+    ) -> Result<Option<(u64, u64, ChangeValue)>, ArchiveError> {
+        let account = leani_primitives::Address::new(address.into_array());
+        // A base mostly ends inside a period, which the walk crosses whole:
+        // the walk stops at the files the base holds instead of landing on it.
+        let base = self.newest_base(at).filter(|_| after.is_none());
         if let Some(continued) = &self.base
             && base.is_none()
+            && after.is_none()
         {
             return Err(ArchiveError::Invalid(format!(
                 "the corpus continues the base {}, which no periods list",
@@ -1508,7 +1532,7 @@ impl Corpus {
                 None => Ok(None),
             };
         };
-        let floor = base.map(|base| base.listed.last_block);
+        let floor = after.or(base.map(|base| base.listed.last_block));
         let mut position = Some(start);
         // Count the first step as covered when it gets a chance to
         // answer before a group of older filters is requested.
@@ -1577,21 +1601,23 @@ impl Corpus {
 
     /// Pre-fetch every key unit of `address` (account fields, storage slots,
     /// and bytecode) across the corpus's base, covering periods, and era files
-    /// at or after `from_block` (or full history from the newest base when
-    /// `None`).
+    /// at or after `since` (or full history from the newest base when `None`),
+    /// of the files whose root is not in `pinned`.
     ///
-    /// When `warm_base` is `true`, also warms the newest base snapshot at or
-    /// before `from_block.unwrap_or(head)` plus covering period files after
-    /// that base so `eth_call` and latest-state reads hit local disk even when
-    /// `from_block` restricts historical era warming to a recent timeframe.
+    /// The base is the newest one at or before `since.unwrap_or(head)`: with
+    /// it and the period files after it `eth_call` and latest-state reads hit
+    /// local disk even when `since` restricts historical era warming to a
+    /// recent timeframe. Those up to `packed`, the last block that packs
+    /// answer for, are left out: no read takes them.
     ///
     /// When `warm_owned` is `true`, also warms storage slots in other
     /// contracts attributed to `address` by each era's owner sidecar.
     pub(crate) fn warm_address(
         &self,
         address: Address,
-        from_block: Option<u64>,
-        warm_base: bool,
+        since: Option<u64>,
+        packed: Option<u64>,
+        pinned: &HashSet<B256>,
         warm_owned: bool,
         stop: &crate::Stop,
     ) -> Result<crate::PinReport, ArchiveError> {
@@ -1601,34 +1627,32 @@ impl Corpus {
             head_block: head,
             ..crate::PinReport::default()
         };
-        let bases = self.bases_for_window(from_block, head);
+        let missing = |period: &Period| {
+            packed.is_none_or(|packed| period.listed.last_block > packed)
+                && !pinned.contains(&period.listed.root)
+        };
+        let bases = self.bases_for_window(since, head);
         let base_last = bases.first().map(|base| base.listed.last_block);
 
-        if warm_base {
-            for base in &bases {
-                stop.check()?;
-                report.files_scanned += 1;
-                let warmed = self
-                    .open_step(&Step::Period(base))?
-                    .warm_address(&account, &self.cache)?;
-                if warmed > 0 {
-                    report.files_matched += 1;
-                    report.units_warmed += warmed;
-                }
+        for base in bases.into_iter().filter(|base| missing(base)) {
+            stop.check()?;
+            report.files_scanned += 1;
+            let warmed = self
+                .open_step(&Step::Period(base))?
+                .warm_address(&account, &self.cache)?;
+            if warmed > 0 {
+                report.files_matched += 1;
+                report.units_warmed += warmed;
             }
         }
 
         // Warm covering period files after the base so latest-state walks
-        // across `[base..head]` never miss local disk. On incremental refresh
-        // (`!warm_base`), only warm periods at or after `from_block`.
-        for period in self.periods.values() {
+        // across `[base..head]` never miss local disk.
+        for period in self.periods.values().filter(|period| missing(period)) {
             if period.listed.first_block == 0 {
                 continue;
             }
             if base_last.is_some_and(|floor| period.listed.last_block <= floor) {
-                continue;
-            }
-            if !warm_base && from_block.is_some_and(|from| period.listed.last_block < from) {
                 continue;
             }
             stop.check()?;
@@ -1647,17 +1671,10 @@ impl Corpus {
             }
         }
 
-        // Warm matching era files at or after `from_block`. When an address
+        // Warm matching era files at or after `since`. When an address
         // index covers earlier eras, skip every era it does not list.
-        let first_pos = match from_block {
-            Some(from) => self.files.partition_point(|file| file.last_block < from),
-            None => 0,
-        };
-        let total_files = self.files.len();
-        if first_pos >= total_files {
-            return Ok(report);
-        }
-        let (positions, _) = self.address_files(&account, first_pos, total_files - 1)?;
+        let mut positions = self.files_of(&account, since)?;
+        positions.retain(|position| !pinned.contains(&self.files[*position].root));
         let batch_size = self.prefetch.max(1);
         for batch in positions.chunks(batch_size) {
             stop.check()?;
@@ -1684,14 +1701,53 @@ impl Corpus {
         Ok(report)
     }
 
+    /// The files that may change `account` at or after `since`, by position.
+    fn files_of(
+        &self,
+        account: &leani_primitives::Address,
+        since: Option<u64>,
+    ) -> Result<Vec<usize>, ArchiveError> {
+        let since = since.unwrap_or(0);
+        let first = self.files.partition_point(|file| file.last_block < since);
+        match self.files.len().checked_sub(1) {
+            Some(last) if first <= last => Ok(self.address_files(account, first, last)?.0),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// The storage slots of contracts that the era files at or after `since`
+    /// attribute to `owner`.
+    pub(crate) fn owned_slots(
+        &self,
+        owner: Address,
+        since: Option<u64>,
+    ) -> Result<Vec<(Address, Field)>, ArchiveError> {
+        let owner = leani_primitives::Address::new(owner.into_array());
+        let positions = self.files_of(&owner, since)?;
+        let mut slots = HashSet::new();
+        for batch in positions.chunks(self.prefetch.max(1)) {
+            let held = self.each_file(batch, |position| {
+                crate::Stop::check_current()?;
+                Ok(self.file(position)?.owned_slots(&owner)?)
+            })?;
+            slots.extend(held.into_iter().flatten());
+        }
+        Ok(slots
+            .into_iter()
+            .map(|(contract, slot)| (Address::new(contract.0), Field::Storage(slot)))
+            .collect())
+    }
+
     /// Estimate compressed archive bytes for `address` across `window` using
     /// only the address index, the base snapshot's key index, and up to
     /// `max_samples` evenly spaced era key indexes (zero data units fetched).
+    /// A base up to `packed` is left out as [`Self::warm_address`] does.
     pub(crate) fn estimate_address_bytes(
         &self,
         address: Address,
         window: crate::PinWindow,
         slot_seconds: u64,
+        packed: Option<u64>,
         max_samples: usize,
         stop: &crate::Stop,
     ) -> Result<crate::PinEstimate, ArchiveError> {
@@ -1700,6 +1756,9 @@ impl Corpus {
         let from_block = window.from_block(head, slot_seconds);
         let mut base_bytes = 0_u64;
         for base in self.bases_for_window(from_block, head) {
+            if packed.is_some_and(|packed| base.listed.last_block <= packed) {
+                continue;
+            }
             stop.check()?;
             base_bytes = base_bytes.saturating_add(
                 self.open_step(&Step::Period(base))?
@@ -1708,17 +1767,7 @@ impl Corpus {
             );
         }
 
-        let first_pos = match from_block {
-            Some(from) => self.files.partition_point(|file| file.last_block < from),
-            None => 0,
-        };
-        let total_files = self.files.len();
-        let positions = if first_pos >= total_files {
-            Vec::new()
-        } else {
-            self.address_files(&account, first_pos, total_files - 1)?.0
-        };
-
+        let positions = self.files_of(&account, from_block)?;
         let active_eras = positions.len();
         let first_active_block = positions.first().map(|&pos| self.files[pos].first_block);
         let sample_positions = evenly_spaced(&positions, max_samples.max(1));

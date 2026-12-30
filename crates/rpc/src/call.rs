@@ -957,7 +957,7 @@ impl Rules {
         &self.chain
     }
 
-    /// The header of the block the rules run.
+    /// The header the rules were made from.
     pub(crate) fn header(&self) -> &ConsensusHeader {
         &self.header
     }

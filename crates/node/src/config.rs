@@ -61,8 +61,9 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct ArchiveConfig {
     /// A directory `leani archive generate corpus` wrote its corpus to, keeping every
-    /// account. With `remote`, a directory holding any of the remote
-    /// corpus's files, which reads take from disk instead of the network.
+    /// account, with its packs in `packs/`, if it has any. With `remote`, a
+    /// directory holding any of the remote corpus's files and packs, which
+    /// reads take from disk instead of the network.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corpus: Option<PathBuf>,
     /// A corpus on a web server, read by byte range.

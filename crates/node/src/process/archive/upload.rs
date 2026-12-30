@@ -2285,6 +2285,7 @@ pub(super) mod tests {
             periods: None,
             logs: None,
             locator: None,
+            packs: None,
             open: None,
             open_blocks: Vec::new(),
             provenance: BTreeMap::new(),

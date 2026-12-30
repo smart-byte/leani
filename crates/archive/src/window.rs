@@ -5,7 +5,8 @@ use alloy_primitives::{Address, B256, U256, keccak256};
 use crate::{Account, Archive, ArchiveError, At, ChangeValue, Field, FilterOrder, without_waiting};
 
 /// The value after a block and each subsequent block through [`Self::last`].
-/// A window never extends past the immutable era of the requested block.
+/// A window never extends past the immutable era or pack that answers for
+/// the requested block.
 #[derive(Debug)]
 pub struct BlockWindow<T> {
     first: u64,
@@ -15,6 +16,25 @@ pub struct BlockWindow<T> {
 }
 
 impl<T: Copy> BlockWindow<T> {
+    /// A window from `first` to `last`, `initial` until a change is pushed.
+    pub(crate) const fn new(first: u64, last: u64, initial: T) -> Self {
+        Self {
+            first,
+            last,
+            initial,
+            changes: Vec::new(),
+        }
+    }
+
+    /// Set the value from `block` on, the last a change was pushed for or a
+    /// later one.
+    pub(crate) fn push(&mut self, block: u64, value: T) {
+        match self.changes.last_mut() {
+            Some((at, last)) if *at == block => *last = value,
+            _ => self.changes.push((block, value)),
+        }
+    }
+
     /// Bytes held by the window and the space allocated for its changes.
     /// A cache sharing the window counts this once.
     #[must_use]
@@ -63,6 +83,9 @@ impl Archive {
         first: u64,
         last: u64,
     ) -> Result<BlockWindow<Account>, ArchiveError> {
+        if let Some(packs) = self.packed(At::block(first)) {
+            return packs.account_window(address, first, last);
+        }
         let initial = self.account(address, At::block(first))?.value;
         Ok(self.window(
             address,
@@ -98,6 +121,9 @@ impl Archive {
         first: u64,
         last: u64,
     ) -> Result<BlockWindow<U256>, ArchiveError> {
+        if let Some(packs) = self.packed(At::block(first)) {
+            return packs.storage_window(address, slot, first, last);
+        }
         // Indexers overlap many slot lookups. A recent write can spare a
         // filter request per older file for each distinct slot.
         let field = Field::Storage(slot.0);
@@ -128,12 +154,7 @@ impl Archive {
         apply: impl Fn(&mut T, Field, ChangeValue) -> Option<()>,
     ) -> BlockWindow<T> {
         let first = *blocks.start();
-        let mut window = BlockWindow {
-            first,
-            last: first,
-            initial,
-            changes: Vec::new(),
-        };
+        let mut window = BlockWindow::new(first, first, initial);
         if *blocks.end() <= first {
             return window;
         }
@@ -188,13 +209,7 @@ impl Archive {
                     window.last = block - 1;
                     return window;
                 }
-                if let Some((at, previous)) = window.changes.last_mut()
-                    && *at == block
-                {
-                    *previous = value;
-                } else {
-                    window.changes.push((block, value));
-                }
+                window.push(block, value);
             }
             window.last = last;
             break;

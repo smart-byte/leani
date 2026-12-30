@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, path::PathBuf};
 
 use alloy_eip7928::{
     AccountChanges, BalanceChange, BlockAccessIndex, CodeChange, NonceChange, SlotChanges,
@@ -9,13 +9,14 @@ use leani_retro_bal::{CorpusWriter, EraFile, RangeRead, RecordCache, RetroBlock}
 use std::sync::Arc;
 
 use super::*;
+use crate::packs::tests::packs_of;
 
-const EOA: Address = Address::repeat_byte(0xaa);
-const CONTRACT: Address = Address::repeat_byte(0xcc);
+pub(crate) const EOA: Address = Address::repeat_byte(0xaa);
+pub(crate) const CONTRACT: Address = Address::repeat_byte(0xcc);
 const CODE: [u8; 2] = [0x60, 0x01];
 /// Touched into existence with nothing in it at block 7's first
 /// transaction, and deleted by block 16's.
-const EMPTY: Address = Address::repeat_byte(0xee);
+pub(crate) const EMPTY: Address = Address::repeat_byte(0xee);
 const LAST: u64 = 30;
 
 #[test]
@@ -118,11 +119,11 @@ fn a_cold_era_opens_once_and_a_waiter_can_time_out_independently() {
     });
 }
 
-fn hash(number: u64) -> BlockHash {
+pub(crate) fn hash(number: u64) -> BlockHash {
     BlockHash::new(B256::from(U256::from(number + 1)).0)
 }
 
-fn balance(index: u64, value: u64) -> BalanceChange {
+pub(crate) fn balance(index: u64, value: u64) -> BalanceChange {
     BalanceChange::new(BlockAccessIndex(index), U256::from(value))
 }
 
@@ -229,7 +230,7 @@ fn block(number: u64) -> RetroBlock {
 }
 
 /// The corpus in `directory` of [`block`]s 0 to `last`.
-fn corpus_to(directory: &Path, last: u64) -> &Path {
+pub(crate) fn corpus_to(directory: &Path, last: u64) -> &Path {
     corpus_otherwise(directory, last, None)
 }
 
@@ -257,6 +258,56 @@ fn corpus_otherwise(directory: &Path, last: u64, otherwise: Option<u64>) -> &Pat
     }
     writer.flush().expect("flush");
     directory
+}
+
+/// Write a checked base over the first `eras` files of the corpus in `corpus`
+/// to its `periods` directory, which is returned with what it lists.
+pub(crate) fn base_over(corpus: &Path, eras: usize) -> (PathBuf, Periods) {
+    let manifest = leani_retro_bal::Manifest::read(corpus)
+        .expect("manifest")
+        .expect("listed");
+    let files: Vec<_> = manifest.files[..eras]
+        .iter()
+        .map(|file| {
+            EraFile::open_local(corpus, file, leani_retro_bal::Listing::Corpus, 1).expect("era")
+        })
+        .collect();
+    let directory = corpus.join("periods");
+    std::fs::create_dir_all(&directory).expect("periods");
+    let base = leani_retro_bal::compact_eras(
+        &files,
+        leani_retro_bal::Compaction::Base,
+        &directory,
+        "mainnet-base",
+    )
+    .expect("base");
+    let last = &manifest.files[eras - 1];
+    let periods = Periods {
+        format: PERIODS_FORMAT.to_owned(),
+        chain_id: 1,
+        sequence: 0,
+        piece_bytes: None,
+        checked: vec![base.name.clone()],
+        files: vec![leani_retro_bal::ManifestFile {
+            name: base.name,
+            first_block: 0,
+            last_block: last.last_block,
+            last_hash: last.last_hash,
+            bytes: base.bytes,
+            root: base.root,
+            content_root: Some(base.content_root),
+            sidecar: base.sidecar,
+            reads: None,
+        }],
+        address_indexes: Vec::new(),
+        keys: Vec::new(),
+    };
+    std::fs::write(
+        directory.join(PERIODS_MANIFEST),
+        serde_json::to_vec(&periods).expect("json"),
+    )
+    .expect("manifest");
+    (directory, periods)
 }
 
 /// The corpus of blocks 0 to `LAST`.
@@ -3024,9 +3075,9 @@ fn a_keys_read_opens_only_the_eras_a_key_index_lists() {
 }
 
 #[derive(Debug)]
-struct SwitchableFile {
-    file: std::fs::File,
-    offline: Arc<std::sync::atomic::AtomicBool>,
+pub(crate) struct SwitchableFile {
+    pub(crate) file: std::fs::File,
+    pub(crate) offline: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl RangeRead for SwitchableFile {
@@ -3042,7 +3093,9 @@ impl RangeRead for SwitchableFile {
     }
 }
 
-fn open_switchable_archive(
+/// The archive in `corpus_dir` with the packs it keeps there, read as a remote
+/// one through `cache`; its reads fail while `offline` says so.
+pub(crate) fn open_switchable_archive(
     corpus_dir: &Path,
     offline: Arc<std::sync::atomic::AtomicBool>,
     cache: Arc<DiskCache>,
@@ -3060,22 +3113,41 @@ fn open_switchable_archive(
             roots.insert(reads.name.clone(), reads.root);
         }
     }
-    let dir = corpus_dir.to_owned();
-    let open_dir = dir.clone();
-    let opener: Box<Opener> = Box::new(move |name| {
-        let file = std::fs::File::open(open_dir.join(name))?;
-        let root = roots
-            .get(name)
-            .copied()
-            .ok_or_else(|| std::io::Error::other("unknown file"))?;
-        let remote: Arc<dyn RangeRead> = Arc::new(SwitchableFile {
-            file,
-            offline: offline.clone(),
-        });
-        Ok(cache.wrap(root, remote))
-    });
-    let corpus = Corpus::with_manifest(manifest, dir, opener).expect("corpus");
-    Archive::new(corpus)
+    let packs_dir = corpus_dir.join(PACKS_DIRECTORY);
+    let packs = (packs_dir.join(PACKS_MANIFEST).is_file())
+        .then(|| Packs::read(&packs_dir).expect("read packs"));
+    let listed = packs.iter().flat_map(|packs| &packs.files);
+    roots.extend(listed.map(|pack| (pack.name.clone(), pack.root)));
+    let opener = move |dir: &Path| -> Box<Opener> {
+        let (dir, roots) = (dir.to_owned(), roots.clone());
+        let (offline, cache) = (offline.clone(), cache.clone());
+        Box::new(move |name| {
+            let file = std::fs::File::open(dir.join(name))?;
+            let root = roots
+                .get(name)
+                .copied()
+                .ok_or_else(|| std::io::Error::other("unknown file"))?;
+            let remote: Arc<dyn RangeRead> = Arc::new(SwitchableFile {
+                file,
+                offline: offline.clone(),
+            });
+            Ok(if Path::new(name).extension() == Some("pack".as_ref()) {
+                cache.wrap_pack(root, remote)
+            } else {
+                cache.wrap(root, remote)
+            })
+        })
+    };
+    let corpus =
+        Corpus::with_manifest(manifest, corpus_dir.to_owned(), opener(corpus_dir)).expect("corpus");
+    match packs {
+        Some(packs) => {
+            let opener = opener(&packs_dir);
+            let packs = PackSet::new(packs, &corpus, packs_dir, opener, |_| false, Arc::default());
+            Archive::new(corpus).with_packs(Some(packs.expect("packs")))
+        }
+        None => Archive::new(corpus),
+    }
 }
 
 #[test]
@@ -3140,14 +3212,9 @@ fn pins_of_a_replaced_run_go_with_it() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let offline = Arc::new(AtomicBool::new(false));
-    let pin = |archive: &Archive, after: Option<u64>| {
+    let pin = |archive: &Archive, pinned: &HashSet<B256>| {
         archive
-            .pin_contract(
-                CONTRACT,
-                after.map(|head| head + 1),
-                after.is_none(),
-                &Stop::default(),
-            )
+            .pin_contract(CONTRACT, None, pinned, &Stop::default())
             .expect("pin");
     };
     let cache_dir = tempfile::tempdir().expect("cache");
@@ -3165,21 +3232,22 @@ fn pins_of_a_replaced_run_go_with_it() {
         let corpus = tempfile::tempdir().expect("corpus");
         corpus_to(corpus.path(), head);
         let archive = open_switchable_archive(corpus.path(), offline.clone(), cache.clone());
-        tracker.set_syncing(archive.corpus().roots());
-        pin(&archive, before.map(|(synced, _)| synced));
+        tracker.set_syncing(archive.roots());
+        let pinned = before.map_or_else(HashSet::new, |(roots, _)| roots);
+        pin(&archive, &pinned);
 
         let alone = tempfile::tempdir().expect("alone");
         let fresh = DiskCache::open(alone.path(), 64 << 20).expect("fresh");
         pin(
             &open_switchable_archive(corpus.path(), offline.clone(), fresh.clone()),
-            None,
+            &HashSet::new(),
         );
         assert_eq!(
             cache.pinned_bytes(),
             fresh.pinned_bytes(),
             "after release {release}"
         );
-        before = Some((head, corpus));
+        before = Some((archive.roots(), corpus));
     }
     let (_, corpus) = before.expect("a release");
     let old = |archive: Archive| {
@@ -3196,22 +3264,33 @@ fn pins_of_a_replaced_run_go_with_it() {
 
 /// Pinning a contract pre-fetches its archive ranges into the local disk
 /// cache, protects them from unpinned eviction, and lets a cold Archive
-/// instance answer historical and head queries even with the remote offline.
+/// instance answer historical and head queries even with the remote offline:
+/// of an archive of era files alone, and of one with packs up to its last
+/// era.
 #[test]
 fn pin_contract_warms_disk_cache_and_answers_offline_after_eviction() {
+    for windows in [&[][..], &[(1, true)]] {
+        pin_and_answer_offline(windows);
+    }
+}
+
+fn pin_and_answer_offline(windows: &[(usize, bool)]) {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let corpus_dir = tempfile::tempdir().expect("corpus");
     let cache_dir = tempfile::tempdir().expect("cache");
     let last = BLOCKS_PER_ERA + 15;
     corpus_to(corpus_dir.path(), last);
+    if !windows.is_empty() {
+        packs_of(corpus_dir.path(), None, windows);
+    }
 
     let offline = Arc::new(AtomicBool::new(false));
     let cache = DiskCache::open(cache_dir.path(), 4 << 20).expect("cache");
     let archive = open_switchable_archive(corpus_dir.path(), offline.clone(), cache.clone());
     let stop = Stop::default();
     let report = archive
-        .pin_contract(CONTRACT, None, true, &stop)
+        .pin_contract(CONTRACT, None, &HashSet::new(), &stop)
         .expect("pin contract");
     assert_eq!(report.head_block, last);
     assert!(
@@ -3235,9 +3314,11 @@ fn pin_contract_warms_disk_cache_and_answers_offline_after_eviction() {
         "pinned ranges must survive eviction"
     );
 
-    // Incremental pin from the second era only scans the newer era.
+    // Incremental pin after a pass without the second era only scans that.
+    let mut pinned = archive.roots();
+    pinned.remove(&archive.corpus().files()[1].root);
     let incremental = archive
-        .pin_contract(CONTRACT, Some(BLOCKS_PER_ERA), false, &stop)
+        .pin_contract(CONTRACT, None, &pinned, &stop)
         .expect("incremental pin");
     assert_eq!(incremental.files_scanned, 1);
 
@@ -3278,10 +3359,17 @@ fn pin_contract_warms_disk_cache_and_answers_offline_after_eviction() {
 
 /// Pinning a proxy contract discovers and caches its EIP-1967 and EIP-1167
 /// implementations (ignoring EOA admins), while pinning an EOA warms its
-/// owner-attributed token balance storage slots so both answer offline.
+/// owner-attributed token balance storage slots so both answer offline, with
+/// packs and without.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn pin_contract_discovers_proxies_and_warms_eoa_owned_slots() {
+    for packed in [false, true] {
+        pin_proxies_and_owned_slots(packed);
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn pin_proxies_and_owned_slots(packed: bool) {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let proxy = Address::repeat_byte(0x11);
@@ -3390,14 +3478,31 @@ fn pin_contract_discovers_proxies_and_warms_eoa_owned_slots() {
             ],
         })
         .expect("push block 0");
+    if packed {
+        // A pack spans whole eras.
+        for number in 1..BLOCKS_PER_ERA {
+            let block = RetroBlock {
+                number,
+                hash: hash(number),
+                parent_hash: hash(number - 1),
+                timestamp: 1_000 + number,
+                state_root: BlockHash::ZERO,
+                diffs: Vec::new(),
+            };
+            writer.push(&block).expect("push an empty block");
+        }
+    }
     writer.flush().expect("flush");
+    if packed {
+        packs_of(corpus_dir.path(), None, &[(1, true)]);
+    }
 
     let offline = Arc::new(AtomicBool::new(false));
     let cache = DiskCache::open(cache_dir.path(), 4 << 20).expect("cache");
     let archive = open_switchable_archive(corpus_dir.path(), offline.clone(), cache.clone());
     let stop = Stop::default();
     let proxy_report = archive
-        .pin_contract(proxy, None, true, &stop)
+        .pin_contract(proxy, None, &HashSet::new(), &stop)
         .expect("pin proxy");
     assert_eq!(proxy_report.discovered, vec![implementation]);
     assert!(
@@ -3406,12 +3511,12 @@ fn pin_contract_discovers_proxies_and_warms_eoa_owned_slots() {
     );
 
     let clone_report = archive
-        .pin_contract(clone, None, true, &stop)
+        .pin_contract(clone, None, &HashSet::new(), &stop)
         .expect("pin clone");
     assert_eq!(clone_report.discovered, vec![clone_target]);
 
     let user_report = archive
-        .pin_contract(user, None, true, &stop)
+        .pin_contract(user, None, &HashSet::new(), &stop)
         .expect("pin user");
     assert_eq!(user_report.owned_slots_warmed, 1);
 
@@ -3828,29 +3933,18 @@ fn first_code_block_and_first_nonce_above_locate_exact_blocks_across_eras() {
     );
 
     // Code creation lookup: single deploy fast path, recreated fallback, destroyed/genesis/EOA None.
-    assert_eq!(
-        archive
-            .first_code_block(once_contract, &stop)
-            .expect("once"),
-        Some(2 * era + 4)
-    );
-    assert_eq!(
-        archive
-            .first_code_block(recreated_contract, &stop)
-            .expect("recreated"),
-        Some(era + 3)
-    );
-    assert_eq!(
-        archive
-            .first_code_block(destroyed_contract, &stop)
-            .expect("destroyed"),
-        None
-    );
-    assert_eq!(
-        archive
-            .first_code_block(genesis_contract, &stop)
-            .expect("genesis"),
-        None
-    );
-    assert_eq!(archive.first_code_block(EOA, &stop).expect("eoa"), None);
+    // A base and a whole pack from era 4 on hold nothing of the recreated
+    // contract, which has no code then.
+    let (periods, _) = base_over(directory.path(), 4);
+    let based = Archive::open_with_periods(directory.path(), &periods).expect("archive");
+    crate::packs::tests::packs_of(directory.path(), None, &[(4, true), (2, true)]);
+    let packed = Archive::open(directory.path()).expect("archive");
+    for archive in [archive, based, packed] {
+        let first = |address| archive.first_code_block(address, &stop).expect("read");
+        assert_eq!(first(once_contract), Some(2 * era + 4));
+        assert_eq!(first(recreated_contract), Some(era + 3));
+        assert_eq!(first(destroyed_contract), None);
+        assert_eq!(first(genesis_contract), None);
+        assert_eq!(first(EOA), None);
+    }
 }

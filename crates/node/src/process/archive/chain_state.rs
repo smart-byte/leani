@@ -299,8 +299,8 @@ impl leani_processor_api::ChainState for ArchiveChainState {
                 .is_some_and(|lazy| lazy.config.remote.is_some());
         };
         let archive = self.pinned.clone().unwrap_or_else(|| handle.current());
-        let corpus = archive.corpus();
-        corpus.prefetch() > 1 && corpus.file_of(block.0).is_some()
+        archive.corpus().file_of(block.0).is_some()
+            && archive.waits_at(leani_archive::At::block(block.0))
     }
 
     async fn account(
