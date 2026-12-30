@@ -45,7 +45,9 @@ record, and documented RPC contracts.
   memory, where it used to search up to 1,024 of them one by one.
 - The senders of a block's transactions are recovered side by side on several
   threads: for blocks read from eraE, and for `eth_getBlockByNumber` and
-  `eth_getBlockByHash` with whole transactions.
+  `eth_getBlockByHash` with whole transactions. Blocks with their
+  transactions' hashes, `eth_feeHistory` and the lookup of one transaction or
+  receipt no longer recover those they do not answer with.
 - Blocks read from eraE are decoded and checked side by side on several
   threads, where a backfill decoded one after the other.
 - An archive node warns once a release is older than an hour, down from three
