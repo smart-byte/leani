@@ -183,7 +183,9 @@ yourself makes that you. The replay keeps no state trie and does not recompute
 state roots: a mistake that changes no gas, receipt or log, such as a wrong
 block reward, stays undetected until a later block depends on it. Compare a
 few values with `eth_getProof` against the state root that each block record
-carries to check a corpus you did not write.
+carries to check a corpus you did not write, or build its
+[state proofs](/docs/guides/archive-mode/#prove-old-state), which compares the
+state after every block of a range with it.
 
 Slots are attributed through preimages that hash 32-byte words, as Solidity
 and Vyper hash mapping keys. A balance kept in a plain variable, a packed key,

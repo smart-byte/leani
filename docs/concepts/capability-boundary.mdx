@@ -65,9 +65,11 @@ and still lack the material for a particular request.
    signs transactions. Leani can send them to public peers or a configured
    relay. Pending filters cover transactions sent through this node.
    There is no global mempool view.
-4. Check proof and trace requirements. Archive files contain no Merkle trie.
-   `eth_getProof` needs a provable, retained block. Only the documented tracers
-   run. A missing input produces an error, never a synthetic zero balance.
+4. Check proof and trace requirements. A published archive contains no Merkle
+   trie. `eth_getProof` needs a provable, retained block, or
+   [state proofs](/docs/guides/archive-mode/#prove-old-state) built from an
+   archive on your disk. Only the documented tracers run. A missing input
+   produces an error, never a synthetic zero balance.
 
 Archive mode is experimental. Keep an independent fallback for production,
 especially when a request spans a gap in history or needs a method outside

@@ -1341,6 +1341,21 @@ new eras. A pack it replaces is removed by the next run. The headers of blocks
 no pack holds yet are read from eraE, each checked against the corpus's hash of
 its block.")]
     Packs(GeneratePacks),
+    /// Write the file a node with this corpus on its disk answers
+    /// `eth_getProof` from at old blocks, to the corpus's
+    /// `state-proofs/`. It is built from the packs, and the state after every
+    /// block it spans is hashed and compared with the state root in the
+    /// block's header.
+    #[command(after_help = "Examples:
+  leani archive generate state-proofs --corpus ./corpus
+  leani archive generate state-proofs --corpus ./corpus --from-block 16777216
+
+The file spans the blocks from the start or end of a pack that holds the whole
+state up to the last block the packs hold. More blocks take more time and disk
+space, and most of that space again while it is built. It does not grow: run
+this again for the blocks since, which writes it anew. No release publishes
+it.")]
+    StateProofs(GenerateStateProofs),
     /// Write an index bundle of a corpus and its periods: each file's
     /// footer, index tops and filter chunk hashes, which a node reading the
     /// files over the network keeps instead of fetching them. It goes next
@@ -1375,6 +1390,22 @@ pub struct GeneratePacks {
     #[arg(long)]
     pub erae_endpoint: Option<url::Url>,
     /// Threads that merge [default: the machine's cores].
+    #[arg(long)]
+    pub jobs: Option<NonZeroUsize>,
+}
+
+/// What `leani archive generate state-proofs` writes proofs of.
+#[derive(Args, Clone, Debug)]
+pub struct GenerateStateProofs {
+    /// The corpus directory, with the packs `leani archive generate packs`
+    /// wrote.
+    #[arg(long)]
+    pub corpus: PathBuf,
+    /// A block to prove the state after: the file starts at the last block
+    /// up to it that it can start at [default: the last one of all].
+    #[arg(long)]
+    pub from_block: Option<u64>,
+    /// Threads that hash [default: the machine's cores].
     #[arg(long)]
     pub jobs: Option<NonZeroUsize>,
 }

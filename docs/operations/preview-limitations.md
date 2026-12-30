@@ -28,7 +28,9 @@ independent fallback.
   Amsterdam on. Gaps are possible. A configured `account-state` processor
   keeps only selected values. `eth_getProof` needs a proof from a peer or
   configured endpoint that matches a verified state root at a retained
-  block. Local indexes cannot produce it. See
+  block, or a local archive with
+  [state proofs](/docs/guides/archive-mode/#prove-old-state) of the block.
+  Other local indexes cannot produce it. See
   [state reads](/docs/reference/ethereum-json-rpc/#state-reads).
 - Leani holds no wallet keys. By default it broadcasts signed transactions to
   public peers. Use a private relay if needed. Pending filters can report
