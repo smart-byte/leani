@@ -33,8 +33,8 @@ pub use keys::{
 pub use logs::{LOGS_OPEN_FILES, LogBlock, LogsEra, LogsOpener, LogsSource, LogsWriter};
 pub use lru::Lru;
 pub use pack::{
-    BlockFields, PackFile, PackIndexPage, PackKey, PackPage, PackPlace, PackSource, build_pack,
-    pack_content_root,
+    BlockFields, PackFile, PackIndexPage, PackKey, PackPage, PackPlace, PackSource, ProofFile,
+    ProvenState, build_pack, build_proofs, pack_content_root,
 };
 pub use range::RangeRead;
 pub use source::RetroBalSource;

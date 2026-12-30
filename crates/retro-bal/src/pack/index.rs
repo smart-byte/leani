@@ -9,7 +9,7 @@
 
 use std::ops::RangeInclusive;
 
-use super::{MAX_KEY_BYTES, MAX_PAGE_BYTES, PackKey, Position};
+use super::{MAX_KEY_BYTES, MAX_PAGE_BYTES, PackKey, Position, proofs::leaf_hash};
 use crate::v1::{Strict, put_varint};
 
 /// Bytes such a page takes for a child at most: how much of its separator is
@@ -45,7 +45,7 @@ pub(super) fn separator(before: Option<&PackKey>, first: &Position) -> Vec<u8> {
 /// starts among that key's versions.
 fn goes_on(separator: &[u8]) -> Option<(PackKey, u32)> {
     let (key, place) = separator.split_last_chunk::<4>()?;
-    let key = PackKey::from_bytes(key).filter(PackKey::known)?;
+    let key = PackKey::from_bytes(key).filter(|key| key.known() || leaf_hash(key).is_some())?;
     Some((key, u32::from_be_bytes(*place)))
 }
 
@@ -184,20 +184,22 @@ impl PackIndexPage {
         self.child_at(position.as_bytes()).map(|n| self.places[n])
     }
 
-    /// The children that may hold what a key of `keys` is at `place`, or a
-    /// later version of it, in order.
+    /// The children that may hold what a key of `keys` is at one of `places`,
+    /// in order.
     pub fn children(
         &self,
         keys: &RangeInclusive<PackKey>,
-        place: u32,
+        places: RangeInclusive<u32>,
     ) -> impl Iterator<Item = PackPlace> {
-        let from = self.child_at(Position::new(keys.start(), place).as_bytes());
+        let (first, last) = places.into_inner();
+        let from = self.child_at(Position::new(keys.start(), first).as_bytes());
         let to = self.child_at(Position::new(keys.end(), u32::MAX).as_bytes());
         let passed = move |n: usize| {
             let from = goes_on(self.separator(n));
             let next = (self.places.get(n + 1)).and_then(|_| goes_on(self.separator(n + 1)));
-            from.zip(next)
-                .is_some_and(|((key, _), (next, at))| key == next && at <= place)
+            from.zip(next).is_some_and(|((key, from), (next, until))| {
+                key == next && (until <= first || from > last)
+            })
         };
         (from.unwrap_or(0)..to.map_or(0, |to| to + 1))
             .filter(move |n| !passed(*n))

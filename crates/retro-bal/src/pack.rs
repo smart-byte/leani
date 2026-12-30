@@ -45,6 +45,7 @@
 mod build;
 mod index;
 mod page;
+mod proofs;
 mod read;
 #[cfg(test)]
 mod tests;
@@ -59,6 +60,7 @@ pub use self::{
     build::{PackSource, build_pack, pack_content_root},
     index::{PackIndexPage, PackPlace},
     page::PackPage,
+    proofs::{ProofFile, ProvenState, build_proofs},
     read::PackFile,
 };
 use crate::{
@@ -141,6 +143,13 @@ impl PackKey {
         bytes[0] = BLOCKS;
         bytes[1..9].copy_from_slice(&number.to_be_bytes());
         Self::cut(bytes, 9)
+    }
+
+    /// The slot a state key is for, `None` for one of another sort.
+    #[must_use]
+    pub fn slot(&self) -> Option<B256> {
+        let is_slot = self.table() == STATE && self.bytes[ACCOUNT_KEY_BYTES - 1] == STORAGE;
+        is_slot.then(|| B256::from_slice(&self.bytes[ACCOUNT_KEY_BYTES..]))
     }
 
     fn cut(bytes: [u8; MAX_KEY_BYTES], length: usize) -> Self {

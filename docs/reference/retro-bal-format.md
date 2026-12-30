@@ -94,7 +94,7 @@ The footer, type `RF`, holds:
 | Field | Bytes |
 |---|---|
 | Magic `LRB1`, version `1` | 4, 2 |
-| Kind: `0` era, `1` era sidecar, `2` period, `3` period sidecar, `4` base, `5` logs, `6` address index, `7` reads, `8` key index, `9` pack | 1 |
+| Kind: `0` era, `1` era sidecar, `2` period, `3` period sidecar, `4` base, `5` logs, `6` address index, `7` reads, `8` key index, `9` pack, `10` state proof file | 1 |
 | Incompatible flags, which a reader that knows none of them refuses; compatible flags, which it ignores | 1, 2 |
 | Chain id, first block, block count | 8 each |
 | The first block's parent hash, the last block's hash | 32 each |
@@ -664,6 +664,71 @@ a header only its hash, time and state root, so the other fields are checked
 against the block's hash when a build takes them from eraE, and `verify`
 relies on that.
 
+## State proof files
+
+A header commits to the state by the root of a Merkle Patricia trie. The nodes
+that prove an account hold the hashes of everything beside its path, so one
+proof takes the whole state. A **state proof file** keeps enough of the tries
+over a window of blocks to put any proof together, after each of its blocks and
+after the one before them, from 256 rows of nodes and the leaves near the key.
+The rest comes from the corpus's packs.
+
+`leani archive generate state-proofs` writes it as a file of kind `10`, named
+`{network}-state-proofs-{first era:05}-{last era:05}-{root}.proofs`. Its
+records, pages, checks and content root are those of a pack that is whole, with
+places for versions. Its keys start with the byte `3`:
+
+| Key after its first byte | Versions | Value |
+|---|---|---|
+| a trie's number, the first byte of a hashed key, `0`, the rest of that key | the window's start, if the trie has the leaf there, and each block after which it is another | the leaf: an account, or the word in a slot without leading zeros; empty for none |
+| a trie's number, a first byte of hashed keys, `1` | the start of each row | a row of nodes |
+| `ffffffff`, a contract's address | the window's start | the number of its storage's trie |
+
+A trie's number is a `u32`, big-endian. The accounts' trie is `fffffffe`. A
+contract has a trie of its own when 2^20 of its slots or more hold a value
+before the window or after a block of it; those are numbered from 0 by address.
+A smaller storage is hashed from its slots when a proof asks for it. Pages end
+where a pack's do, and also where the trie or the first byte of the hashed keys
+changes and before the list of contracts. A window without any state has no
+file.
+
+An account is a flags byte (bit 0 a storage root, bit 1 a code hash), its nonce
+as a varint, its balance as a length byte and big-endian bytes, then the hashes
+the flags name. Without a flag it has no storage or no code.
+
+A **row** holds the nodes four nibbles down that share a first byte: 256 of
+them, by the second byte of the keys below, as they are at the row's start,
+then each change of one up to the next row. The first row starts where the
+first of its nodes does. A change is the distance in places from the one before
+it, or from the row's start, as a varint, the second byte and the node; those at
+one place come by second byte. The first place with a change after 56 KiB of
+them starts the next row, whose nodes are those after it. A node is a byte and
+what it stands for:
+
+| Byte | Node | Followed by |
+|---|---|---|
+| `0` | none | |
+| `1` | a branch four nibbles down | its hash |
+| `2` | any other branch | how many nibbles lead to it, one byte, the first hashed key below it, and the branch as its parent holds it, behind its length as a varint |
+| `3` | a single leaf | its hashed key and its value as the trie holds it, in RLP, behind its length as a varint |
+
+A reader takes the row of each first byte, which hash to the root, and the
+leaves that share two bytes with the key it proves, which hash to the nodes on
+the key's way. The root must be the state root of the block's header.
+
+A build compares the root after every block with the block's header, so a
+finished file also shows that each balance, nonce, slot and code hash the packs
+hold for its blocks is the chain's. A corpus that continues a base has no header
+of the base's last block, whose root is left unchecked and whose state is not
+proven. The file depends on the window's state alone and does not grow: another
+window takes another build.
+
+`state-proofs.json`, next to the file in the corpus's `state-proofs/`, lists it
+as `periods.json` lists a file, in `file`, with
+`"format": "leani.retro-bal.state-proofs.v1"`. No release names it, and
+`leani archive verify` passes over it: a node compares each proof with the
+header before it answers.
+
 ## Hash locator
 
 A locator maps transaction and block hashes to their block and position: 256
@@ -825,7 +890,8 @@ trusted dataset. The replay that writes it checks every block's gas used,
 receipts root (from Byzantium), logs bloom and requests hash, and from
 Amsterdam the access list hash, against the block's header. It does not
 recompute state roots: each block record carries the header's, against which
-`eth_getProof` answers can check any value.
+`eth_getProof` answers can check any value, and a build of a
+[state proof file](#state-proof-files) every value of its blocks.
 
 A node takes a block's header, transactions and receipts from its history
 sources, such as an eraE mirror, and counts them for a block the corpus

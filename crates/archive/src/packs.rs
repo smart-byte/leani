@@ -1108,8 +1108,8 @@ impl PackSet {
     ) -> Result<Vec<PackPlace>, ArchiveError> {
         let place = pack.place(since.min(pack.last_block())).unwrap_or(0);
         let under = |page: &PackIndexPage, keys| {
-            let pages: Vec<_> = page.children(keys, place).map(|at| (at, keys)).collect();
-            pages
+            let pages = page.children(keys, place..=u32::MAX);
+            pages.map(|at| (at, keys)).collect::<Vec<_>>()
         };
         let mut pages: Vec<_> = (keys.iter())
             .flat_map(|keys| under(pack.top(), keys))

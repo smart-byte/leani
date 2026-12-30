@@ -25,8 +25,8 @@ use crate::{
     format::place_rooted,
     ordered::in_order,
     v1::{
-        BALANCE, CODE, Codes, EXISTENCE, File, Fragments, Group, LEAN_UNIT, NONCE, STORAGE, Span,
-        UnitsFrom,
+        BALANCE, CODE, Codes, EXISTENCE, File, FileKind, Fragments, Group, LEAN_UNIT, NONCE,
+        STORAGE, Span, UnitsFrom,
     },
 };
 
@@ -38,7 +38,7 @@ const RANGE_BYTES: u64 = 256 << 20;
 const SOURCE_RANGE_BYTES: u64 = 256 << 10;
 /// Pages a range hands on at once, and how many times it does before it
 /// waits: more than a range has.
-const HANDOVER_PAGES: usize = 256;
+pub(super) const HANDOVER_PAGES: usize = 256;
 const HANDOVERS_AHEAD: usize = 1 << 12;
 
 /// What a pack is built from. Sources come oldest first, each from the block
@@ -130,7 +130,9 @@ pub(super) fn build_ranges(
             path: path.clone(),
             source,
         };
-        let mut writer = PackWriter::create(&path, window.span, window.whole, level).map_err(io)?;
+        let mut writer =
+            PackWriter::create(&path, FileKind::Pack, window.span, window.whole, level)
+                .map_err(io)?;
         write_ranges(
             sources,
             &window,
@@ -174,11 +176,7 @@ fn write_ranges(
         source,
     };
     let span = window.span;
-    let named = Named {
-        hashes: Mutex::new(HashSet::new()),
-        codes: Mutex::new(Codes::create(path.with_extension("codes-partial")).map_err(io)?),
-        path,
-    };
+    let named = Named::create(path)?;
     in_order(
         cuts.len() + 1,
         threads,
@@ -211,13 +209,13 @@ fn write_ranges(
 
 /// The blocks a pack spans, whether it is whole, and how far each source's
 /// places are behind its own.
-struct Window {
-    span: Span,
-    whole: bool,
+pub(super) struct Window {
+    pub(super) span: Span,
+    pub(super) whole: bool,
     shifts: Vec<u32>,
 }
 
-fn window(sources: &[PackSource<'_>], path: &Path) -> Result<Window, CorpusError> {
+pub(super) fn window(sources: &[PackSource<'_>], path: &Path) -> Result<Window, CorpusError> {
     let invalid = |reason: &str| CorpusError::Invalid {
         path: path.to_owned(),
         reason: reason.to_owned(),
@@ -321,7 +319,7 @@ pub(super) fn cuts(sources: &[PackSource<'_>], range: u64) -> Result<Vec<Vec<u8>
 
 /// The codes a pack's values name: their hashes, and those codes that are
 /// known so far.
-struct Named<'a> {
+pub(super) struct Named<'a> {
     hashes: Mutex<HashSet<[u8; 32]>>,
     codes: Mutex<Codes>,
     path: &'a Path,
@@ -331,7 +329,20 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl Named<'_> {
+impl<'a> Named<'a> {
+    /// None yet, for the pack to be written to `path`.
+    pub(super) fn create(path: &'a Path) -> Result<Self, CorpusError> {
+        let codes = Codes::create(path.with_extension("codes-partial"));
+        Ok(Self {
+            hashes: Mutex::new(HashSet::new()),
+            codes: Mutex::new(codes.map_err(|source| CorpusError::Io {
+                path: path.to_owned(),
+                source,
+            })?),
+            path,
+        })
+    }
+
     fn io(&self, source: std::io::Error) -> CorpusError {
         CorpusError::Io {
             path: self.path.to_owned(),
@@ -546,14 +557,14 @@ struct Source<'a> {
 }
 
 /// The sources' state merged by key.
-struct Merge<'a> {
+pub(super) struct Merge<'a> {
     sources: Vec<Source<'a>>,
     heap: BinaryHeap<Reverse<(PackKey, usize)>>,
 }
 
 impl<'a> Merge<'a> {
     /// The merge from the first key at `low` or after it on.
-    fn new(
+    pub(super) fn new(
         sources: &'a [PackSource<'a>],
         window: &Window,
         named: &'a Named<'a>,
@@ -586,9 +597,15 @@ impl<'a> Merge<'a> {
         Ok(merge)
     }
 
+    /// The next key, `None` when it is not before `high` or there is none.
+    pub(super) fn key_before(&self, high: &[u8]) -> Option<PackKey> {
+        let Reverse((key, _)) = self.heap.peek()?;
+        (key.as_bytes() < high).then_some(*key)
+    }
+
     /// Pass each version of the next key to `each`. Returns false past the
     /// last key.
-    fn next(
+    pub(super) fn next(
         &mut self,
         mut each: impl FnMut(&PackKey, u32, &[u8]) -> Result<(), CorpusError>,
     ) -> Result<bool, CorpusError> {

@@ -15,10 +15,10 @@ use crate::{
 };
 
 /// Each key's changes by block, a value as an era file holds it.
-type History = BTreeMap<Key, BTreeMap<u64, Vec<u8>>>;
+pub(super) type History = BTreeMap<Key, BTreeMap<u64, Vec<u8>>>;
 
 /// Numbers that look random and are the same each time.
-struct Numbers(u64);
+pub(super) struct Numbers(pub(super) u64);
 
 impl Numbers {
     fn next(&mut self) -> u64 {
@@ -26,12 +26,12 @@ impl Numbers {
         self.0 >> 33
     }
 
-    fn below(&mut self, end: u64) -> u64 {
+    pub(super) fn below(&mut self, end: u64) -> u64 {
         self.next() % end
     }
 }
 
-fn code(n: u64) -> Vec<u8> {
+pub(super) fn code(n: u64) -> Vec<u8> {
     let mut code = vec![0x60, 0x80];
     code.resize(
         2 + usize::try_from(n * n * 97 % 9_000).expect("small"),
@@ -44,7 +44,7 @@ fn code(n: u64) -> Vec<u8> {
 /// A history of `keys` keys over `blocks` blocks: most change once, some in
 /// many blocks and a few in up to 300, some go back to zero, and some
 /// changes leave a value as it was.
-fn history(keys: u64, blocks: u64) -> History {
+pub(super) fn history(keys: u64, blocks: u64) -> History {
     let mut numbers = Numbers(keys);
     let mut history = History::new();
     for n in 0..keys {
@@ -118,7 +118,7 @@ fn add_starts(history: &mut History, each: usize, blocks: u64) {
     }
 }
 
-fn hash(block: u64) -> [u8; 32] {
+pub(super) fn hash(block: u64) -> [u8; 32] {
     keccak256(block.to_be_bytes()).0
 }
 
@@ -141,9 +141,15 @@ fn era_fields(era: &EraFile) -> Vec<BlockFields> {
 }
 
 /// The era files of `history`, `blocks` blocks each from `first` on. A block
-/// that changes a key does so twice, the first time to a value no read of
-/// the block's end sees.
-fn eras(directory: &Path, history: &History, first: u64, blocks: u64, count: u64) -> Vec<EraFile> {
+/// that changes a word or code does so twice, the first time to a value no
+/// read of the block's end sees.
+pub(super) fn eras(
+    directory: &Path,
+    history: &History,
+    first: u64,
+    blocks: u64,
+    count: u64,
+) -> Vec<EraFile> {
     (0..count)
         .map(|era| {
             let start = first + era * blocks;
@@ -152,11 +158,15 @@ fn eras(directory: &Path, history: &History, first: u64, blocks: u64, count: u64
                     .range(start..start + blocks)
                     .flat_map(|(block, value)| {
                         let offset = u32::try_from(block - start).expect("offset");
-                        [(3, vec![9, 9]), (8, value.clone())].map(|(index, value)| GroupChange {
-                            offset,
-                            index,
-                            value,
-                        })
+                        // An existence flag never changes to what it is.
+                        let within = (key[20] != EXISTENCE).then(|| (3, vec![9, 9]));
+                        (within.into_iter().chain([(8, value.clone())])).map(
+                            move |(index, value)| GroupChange {
+                                offset,
+                                index,
+                                value,
+                            },
+                        )
                     })
                     .collect();
                 (!changes.is_empty()).then(|| Group {
@@ -193,12 +203,16 @@ fn eras(directory: &Path, history: &History, first: u64, blocks: u64, count: u64
 
 /// How a pack is built: with which zstd level, on how many threads, and its
 /// state cut into ranges where.
-type How<'a> = (i32, usize, &'a [Vec<u8>]);
+pub(super) type How<'a> = (i32, usize, &'a [Vec<u8>]);
 
-const PLAIN: How<'_> = (3, 1, &[]);
+pub(super) const PLAIN: How<'_> = (3, 1, &[]);
 
 /// The pack of `sources` in `directory`.
-fn pack(directory: &Path, sources: &[PackSource<'_>], (level, threads, cuts): How<'_>) -> PackFile {
+pub(super) fn pack(
+    directory: &Path,
+    sources: &[PackSource<'_>],
+    (level, threads, cuts): How<'_>,
+) -> PackFile {
     let built = build_ranges(
         sources,
         cuts,
@@ -234,17 +248,6 @@ fn page_of(pack: &PackFile, key: &PackKey, place: u32) -> Result<Option<PackPage
         return Ok(None);
     };
     pack.read_page(&page).map(Some)
-}
-
-/// The version of `key` in place at `place` and where it starts.
-fn value(
-    pack: &PackFile,
-    key: &PackKey,
-    place: u32,
-) -> Result<Option<(u32, Vec<u8>)>, CorpusError> {
-    let page = page_of(pack, key, place)?;
-    let found = page.as_ref().and_then(|page| page.find(key, place));
-    Ok(found.map(|(from, value)| (from, value.to_vec())))
 }
 
 /// A key's versions: each a place and the value from there on.
@@ -300,7 +303,7 @@ fn a_read_finds_the_value_after_any_block() {
         long += usize::from(changes.len() > 190);
         for place in (0..=200_u32).filter(|place| place % 7 == 0 || (95..105).contains(place)) {
             let block = u64::from(place).checked_sub(1);
-            let found = value(&whole, &at, place).expect("read");
+            let found = whole.value_at(&at, place).expect("read");
             assert_eq!(
                 found.map_or_else(Vec::new, |(_, value)| value),
                 expected(changes, key, block),
@@ -309,7 +312,9 @@ fn a_read_finds_the_value_after_any_block() {
             let Some(block) = block.filter(|block| *block >= 99) else {
                 continue;
             };
-            let found = value(&later, &at, later.place(block).expect("place")).expect("read");
+            let found = later
+                .value_at(&at, later.place(block).expect("place"))
+                .expect("read");
             assert_eq!(
                 found.map(|(_, value)| value),
                 first
@@ -321,7 +326,61 @@ fn a_read_finds_the_value_after_any_block() {
     }
     assert!(long > 2, "keys that go on over pages");
     let unknown = PackKey::state(&leani_primitives::Address([0xfe; 20]), Field::Nonce);
-    assert!(value(&whole, &unknown, 7).expect("read").is_none());
+    assert!(whole.value_at(&unknown, 7).expect("read").is_none());
+}
+
+/// The values of a range of keys are those a read of each finds, also of a
+/// key whose versions go on over index pages; a whole pack leaves out the
+/// keys without one.
+#[test]
+fn the_values_of_a_range_are_those_a_read_finds() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("values.pack.partial");
+    let slot = |slot: u8| {
+        let mut bytes = vec![STATE];
+        bytes.extend_from_slice(&key(&[7; 20], STORAGE, &[slot; 32]));
+        PackKey::from_bytes(&bytes).expect("a key")
+    };
+    let span = Span {
+        blocks: 1_000,
+        ..small_span()
+    };
+    // A page for each version: the busy slots have several index pages.
+    let value = |place: u32| vec![7; usize::from(!place.is_multiple_of(3))];
+    let versions = |key: u8| match key {
+        1 | 4 => (0..=400).map(|place| (place, value(place))).collect(),
+        2 => vec![(3, vec![1]), (9, Vec::new())],
+        _ => vec![(u32::from(key), vec![key])],
+    };
+    for whole in [true, false] {
+        let mut writer = PackWriter::create(&path, FileKind::Pack, span, whole, 3).expect("writer");
+        for key in 1..=6 {
+            let versions: Versions = versions(key);
+            for (place, value) in versions {
+                let mut page = PageWriter::default();
+                page.key(slot(key));
+                page.version(place, &value);
+                for page in page.finish() {
+                    let page = page.store(&span.last_hash, 3).expect("page");
+                    writer.page(&page).expect("page");
+                }
+            }
+        }
+        let root = writer.finish().expect("pack").root;
+        let pack = PackFile::open(&path, &root.into()).expect("a pack");
+        for (first, last) in [(1, 6), (1, 1), (2, 4), (4, 4), (5, 9), (8, 9)] {
+            for place in (0..12).chain([126, 127, 128, 129, 255, 256, 257, 399, 400, 1_000]) {
+                let read = (first..=last).filter_map(|key| {
+                    let found = pack.value_at(&slot(key), place).expect("read");
+                    let (_, value) = found.filter(|(_, value)| !whole || !value.is_empty())?;
+                    Some((slot(key), value.into()))
+                });
+                let range = slot(first)..=slot(last);
+                let values = pack.values_at(&range, place).expect("values");
+                assert_eq!(values, read.collect::<Vec<_>>(), "{range:?} at {place}");
+            }
+        }
+    }
 }
 
 /// A read says up to which place no other version of its key follows, and
@@ -418,7 +477,7 @@ fn a_key_an_era_splits_is_packed_whole() {
     let at = PackKey::state_bytes(&busy).expect("key");
     for block in 0..2_000 {
         let place = pack.place(block).expect("place");
-        let (from, value) = value(&pack, &at, place).expect("read").expect("a value");
+        let (from, value) = pack.value_at(&at, place).expect("read").expect("a value");
         assert_eq!((from, value), (place, all[&busy][&block].clone()));
     }
 }
@@ -503,7 +562,7 @@ fn a_pack_is_the_same_however_it_is_built() {
         let at = PackKey::state_bytes(key).expect("key");
         for block in [299, 400, 499] {
             assert_eq!(
-                value(&next, &at, next.place(block).expect("place"))
+                next.value_at(&at, next.place(block).expect("place"))
                     .expect("read")
                     .map_or_else(Vec::new, |(_, value)| value),
                 expected(changes, key, Some(block)),
@@ -533,7 +592,7 @@ fn a_pack_holds_the_codes_it_names_and_its_blocks_fields() {
     let codes = |pack: &PackFile| {
         [1, 2, 3].map(|n| {
             let key = PackKey::code(&keccak256(code(n)));
-            value(pack, &key, 0).expect("read").map(|(_, code)| code)
+            pack.value_at(&key, 0).expect("read").map(|(_, code)| code)
         })
     };
     assert_eq!(codes(&first), [Some(code(1)), None, None]);
@@ -541,14 +600,19 @@ fn a_pack_holds_the_codes_it_names_and_its_blocks_fields() {
     let last = pack(directory.path(), &[sources[2], sources[3]], PLAIN);
     assert_eq!(codes(&last), [None, None, None]);
     for block in 10..40 {
-        let (_, held) = value(&next, &PackKey::block(block), 0)
+        let (_, held) = next
+            .value_at(&PackKey::block(block), 0)
             .expect("read")
             .expect("fields");
         assert_eq!(BlockFields::decode(&held), Some(fields(block)));
         assert_eq!(BlockFields::decode(&held[..held.len() - 1]), None);
         assert_eq!(BlockFields::decode(&[&held[..], &[0]].concat()), None);
     }
-    assert!(value(&next, &PackKey::block(9), 0).expect("read").is_none());
+    assert!(
+        next.value_at(&PackKey::block(9), 0)
+            .expect("read")
+            .is_none()
+    );
     let mut later = fields(3).encode();
     later[0] |= 1 << 3;
     assert_eq!(BlockFields::decode(&later), None, "a field of a later fork");
@@ -638,7 +702,7 @@ fn a_changed_byte_is_refused() {
         };
         for (key, changes) in &all {
             let at = PackKey::state_bytes(key).expect("key");
-            if let Ok(found) = value(&pack, &at, 12) {
+            if let Ok(found) = pack.value_at(&at, 12) {
                 assert_eq!(
                     found.map_or_else(Vec::new, |(_, value)| value),
                     expected(changes, key, Some(11))
@@ -704,7 +768,7 @@ fn written(directory: &Path, whole: bool, content: &Content) -> PackFile {
             pages.version(*place, value);
         }
     }
-    let mut writer = PackWriter::create(&path, span, whole, 3).expect("writer");
+    let mut writer = PackWriter::create(&path, FileKind::Pack, span, whole, 3).expect("writer");
     for page in pages.finish() {
         let page = page.store(&span.last_hash, 3).expect("page");
         writer.page(&page).expect("page");
@@ -831,7 +895,7 @@ fn pages_out_of_order_are_refused() {
         page.store(&span.last_hash, 3).expect("page")
     };
     let path = directory.path().join("written.pack.partial");
-    let create = || PackWriter::create(&path, span, false, 3).expect("writer");
+    let create = || PackWriter::create(&path, FileKind::Pack, span, false, 3).expect("writer");
     let mut writer = create();
     writer.page(&page([1, 5], [1, 5])).expect("the first page");
     for places in [[5, 6], [3, 8]] {
@@ -859,7 +923,7 @@ fn what_a_later_version_adds_is_passed_over() {
     pack.verify().expect("a pack");
     for (key, versions) in &small_content(false) {
         for (place, held) in versions {
-            let found = value(&pack, key, *place).expect("read");
+            let found = pack.value_at(key, *place).expect("read");
             assert_eq!(found, Some((*place, held.clone())));
         }
     }
@@ -963,7 +1027,7 @@ fn an_index_page_lists_no_more_than_a_record_holds() {
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("written.pack.partial");
     let span = small_span();
-    let mut writer = PackWriter::create(&path, span, false, 3).expect("writer");
+    let mut writer = PackWriter::create(&path, FileKind::Pack, span, false, 3).expect("writer");
     for n in 0..65 {
         let mut pages = PageWriter::default();
         pages.key(PackKey::code(&B256::with_last_byte(n)));
@@ -1039,15 +1103,20 @@ fn children_lead_to_every_version_from_a_place_on() {
     let mut reached = Vec::new();
     for place in [0, 1, end / 2, end] {
         for keys in &ranges {
-            let mut pages: Vec<_> = pack.top().children(keys, place).collect();
             let mut lists = 1;
-            for _ in 0..2 {
-                lists += pages.len();
-                pages = (pages.iter())
-                    .flat_map(|at| index[&at.offset].children(keys, place))
-                    .collect();
-            }
-            let mut wanted = Vec::new();
+            let mut reach = |last| {
+                let mut pages: Vec<_> = pack.top().children(keys, place..=last).collect();
+                for _ in 0..2 {
+                    lists += pages.len();
+                    pages = (pages.iter())
+                        .flat_map(|at| index[&at.offset].children(keys, place..=last))
+                        .collect();
+                }
+                pages
+            };
+            let alone = reach(place);
+            let pages = reach(u32::MAX);
+            let (mut wanted, mut wanted_alone) = (Vec::new(), Vec::new());
             let held = (history.iter())
                 .map(|(key, changes)| (PackKey::state_bytes(key).expect("a key"), changes))
                 .filter(|(key, _)| keys.contains(key));
@@ -1055,31 +1124,39 @@ fn children_lead_to_every_version_from_a_place_on() {
                 let later = (changes.keys())
                     .map(|block| u32::try_from(block + 1).expect("small"))
                     .filter(|at| *at > place);
-                for place in std::iter::once(place).chain(later) {
+                for (n, place) in std::iter::once(place).chain(later).enumerate() {
                     let mut at = pack.top().child(&key, place);
                     for _ in 0..2 {
                         at = at.and_then(|at| index[&at.offset].child(&key, place));
                     }
                     wanted.extend(at.map(|at| at.offset));
+                    if n == 0 {
+                        wanted_alone.extend(at.map(|at| at.offset));
+                    }
                 }
             }
-            wanted.sort_unstable();
-            wanted.dedup();
-            let offsets: Vec<_> = pages.iter().map(|at| at.offset).collect();
-            assert!(offsets.is_sorted(), "{keys:?} from {place}");
-            let missed = wanted.iter().find(|at| !offsets.contains(at));
-            assert_eq!(missed, None, "{keys:?} from {place}");
-            let spare = offsets.len() - wanted.len();
-            assert!(
-                spare <= lists,
-                "{spare} pages more of {keys:?} from {place}"
-            );
-            reached.push(offsets.len());
+            for (pages, mut wanted) in [(&pages, wanted), (&alone, wanted_alone)] {
+                wanted.sort_unstable();
+                wanted.dedup();
+                let offsets: Vec<_> = pages.iter().map(|at| at.offset).collect();
+                assert!(offsets.is_sorted(), "{keys:?} from {place}");
+                let missed = wanted.iter().find(|at| !offsets.contains(at));
+                assert_eq!(missed, None, "{keys:?} from {place}");
+                let spare = offsets.len() - wanted.len();
+                assert!(
+                    spare <= lists,
+                    "{spare} pages more of {keys:?} from {place}"
+                );
+            }
+            reached.push((pages.len(), alone.len()));
         }
     }
-    // From the last place on, a busy key is its last page.
+    // From the last place on, a busy key is its last page, and at any place
+    // the one that holds it and the one it goes on into.
     let of_busy = |place: usize| (reached[5 * place + 2], reached[5 * place + 4]);
-    assert_eq!(of_busy(3), (1, 1));
-    assert!(of_busy(0).0 > 5 && of_busy(0).1 > 5, "{reached:?}");
-    assert!(reached[15 + 1] + 8 < reached[1], "{reached:?}");
+    assert_eq!(of_busy(3), ((1, 1), (1, 1)));
+    let ((first, alone), (second, also_alone)) = of_busy(0);
+    assert!(first > 5 && second > 5, "{reached:?}");
+    assert!(alone < 3 && also_alone < 3, "{reached:?}");
+    assert!(reached[15 + 1].0 + 8 < reached[1].0, "{reached:?}");
 }
