@@ -1,5 +1,5 @@
-//! Version 1 of the retro-BAL files: era files, their sidecars, periods and
-//! bases in one container.
+//! Version 1 of the retro-BAL files: era files, their sidecars, periods,
+//! bases and packs in one container.
 //!
 //! A file is a sequence of e2store records (2-byte type, `u32` little-endian
 //! length, 2 zero bytes, payload) that starts with the version record and
@@ -37,7 +37,8 @@ mod tests_files;
 mod unit;
 mod write;
 
-use self::unit::{UNIT_BYTES, compress, decompress};
+use self::unit::UNIT_BYTES;
+pub(crate) use self::unit::{compress, decompress};
 pub use self::{
     compact::{BuiltBase, Compacted, Compaction, build_base, compact_eras},
     era::{
@@ -48,13 +49,15 @@ pub use self::{
 };
 pub(crate) use self::{
     era::merge_runs,
-    group::{Group, GroupChange, cap_preimages, holds_bytes, owners_of},
+    group::{Group, GroupChange, cap_preimages, holds_bytes, owners_of, varint_len},
     index::{Child, IndexTypes},
     lean::{LeanRecord, LeanSlot},
-    read::{DecodedUnits, File, UnitStream},
+    read::{DecodedUnits, File, Fragments, UnitStream, UnitsFrom},
     reads::{ReadsWriter, merge_reads, push_canonical, put_canonical},
     scan::LogUnit,
-    write::{FileWriter, HEADER_CHUNK_BLOCKS, Header, Span, Units, Written, write_era},
+    write::{
+        Codes, FileWriter, HEADER_CHUNK_BLOCKS, Header, LEAN_UNIT, Span, Units, Written, write_era,
+    },
 };
 
 /// Bytes of a key: an address, a kind and a slot, zero for kinds without one.
@@ -98,6 +101,8 @@ pub(crate) enum FileKind {
     AddressIndex = 6,
     Reads = 7,
     KeyIndex = 8,
+    /// The state over a window of blocks, by key: see [`crate::pack`].
+    Pack = 9,
 }
 
 impl FileKind {
@@ -112,6 +117,7 @@ impl FileKind {
             Self::AddressIndex => "an address index",
             Self::Reads => "a reads file",
             Self::KeyIndex => "a key index",
+            Self::Pack => "a pack",
         }
     }
 
@@ -126,6 +132,7 @@ impl FileKind {
             6 => Self::AddressIndex,
             7 => Self::Reads,
             8 => Self::KeyIndex,
+            9 => Self::Pack,
             _ => return None,
         })
     }

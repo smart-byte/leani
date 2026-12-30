@@ -46,9 +46,10 @@ pub(crate) const RECORD_HEADER_BYTES: usize = 8;
 /// Largest record written or read whole: a unit, an index or a filter's
 /// chunk hashes. A filter's blocks are read by chunk, so a large compacted
 /// file's filter may be larger.
-const MAX_RECORD_BYTES: usize = 64 << 20;
-/// The filter records read by chunk.
-const FILTER_BLOCKS: [[u8; 2]; 2] = [*b"AF", *b"KF"];
+pub(crate) const MAX_RECORD_BYTES: usize = 64 << 20;
+/// The records never read whole: filters by chunk, a pack's root pages one
+/// at a time.
+const READ_IN_PARTS: [[u8; 2]; 3] = [*b"AF", *b"KF", *b"WR"];
 
 #[derive(Debug, Error)]
 pub enum CorpusError {
@@ -1138,7 +1139,7 @@ pub(crate) fn write_record(
     kind: [u8; 2],
     payload: &[u8],
 ) -> std::io::Result<u64> {
-    let limit = if FILTER_BLOCKS.contains(&kind) {
+    let limit = if READ_IN_PARTS.contains(&kind) {
         u32::MAX as usize - RECORD_HEADER_BYTES
     } else {
         MAX_RECORD_BYTES - RECORD_HEADER_BYTES

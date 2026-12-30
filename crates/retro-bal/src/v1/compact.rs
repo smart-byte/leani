@@ -22,7 +22,7 @@ use super::{
     read::{File, window_end},
     write::LEAN_UNIT,
 };
-use crate::CorpusError;
+use crate::{CorpusError, ordered::in_order};
 
 /// Bytes of consecutive key units a compaction cursor reads at once: a
 /// base merges thousands of eras, each read one small unit at a time
@@ -579,13 +579,6 @@ impl<'a> Merge<'a> {
 const HANDOVER_BYTES: usize = 1 << 20;
 const HANDOVERS_AHEAD: usize = 16;
 
-/// What a range's merge hands on: accounts in order, then its end.
-enum Handover {
-    Accounts(Vec<(LeanAccount, Option<Vec<u8>>)>),
-    Done,
-    Failed(CorpusError),
-}
-
 /// Each key's last change over `eras`, consecutive and oldest first, passed
 /// to `each` as lean accounts in address order with the code each holds. A
 /// base or period among them counts as the eras it was compacted from.
@@ -615,84 +608,46 @@ pub(crate) fn compact(
         })
         .collect();
     let ranges = ranges(&units);
-    let workers = threads
-        .min(MAX_CURSORS / eras.len().max(1))
-        .clamp(1, ranges.len());
-    let stopped = || match eras.first() {
-        Some(era) => era.invalid("a merge of its keys stopped"),
-        None => CorpusError::Invalid {
-            path: std::path::PathBuf::new(),
-            reason: "a merge of no files stopped".to_owned(),
+    let workers = threads.min(MAX_CURSORS / eras.len().max(1));
+    in_order(
+        ranges.len(),
+        workers,
+        HANDOVERS_AHEAD,
+        |range, send| {
+            let (mut accounts, mut bytes) = (Vec::new(), 0);
+            compact_range(
+                eras,
+                &units,
+                &codes,
+                kind,
+                ranges[range],
+                |account, code| {
+                    bytes += 128
+                        + code.as_ref().map_or(0, Vec::len)
+                        + account
+                            .storage
+                            .iter()
+                            .map(|slot| {
+                                96 + slot.value.len()
+                                    + slot.preimages.iter().map(Vec::len).sum::<usize>()
+                            })
+                            .sum::<usize>();
+                    accounts.push((account, code));
+                    if bytes >= HANDOVER_BYTES {
+                        bytes = 0;
+                        send(std::mem::take(&mut accounts))?;
+                    }
+                    Ok(())
+                },
+            )?;
+            send(accounts)
         },
-    };
-    std::thread::scope(|scope| {
-        let mut queues = Vec::with_capacity(workers);
-        for worker in 0..workers {
-            let (queue, handed) = std::sync::mpsc::sync_channel(1);
-            queues.push(handed);
-            let (units, codes, ranges) = (&units, &codes, &ranges);
-            scope.spawn(move || {
-                for range in ranges.iter().skip(worker).step_by(workers) {
-                    let (sender, receiver) = std::sync::mpsc::sync_channel(HANDOVERS_AHEAD);
-                    if queue.send(receiver).is_err() {
-                        return;
-                    }
-                    let (mut accounts, mut bytes) = (Vec::new(), 0);
-                    let merged =
-                        compact_range(eras, units, codes, kind, *range, |account, code| {
-                            bytes += 128
-                                + code.as_ref().map_or(0, Vec::len)
-                                + account
-                                    .storage
-                                    .iter()
-                                    .map(|slot| {
-                                        96 + slot.value.len()
-                                            + slot.preimages.iter().map(Vec::len).sum::<usize>()
-                                    })
-                                    .sum::<usize>();
-                            accounts.push((account, code));
-                            if bytes >= HANDOVER_BYTES {
-                                bytes = 0;
-                                sender
-                                    .send(Handover::Accounts(std::mem::take(&mut accounts)))
-                                    .map_err(|_| stopped())?;
-                            }
-                            Ok(())
-                        });
-                    let end = match merged {
-                        Ok(()) => {
-                            if !accounts.is_empty()
-                                && sender.send(Handover::Accounts(accounts)).is_err()
-                            {
-                                return;
-                            }
-                            Handover::Done
-                        }
-                        Err(error) => Handover::Failed(error),
-                    };
-                    let failed = matches!(end, Handover::Failed(_));
-                    if sender.send(end).is_err() || failed {
-                        return;
-                    }
-                }
-            });
-        }
-        for n in 0..ranges.len() {
-            let handovers = queues[n % workers].recv().map_err(|_| stopped())?;
-            loop {
-                match handovers.recv().map_err(|_| stopped())? {
-                    Handover::Accounts(accounts) => {
-                        for (account, code) in accounts {
-                            each(account, code)?;
-                        }
-                    }
-                    Handover::Done => break,
-                    Handover::Failed(error) => return Err(error),
-                }
-            }
-        }
-        Ok(())
-    })
+        |accounts| {
+            accounts
+                .into_iter()
+                .try_for_each(|(account, code)| each(account, code))
+        },
+    )
 }
 
 /// [`compact`] of the keys in `range`, on this thread.

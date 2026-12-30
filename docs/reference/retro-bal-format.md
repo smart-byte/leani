@@ -94,7 +94,7 @@ The footer, type `RF`, holds:
 | Field | Bytes |
 |---|---|
 | Magic `LRB1`, version `1` | 4, 2 |
-| Kind: `0` era, `1` era sidecar, `2` period, `3` period sidecar, `4` base, `5` logs, `6` address index, `7` reads, `8` key index | 1 |
+| Kind: `0` era, `1` era sidecar, `2` period, `3` period sidecar, `4` base, `5` logs, `6` address index, `7` reads, `8` key index, `9` pack | 1 |
 | Incompatible flags, which a reader that knows none of them refuses; compatible flags, which it ignores | 1, 2 |
 | Chain id, first block, block count | 8 each |
 | The first block's parent hash, the last block's hash | 32 each |
@@ -511,6 +511,159 @@ bundle's `name` next to the manifest, `{network}-index-{hash}.bundle`, its
 the listed bundles, within their listed sizes, keeps each while the listing
 names it, and downloads it again once the manifest lists another.
 
+## Packs
+
+A pack is the state over a window of consecutive eras, sorted by key: for
+each key its value at the window's start and then every version its blocks
+give it. A read of a key after any block of the window takes one page, which
+two pages of index lead to. An era file keeps what a pack leaves out: which
+transaction made a change, and the slots' owners.
+
+`leani archive generate packs` writes packs as files of kind `9`, named
+`{network}-pack-{first era:05}-{last era:05}-{root}.pack`. A pack is
+**whole** when it holds the entire state at its start, which one that starts
+at genesis does: a key it does not hold is zero. Any other pack holds the
+keys its blocks change, and the pack before it answers for the rest.
+
+### Keys and versions
+
+A key's first byte names its table:
+
+| Table | Key after its first byte | Value |
+|---|---|---|
+| `0` state | the address, the kind (`0` balance, `1` nonce, `2` code, `3` existence, `6` storage) and, for storage alone, the slot | a word without leading zeros, for code the 32 bytes of its hash, for existence `1` |
+| `1` codes | the code's hash | the code |
+| `2` blocks | the block's number, `u64` big-endian | what a call reads of the block, below |
+
+A state value is empty for zero, for an account without code and for one that
+does not exist. No key is the start of another. A reader refuses a key of
+another length than its table and kind give it, but passes over tables and
+kinds it does not know, so a later writer may add some, with keys of at most
+54 bytes and values of any sort. Merging refuses a pack that holds one.
+
+A version is a place and the key's value from there on. A block's place is its
+distance from the block before the window's first, so the first block is at
+place 1 and the window's start at place 0:
+
+- a state key has a version at place 0 only in a whole pack, only when the
+  window starts after genesis and only when it has a value there, and then one
+  at each block that writes it, also where that leaves the value as it was;
+- the codes are those the window's state values name and no others, each at
+  place 0;
+- every block of the window has its fields at place 0.
+
+A block's fields are a flags byte (bit 0 a base fee, bit 1 an excess blob
+gas, bit 2 a slot number), the block's hash, the beneficiary, the mix hash,
+the timestamp and the gas limit as varints, the difficulty as a length byte
+and big-endian bytes, then the fields the flags name as varints. A reader
+refuses any other flag. The last block's hash is the footer's.
+
+### Pages
+
+| Record | Type | Payload |
+|---|---|---|
+| Data pages | `WD` | the data pages of one index page, one after the other |
+| Index pages | `WI` | the index pages of one root page |
+| Root pages | `WR` | the root pages |
+| Top | `WT`, the footer's one section, required | a flags byte (bit 0 the pack is whole, others refused), the number of data pages as a varint, then the root pages as an index page lists its children |
+
+After the version record come every `WD`, every `WI`, `WR`, `WT` and the
+footer, and nothing else. Each page is a zstd frame of its own, and so is the
+top. The footer counts each key once and as its decoded bytes those of the
+data pages; its changes root is its content root.
+
+A data page is, decoded, these columns one after the other:
+
+1. the number of its keys, a varint;
+2. per key one byte, how many bytes it shares with the key before it in the
+   page;
+3. per key one byte, how many bytes of it follow those;
+4. per key a varint, how many versions of it the page holds, at least one;
+5. per version a varint: the place of a key's first version in the page, and
+   of every other its distance from the one before, at least one;
+6. per version a varint, its value's length;
+7. per key the bytes that follow the shared ones;
+8. per version its value.
+
+An index page, a root page and the list in the top are columns as well:
+
+1. the number of children, a varint;
+2. the offset in the file of the first child's frame, a varint; each other
+   child follows the one before;
+3. per child one byte, how many bytes its separator shares with the one
+   before;
+4. per child one byte, how many bytes of the separator follow those;
+5. per child a varint, its frame's length;
+6. per child the bytes that follow the shared ones;
+7. per child its check, 16 bytes.
+
+A child's separator is the shortest start of its first key that sorts after
+the last key of the page before it. Where that key goes on in the child, it is
+the whole key and the place of the child's first version, `u32` big-endian.
+The first child of all has an empty one, and an index or root page the
+separator of its first child. A lookup takes the last child whose separator is
+at most the key followed by the place it wants, `u32` big-endian.
+
+A child's **check** is the first 16 bytes of its frame's blake3 hash, keyed
+with the hash of the window's last block. Anyone can have a chain hold values
+of their choice, and about 2^64 tries find two pages with the same 16 bytes of
+a plain hash. The key is unknown until that block exists and the values are
+fixed, so an attacker would have to match one given check. The root a manifest
+names leads to the footer, the footer to the top by its whole hash, and the
+checks from there to every other page.
+
+### Where pages end
+
+Pages follow from what a pack holds alone, so independent builds write the
+same ones:
+
+- a page ends before a key of another table, and before each key whose blake3
+  hash, its table's byte included, starts with a zero byte and a byte below 4:
+  about one key in 16,384, so threads that each write some of the keys write
+  the pages one would;
+- it ends where the next version would take it past 4,096 bytes, counting two
+  bytes for the number of its keys and two for each key's number of versions,
+  whatever those take;
+- a key whose versions do not all fit starts the next page when it has at most
+  64 left and the page holds another key; with more it fills the page and goes
+  on in the next;
+- a version longer than a page has one of its own.
+
+An index page and a root page list 128 children, the last of each sort fewer.
+An index page also ends before its data pages' record would grow past 64 MiB.
+
+The content root is the blake3 hash of `leani.pack.v1`, the chain id, the
+first block and the block count (`u64` each), the parent hash of the first
+block, the hash of the last one, a byte that is 1 for a whole pack, and the
+blake3 hash of the data pages' blake3 hashes, each of the page as decoded, in
+order. So it does not depend on the zstd that wrote the file.
+
+### An archive's packs
+
+`packs.json` lists a corpus's packs as `periods.json` lists its periods, with
+`"format": "leani.retro-bal.packs.v1"`, and in `whole` the names of the whole
+ones. They lie in the corpus's `packs/`. The first starts where the corpus
+does and is whole, each other one starts after the one before it, and each
+ends with an era file, at the same block hash. At most 8 packs that are not
+whole follow each other. On a corpus of 3,263 eras they are:
+
+| Pack | Eras | Written again |
+|---|---|---|
+| Whole, complete | 0 to 2,047 | never |
+| Whole | 2,048 to 3,071 | with era 3,327, then every 256 eras, up to era 4,095 |
+| Changes since it | 3,072 to 3,247 | every 16 eras |
+| The newest changes | 3,248 to 3,262 | with each era |
+
+A window that grows is merged from its pack and the packs and eras after it,
+which gives the file a build from the eras alone gives, content root for
+content root. A build without the file of the last whole pack leaves that pack
+as it is and lets the pack of changes after it grow past 256 eras instead.
+`leani archive verify` builds each pack again from its eras and compares the
+content roots, where the eras and the whole pack before it are still there. Era files hold of
+a header only its hash, time and state root, so the other fields are checked
+against the block's hash when a build takes them from eraE, and `verify`
+relies on that.
+
 ## Hash locator
 
 A locator maps transaction and block hashes to their block and position: 256
@@ -576,6 +729,10 @@ generation of it, and `release.json.sig`:
 }
 ```
 
+`packs`, when the release has one, is the packs' part, published in `packs/`:
+its packs end at or below `head`, and a reader takes the eras after them from
+the corpus. A reader that does not know the field reads the eras and periods.
+
 `locator`, when the release has one, is the hash locator's part, published in
 `locator/`; a release without a locator leaves the field out.
 
@@ -632,7 +789,7 @@ holds in memory is bounded:
 | A footer's payload | 1 MiB |
 | The index tops a read takes at open | 4 MiB |
 | An index page, decoded | 1 MiB, at most 4 levels deep |
-| A record read whole | 64 MiB |
+| A record read whole, which one of a pack's pages is not | 64 MiB |
 | A unit, decoded | 64 MiB |
 | A reads chunk, decoded | 64 MiB |
 | A group | at least one change, and no more changes than its bytes can hold (3 bytes each at least) |
@@ -640,10 +797,12 @@ holds in memory is bounded:
 | A log | at most 3 topics after its first |
 | An owner unit | each owner's key ordinals strictly increasing |
 | A footer | each section once |
-| `manifest.json`, `periods.json` | 64 MiB |
+| `manifest.json`, `periods.json`, `packs.json` | 64 MiB |
 | A `.sig` file | 4 KiB |
 | A manifest's `piece_bytes` | 1 MiB to 4 GiB, at most 10,000 pieces per file |
 | An index bundle | its listed size, at most 4 GiB |
+| A pack's page of any sort, decoded | 1 MiB |
+| A pack's index or root page | at most 1,024 children, the top 32,768 |
 
 ## Replay state
 

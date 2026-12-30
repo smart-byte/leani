@@ -264,7 +264,8 @@ pub(crate) fn fragment_edges(
     (position(key, first), position(key, offset(changes.last())))
 }
 
-const fn varint_len(value: u64) -> usize {
+/// Bytes [`super::put_varint`] takes for `value`.
+pub(crate) const fn varint_len(value: u64) -> usize {
     (64 - (value | 1).leading_zeros() as usize).div_ceil(7)
 }
 

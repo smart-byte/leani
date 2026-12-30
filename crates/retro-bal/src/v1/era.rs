@@ -147,7 +147,7 @@ impl EraFile {
         let kind = file.kind();
         if matches!(
             kind,
-            FileKind::EraSidecar | FileKind::PeriodSidecar | FileKind::Reads
+            FileKind::EraSidecar | FileKind::PeriodSidecar | FileKind::Reads | FileKind::Pack
         ) {
             return Err(file.invalid(&format!("it is {}, not a file of keys", kind.named())));
         }
@@ -273,6 +273,10 @@ impl EraFile {
     #[must_use]
     pub fn is_base(&self) -> bool {
         self.file.kind() == FileKind::Base
+    }
+
+    pub(crate) fn is_era(&self) -> bool {
+        self.file.kind() == FileKind::Era
     }
 
     #[must_use]
