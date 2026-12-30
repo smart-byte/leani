@@ -47,6 +47,9 @@ record, and documented RPC contracts.
   the first used to repeat every minute.
 - JSON-RPC requests share the listener's state instead of copying it for each
   of them, which took a good part of a small read's CPU time.
+- A state read or call at the number of a block an archive's files hold no
+  longer asks the node's database whether the block is still canonical: such a
+  block is final.
 
 ### Fixed
 
