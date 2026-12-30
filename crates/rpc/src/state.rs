@@ -1215,6 +1215,14 @@ pub(crate) async fn state_block_number(
         }
         BlockSelector::Finalized => finalized_head(state).await?,
         BlockSelector::Safe => crate::safe_head(state).await?,
+        // The archive's files hold final blocks only: none is replaced while
+        // it is read.
+        BlockSelector::Number(number)
+            if (state.config.state.archive.as_ref())
+                .is_some_and(|archive| number.0 <= archive.current().corpus().head()) =>
+        {
+            return Ok((number, None));
+        }
         BlockSelector::Number(number) => number,
         BlockSelector::Hash(hash) => {
             if let Some(number) = state.proven.archived_block_number(hash)
@@ -2633,6 +2641,33 @@ mod tests {
             checked.data.expect("mismatch")["reason"],
             "block_not_archived"
         );
+    }
+
+    /// A block the archive's files hold is final: a read at it has no hash
+    /// to check again once it is done, as one at a newer block has.
+    #[tokio::test]
+    async fn a_read_at_an_archived_block_has_no_hash_to_check() {
+        let (mut state, store, _store_dir) = crate::tests::test_state_and_store().await;
+        let (_corpus, archive) = crate::archive::tests::contracts_archive(Vec::new());
+        let head = archive.corpus().head();
+        state.config.state.archive = Some(archive.into());
+        for number in [head, head + 1] {
+            let mut frame = crate::tests::rpc_frame_with_header(&ConsensusHeader {
+                number,
+                ..Default::default()
+            });
+            frame.chain_id = state.config.chain_id;
+            frame.finality = Finality::Attested;
+            store
+                .store_recent_frame(&frame)
+                .await
+                .expect("recent frame");
+            let named = state_block_number(&state, BlockSelector::Number(BlockNumber(number)))
+                .await
+                .expect("block");
+            let hash = (number > head).then(|| frame.block.hash.into());
+            assert_eq!(named, (BlockNumber(number), hash));
+        }
     }
 
     #[tokio::test]
