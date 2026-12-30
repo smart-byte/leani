@@ -21,7 +21,7 @@ use super::{
 use crate::{
     CorpusError,
     filter::{FilterBuilder, word},
-    format::{VERSION, write_record},
+    format::{RECORD_HEADER_BYTES, VERSION, write_record},
 };
 
 pub(crate) const KEY_UNIT: [u8; 2] = *b"RK";
@@ -102,6 +102,13 @@ impl FileWriter {
 
     pub(crate) fn put(&mut self, kind: [u8; 2], payload: &[u8]) -> std::io::Result<Location> {
         self.put_hashed(kind, payload, *blake3::hash(payload).as_bytes())
+    }
+
+    /// Write a record that nothing locates by its hash; returns where its
+    /// payload starts.
+    pub(crate) fn put_unhashed(&mut self, kind: [u8; 2], payload: &[u8]) -> std::io::Result<u64> {
+        let at = self.put_hashed(kind, payload, [0; 32])?;
+        Ok(at.offset + RECORD_HEADER_BYTES as u64)
     }
 
     /// [`Self::put`] of a payload whose blake3 hash is `hash`.
@@ -599,10 +606,10 @@ fn put_units(
     Ok(())
 }
 
-/// A lean file's codes until its code section, by hash, their bytes in a
+/// A lean file's or pack's codes until it writes them, by hash, their bytes in a
 /// file beside it, removed when dropped: a base's take more than ten
 /// gigabytes.
-struct Codes {
+pub(crate) struct Codes {
     path: PathBuf,
     file: BufWriter<File>,
     end: u64,
@@ -610,7 +617,7 @@ struct Codes {
 }
 
 impl Codes {
-    fn create(path: PathBuf) -> std::io::Result<Self> {
+    pub(crate) fn create(path: PathBuf) -> std::io::Result<Self> {
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -625,11 +632,11 @@ impl Codes {
         })
     }
 
-    fn contains(&self, hash: &[u8; 32]) -> bool {
+    pub(crate) fn contains(&self, hash: &[u8; 32]) -> bool {
         self.at.contains_key(hash)
     }
 
-    fn insert(&mut self, hash: [u8; 32], code: &[u8]) -> std::io::Result<()> {
+    pub(crate) fn insert(&mut self, hash: [u8; 32], code: &[u8]) -> std::io::Result<()> {
         self.file.write_all(code)?;
         self.at.insert(hash, (self.end, code.len()));
         self.end += code.len() as u64;
@@ -637,7 +644,7 @@ impl Codes {
     }
 
     /// Each code in hash order.
-    fn for_each(
+    pub(crate) fn for_each(
         &mut self,
         mut each: impl FnMut(&[u8; 32], &[u8]) -> std::io::Result<()>,
     ) -> std::io::Result<()> {

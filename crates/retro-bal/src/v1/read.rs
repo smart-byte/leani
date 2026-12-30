@@ -3,6 +3,7 @@
 //! against its hash before use.
 
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
 };
@@ -10,7 +11,7 @@ use std::{
 use rayon::prelude::*;
 
 use super::{
-    FileKind, Footer, Location, Strict, decompress, footer_in_tail,
+    FileKind, Footer, Key, Location, Strict, decompress, footer_in_tail,
     group::{Group, Parsed, fragment_edges, parse},
     index::{
         Child, IndexTypes, Places, by_ordinal, by_position, decode_inner, decode_leaf, decode_top,
@@ -69,7 +70,8 @@ const MAX_TOPS_BYTES: u64 = 4 << 20;
 /// fragment ends with a whole block's changes.
 const MAX_UNIT_BYTES: usize = 64 << 20;
 /// Sections each kind of file must hold.
-const KNOWN: [[u8; 2]; 16] = [
+const KNOWN: [[u8; 2]; 17] = [
+    crate::pack::TOP,
     *b"AT",
     *b"XT",
     *b"ER",
@@ -250,6 +252,17 @@ impl File {
         &self.footer
     }
 
+    /// The chain and blocks the file is of.
+    pub(crate) fn span(&self) -> super::Span {
+        super::Span {
+            chain_id: self.footer.chain_id,
+            first_block: self.footer.first_block,
+            blocks: self.footer.blocks,
+            first_parent: self.footer.first_parent,
+            last_hash: self.footer.last_hash,
+        }
+    }
+
     pub(crate) fn invalid(&self, reason: &str) -> CorpusError {
         CorpusError::Invalid {
             path: self.path.clone(),
@@ -364,6 +377,61 @@ impl File {
             }
             _ => Err(self.invalid("a record runs past the file or past the largest unit")),
         }
+    }
+
+    /// The `bytes` at `offset`, read for the pages of type `kind` they hold,
+    /// which the caller checks.
+    pub(crate) fn unchecked(
+        &self,
+        offset: u64,
+        bytes: u64,
+        kind: [u8; 2],
+    ) -> Result<Vec<u8>, CorpusError> {
+        let mut read = vec![0; self.readable(offset, bytes)?];
+        self.reader
+            .read_exact_at(&mut read, offset)
+            .map_err(|source| CorpusError::Io {
+                path: self.path.clone(),
+                source,
+            })?;
+        crate::counters::count(kind, bytes);
+        Ok(read)
+    }
+
+    /// Check that the `bytes` at `offset` are what a record of type `kind`
+    /// holds, as the header before them says.
+    pub(crate) fn check_header(
+        &self,
+        kind: [u8; 2],
+        offset: u64,
+        bytes: u64,
+    ) -> Result<(), CorpusError> {
+        let misplaced = || {
+            self.invalid(&format!(
+                "a {} record is not where its location says",
+                String::from_utf8_lossy(&kind)
+            ))
+        };
+        let length = RECORD_HEADER_BYTES as u64;
+        let start = offset.checked_sub(length).ok_or_else(misplaced)?;
+        let bytes = u32::try_from(bytes).map_err(|_| misplaced())?;
+        let mut header = [0; RECORD_HEADER_BYTES];
+        header[..2].copy_from_slice(&kind);
+        header[2..6].copy_from_slice(&bytes.to_le_bytes());
+        if self.unchecked(start, length, kind)? != header {
+            return Err(misplaced());
+        }
+        Ok(())
+    }
+
+    /// The file's size when it was opened.
+    pub(crate) const fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// What the file's bytes are read through.
+    pub(crate) fn reader(&self) -> &Arc<dyn RangeRead> {
+        &self.reader
     }
 
     fn held(&self, at: Location) -> Option<&[u8]> {
@@ -579,6 +647,25 @@ impl File {
         Ok(pick(&units).map(|unit| units[unit].clone()))
     }
 
+    /// The units of the key index from the one that may hold `low` on, an
+    /// index page read at a time.
+    pub(crate) fn key_units_from(&self, low: &[u8]) -> Result<UnitsFrom<'_>, CorpusError> {
+        let (depth, top) = self.key_top()?;
+        let from = by_position(top, low).unwrap_or(0);
+        Ok(UnitsFrom {
+            file: self,
+            depth: usize::from(*depth),
+            low: low.to_vec(),
+            levels: vec![VecDeque::from(top[from..].to_vec())],
+        })
+    }
+
+    /// The first position of each page the key index's top lists.
+    pub(crate) fn key_pages(&self) -> Result<impl Iterator<Item = &[u8]>, CorpusError> {
+        let (_, top) = self.key_top()?;
+        Ok(top.iter().map(|page| page.separator.as_slice()))
+    }
+
     /// Every unit the key index lists, in order.
     pub(crate) fn key_units(&self) -> Result<Vec<Child>, CorpusError> {
         self.all_units(self.key_top()?, KEYS)
@@ -726,10 +813,19 @@ impl File {
     /// one unit decoded at a time.
     pub(crate) fn groups(&self) -> Result<Groups<'_>, CorpusError> {
         Ok(Groups {
-            file: self,
-            units: self.key_units()?.into_iter(),
-            decoded: std::collections::VecDeque::new(),
+            fragments: self.fragments_from(&[])?,
             pending: None,
+        })
+    }
+
+    /// The groups' fragments from the first key at `low` or after it on.
+    pub(crate) fn fragments_from(&self, low: &[u8]) -> Result<Fragments<'_>, CorpusError> {
+        Ok(Fragments {
+            file: self,
+            units: self.key_units_from(low)?,
+            low: low.to_vec(),
+            decoded: VecDeque::new(),
+            before: None,
         })
     }
 
@@ -1701,11 +1797,100 @@ pub(crate) fn owner_records_in(unit: &[u8]) -> Result<Vec<OwnerRecord>, &'static
     Ok(records)
 }
 
+/// The units of a file's key index from a position on: the children not yet
+/// taken of a page on each level of the index, the top's first.
+pub(crate) struct UnitsFrom<'a> {
+    file: &'a File,
+    /// The levels of pages the index has, its top's children the first.
+    depth: usize,
+    low: Vec<u8>,
+    levels: Vec<VecDeque<Child>>,
+}
+
+impl Iterator for UnitsFrom<'_> {
+    type Item = Result<Child, CorpusError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let level = self.levels.len();
+            let Some(child) = self.levels.last_mut()?.pop_front() else {
+                self.levels.pop();
+                continue;
+            };
+            if level > self.depth {
+                return Some(Ok(child));
+            }
+            let leaf = level == self.depth;
+            let kind = if leaf { KEYS.leaf } else { KEYS.inner };
+            match self.file.page(child.at, kind, leaf, None) {
+                Ok(page) => {
+                    let from = by_position(&page, &self.low).unwrap_or(0);
+                    self.levels.push(VecDeque::from(page[from..].to_vec()));
+                }
+                Err(error) => {
+                    self.levels.clear();
+                    return Some(Err(error));
+                }
+            }
+        }
+    }
+}
+
+/// The groups of a file in key order as its units hold them, each with
+/// whether it goes on with the key of the one before, from the blocks after
+/// its last: a split key's changes come a fragment at a time.
+pub(crate) struct Fragments<'a> {
+    file: &'a File,
+    units: UnitsFrom<'a>,
+    low: Vec<u8>,
+    decoded: VecDeque<(Group, bool)>,
+    /// The key of the fragment before, and the block of its last change.
+    before: Option<(Key, u32)>,
+}
+
+impl Fragments<'_> {
+    /// Why `group` cannot come after the fragment before, if it cannot.
+    fn refused(&mut self, group: &Group, continuation: bool) -> Option<&'static str> {
+        let (first, last) = (group.changes.first()?, group.changes.last()?);
+        match (self.before.replace((group.key, last.offset)), continuation) {
+            (Some((key, end)), true) if key == group.key => (end >= first.offset)
+                .then_some("a fragment starts before its key's previous one ends"),
+            (_, true) => Some("a fragment continues no key"),
+            (Some((key, _)), false) if key >= group.key => Some("its keys are out of order"),
+            _ => None,
+        }
+    }
+}
+
+impl Iterator for Fragments<'_> {
+    type Item = Result<(Group, bool), CorpusError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let Some((group, continuation)) = self.decoded.pop_front() else {
+                match (self.units.next()?)
+                    .and_then(|unit| self.file.decoded(unit.at, KEY_UNIT))
+                    .and_then(|decoded| self.file.groups_of(&decoded))
+                {
+                    Ok(groups) => self.decoded = groups.into(),
+                    Err(error) => return Some(Err(error)),
+                }
+                continue;
+            };
+            if group.key.as_slice() < self.low.as_slice() {
+                continue;
+            }
+            return Some(match self.refused(&group, continuation) {
+                Some(reason) => Err(self.file.invalid(reason)),
+                None => Ok((group, continuation)),
+            });
+        }
+    }
+}
+
 /// The groups of a file in key order, a split key's fragments joined.
 pub(crate) struct Groups<'a> {
-    file: &'a File,
-    units: std::vec::IntoIter<Child>,
-    decoded: std::collections::VecDeque<(Group, bool)>,
+    fragments: Fragments<'a>,
     pending: Option<Group>,
 }
 
@@ -1714,45 +1899,19 @@ impl Iterator for Groups<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            let Some((group, continuation)) = self.decoded.pop_front() else {
-                let Some(unit) = self.units.next() else {
-                    return self.pending.take().map(Ok);
-                };
-                match self
-                    .file
-                    .decoded(unit.at, KEY_UNIT)
-                    .and_then(|decoded| self.file.groups_of(&decoded))
-                {
-                    Ok(groups) => self.decoded = groups.into(),
-                    Err(error) => return Some(Err(error)),
+            match self.fragments.next() {
+                Some(Ok((group, true))) => {
+                    if let Some(open) = &mut self.pending {
+                        open.changes.extend(group.changes);
+                    }
                 }
-                continue;
-            };
-            if continuation {
-                let Some(open) = self.pending.as_mut().filter(|open| open.key == group.key) else {
-                    return Some(Err(self.file.invalid("a fragment continues no key")));
-                };
-                if open.changes.last().map(|change| change.offset)
-                    >= group.changes.first().map(|change| change.offset)
-                {
-                    return Some(Err(self
-                        .file
-                        .invalid("a fragment starts before its key's previous one ends")));
+                Some(Ok((group, false))) => {
+                    if let Some(done) = self.pending.replace(group) {
+                        return Some(Ok(done));
+                    }
                 }
-                open.changes.extend(group.changes);
-                continue;
-            }
-            match self.pending.replace(group) {
-                Some(done)
-                    if self
-                        .pending
-                        .as_ref()
-                        .is_some_and(|next| done.key >= next.key) =>
-                {
-                    return Some(Err(self.file.invalid("its keys are out of order")));
-                }
-                Some(done) => return Some(Ok(done)),
-                None => {}
+                Some(Err(error)) => return Some(Err(error)),
+                None => return self.pending.take().map(Ok),
             }
         }
     }

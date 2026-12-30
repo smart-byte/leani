@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The record kinds of the corpus's files, with what each is for. Reads at
 /// open, the footer and the tops before it, count as the footer's.
-const KINDS: [([u8; 2], &str); 30] = [
+const KINDS: [([u8; 2], &str); 34] = [
     (*b"RF", "footer"),
     (*b"RI", "header_index"),
     (*b"RH", "headers"),
@@ -36,6 +36,10 @@ const KINDS: [([u8; 2], &str); 30] = [
     (*b"XU", "key_index_unit"),
     (*b"XP", "key_index_page"),
     (*b"XT", "key_index_top"),
+    (*b"WD", "pack_page"),
+    (*b"WI", "pack_index_page"),
+    (*b"WR", "pack_root_page"),
+    (*b"WT", "pack_top"),
 ];
 
 /// Reads and bytes per kind, in [`KINDS`] order.

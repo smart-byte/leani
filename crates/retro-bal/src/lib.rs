@@ -1,7 +1,7 @@
 //! The retro-BAL format: the block access lists a replay of history
 //! regenerates, kept by account and slot in one `*.erarb` file per era,
 //! which a manifest lists with their hashes. The crate reads and writes
-//! those files, the periods and bases compacted from them, the address and
+//! those files, the periods, bases and packs made from them, the address and
 //! key indexes over them and the logs corpus beside them, and serves a
 //! corpus to processors as a history source.
 
@@ -12,6 +12,8 @@ mod format;
 mod keys;
 mod logs;
 mod lru;
+mod ordered;
+mod pack;
 mod range;
 mod source;
 mod v1;
@@ -30,6 +32,10 @@ pub use keys::{
 };
 pub use logs::{LOGS_OPEN_FILES, LogBlock, LogsEra, LogsOpener, LogsSource, LogsWriter};
 pub use lru::Lru;
+pub use pack::{
+    BlockFields, PackFile, PackIndexPage, PackKey, PackPage, PackPlace, PackSource, build_pack,
+    pack_content_root,
+};
 pub use range::RangeRead;
 pub use source::RetroBalSource;
 pub use v1::{
