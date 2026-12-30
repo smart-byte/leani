@@ -11,6 +11,7 @@ use tracing::info;
 
 use super::{
     generate::lock_archive,
+    packs::hold_listing,
     read_corpus,
     release::{read_pointer, release_held, replace_synced},
     verify::verify,
@@ -75,6 +76,7 @@ pub(super) fn publish(
         tracing::warn!("publishing no periods: a node reads a key through every era");
     }
     let _lock = lock_archive(corpus)?;
+    let _packs = hold_listing(corpus)?;
     if !matches!(
         verify(corpus, layout.periods, layout.logs, None, jobs, None)?,
         Exit::Success

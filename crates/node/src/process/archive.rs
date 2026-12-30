@@ -24,6 +24,7 @@ mod generate;
 mod indexes;
 mod locator;
 mod logs;
+mod packs;
 mod periods;
 mod proofs;
 mod prune;

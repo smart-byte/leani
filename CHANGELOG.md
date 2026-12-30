@@ -11,6 +11,15 @@ record, and documented RPC contracts.
 - An archive node answers `trace_replayBlockTransactions`: each transaction's
   output, with its calls (`trace`) and the state it changed (`stateDiff`) as
   asked. `vmTrace` is refused.
+- `leani archive generate packs` writes an archive's packs: files that hold
+  every version of every account, slot and code over up to 2,048 eras, sorted
+  by key. A node reads state at any block from one page of them, on disk or
+  over the network, where the era files, periods and bases take a walk. A run
+  of every step builds them, following keeps them at the chain's head, and
+  `publish`, `verify` and `--publish-to` treat them as the archive's other
+  files. A release names them in a new field, `packs`, which older nodes
+  ignore. Processors read runs of blocks from them, and pinned contracts keep
+  their pages of them on disk, which `leani archive pin-estimate` counts.
 - `leani archive serve --max-response-bytes` raises or lowers the 16 MiB one
   JSON-RPC response takes, as `rpc.max_response_bytes` does in a
   configuration file.

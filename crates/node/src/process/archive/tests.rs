@@ -1026,7 +1026,7 @@ pub(in crate::process) fn corpus_of(
 
 /// [`corpus_of`] whose blocks carry `timestamp`, which its block hashes
 /// do not commit to: other eras of the same state and hashes.
-fn corpus_dated(
+pub(super) fn corpus_dated(
     directory: &Path,
     network: &str,
     eras: u64,
@@ -1049,7 +1049,7 @@ fn corpus_dated(
 /// `periods` lists, from the block after it through `eras` whole eras
 /// more and the start of the next, of the blocks [`corpus_dated`]
 /// writes; its periods list the base.
-fn window_of(
+pub(super) fn window_of(
     directory: &Path,
     periods: &Path,
     base: &str,
@@ -2546,6 +2546,7 @@ async fn steps_from_the_erae_mirror_leave_what_it_starts_after() {
             .get("mainnet")
             .expect("chain"),
         publish: None,
+        packing: tokio::sync::Mutex::default(),
     };
     let stepped = run.mirrored_steps().await;
     assert!(matches!(stepped, Ok(Exit::Success)), "{stepped:?}");
@@ -2576,6 +2577,7 @@ async fn a_missing_early_era_does_not_hide_a_later_locator_gap() {
             .get("mainnet")
             .expect("chain"),
         publish: None,
+        packing: tokio::sync::Mutex::default(),
     };
     let error = run
         .mirrored_steps()
@@ -3444,12 +3446,21 @@ async fn a_published_archive_keeps_what_later_runs_read() {
     };
     let corpus = corpus_dated(directory.path(), "sepolia", 36, state_root, timestamp);
     let out = corpus.join("periods");
+    let headers = |eras| packs::tests::dated(eras, state_root, timestamp);
     let steps = || -> Result<()> {
         periods(&corpus, &out, PERIOD_ERAS, 0, NonZeroUsize::MIN)?;
         for era in bases_to_build(&corpus, &out)? {
             base(&corpus, &out, Some(era as u64), &head(state_root))?;
         }
         addresses(&corpus, &out, None, NonZeroUsize::MIN)?;
+        packs::build(
+            &corpus,
+            &out,
+            None,
+            &headers,
+            NonZeroUsize::MIN,
+            packs::SPANS,
+        )?;
         index(&corpus, Some(&out))?;
         Ok(())
     };
@@ -3474,7 +3485,17 @@ async fn a_published_archive_keeps_what_later_runs_read() {
     };
     steps().expect("steps");
     anchor();
-    let (endpoint, objects, puts) = super::upload::tests::bucket().await;
+    let unheld = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (endpoint, objects, puts) = super::upload::tests::observed_bucket(None, {
+        let (listing, unheld) = (corpus.join(packs::LISTING_LOCK), unheld.clone());
+        move |key, _| {
+            let listing = fs::File::open(&listing).expect("the packs' lock");
+            if listing.try_lock().is_ok() {
+                unheld.lock().expect("unheld").push(key.to_owned());
+            }
+        }
+    })
+    .await;
     let prefix = "leani-archive/v1/ethereum-sepolia/";
     let before = read_corpus(&corpus).expect("manifest").files;
     let (early, torn) = (&before[2].name, &before[3].name);
@@ -3606,6 +3627,17 @@ async fn a_published_archive_keeps_what_later_runs_read() {
         ),
         "a pruned archive checks what is left"
     );
+    let packed = || -> Vec<String> {
+        let packs = packs::listed_packs(&corpus)
+            .expect("packs")
+            .expect("listed");
+        (packs.files.into_iter())
+            .map(|pack| format!("packs/{}", pack.name))
+            .collect()
+    };
+    let packs_before = packed();
+    assert_eq!(packs_before.len(), 3, "one whole and two of changes");
+    assert!(packs_before.iter().all(|name| held(name)));
     // The address index's segments: the first period, and the eras after it.
     let segments = Periods::read(&out).expect("periods").address_indexes;
     let [kept, replaced] = [&segments[0].name, &segments[1].name];
@@ -3666,6 +3698,17 @@ async fn a_published_archive_keeps_what_later_runs_read() {
         listed.contains_key("sepolia-period-00000-00031"),
         "an edit of the listing keeps what went"
     );
+    let packs_now = packed();
+    assert_eq!(
+        packs_now[..2],
+        packs_before[..2],
+        "an era more joins the last"
+    );
+    assert_ne!(packs_now[2], packs_before[2]);
+    assert!(
+        held(&packs_before[2]),
+        "the pack the release before named stays for the nodes still on it"
+    );
     let sent = puts.lock().expect("puts").clone();
     assert!(sent.iter().any(|key| key.ends_with(leani_archive::RELEASE)));
     assert!(
@@ -3673,6 +3716,10 @@ async fn a_published_archive_keeps_what_later_runs_read() {
             .iter()
             .any(|era| sent.contains(&format!("{prefix}{}", era.name))),
         "the eras the bucket holds stay there"
+    );
+    assert!(
+        unheld.lock().expect("unheld").is_empty(),
+        "a pack built meanwhile is not listed before a pass ends"
     );
 }
 
