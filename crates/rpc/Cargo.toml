@@ -26,6 +26,7 @@ leani-primitives = { path = "../primitives" }
 leani-processor-account-state = { path = "../processor-account-state" }
 leani-processor-api = { path = "../processor-api" }
 leani-processor-blobs = { path = "../processor-blobs" }
+leani-retro-bal = { path = "../retro-bal" }
 leani-store-sqlite = { path = "../store-sqlite" }
 leani-source-api = { path = "../source-api" }
 leani-source-rpc = { path = "../source-rpc" }
@@ -40,7 +41,6 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-leani-retro-bal = { path = "../retro-bal" }
 leani-store-history = { path = "../store-history" }
 leani-testkit = { path = "../testkit" }
 tempfile.workspace = true

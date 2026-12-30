@@ -7,14 +7,14 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, LazyLock, Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use alloy_consensus::{Header as ConsensusHeader, transaction::Recovered};
-use alloy_primitives::{Address as AlloyAddress, B256, Bytes, KECCAK256_EMPTY, U256, keccak256};
+use alloy_primitives::{Address as AlloyAddress, B256, Bytes, KECCAK256_EMPTY, U256};
 use alloy_rpc_types_eth::{TransactionRequest, state::StateOverride};
 use evm2::{
     AccountInfo, bytecode::Bytecode, ethereum::TxEnvelope, evm::DatabaseRef, interpreter::Word,
@@ -24,6 +24,7 @@ use leani_archive::{Archive, ArchiveError, At, ChangeValue, Changed, Field, Loca
 use leani_primitives::{
     BlockFrame, BlockHash, BlockNumber, BlockRange, Capability, CapabilitySet, TransactionHash,
 };
+use leani_retro_bal::Generations;
 use leani_source_api::FilterSet;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
@@ -1755,15 +1756,11 @@ impl DatabaseRef for RangeState {
                     !self.word(*address, Field::Existence)?.is_zero(),
                 ));
             }
-            let (code_hash, code) = if code.is_empty() {
-                (KECCAK256_EMPTY, Bytecode::default())
-            } else {
-                (keccak256(&code), Bytecode::from_stored(code))
-            };
+            let code = runnable(code);
             Ok(Some(AccountInfo::new(
                 balance,
                 nonce,
-                code_hash,
+                code.hash_slow(),
                 Some(code),
             )))
         };
@@ -2238,13 +2235,35 @@ fn account_by_code(
     if code.is_empty() {
         return Ok((account_info(archive, address, at)?, false));
     }
-    let account = AccountInfo::new(
-        U256::ZERO,
-        1,
-        keccak256(&code),
-        Some(Bytecode::from_stored(code)),
-    );
+    let code = runnable(code);
+    let account = AccountInfo::new(U256::ZERO, 1, code.hash_slow(), Some(code));
     Ok((Some(account), true))
+}
+
+/// How many bytes [`runnable`] keeps.
+const RUNNABLE_BYTES: u64 = 64 << 20;
+
+/// `code` as the EVM runs it. Its hash and where it may jump to are found
+/// when first asked for and stay with it, so a code that memory hands out
+/// again is not gone through again.
+fn runnable(code: Bytes) -> Bytecode {
+    type Kept = Generations<(usize, usize), (Bytes, Bytecode)>;
+    static KEPT: LazyLock<Mutex<Kept>> = LazyLock::new(|| {
+        let bytes = |(code, _): &(Bytes, Bytecode)| 2 * code.len() as u64;
+        Mutex::new(Generations::new(RUNNABLE_BYTES, bytes))
+    });
+    if code.is_empty() {
+        return Bytecode::default();
+    }
+    let kept = || KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    // Where it lies names it: while it is kept, nothing else lies there.
+    let place = (code.as_ptr() as usize, code.len());
+    if let Some((_, runnable)) = kept().get(&place) {
+        return runnable;
+    }
+    let runnable = Bytecode::from_stored(code.clone());
+    kept().insert(place, (code, runnable.clone()));
+    runnable
 }
 
 /// `address`'s account at `at` as the EVM takes it, with its code; `None`
@@ -2258,19 +2277,12 @@ fn account_info(
     if account.is_empty() {
         return Ok(empty_account(archive.exists_empty(address, at)?));
     }
-    Ok(Some({
-        let code = if account.code_hash == KECCAK256_EMPTY {
-            Bytecode::default()
-        } else {
-            Bytecode::from_stored(code)
-        };
-        AccountInfo::new(
-            account.balance,
-            account.nonce,
-            account.code_hash,
-            Some(code),
-        )
-    }))
+    Ok(Some(AccountInfo::new(
+        account.balance,
+        account.nonce,
+        account.code_hash,
+        Some(runnable(code)),
+    )))
 }
 
 /// The hash of block `number`, which the archive must hold.
@@ -2817,7 +2829,7 @@ impl DatabaseRef for BlockPosition<'_> {
                 exists.is_some_and(|exists| !exists.is_zero()),
             ));
         }
-        let code = Bytecode::from_stored(code);
+        let code = runnable(code);
         Ok(Some(AccountInfo::new(
             balance,
             nonce,
@@ -3488,6 +3500,22 @@ pub(crate) mod tests {
         contracts_archive(vec![(CONTRACT, slots)])
     }
 
+    /// A code memory hands out again runs as it was gone through before; an
+    /// equal one that lies elsewhere, and another of its length, do not.
+    #[test]
+    fn a_code_is_gone_through_once() {
+        let code = Bytes::from(vec![0x5b; 40]);
+        let run = |code: &Bytes| runnable(code.clone()).bytes_slice().as_ptr();
+        let first = runnable(code.clone());
+        assert_eq!(first.original_byte_slice(), &code[..]);
+        assert_eq!(run(&code), first.bytes_slice().as_ptr());
+        let elsewhere = Bytes::from(code.to_vec());
+        assert_ne!(run(&elsewhere), first.bytes_slice().as_ptr());
+        let other = Bytes::from(vec![0x00; 40]);
+        assert_eq!(runnable(other.clone()).original_byte_slice(), &other[..]);
+        assert_eq!(runnable(Bytes::new()).hash_slow(), KECCAK256_EMPTY);
+    }
+
     /// An archive of `contracts`, each with the slots it holds, written in
     /// the first of four blocks.
     pub(crate) fn contracts_archive(
@@ -3599,7 +3627,7 @@ pub(crate) mod tests {
         )
         .sent_by(Some(sender));
         let account = |address: AlloyAddress| db.get_account(&address).expect("account");
-        let stand_in = Some(keccak256(leani_primitives::STAND_IN_CODE));
+        let stand_in = Some(alloy_primitives::keccak256(leani_primitives::STAND_IN_CODE));
         db.speculate(true);
         assert_eq!(account(AlloyAddress::ZERO), None);
         assert_eq!(account(sender), None);

@@ -50,6 +50,9 @@ record, and documented RPC contracts.
 - A state read or call at the number of a block an archive's files hold no
   longer asks the node's database whether the block is still canonical: such a
   block is final.
+- Calls, range calls and traces on an archive keep the contract codes they
+  ran, up to 64 MiB, with each code's hash and jump destinations. Every call,
+  every block of a range and every transaction of a trace found those again.
 
 ### Fixed
 
