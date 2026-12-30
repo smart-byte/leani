@@ -528,7 +528,11 @@ impl HistoricalRpc {
             })
             .collect::<Option<Vec<BlockFrame>>>()?;
         validate_historical_frames(&frames, request).ok()?;
-        Some(frames)
+        // One kept for a request without the senders has none.
+        let groups = request.required.with_derivable();
+        (frames.iter())
+            .all(|frame| frame.group_violation(groups).is_none())
+            .then_some(frames)
     }
 
     /// Keep `frames`, sent for `request`, in the cache.
@@ -3091,7 +3095,7 @@ async fn eth_get_block_by_number(
     params: Option<Value>,
 ) -> Result<Value, RpcError> {
     let (selector, full) = parse_block_lookup(params.as_ref(), false)?;
-    match resolve_canonical_frame(state, selector, rpc_block_capabilities()).await? {
+    match resolve_canonical_frame(state, selector, rpc_body_capabilities()).await? {
         Some(frame) => rpc_block_with_uncles(state, &frame, full).await,
         None => Ok(Value::Null),
     }
@@ -3102,7 +3106,7 @@ async fn eth_get_block_by_hash(state: &RpcState, params: Option<Value>) -> Resul
     let BlockSelector::Hash(hash) = selector else {
         return Err(RpcError::invalid_params("expected a block hash"));
     };
-    match resolve_hash_frame(state, hash, rpc_block_capabilities()).await? {
+    match resolve_hash_frame(state, hash, rpc_body_capabilities()).await? {
         Some(frame) => rpc_block_with_uncles(state, &frame, full).await,
         None => Ok(Value::Null),
     }
@@ -3130,8 +3134,7 @@ async fn eth_get_block_transaction_count(
     hash: bool,
 ) -> Result<Value, RpcError> {
     let selector = parse_single_block_selector_for_method(params.as_ref(), hash)?;
-    let frame =
-        resolve_any_frame(state, selector, CapabilitySet::of(Capability::Transactions)).await?;
+    let frame = resolve_any_frame(state, selector, CapabilitySet::of(Capability::Body)).await?;
     let Some(frame) = frame else {
         return Ok(Value::Null);
     };
@@ -3172,13 +3175,7 @@ async fn eth_get_transaction_by_block(
             usize::try_from(index)
                 .map_err(|_| RpcError::invalid_params("transaction index exceeds this platform"))
         })?;
-    let Some(frame) = resolve_any_frame(
-        state,
-        selector,
-        CapabilitySet::of(Capability::Header).with(Capability::Transactions),
-    )
-    .await?
-    else {
+    let Some(frame) = resolve_any_frame(state, selector, rpc_body_capabilities()).await? else {
         return Ok(Value::Null);
     };
     let transactions = complete(&frame.transactions, "complete_transactions_not_retained")?;
@@ -3259,7 +3256,7 @@ async fn eth_get_transaction_by_hash(
                 },
             ));
         }
-        found = find_older_transaction(state, hash, rpc_block_capabilities())
+        found = find_older_transaction(state, hash, rpc_body_capabilities())
             .await
             .or_else(|error| replaced(state, hash, error))?;
     }
@@ -3277,27 +3274,25 @@ async fn eth_get_transaction_receipt(
     params: Option<Value>,
 ) -> Result<Value, RpcError> {
     let hash = parse_single_transaction_hash(params.as_ref())?;
+    let required = rpc_body_capabilities().with(Capability::Receipts);
     let found = match find_recent_transaction(state, hash).await? {
         Some(found) => Some(found),
         // A sent transaction no block includes has no receipt yet.
         None if send::pending(state, hash.into()).await.is_some() => None,
-        None => find_older_transaction(state, hash, rpc_receipt_capabilities())
+        None => find_older_transaction(state, hash, required)
             .await
             .or_else(|error| replaced(state, hash, error))?,
     };
     let Some((frame, index)) = found else {
         return Ok(Value::Null);
     };
-    let receipts = rpc_receipts(
+    let receipts = rpc_receipts_at(
         &frame,
+        &[index],
         &state.blob_schedule,
         state.config.state.chain_spec.as_deref(),
     )?;
-    receipts
-        .into_iter()
-        .nth(index)
-        .ok_or_else(|| RpcError::data_unavailable_reason("transaction_receipt_not_retained"))
-        .and_then(serialize_rpc)
+    serialize_rpc(&receipts[0])
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3588,6 +3583,17 @@ async fn resolve_hash_frame(
 
 const fn rpc_block_capabilities() -> CapabilitySet {
     CapabilitySet::of(Capability::Header).with(Capability::Transactions)
+}
+
+/// A block's header and body without the senders, which take a source most of
+/// the time it reads a block for: a transaction that is answered whole has
+/// its own recovered then.
+const fn rpc_body_capabilities() -> CapabilitySet {
+    CapabilitySet::of(Capability::Header)
+        .with(Capability::Body)
+        .with(Capability::Calldata)
+        .with(Capability::BlobFields)
+        .with(Capability::BlockSize)
 }
 
 const fn rpc_receipt_capabilities() -> CapabilitySet {
@@ -3907,10 +3913,17 @@ fn build_rpc_receipt(
         *next_log_index = next_log_index.saturating_add(1);
         rpc_log
     });
-    let from = transaction
-        .from
-        .map(alloy_primitives::Address::from)
-        .ok_or_else(|| RpcError::data_unavailable_reason("transaction_sender_missing"))?;
+    let from = match (transaction.from, transaction.encoded.as_deref()) {
+        (Some(from), _) => from.into(),
+        (None, Some(encoded)) => TxEnvelope::decode_2718_exact(encoded)
+            .map_err(|_| RpcError::data_unavailable_reason("canonical_transaction_is_invalid"))
+            .and_then(|transaction| canonical_signer(&transaction))?,
+        (None, None) => {
+            return Err(RpcError::data_unavailable_reason(
+                "transaction_sender_missing",
+            ));
+        }
+    };
     let to = transaction.to.map(alloy_primitives::Address::from);
     let mut rpc = RpcTransactionReceipt {
         inner: rpc_inner,
@@ -6242,6 +6255,33 @@ mod tests {
         assert_eq!(source.open_calls(), 2);
     }
 
+    /// A block kept for a request that needs no senders is not the answer to
+    /// one that does: a source is asked for it again.
+    #[tokio::test]
+    async fn a_block_kept_without_its_senders_is_fetched_again_for_them() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let range = BlockRange::single(BlockNumber(9));
+        let all = CapabilitySet::of(Capability::Header).with(Capability::Transactions);
+        let mut descriptor = fixture_source_descriptor("history", range);
+        descriptor.capabilities = all;
+        descriptor.complete_capabilities = all;
+        let (frame, _) = frame_without_senders();
+        let source = Arc::new(ScriptedHistorySource::from_frames(descriptor, vec![frame]));
+        let cache = leani_archive::DiskCache::open(directory.path(), 1 << 20).expect("cache");
+        let history = test_history(vec![source.clone()]).with_frames(cache);
+        for (required, opened) in [
+            (rpc_body_capabilities(), 1),
+            (rpc_body_capabilities(), 1),
+            (all, 2),
+        ] {
+            history
+                .fetch(ChainId(1), range, required, FilterSet::default())
+                .await
+                .expect("block");
+            assert_eq!(source.open_calls(), opened, "{required:?}");
+        }
+    }
+
     #[tokio::test]
     async fn historical_router_fails_over_at_the_request_boundary() {
         let range = BlockRange::single(BlockNumber(9));
@@ -6557,6 +6597,131 @@ mod tests {
             transaction_count: Some(0),
         });
         frame
+    }
+
+    /// Block 9 with one transaction, whose sender it does not name, and who
+    /// that is.
+    fn frame_without_senders() -> (BlockFrame, String) {
+        use alloy_eips::eip2718::Encodable2718 as _;
+
+        let signed = TxEnvelope::Legacy(alloy_consensus::Signed::new_unhashed(
+            alloy_consensus::TxLegacy {
+                gas_price: 9,
+                gas_limit: 21_000,
+                to: alloy_primitives::TxKind::Call(alloy_primitives::Address::ZERO),
+                ..Default::default()
+            },
+            alloy_primitives::Signature::test_signature(),
+        ));
+        let hash = TransactionHash::new(signed.tx_hash().0);
+        let receipt = ConsensusReceiptEnvelope::Legacy(alloy_consensus::ReceiptWithBloom {
+            receipt: alloy_consensus::Receipt {
+                status: true.into(),
+                cumulative_gas_used: 21_000,
+                logs: Vec::new(),
+            },
+            logs_bloom: alloy_primitives::Bloom::ZERO,
+        });
+        let mut frame = rpc_frame_with_header(&ConsensusHeader {
+            number: 9,
+            timestamp: 1_700_000_009,
+            gas_used: 21_000,
+            base_fee_per_gas: Some(7),
+            ..Default::default()
+        });
+        frame.transactions = Material::Complete(vec![leani_primitives::TransactionEnvelope {
+            hash,
+            transaction_type: 0,
+            index: 0,
+            encoded: Some(signed.encoded_2718()),
+            from: None,
+            to: Some(Address::new([0; 20])),
+            nonce: Some(0),
+            gas_limit: Some(21_000),
+            value: Some(U256::ZERO.into()),
+            input: Some(Vec::new()),
+            max_fee_per_gas: Some(U256::from(9).into()),
+            max_priority_fee_per_gas: None,
+            max_fee_per_blob_gas: None,
+            blob_versioned_hashes: Vec::new(),
+            size_bytes: None,
+        }]);
+        frame.receipts = Material::Complete(vec![leani_primitives::ReceiptEnvelope {
+            transaction_hash: hash,
+            transaction_type: 0,
+            transaction_index: 0,
+            encoded: Some(receipt.encoded_2718()),
+            success: Some(true),
+            gas_used: Some(21_000),
+            effective_gas_price: Some(U256::from(9).into()),
+            blob_gas_used: None,
+            blob_gas_price: None,
+            logs: Vec::new(),
+        }]);
+        let sender = canonical_signer(&signed).expect("signer");
+        (frame, format!("{sender:#x}"))
+    }
+
+    /// A source that gives no senders answers about its blocks and their
+    /// fees: a transaction or receipt that is answered has its own recovered.
+    #[tokio::test]
+    async fn blocks_are_answered_without_the_senders_of_their_source() {
+        let (mut state, _store, _directory) = test_state_and_store().await;
+        let (frame, sender) = frame_without_senders();
+        let receipts = rpc_receipts_at(&frame, &[0], &state.blob_schedule, None).expect("receipt");
+        assert_eq!(format!("{:#x}", receipts[0].from), sender);
+        let gives = rpc_body_capabilities().with(Capability::Receipts);
+        assert!(!gives.with_derivable().contains(Capability::Senders));
+        let range = BlockRange::single(BlockNumber(9));
+        let source = history_source("no-senders", range, gives, 0, vec![frame]);
+        state.config.history = Some(test_history(vec![source]));
+        let router = http_router_with_progress(
+            state.store,
+            state.progress,
+            state.blob_schedule,
+            state.config,
+            state.committed_events,
+        );
+        for (method, params, at, expected) in [
+            (
+                "eth_getBlockByNumber",
+                json!(["0x9", false]),
+                "/gasUsed",
+                "0x5208",
+            ),
+            (
+                "eth_getBlockByNumber",
+                json!(["0x9", true]),
+                "/transactions/0/from",
+                &sender,
+            ),
+            (
+                "eth_getTransactionByBlockNumberAndIndex",
+                json!(["0x9", "0x0"]),
+                "/from",
+                &sender,
+            ),
+            (
+                "eth_getBlockTransactionCountByNumber",
+                json!(["0x9"]),
+                "",
+                "0x1",
+            ),
+            (
+                "eth_feeHistory",
+                json!(["0x1", "0x9", [50]]),
+                "/reward/0/0",
+                "0x2",
+            ),
+        ] {
+            let (_, answer) = call(router.clone(), rpc_call(method, params)).await;
+            let answer = answer.expect("body");
+            assert_eq!(
+                answer["result"].pointer(at),
+                Some(&json!(expected)),
+                "{method}: {answer}"
+            );
+        }
     }
 
     /// A block's transactions are read side by side, and its answer names

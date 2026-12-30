@@ -244,9 +244,7 @@ pub(crate) async fn eth_fee_history(
     let required = if percentiles.is_empty() {
         CapabilitySet::of(Capability::Header)
     } else {
-        CapabilitySet::of(Capability::Header)
-            .with(Capability::Transactions)
-            .with(Capability::Receipts)
+        crate::rpc_body_capabilities().with(Capability::Receipts)
     };
     let mut base_fees = Vec::new();
     let mut ratios = Vec::new();
