@@ -15,7 +15,10 @@ use std::{
 
 use alloy_consensus::{Header as ConsensusHeader, transaction::Recovered};
 use alloy_primitives::{Address as AlloyAddress, B256, Bytes, KECCAK256_EMPTY, U256};
-use alloy_rpc_types_eth::{TransactionRequest, state::StateOverride};
+use alloy_rpc_types_eth::{
+    EIP1186AccountProofResponse, EIP1186StorageProof, TransactionRequest, state::StateOverride,
+};
+use alloy_trie::TrieAccount;
 use evm2::{
     AccountInfo, bytecode::Bytecode, ethereum::TxEnvelope, evm::DatabaseRef, interpreter::Word,
 };
@@ -38,6 +41,10 @@ use crate::{
 
 /// Archive reads and calls run at once, on blocking threads.
 static READS: Semaphore = Semaphore::const_new(32);
+
+/// Proofs put together at once: each hashes on every core, and holds up to a
+/// million slots of a contract.
+static PROOFS: Semaphore = Semaphore::const_new(2);
 
 /// The methods only an archive answers: traces, address activity, storage
 /// history, range calls and the archive's status.
@@ -260,6 +267,51 @@ pub(crate) async fn storage_word(
             .storage(address, slot, At::block(number.0))
             .map_err(RpcError::from)?
             .value)
+    })
+    .await
+}
+
+/// `eth_getProof` at `number` from the archive's own files; `None` at a block
+/// they hold no proofs of.
+pub(crate) async fn proof(
+    state: &RpcState,
+    address: AlloyAddress,
+    slots: &[B256],
+    number: BlockNumber,
+) -> Result<Option<EIP1186AccountProofResponse>, RpcError> {
+    let Some(archive) = covering(state, number).filter(|archive| archive.proves(number.0)) else {
+        return Ok(None);
+    };
+    let slots = slots.to_vec();
+    let permit = (PROOFS.acquire().await)
+        .map_err(|_| RpcError::archive_failed("the archive is shutting down"))?;
+    blocking(move |_| {
+        let _permit = permit;
+        let Some(proven) = archive.prove(address, &slots, number.0)? else {
+            return Ok(None);
+        };
+        // Zero hashes, as Geth answers for an account the trie lacks.
+        let none = TrieAccount {
+            storage_root: B256::ZERO,
+            code_hash: B256::ZERO,
+            ..TrieAccount::default()
+        };
+        let account = proven.account.unwrap_or(none);
+        Ok(Some(EIP1186AccountProofResponse {
+            address,
+            balance: account.balance,
+            code_hash: account.code_hash,
+            nonce: account.nonce,
+            storage_hash: account.storage_root,
+            account_proof: proven.account_proof,
+            storage_proof: (slots.into_iter().zip(proven.storage))
+                .map(|(slot, (value, proof))| EIP1186StorageProof {
+                    key: slot.into(),
+                    value,
+                    proof,
+                })
+                .collect(),
+        }))
     })
     .await
 }

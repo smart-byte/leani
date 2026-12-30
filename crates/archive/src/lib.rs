@@ -23,6 +23,7 @@ mod presets;
 mod release;
 mod remote;
 mod requests;
+mod state_proofs;
 mod tail;
 mod window;
 
@@ -32,8 +33,8 @@ use std::{
 };
 
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, keccak256};
-use leani_retro_bal::CorpusError;
-pub use leani_retro_bal::{BLOCKS_PER_ERA, BlockFields, Change, ChangeValue, Field};
+pub use leani_retro_bal::{BLOCKS_PER_ERA, BlockFields, Change, ChangeValue, Field, ProvenState};
+use leani_retro_bal::{CorpusError, ProofFile};
 use thiserror::Error;
 
 pub use bundle::{Bundle, BundleFile, MAX_BUNDLE_BYTES, write_bundle};
@@ -56,6 +57,9 @@ pub use remote::{
     SIGNATURE_SUFFIX, Trust, compare_served, holds_secret, locator_bucket, manifest_signers,
     open_remote, open_remote_locator, open_remote_logs, open_remote_packs, piece_name, published,
     read_kept_release, read_newer_release, read_release, sign_manifest, stage,
+};
+pub use state_proofs::{
+    STATE_PROOFS_DIRECTORY, STATE_PROOFS_FORMAT, STATE_PROOFS_MANIFEST, StateProofs,
 };
 pub use tail::{TAIL_WRITE_BLOCKS, Tail};
 pub use window::BlockWindow;
@@ -374,17 +378,18 @@ impl From<std::sync::Arc<Archive>> for ArchiveHandle {
 pub struct Archive {
     corpus: Corpus,
     packs: Option<PackSet>,
+    proofs: Option<ProofFile>,
     locator: Option<Locator>,
     tail: Option<std::sync::Arc<Tail>>,
 }
 
 impl Archive {
-    /// Open the corpus in `corpus`, with the packs it keeps.
+    /// Open the corpus in `corpus`, with the packs and state proofs it keeps.
     ///
     /// # Errors
     ///
-    /// Returns an error when the corpus's or its packs' manifest cannot be
-    /// read, or when the packs are not the corpus's.
+    /// Returns an error when the manifest of the corpus, its packs or its
+    /// proofs cannot be read, or when those are not the corpus's.
     pub fn open(corpus: &Path) -> Result<Self, ArchiveError> {
         Self::with_kept_packs(corpus, Corpus::open(corpus)?)
     }
@@ -400,10 +405,12 @@ impl Archive {
         Self::with_kept_packs(corpus, read)
     }
 
-    /// `corpus`, which is in `directory`, with the packs it keeps there.
+    /// `corpus`, which is in `directory`, with the packs and proofs it keeps
+    /// there.
     fn with_kept_packs(directory: &Path, corpus: Corpus) -> Result<Self, ArchiveError> {
         let packs = PackSet::of_corpus(directory, &corpus)?;
-        Ok(Self::new(corpus).with_packs(packs))
+        let proofs = StateProofs::of_corpus(directory, &corpus, packs.as_ref())?;
+        Ok(Self::new(corpus).with_packs(packs).with_proofs(proofs))
     }
 
     #[must_use]
@@ -411,6 +418,7 @@ impl Archive {
         Self {
             corpus,
             packs: None,
+            proofs: None,
             locator: None,
             tail: None,
         }
@@ -422,6 +430,13 @@ impl Archive {
     #[must_use]
     pub fn with_packs(mut self, packs: Option<PackSet>) -> Self {
         self.packs = packs;
+        self
+    }
+
+    /// Prove the states after the blocks `proofs` is for: see [`Self::prove`].
+    #[must_use]
+    pub fn with_proofs(mut self, proofs: Option<ProofFile>) -> Self {
+        self.proofs = proofs;
         self
     }
 
