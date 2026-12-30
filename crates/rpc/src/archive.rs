@@ -1935,10 +1935,18 @@ impl ArchiveState {
             return Ok(());
         }
         self.stop.check()?;
+        self.read_keys(
+            (accounts.iter())
+                .flat_map(|account| [RoundKey::Balance(*account), RoundKey::Nonce(*account)])
+                .collect(),
+        )
+    }
+
+    /// Read `keys` side by side and keep them.
+    fn read_keys(&self, keys: Vec<RoundKey>) -> Result<(), ArchiveError> {
         let (archive, at) = (&self.archive, self.at);
-        let keys: Vec<RoundKey> = (accounts.iter())
-            .flat_map(|account| [RoundKey::Balance(*account), RoundKey::Nonce(*account)])
-            .collect();
+        let fields: Vec<_> = keys.iter().flat_map(RoundKey::fields).collect();
+        archive.fetch(&fields, at)?;
         let loaded = read_held_first(archive, &keys, |key| key.read(archive, at))?;
         for (key, value) in keys.into_iter().zip(loaded) {
             self.hold(key, value);
@@ -1996,6 +2004,19 @@ impl ArchiveState {
                 carried.note(Miss::Word(*address, Field::Storage(slot.to_be_bytes())));
             }
         }
+    }
+
+    /// Load what a call of `request` reads first, its two accounts, and the
+    /// keys carried, before the first round: of an archive with packs, the
+    /// fields of the call's block come with them.
+    pub(crate) fn begin(&self, request: &TransactionRequest) {
+        let mut first = self.carried();
+        first.note(Miss::Account(request.from.unwrap_or_default()));
+        if let Some(to) = request.to.as_ref().and_then(|to| to.to()) {
+            first.note(Miss::Account(*to));
+        }
+        // A failed load only leaves the rounds to find the keys.
+        let _ = self.load(first);
     }
 
     /// The accounts and slots the last run read, and what was read on
@@ -2101,7 +2122,6 @@ impl Rounds for ArchiveState {
 
     fn load(&self, misses: Misses) -> Result<(), ArchiveError> {
         self.stop.check()?;
-        let (archive, at) = (&self.archive, self.at);
         let accounts = misses.accounts();
         let slots_of = misses.slots_of();
         let slots_only = slots_of.iter().map(|(_, slots)| slots).sum::<usize>() == misses.len();
@@ -2170,11 +2190,7 @@ impl Rounds for ArchiveState {
                     .flat_map(|address| [RoundKey::Balance(address), RoundKey::Nonce(address)]),
             )
             .collect();
-        let loaded = read_held_first(archive, &keys, |key| key.read(archive, at))?;
-        for (key, value) in keys.into_iter().zip(loaded) {
-            self.hold(key, value);
-        }
-        Ok(())
+        self.read_keys(keys)
     }
 }
 
@@ -2192,6 +2208,25 @@ enum RoundKey {
 }
 
 impl RoundKey {
+    /// The fields of the state this key is read from.
+    fn fields(&self) -> impl Iterator<Item = (AlloyAddress, Field)> + use<> {
+        let (address, fields) = match *self {
+            Self::Account(address) => (
+                address,
+                [Some(Field::Balance), Some(Field::Nonce), Some(Field::Code)],
+            ),
+            Self::ByCode(address) => (address, [Some(Field::Code), None, None]),
+            Self::Slot(address, slot) => (
+                address,
+                [Some(Field::Storage(slot.to_be_bytes())), None, None],
+            ),
+            Self::Hash(_) => (AlloyAddress::ZERO, [None; 3]),
+            Self::Balance(address) => (address, [Some(Field::Balance), None, None]),
+            Self::Nonce(address) => (address, [Some(Field::Nonce), None, None]),
+        };
+        (fields.into_iter().flatten()).map(move |field| (address, field))
+    }
+
     /// This key's value in `archive` at `at`.
     fn read(&self, archive: &Archive, at: At) -> Result<RoundValue, ArchiveError> {
         Ok(match *self {
@@ -2688,7 +2723,7 @@ impl BlockState {
     /// Nothing is read ahead from local files, where a read costs less than
     /// the runs that would find it.
     pub(crate) fn read_ahead(&self, rules: &Rules, transactions: &[(u64, Recovered<TxEnvelope>)]) {
-        if self.archive.corpus().prefetch() <= 1 {
+        if !self.archive.waits_at(At::index(self.block, 0)) {
             return;
         }
         let mut lacking: Vec<_> = transactions
@@ -2734,6 +2769,7 @@ impl BlockState {
         self.stop.check()?;
         let (archive, block) = (&self.archive, self.block);
         let keys = misses.words();
+        archive.fetch(&keys, At::block(block.saturating_sub(1)))?;
         let loaded = read_at_once(&keys, |(address, field)| {
             key_in_block(archive, *address, *field, block)
         })?;
@@ -3029,13 +3065,37 @@ pub(crate) async fn block_rules(
 
 /// The rules the block `header` heads runs under.
 pub(crate) fn header_rules(state: &RpcState, header: &ConsensusHeader) -> Result<Rules, RpcError> {
-    let chain = state
-        .config
-        .state
-        .chain_spec
-        .as_ref()
-        .ok_or_else(|| RpcError::data_unavailable_reason("execution_rules_unavailable"))?;
-    Ok(Rules::new(chain, header))
+    Ok(Rules::new(chain_spec(state)?, header))
+}
+
+fn chain_spec(state: &RpcState) -> Result<&Arc<reth_chainspec::ChainSpec>, RpcError> {
+    (state.config.state.chain_spec.as_ref())
+        .ok_or_else(|| RpcError::data_unavailable_reason("execution_rules_unavailable"))
+}
+
+/// The rules a call on the state after block `number` runs under, from what
+/// a pack holds of the block's header; a pack of `archive` must span it.
+fn packed_rules(
+    chain: &Arc<reth_chainspec::ChainSpec>,
+    archive: &Archive,
+    number: BlockNumber,
+) -> Result<Rules, RpcError> {
+    let fields = archive
+        .block_fields(number.0)?
+        .ok_or_else(|| RpcError::data_unavailable_reason("block_not_retained"))?;
+    let header = ConsensusHeader {
+        number: number.0,
+        beneficiary: fields.beneficiary,
+        mix_hash: fields.mix_hash,
+        timestamp: fields.timestamp,
+        gas_limit: fields.gas_limit,
+        difficulty: fields.difficulty,
+        base_fee_per_gas: fields.base_fee_per_gas,
+        excess_blob_gas: fields.excess_blob_gas,
+        slot_number: fields.slot_number,
+        ..ConsensusHeader::default()
+    };
+    Ok(Rules::new(chain, &header))
 }
 
 /// Asks `db` for each account `overrides` names whole: an override may
@@ -3058,8 +3118,16 @@ pub(crate) async fn answer(
     overrides: StateOverride,
     answer: call::Answer,
 ) -> Result<Value, RpcError> {
-    let (_, rules) = block_rules(state, number).await?;
-    call::check_precompiles(&overrides, &rules)?;
+    let simulates = matches!(answer, call::Answer::Simulate { .. });
+    // What a call takes of the header a pack holds, for the call's own thread
+    // to read there; a simulated block names its parent by the hash of all
+    // of it.
+    let rules = if simulates || !archive.holds_fields(number.0) {
+        Some(block_rules(state, number).await?.1)
+    } else {
+        None
+    };
+    let chain = chain_spec(state)?.clone();
     let at = match position {
         Some(position) => {
             let frame = crate::resolve_canonical_frame(
@@ -3088,8 +3156,7 @@ pub(crate) async fn answer(
     // would find it, so the call runs once and reads on demand.
     // A simulation supplies its own calls. Inspecting the placeholder
     // request would read unrelated accounts even for an empty block.
-    let rounds =
-        archive.corpus().prefetch() > 1 && !matches!(answer, call::Answer::Simulate { .. });
+    let rounds = archive.waits_at(at) && !simulates;
     // What the call read when it last ran, at whatever block, loads at once
     // before the first round.
     let name = rounds
@@ -3104,13 +3171,20 @@ pub(crate) async fn answer(
         // Each field of an account is a walk of its own: the rounds' runs
         // tell which balances and nonces they read, so a contract they only
         // run is loaded by its code.
-        let db = if rounds { db.code_first() } else { db };
+        let db = if rounds && !db.archive.reads_packs(at) {
+            db.code_first()
+        } else {
+            db
+        };
         if rounds {
             whole_overridden(&db, &overrides);
+            if let Some(kept) = &kept {
+                db.carry(kept);
+            }
+            db.begin(&request);
         }
-        if let Some(kept) = &kept {
-            db.carry(kept);
-        }
+        let rules = rules.map_or_else(|| packed_rules(&chain, &db.archive, number), Ok)?;
+        call::check_precompiles(&overrides, &rules)?;
         let call = |db: &ArchiveState, answer: call::Answer| {
             answer.of(
                 &call::Overridden::new(db, &overrides),

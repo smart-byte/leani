@@ -150,6 +150,7 @@ pub(super) fn release_held(
         periods: periods_part,
         logs: logs_part,
         locator: locator_part,
+        packs: None,
         open: open_part,
         open_blocks,
         provenance: provenance(&anchor),

@@ -14,14 +14,15 @@ use std::{
 use alloy_primitives::{Address, B256, Bytes, U256, b256};
 use serde::{Deserialize, Serialize};
 
-use crate::{Archive, ArchiveError, At, DiskCache, Stop};
+use crate::{Archive, ArchiveError, At, DiskCache, PackSet, Stop};
 
 /// How much historical archive depth to pin for selected contracts/addresses.
 ///
 /// Even with a shorter timeframe (`latest`, `30d`, `90d`, `1y`, `2y`, `3y`),
 /// Leani still warms the newest yearly base snapshot at or before the window
-/// plus covering period files so `eth_call` and latest-state queries hit local
-/// disk; older historical reads transparently fall back to the remote archive.
+/// plus covering period files, or the packs in their place, so `eth_call` and
+/// latest-state queries hit local disk; older historical reads transparently
+/// fall back to the remote archive.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum PinWindow {
     #[default]
@@ -475,8 +476,9 @@ impl Archive {
     }
 
     /// Estimate the compressed archive bytes required to pin `address` over
-    /// `window` using only index metadata (address index + base key index +
-    /// up to 5 evenly spaced era samples — zero data units downloaded).
+    /// `window` using only index metadata (address index + base key index or
+    /// the packs' index pages + up to 5 evenly spaced era samples — zero data
+    /// units downloaded).
     ///
     /// # Errors
     ///
@@ -491,8 +493,21 @@ impl Archive {
     ) -> Result<PinEstimate, ArchiveError> {
         const SAMPLE_ERAS: usize = 5;
         stop.enter(|| {
-            self.corpus
-                .estimate_address_bytes(address, window, slot_seconds, SAMPLE_ERAS, stop)
+            let packs = self.packs.as_ref();
+            let mut estimate = self.corpus.estimate_address_bytes(
+                address,
+                window,
+                slot_seconds,
+                packs.map(PackSet::last_block),
+                SAMPLE_ERAS,
+                stop,
+            )?;
+            if let Some(packs) = packs {
+                let bytes = packs.warm_bytes(address, estimate.from_block.unwrap_or(0))?;
+                estimate.base_bytes += bytes;
+                estimate.estimated_total_bytes += bytes;
+            }
+            Ok(estimate)
         })
     }
 
@@ -500,10 +515,10 @@ impl Archive {
     /// slots, and contract code) into the local disk cache and mark those
     /// ranges pinned against LRU eviction.
     ///
-    /// Pass `warm_base = true` on initial sync (including timeframe-bounded
-    /// syncs) so the newest base snapshot at or before `from_block` and its
-    /// covering periods are cached for local `eth_call` answers; pass
-    /// `warm_base = false` on incremental release refreshes.
+    /// That is what `address` was after block `since` and every later change,
+    /// or its whole history for `None`, of each file but those whose root is
+    /// in `pinned`: a refresh passes the [`Self::roots`] an earlier pass with
+    /// the same `since` completed on, and an initial sync none.
     ///
     /// # Errors
     ///
@@ -512,8 +527,8 @@ impl Archive {
     pub fn pin_contract(
         &self,
         address: Address,
-        from_block: Option<u64>,
-        warm_base: bool,
+        since: Option<u64>,
+        pinned: &HashSet<B256>,
         stop: &Stop,
     ) -> Result<PinReport, ArchiveError> {
         stop.enter(|| {
@@ -527,9 +542,7 @@ impl Archive {
                 } else {
                     false
                 };
-                let mut report = self
-                    .corpus
-                    .warm_address(address, from_block, warm_base, is_eoa, stop)?;
+                let mut report = self.warm_address(address, since, pinned, is_eoa, stop)?;
                 report.head_block = head;
                 if !is_eoa && head >= self.corpus.first_block() {
                     stop.check()?;
@@ -540,9 +553,8 @@ impl Archive {
                         // Warm from genesis/base so a proxy upgrading to an
                         // implementation deployed in an earlier era always has
                         // its bytecode cached locally.
-                        let dep_report = self
-                            .corpus
-                            .warm_address(dependency, None, true, false, stop)?;
+                        let dep_report =
+                            self.warm_address(dependency, None, &HashSet::new(), false, stop)?;
                         let _ = self.account_with_code(dependency, At::block(head))?;
                         report.merge(dep_report);
                         if !report.discovered.contains(&dependency) {
@@ -553,6 +565,32 @@ impl Archive {
                 Ok(report)
             })
         })
+    }
+
+    /// Warm `address` in the corpus's files and in the packs, `owned` with
+    /// the slots of other contracts attributed to it.
+    fn warm_address(
+        &self,
+        address: Address,
+        since: Option<u64>,
+        pinned: &HashSet<B256>,
+        owned: bool,
+        stop: &Stop,
+    ) -> Result<PinReport, ArchiveError> {
+        let packed = self.packs.as_ref().map(PackSet::last_block);
+        let mut report = self
+            .corpus
+            .warm_address(address, since, packed, pinned, owned, stop)?;
+        let Some(packs) = &self.packs else {
+            return Ok(report);
+        };
+        let slots = if owned && packs.roots().any(|root| !pinned.contains(&root)) {
+            self.corpus.owned_slots(address, since)?
+        } else {
+            Vec::new()
+        };
+        report.merge(packs.warm(address, &slots, since.unwrap_or(0), pinned)?);
+        Ok(report)
     }
 }
 

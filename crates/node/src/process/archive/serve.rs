@@ -599,12 +599,9 @@ fn estimate_targets_blocking(
     include_logs: bool,
 ) -> Result<Vec<EstimatedTarget>> {
     let release = leani_archive::read_release(remote, trust, expected, runtime, None)?;
-    let corpus = leani_archive::open_remote(
-        remote,
-        &release,
-        runtime,
-        &leani_archive::LocalCopies::default(),
-    )?;
+    let local = leani_archive::LocalCopies::default();
+    let corpus = leani_archive::open_remote(remote, &release, runtime, &local)?;
+    let packs = leani_archive::open_remote_packs(remote, &release, &corpus, runtime, &local)?;
     let logs = if include_logs {
         let id = leani_primitives::SourceId::new("archive-logs-estimate")?;
         leani_archive::open_remote_logs(remote, &release, runtime, None, None)?
@@ -615,7 +612,7 @@ fn estimate_targets_blocking(
     } else {
         None
     };
-    let archive = leani_archive::Archive::new(corpus);
+    let archive = leani_archive::Archive::new(corpus).with_packs(packs);
     let stop = leani_archive::Stop::default();
     let mut results = Vec::with_capacity(targets.len());
     for (source, address) in targets {
