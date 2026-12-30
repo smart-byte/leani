@@ -652,6 +652,47 @@ impl EraeSource {
         budget: SourceBudget,
         cancellation: &CancellationToken,
     ) -> Result<Vec<Block>, SourceError> {
+        let (headers, bodies) = self
+            .archived_blocks(range, Capability::Body, budget, cancellation)
+            .await?;
+        let bodies: Vec<BlockBody> = (bodies.into_iter().collect::<Option<_>>())
+            .ok_or_else(|| SourceError::CorruptFrame("eraE body missing".to_owned()))?;
+        validate_bodies(&headers, &bodies)?;
+        Ok(headers
+            .into_iter()
+            .zip(bodies)
+            .map(|(header, body)| Block::new(header, body))
+            .collect())
+    }
+
+    /// The headers of `range`'s blocks, read and checked as
+    /// [`Self::execution_blocks`] reads the blocks.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::execution_blocks`].
+    pub async fn headers(
+        &self,
+        range: BlockRange,
+        budget: SourceBudget,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<Header>, SourceError> {
+        let (headers, _) = self
+            .archived_blocks(range, Capability::Header, budget, cancellation)
+            .await?;
+        Ok(headers)
+    }
+
+    /// The headers of `range`'s blocks, checked against each other and the
+    /// object they come from, and the blocks' bodies when `required` asks
+    /// for them.
+    async fn archived_blocks(
+        &self,
+        range: BlockRange,
+        required: Capability,
+        budget: SourceBudget,
+        cancellation: &CancellationToken,
+    ) -> Result<(Vec<Header>, Vec<Option<BlockBody>>), SourceError> {
         let budget = budget.validate()?;
         let catalog = self.catalog(None).await?;
         let object = catalog
@@ -664,7 +705,7 @@ impl EraeSource {
             .ok_or(SourceError::MissingRange(range))?;
         let index = self.load_index(&object, budget, cancellation).await?;
         let projection = Arc::new(EraeProjection {
-            required: CapabilitySet::of(Capability::Body),
+            required: CapabilitySet::of(required),
             scope: None,
             log_fields: leani_primitives::LogFieldSet::NONE,
         });
@@ -709,23 +750,11 @@ impl EraeSource {
         }
         let (headers, bodies): (Vec<_>, Vec<_>) = archived
             .into_iter()
-            .map(|block| {
-                block
-                    .body
-                    .map(|body| (block.header, body))
-                    .ok_or_else(|| SourceError::CorruptFrame("eraE body missing".to_owned()))
-            })
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
+            .map(|block| (block.header, block.body))
             .unzip();
         validate_headers(range, &headers)?;
-        validate_bodies(&headers, &bodies)?;
         check_object_end(&object, &index, range, &headers)?;
-        Ok(headers
-            .into_iter()
-            .zip(bodies)
-            .map(|(header, body)| Block::new(header, body))
-            .collect())
+        Ok((headers, bodies))
     }
 
     /// The RLP of block `number`'s header, read and checked as
@@ -4818,6 +4847,27 @@ mod tests {
             source
                 .execution_blocks(beyond, budget(1 << 20, 1 << 20), &CancellationToken::new())
                 .await,
+            Err(SourceError::MissingRange(range)) if range == beyond
+        ));
+    }
+
+    /// Headers are those of the blocks, and a range the source does not hold
+    /// has none.
+    #[tokio::test]
+    async fn headers_are_those_of_the_execution_blocks() {
+        let directory = tempfile::tempdir().expect("directory");
+        let (source, number) = one_execution_block(directory.path(), &BlockBody::default(), None);
+        let (range, budget) = (BlockRange::single(number), budget(1 << 20, 1 << 20));
+        let never = CancellationToken::new();
+        let blocks = source.execution_blocks(range, budget, &never).await;
+        let headers = source.headers(range, budget, &never).await;
+        assert_eq!(
+            headers.expect("headers"),
+            [blocks.expect("blocks").remove(0).header]
+        );
+        let beyond = BlockRange::single(BlockNumber(number.0 + 1));
+        assert!(matches!(
+            source.headers(beyond, budget, &never).await,
             Err(SourceError::MissingRange(range)) if range == beyond
         ));
     }

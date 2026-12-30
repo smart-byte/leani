@@ -8,6 +8,7 @@ use leani_retro_bal::{BLOCKS_PER_ERA, Manifest, ManifestFile};
 
 use super::bundles::BUNDLE_BLOCKS;
 use super::generate::{PRUNED, pruned};
+use super::packs::{first_unpacked, listed_packs};
 use super::periods::listed_periods;
 use super::{read_corpus, remove_if_there, stem, upload::Uploaded};
 
@@ -15,10 +16,11 @@ use super::{read_corpus, remove_if_there, stem, upload::Uploaded};
 /// files of each bundle range before the newest checked base's that the
 /// bucket holds whole: its eras with their sidecars, the periods and bases
 /// it lists and its logs, once its bundle, the periods that span its eras,
-/// the address index and the logs corpus hold all of them, and once each
-/// longer run of eras the listing holds periods of, or `runs` names as one
-/// the job compacts, has its period over the range in the bucket: that
-/// period is compacted from the eras of every range it spans.
+/// the address index and the logs corpus hold all of them, once packs the
+/// bucket holds do, unless the archive cannot have any, and once each longer
+/// run of eras the listing holds periods of, or `runs` names as one the job
+/// compacts, has its period over the range in the bucket: that period is
+/// compacted from the eras of every range it spans.
 /// The ranges go in order, from the first the corpus holds whole up to the
 /// first one that does not qualify. Era 0 stays, since
 /// a release takes the genesis hash from it, and so do the newest base, the
@@ -56,6 +58,8 @@ pub(super) fn prune(
         return Ok(0);
     };
     let logs_listed = logs.map(Manifest::read_logs).transpose()?.flatten();
+    let unpacked = first_unpacked(dir)?.map_or(u64::MAX, |era| era * BLOCKS_PER_ERA);
+    let packs = listed_packs(dir)?.map_or_else(Vec::new, |listed| listed.files);
     let held = |prefix: &str, file: &ManifestFile| {
         file.names()
             .all(|name| uploaded.holds(&format!("{prefix}{name}")))
@@ -117,6 +121,9 @@ pub(super) fn prune(
             && bundled
             && logged
             && index.last_block >= last
+            && unpacked > last
+            && (packs.iter().filter(|pack| pack.first_block <= last))
+                .all(|pack| held("packs/", pack))
             && eras.iter().all(|era| held("", era))
             && spanned.iter().all(|period| held("periods/", period))
             && era_logs.iter().all(|file| held("logs/", file));
@@ -217,7 +224,10 @@ mod tests {
     use std::path::PathBuf;
 
     use alloy_primitives::B256;
-    use leani_archive::{PERIODS_FORMAT, PERIODS_MANIFEST, Periods};
+    use leani_archive::{
+        PACKS_DIRECTORY, PACKS_FORMAT, PACKS_MANIFEST, PERIODS_FORMAT, PERIODS_MANIFEST, Packs,
+        Periods,
+    };
     use leani_retro_bal::{FORMAT, ManifestBundle, ManifestSidecar};
 
     use super::*;
@@ -245,9 +255,47 @@ mod tests {
         }
     }
 
-    /// An archive of six ranges whose bucket holds every file: the newest
-    /// checked base lies in the fifth range, and of the periods of two
-    /// ranges the listing holds the one over the first two.
+    /// The eras of a pack that ends within the second range.
+    const PACKED: u64 = RANGE_ERAS + 4;
+
+    /// A pack of eras `first` to before `end`.
+    fn pack_of(first: u64, end: u64) -> ManifestFile {
+        let stem = format!("sepolia-pack-{first:05}-{:05}", end - 1);
+        ManifestFile {
+            name: format!("{stem}-{}.pack", hex::encode([7; 32])),
+            sidecar: None,
+            ..listed(&stem, first, end - 1)
+        }
+    }
+
+    /// List packs that end at `ends` in the archive in `dir`, the first of
+    /// which starts with its first era.
+    fn pack(dir: &Path, ends: &[u64]) {
+        let starts = std::iter::once(&0).chain(ends);
+        let files: Vec<ManifestFile> = (starts.zip(ends))
+            .map(|(first, end)| pack_of(*first, *end))
+            .collect();
+        let listing = Packs {
+            format: PACKS_FORMAT.to_owned(),
+            chain_id: 11_155_111,
+            sequence: 1,
+            piece_bytes: None,
+            whole: vec![files[0].name.clone()],
+            files,
+        };
+        let packs = dir.join(PACKS_DIRECTORY);
+        fs::create_dir_all(&packs).expect("packs");
+        fs::write(
+            packs.join(PACKS_MANIFEST),
+            serde_json::to_vec(&listing).expect("json"),
+        )
+        .expect("listing");
+    }
+
+    /// An archive of six ranges whose pack spans them all and whose bucket
+    /// holds every file, and the pack of [`PACKED`] eras: the newest checked
+    /// base lies in the fifth range, and of the periods of two ranges the
+    /// listing holds the one over the first two.
     struct Window {
         eras: Vec<ManifestFile>,
         periods: PathBuf,
@@ -332,6 +380,9 @@ mod tests {
                         .flat_map(ManifestFile::names)
                         .map(|name| format!("periods/{name}")),
                 )
+                .chain(
+                    [6 * RANGE_ERAS, PACKED].map(|end| format!("packs/{}", pack_of(0, end).name)),
+                )
                 .collect();
             fs::write(
                 dir.join(".uploaded"),
@@ -348,6 +399,7 @@ mod tests {
                 uploaded: Uploaded::open(dir, &bucket).expect("ledger"),
             };
             window.list(&window.files);
+            pack(dir, &[6 * RANGE_ERAS]);
             window
         }
 
@@ -537,5 +589,43 @@ mod tests {
         .expect("prune");
         assert_eq!(removed, 0);
         assert!(window.there(dir, RANGE_ERAS + 3));
+    }
+
+    /// A build of packs reads the eras no pack holds yet, so their range
+    /// stays, and so does that of a pack the bucket lacks; an archive whose
+    /// eras went before it had packs builds none, and its later ranges go as
+    /// before.
+    #[test]
+    fn a_range_stays_until_a_pack_in_the_bucket_holds_it() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let dir = directory.path();
+        let window = Window::new(dir);
+        let removed =
+            || prune(dir, Some(&window.periods), None, &window.uploaded, &[]).expect("prune");
+        pack(dir, &[6 * RANGE_ERAS - 1]);
+        assert_eq!(removed(), 0, "a pack the bucket lacks");
+        for ends in [&[PACKED, 6 * RANGE_ERAS][..], &[PACKED]] {
+            pack(dir, ends);
+            removed();
+            let there = [3, RANGE_ERAS + 3].map(|era| window.there(dir, era));
+            assert_eq!(there, [false, true], "packs to {ends:?}");
+        }
+
+        let packs = dir.join(PACKS_DIRECTORY);
+        fs::remove_dir_all(&packs).expect("remove");
+        assert!(removed() > 0);
+        assert!(!window.there(dir, RANGE_ERAS + 3));
+
+        let unpruned = tempfile::tempdir().expect("tempdir");
+        let window = Window::new(unpruned.path());
+        fs::remove_dir_all(unpruned.path().join(PACKS_DIRECTORY)).expect("remove");
+        let removed = prune(
+            unpruned.path(),
+            Some(&window.periods),
+            None,
+            &window.uploaded,
+            &[],
+        );
+        assert_eq!(removed.expect("prune"), 0, "no pack holds an era yet");
     }
 }

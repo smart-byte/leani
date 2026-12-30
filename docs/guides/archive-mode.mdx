@@ -198,13 +198,16 @@ The archive uses several sets of files.
   builds from the corpus: a period holds each key's last change over 32 era files, a
   base the state after an era as one file, the address index which eras hold each
   address, and a key index which eras of a run of 32 change each key;
+- **packs** that `leani archive generate` builds from the corpus and its
+  blocks' headers: every version of every key over up to 2,048 eras, sorted
+  by key, so a read takes one page of one file in place of a walk;
 - **eraE files** for headers, transactions and receipts, which the node
   already reads as a history source.
 
 `leani archive generate` makes them all in one run, each step going on from
 what an earlier run left: the corpus through the newest finalized block, its
 periods, a base after each era holding January 1, a logs corpus, a hash
-locator, the address index, the key indexes and an index bundle, laid out in one directory as
+locator, the address index, the key indexes, the packs and an index bundle, laid out in one directory as
 `leani archive publish` reads it. It says what each step will do and asks
 before it starts; `--yes` does not ask. A run that stops, or is stopped,
 goes on where it was when started again: each file appears whole or not at
@@ -229,7 +232,10 @@ the folder's `open/`, a run that grew again whole; the release lists these
 files, and a node reads them until the era's file replaces them. A run that fails is tried again
 on the next. A following run builds no base, which would hold back its
 releases for as long as the base takes: build the one after the era holding
-January 1 with `leani archive generate base`. Run it as a service and publish what it writes with
+January 1 with `leani archive generate base`. It builds packs beside its
+other steps, and a release lists those that are done. The pass that finds one
+done checks it, and uploads it when it publishes, before its own release,
+which takes the longer the larger the pack. Run it as a service and publish what it writes with
 `leani archive publish`:
 
 ```ini
@@ -251,7 +257,9 @@ A read at block N takes the key's last change at or before N, checking files
 newest first: era files, then whole periods, then a base, which ends the
 walk. A file whose key filter rules the key out costs one 4 KiB filter chunk
 and nothing more. Without a base the read walks back to block 0, whose
-changes are the genesis allocation.
+changes are the genesis allocation. With packs, a read at a block they hold
+takes no walk but one page of the pack that spans the block and, when the key
+did not change there, one of each of the at most two packs before it.
 
 ## What it serves
 
@@ -318,8 +326,9 @@ Its data directory, `./data` unless
 `--data-dir` names another, holds the node's store, up to 20 GiB of fetched
 ranges and blocks (`--max-disk`), and the server's index bundle: the node downloads
 the bundle the signed release's corpus manifest lists and keeps it, and
-downloads it again once a release lists another. With `--no-index` the
-node skips the bundle and cold reads fetch individual file indexes over the
+downloads it again once a release lists another. Of an archive with packs it
+also reads the first level of their index ahead, some 20 MB. With `--no-index`
+the node skips both and cold reads fetch individual file indexes over the
 network. Headers, transactions and receipts come from the
 archive's own eraE mirror, its `erae/` folder, unless `--erae-endpoint` names
 another, then from the chain's public mirror and Xatu for the blocks they
@@ -420,8 +429,9 @@ The corpus must keep every account (a replay without `--owner` or
 keeps every era file and its sidecar open, up to 4,096 files (Mainnet has
 about 3,200 eras): the node raises its open file limit to 10,240 when its
 hard limit allows. Filter chunks, decoded index pages, parsed units and
-code share a 512 MB cache. Without a followed
-chain, `eth_blockNumber` and `latest` name the corpus's last block.
+code share a 512 MB cache; pages and codes of packs have 384 MB of their
+own. Without a followed chain, `eth_blockNumber` and `latest` name the
+corpus's last block.
 
 A node that only serves an archive needs no processors: leave out
 `[[processors]]` and, without live following, set `[sources.live]` to
@@ -454,7 +464,9 @@ keep those ranges across releases. The default window is `full`. Use
 `--pin-preset` for a group of contracts or `--no-pin-logs` to fetch logs
 on demand. Check `pinned` in `leani_archiveStatus`, including
 `budgetExceeded`. The estimate is approximate and reads outside the
-cached data still need the remote archive.
+cached data still need the remote archive. Of an archive with packs, the
+node keeps the contracts' pages of those and their codes, in place of those
+of the periods and bases the packs span.
 
 A read costs one key filter lookup per file between its starting point and
 the block, and an index page and unit only in the files that changed the key
@@ -513,6 +525,45 @@ takes about half a minute with 8 jobs; the indexes of every run through era
 in the newest 32 eras, where the periods back to the year's base are the
 most, 10.6 instead of 23.9. With the periods of 128 eras as well, 9.7 GB
 each for 2026, those reads ask 4.4 and 4.6 records, 28 KiB.
+
+**A pack** holds what a read asks for next to each other: for each key its
+value at the start of a run of eras and every version after it. Two pages of
+index, which a node keeps, lead to the page that answers a read at any block
+of the run.
+
+```sh
+leani archive generate packs --corpus /srv/leani/corpus --erae-endpoint file:///srv/erae/
+```
+
+It writes to the corpus's `packs/` and lists what it wrote in `packs.json`
+there. Packs of up to 2,048 eras each start with the whole state; one or two
+smaller ones hold the changes of the up to 256 eras after them. Run it again
+as the corpus grows: with each era more it writes the smallest again, every 16
+eras the one before it, and every 256 eras it merges both into the newest of
+the large ones, which reads and writes that whole file. The headers of the
+blocks it adds come from the eraE mirror, since a pack also holds what a call
+reads of its block's header. A pack no longer listed is removed by the build
+after the next release.
+
+The first packs are built from every era file: for Mainnet through era 3262
+that took 47 minutes and 4.9 GB of memory on 12 threads, and they are 277 GB,
+106 and 140 GB with the whole state and 27 and 3 GB with changes. A build
+writes a file next to the one it replaces, which goes only after the next
+release, so keep room for the largest one twice. A run with `--publish-to`
+removes eras its bucket holds, but not before the bucket has packs of them. An
+archive that lost eras before it had packs builds none: build them from a whole
+copy of the archive and put that copy's `packs/` into its directory. To go on,
+a build needs only the newest of the large packs and the ones after it there.
+Without the file of that large one the changes after it go on past 256 eras,
+until a build finds the file again.
+
+A node takes packs wherever an archive has them and reads everything else as
+before: which transaction made a change, an address's activity and the blocks
+after the last pack come from the era files. Reads that need a damaged pack
+fail. On a local archive, remove `packs/` to read the other files instead, and
+build it again. A publisher whose pack fails its check releases nothing until
+it is replaced, as with any other file: remove `packs/` for the next run to
+build all of them, or where the bucket has the pack, fetch it from there.
 
 ## Find transactions by hash
 
@@ -668,7 +719,8 @@ to the unit holding it, rebuilds each sidecar's filters and owner records
 from its file's keys, compacts each period's eras again, recomputes each
 base's state root against its last header and its window against the
 corpus, and rebuilds the address index and each key index from its eras, each in scratch space
-next to the periods that it removes. Then it opens every period and base as a
+next to the periods that it removes, and each pack without writing it: only
+its contract codes take scratch space, in `packs/`. Then it opens every period and base as a
 node does, so it refuses one compacted from other eras than the corpus's and
 a base its listing does not name checked. It reads every record a node can reach
 from a file's root, and a period's or the address index's eras again, so it
@@ -729,7 +781,9 @@ A node can keep any part of the archive on its own disk and read only the
 rest over the network: with `remote`, `corpus` and `periods` name directories
 holding some of the server's files, for example the periods of the last year
 and a base. Files found there are read from disk and checked against the
-release's manifests like the others.
+release's manifests like the others. Packs belong in `packs/` in the
+directory `corpus` names: a node that has the release's packs there reads all
+state from disk and fetches era files only for what packs leave out.
 
 ```toml
 [archive]
@@ -822,7 +876,8 @@ and the next round loads the two of a contract held by its code. An account
 without code, the sender, and one whose balance a run read before the node
 held it are read whole, balance, nonce and code side by side, and so is
 every account before a gas search, an access list, a trace or a simulation
-runs. A call asked
+runs. At a block the archive's packs hold, a key takes a page or few: there a
+round loads every account whole and no contract's whole storage. A call asked
 before loads the accounts and slots it read then before its first round, at
 whatever block it is asked, and a contract it read whole, whole again. A call on local corpus files runs once and reads each key when it
 gets there.
@@ -875,7 +930,9 @@ reader incompatible versions.
 The writer refuses a malformed previous release, a chain or genesis change,
 a lower head, a different hash at the same height and different release
 bytes at the same or a lower sequence. An identical release is accepted.
-Both `archive upload --release` and a follower lock the writable corpus and
+A release, a publish and a follower's pass wait for a build of packs that is
+listing what it wrote, and it for them, so none names a pack it has not
+checked. Both `archive upload --release` and a follower lock the writable corpus and
 record a head change in `.publishing-release.json` before updating the
 origin. After an interruption, keep this file and the signed release
 together. Resume with the same command, network, directory, release and
@@ -897,7 +954,9 @@ with the archive.
 
 An address or key index that a release replaces stays in the
 bucket through the next publish, so a node still on the previous release can
-read it, and the publish after removes it. The file `.uploaded` in the archive
+read it, and the publish after removes it. A replaced pack stays until a
+release names other packs once more, about a day on Mainnet: a job over a long
+range reads the packs of the release it started with. The file `.uploaded` in the archive
 directory records the bucket on its first line and then each name uploaded,
 so later runs send only what is missing. A directory that uploaded to another
 bucket is refused.
@@ -1148,6 +1207,16 @@ their sidecars of 41.5 GB.
   took 5.1 seconds and 1,600 requests, warm 0.7 seconds, and after a restart,
   which keeps the fetched ranges on disk, 1.4 seconds; a token balance took
   0.4 to 1.1 seconds cold.
+- With packs, on a server with 12 threads and the archive on its own disk:
+  `eth_call` of a pool's price at random blocks of three years answered 56,000
+  times a second from disk and 88,000 from memory, with 24 clients and 0.6 GB
+  of memory.
+- With packs, on a node that starts with nothing and gets each range 30 ms
+  after it asks: 80 Mainnet transactions as `eth_call`, one after the other,
+  took 0.25 seconds at the median and 1.1 at the 90th percentile, 17 requests
+  and 52 KB, where the same archive without packs took 0.79 and 2.9 seconds,
+  67 requests and 746 KB. 85 prices, token balances, quotes and lending
+  positions at blocks of three years took 65 ms at the median, not 532.
 - `debug_traceBlockByNumber` with `callTracer` and `withLog`: identical to
   Geth's output for all transactions of blocks 12,000,000 (263) and
   16,000,000 (211); `trace_transaction` and prestate `diffMode` matched for 40

@@ -1,7 +1,7 @@
 //! The release of an archive: the manifests of its parts named by their
 //! digests, and the files a newer release replaces.
 
-use std::{fs, io::Write as _, path::Path};
+use std::{collections::BTreeSet, fs, io::Write as _, path::Path};
 
 use alloy_primitives::B256;
 use anyhow::{Context, Result, ensure};
@@ -11,6 +11,7 @@ use tracing::{info, warn};
 
 use super::{
     generate::{lock_archive, unlocated},
+    packs::hold_listing,
     read_corpus, remove_if_there, whole_eras,
 };
 use crate::process::Exit;
@@ -32,13 +33,14 @@ pub(super) fn read_pointer(path: &Path, limit: usize) -> Result<Vec<u8>> {
 }
 
 /// Write `release.json` in `corpus`, the release of its whole eras up to its
-/// anchor, with `periods` and `logs` cut to them, and of the runs of the era
-/// being written up to the anchor as its open era, each manifest copied next
-/// to itself under the name its digest gives it. Copies of earlier releases
-/// stay, so a node reading one finds its parts while the next goes up. The
-/// genesis hash is block 0's, or for a corpus continuing a base the one of
-/// the built-in chain its chain ID names. Holds `corpus`'s lock while it
-/// writes, so another command writing the archive waits or refuses.
+/// anchor, with `periods`, `logs` and the corpus's packs cut to them, and of
+/// the runs of the era being written up to the anchor as its open era, each
+/// manifest copied next to itself under the name its digest gives it. Copies
+/// of earlier releases stay, so a node reading one finds its parts while the
+/// next goes up. The genesis hash is block 0's, or for a corpus continuing a
+/// base the one of the built-in chain its chain ID names. Holds `corpus`'s
+/// lock while it writes, so another command writing the archive waits or
+/// refuses.
 pub(super) fn release(
     corpus: &Path,
     periods: Option<&Path>,
@@ -46,6 +48,7 @@ pub(super) fn release(
     locator: Option<&Path>,
 ) -> Result<Exit> {
     let _lock = lock_archive(corpus)?;
+    let _packs = hold_listing(corpus)?;
     release_held(corpus, periods, logs, locator, None)
 }
 
@@ -87,22 +90,17 @@ pub(super) fn release_held(
         manifest.clone(),
         |manifest| &mut manifest.sequence,
     )?;
+    let kept = |part: fn(&Release) -> Option<&leani_archive::ReleasePart>| {
+        previous.as_ref().and_then(part)
+    };
+    let last = head.last_block;
     let periods_part = periods
-        .map(|directory| {
-            let kept = previous
-                .as_ref()
-                .and_then(|previous| previous.periods.as_ref());
-            released_periods(directory, head.last_block, kept)
-        })
+        .map(|directory| released_periods(directory, last, kept(|kept| kept.periods.as_ref())))
         .transpose()?;
     let logs_part = logs
-        .map(|directory| {
-            let kept = previous
-                .as_ref()
-                .and_then(|previous| previous.logs.as_ref());
-            released_logs(directory, head.last_block, kept)
-        })
+        .map(|directory| released_logs(directory, last, kept(|kept| kept.logs.as_ref())))
         .transpose()?;
+    let packs_part = released_packs(corpus, last, kept(|kept| kept.packs.as_ref()))?;
     let released_head = ReleaseHead {
         block: head.last_block,
         hash: head.last_hash,
@@ -119,6 +117,7 @@ pub(super) fn release_held(
             && previous.corpus == corpus_part
             && previous.periods == periods_part
             && previous.logs == logs_part
+            && previous.packs == packs_part
             && previous.open == open_part
             && previous.open_blocks == open_blocks
     };
@@ -150,7 +149,7 @@ pub(super) fn release_held(
         periods: periods_part,
         logs: logs_part,
         locator: locator_part,
-        packs: None,
+        packs: packs_part,
         open: open_part,
         open_blocks,
         provenance: provenance(&anchor),
@@ -166,7 +165,7 @@ pub(super) fn release_held(
 }
 
 /// The release at `path`, `None` when there is none.
-fn held_release(path: &Path) -> Result<Option<leani_archive::Release>> {
+pub(super) fn held_release(path: &Path) -> Result<Option<leani_archive::Release>> {
     match fs::read(path) {
         Ok(bytes) => leani_archive::Release::parse(&bytes)
             .map(Some)
@@ -440,6 +439,32 @@ fn released_logs(
         listed,
         |listed| &mut listed.sequence,
     )
+}
+
+/// The packs of the corpus in `corpus` that end by block `last`, as a
+/// release's part: `None` without any.
+fn released_packs(
+    corpus: &Path,
+    last: u64,
+    previous: Option<&leani_archive::ReleasePart>,
+) -> Result<Option<leani_archive::ReleasePart>> {
+    let Some(mut listed) = super::packs::listed_packs(corpus)? else {
+        return Ok(None);
+    };
+    listed.files.retain(|pack| pack.last_block <= last);
+    if listed.files.is_empty() {
+        return Ok(None);
+    }
+    let names: BTreeSet<&String> = listed.files.iter().map(|pack| &pack.name).collect();
+    listed.whole.retain(|name| names.contains(name));
+    part(
+        &corpus.join(leani_archive::PACKS_DIRECTORY),
+        leani_archive::PartKind::Packs,
+        previous,
+        listed,
+        |listed| &mut listed.sequence,
+    )
+    .map(Some)
 }
 
 /// The anchor of the corpus in `corpus`, whose manifest is `manifest`: at

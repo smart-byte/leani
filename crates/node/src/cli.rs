@@ -1326,6 +1326,21 @@ the receipts root commits to as it is. A node reads the corpus with
         #[arg(long)]
         jobs: Option<NonZeroUsize>,
     },
+    /// Write the packs of a corpus to its `packs/` and list them in
+    /// `packs.json`: files that hold every version of every key over a run
+    /// of eras in key order, so a read of the state after any block takes a
+    /// page or two of three files at most, where the eras take a walk.
+    #[command(after_help = "Examples:
+  leani archive generate packs --corpus ./corpus
+  leani archive generate packs --corpus ./corpus --erae-endpoint file:///data/erae/
+
+A pack starts with the whole state and spans up to 2048 eras. The newest one of
+these grows by 256 eras at a time, and one or two packs of changes hold the eras
+after it. Run it again as the corpus grows: it merges the packs it finds with the
+new eras. A pack it replaces is removed by the next run. The headers of blocks
+no pack holds yet are read from eraE, each checked against the corpus's hash of
+its block.")]
+    Packs(GeneratePacks),
     /// Write an index bundle of a corpus and its periods: each file's
     /// footer, index tops and filter chunk hashes, which a node reading the
     /// files over the network keeps instead of fetching them. It goes next
@@ -1341,6 +1356,27 @@ the receipts root commits to as it is. A node reads the corpus with
         #[arg(long)]
         periods: Option<PathBuf>,
     },
+}
+
+/// What `leani archive generate packs` packs.
+#[derive(Args, Clone, Debug)]
+pub struct GeneratePacks {
+    /// The corpus directory `leani archive generate corpus` wrote.
+    #[arg(long)]
+    pub corpus: PathBuf,
+    /// The directory of the base the corpus continues, if it does not
+    /// start at genesis [default: the corpus's `periods`].
+    #[arg(long)]
+    pub periods: Option<PathBuf>,
+    /// Last era to pack [default: the corpus's last complete era].
+    #[arg(long)]
+    pub to_era: Option<u64>,
+    /// eraE mirror [default: the chain's public mirror].
+    #[arg(long)]
+    pub erae_endpoint: Option<url::Url>,
+    /// Threads that merge [default: the machine's cores].
+    #[arg(long)]
+    pub jobs: Option<NonZeroUsize>,
 }
 
 /// `leani archive serve`'s flags.

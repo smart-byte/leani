@@ -24,9 +24,7 @@ const BODY_CHUNK_BYTES: u64 = 1 << 20;
 const TRIES: u32 = 3;
 /// Uploads of a run that may fail before it stops sending the others.
 const FAILURES: usize = 8;
-/// Pieces of a replaced index a removal looks for at most.
-const REPLACED_PIECES: u64 = 4_096;
-/// Pieces in a row a replaced index may lack before the rest are taken for
+/// Pieces in a row a replaced file may lack before the rest are taken for
 /// gone: a removal that stopped halfway leaves a gap before the pieces still
 /// there.
 const REPLACED_GAP: u64 = 64;
@@ -716,7 +714,8 @@ async fn check_open(bucket: &Bucket, corpus: &Path, held: &[u8], bytes: &[u8]) -
 /// The periods indexes the release `bytes` names, read from the bucket's
 /// periods manifest. A missing or mismatched manifest cannot justify
 /// deleting any of the previous release's indexes. With them, the corpus
-/// and locator files it names, where the bucket's manifests give them.
+/// and locator files and packs it names, where the bucket's manifests give
+/// them.
 async fn named_indexes(bucket: &Bucket, bytes: &[u8]) -> Result<Option<BTreeSet<String>>> {
     let Ok(release) = leani_archive::Release::parse(bytes) else {
         return Ok(None);
@@ -750,8 +749,39 @@ async fn named_indexes(bucket: &Bucket, bytes: &[u8]) -> Result<Option<BTreeSet<
     }
     names.extend(named_corpus(bucket, &release).await?.unwrap_or_default());
     names.extend(named_locator(bucket, &release).await?);
+    names.extend(named_packs(bucket, &release).await?);
     names.extend(blocks_names(&release));
     Ok(Some(names))
+}
+
+/// The packs `release` names and the manifest that lists them, read from
+/// the bucket: none when the manifest is missing or mismatched, which cannot
+/// justify deleting a pack.
+async fn named_packs(
+    bucket: &Bucket,
+    release: &leani_archive::Release,
+) -> Result<BTreeSet<String>> {
+    let Some(part) = release
+        .packs
+        .as_ref()
+        .filter(|part| part.bytes <= MAX_MANIFEST_BYTES)
+    else {
+        return Ok(BTreeSet::new());
+    };
+    let packs = bucket
+        .get(&part.name, MAX_MANIFEST_BYTES)
+        .await?
+        .filter(|bytes| part.matches(bytes))
+        .and_then(|bytes| leani_archive::Packs::parse(&bytes).ok());
+    Ok(packs.map_or_else(BTreeSet::new, |packs| {
+        (packs
+            .files
+            .iter()
+            .flat_map(leani_retro_bal::ManifestFile::names))
+        .map(|name| format!("packs/{name}"))
+        .chain([part.name.clone()])
+        .collect()
+    }))
 }
 
 /// The locator files `release` names and the manifest that lists them, read
@@ -1249,12 +1279,15 @@ impl Uploaded {
 }
 
 /// Remove from `bucket` the address and key indexes, the runs of an era with
-/// their blocks files, and the locator files it holds that neither `named`,
-/// the names of the release just written, nor `previous`, those of the
-/// release it replaced, names: a newer index, a longer run or the era's
-/// file, or a segment written again replaced each, and a node still on the
-/// previous release reads it until its next poll. A file's object or pieces go before the ledger forgets it,
-/// so a removal that stops halfway is finished by the next.
+/// their blocks files, and the locator files and packs it holds that neither
+/// `named`, the names of the release just written, nor `previous`, those of
+/// the release it replaced, names: a newer index, a longer run or the era's
+/// file, or a segment or pack written again replaced each, and a node still
+/// on the previous release reads it until its next poll. A job that runs for
+/// hours reads the release it started with, so packs go only as a release
+/// brings others than the one before it, which an era does. A file's object
+/// or pieces go before the ledger forgets it, so a removal that stops halfway
+/// is finished by the next.
 async fn remove_replaced(
     bucket: &Bucket,
     named: &BTreeSet<String>,
@@ -1270,9 +1303,14 @@ async fn remove_replaced(
         .filter_map(|name| corpus_era(name))
         .min()
         .filter(|_| previous.iter().any(|name| corpus_era(name).is_some()));
-    // As a corpus file, a locator file goes only when the previous
+    // As a corpus file, a locator file or pack goes only when the previous
     // release's are known.
     let located = previous.iter().any(|name| name.starts_with("locator/"));
+    let packs = |names: &BTreeSet<String>| -> Vec<String> {
+        let packs = names.iter().filter(|name| name.starts_with("packs/"));
+        packs.cloned().collect()
+    };
+    let packed = !packs(previous).is_empty() && packs(previous) != packs(named);
     let replaced: Vec<String> = uploaded
         .names()
         .iter()
@@ -1285,8 +1323,9 @@ async fn remove_replaced(
                 .zip(first)
                 .is_some_and(|(era, first)| era >= first);
             let locator = located && name.starts_with("locator/");
+            let pack = packed && name.starts_with("packs/");
             let blocks = name.starts_with(&format!("{ERAE}{OPEN_BLOCKS}/"));
-            (index || run || locator || blocks)
+            (index || run || locator || pack || blocks)
                 && !named.contains(*name)
                 && !previous.contains(*name)
         })
@@ -1302,7 +1341,7 @@ async fn remove_replaced(
             }
             let mut found = Vec::new();
             let mut missed = 0;
-            for n in 0..REPLACED_PIECES {
+            for n in 0..leani_archive::MAX_PIECES {
                 if missed == REPLACED_GAP {
                     break;
                 }
@@ -1806,7 +1845,9 @@ pub(super) mod tests {
         observed_bucket(race, |_, _| {}).await
     }
 
-    async fn observed_bucket(
+    /// [`bucket`] that passes each write's path and bytes to `observe`, and
+    /// at the first to `race`'s path holds its bytes already.
+    pub(in crate::process) async fn observed_bucket(
         race: Option<(&'static str, Vec<u8>)>,
         observe: impl Fn(&str, &[u8]) + Clone + Send + Sync + 'static,
     ) -> (Url, Objects, Puts) {
@@ -1882,6 +1923,8 @@ pub(super) mod tests {
                 }
             }),
         );
+        // A pack of a test's few eras is past the 2 MB axum takes by default.
+        let router = router.layer(axum::extract::DefaultBodyLimit::disable());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -2126,6 +2169,49 @@ pub(super) mod tests {
         let kept = [all[1], all[2], all[4], all[5]];
         assert_eq!(left(), kept.map(|key| format!("{prefix}{key}")));
         assert_eq!(*uploaded.names(), kept.map(str::to_owned).into());
+    }
+
+    /// A pack stays through the releases that name the packs which replaced
+    /// it, for jobs that read an older one, and leaves the bucket with the
+    /// first that names others.
+    #[tokio::test]
+    async fn a_replaced_pack_stays_until_the_packs_change_again() {
+        let (endpoint, objects, _) = bucket().await;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let bucket = sepolia(&endpoint);
+        let prefix = "leani-archive/v1/ethereum-sepolia/";
+        let mut uploaded = Uploaded::open(directory.path(), &bucket).expect("ledger");
+        let files_of = |of: &str| {
+            BTreeSet::from([
+                format!("packs/packs-{of}.json"),
+                format!("packs/sepolia-pack-00000-00003-{of}.pack"),
+            ])
+        };
+        let left = || -> Vec<String> { objects.lock().expect("objects").keys().cloned().collect() };
+        let mut previous = BTreeSet::new();
+        // The second release's packs go on through two more of an open era.
+        for (packs, kept) in [
+            ("aa", vec!["aa"]),
+            ("bb", vec!["aa", "bb"]),
+            ("bb", vec!["aa", "bb"]),
+            ("bb", vec!["aa", "bb"]),
+            ("cc", vec!["bb", "cc"]),
+        ] {
+            let named = files_of(packs);
+            for name in &named {
+                uploaded.add(name.clone()).expect("add");
+                let mut objects = objects.lock().expect("objects");
+                objects.insert(format!("{prefix}{name}"), b"bytes".to_vec());
+            }
+            remove_replaced(&bucket, &named, &previous, &mut uploaded)
+                .await
+                .expect("remove");
+            let kept: BTreeSet<String> = kept.into_iter().flat_map(files_of).collect();
+            assert_eq!(*uploaded.names(), kept);
+            let stored = kept.iter().map(|name| format!("{prefix}{name}"));
+            assert_eq!(left(), stored.collect::<Vec<_>>());
+            previous = named;
+        }
     }
 
     /// A blocks file of a run that neither the release being published nor
@@ -2824,6 +2910,7 @@ pub(super) mod tests {
                     key_file,
                     long_runs: Vec::new(),
                 }),
+                packing: tokio::sync::Mutex::default(),
             };
             assert!(run.pass().await.is_err());
             assert!(puts.lock().expect("puts").is_empty());

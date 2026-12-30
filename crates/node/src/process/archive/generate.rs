@@ -25,6 +25,7 @@ use super::{
     indexes::{addresses, keys},
     locator::locator,
     logs::logs,
+    packs::{first_unpacked, hold_listing, packs},
     periods::{base, listed_periods, periods},
     pool, prune, read_corpus,
     release::release_held,
@@ -34,12 +35,13 @@ use super::{
     whole_eras,
 };
 use crate::{
-    cli::{GenerateArchive, GenerateCommand, LONG_PERIOD_ERAS, PERIOD_ERAS},
+    cli::{GenerateArchive, GenerateCommand, GeneratePacks, LONG_PERIOD_ERAS, PERIOD_ERAS},
     process::Exit,
 };
 
 /// Run the step of generating an archive `generate` names, or with none
 /// every step in order.
+#[allow(clippy::too_many_lines)]
 pub(super) async fn generate_archive(generate: GenerateArchive, config: &Path) -> Result<Exit> {
     let chain = leani_chain::ChainRegistry::standard().get(&generate.network)?;
     let Some(command) = generate.command else {
@@ -137,6 +139,7 @@ pub(super) async fn generate_archive(generate: GenerateArchive, config: &Path) -
             erae_endpoint,
             jobs,
         } => logs(&corpus, &out, from_era, to_era, &chain, erae_endpoint, jobs).await,
+        GenerateCommand::Packs(options) => packs(options, &chain).await,
         GenerateCommand::Index { corpus, periods } => {
             tokio::task::spawn_blocking(move || index(&corpus, periods.as_deref())).await?
         }
@@ -146,9 +149,10 @@ pub(super) async fn generate_archive(generate: GenerateArchive, config: &Path) -
 /// Every step of generating the archive in `generate.dir` in order, each
 /// going on from what it finds: the corpus through `--to-block`, the
 /// periods of its complete runs of eras, a base after each era holding
-/// January 1 unless it follows the chain, the logs and locator of the eras
-/// they lack, the address index through the last whole era and the index
-/// bundle.
+/// January 1 unless it follows the chain, the logs, locator and packs of the
+/// eras they lack, the address index through the last whole era and the
+/// index bundle. A run that follows the chain builds packs beside its
+/// passes.
 pub(super) async fn generate_all(generate: GenerateArchive, config: &Path) -> Result<Exit> {
     let (Some(dir), Some(state)) = (generate.dir, generate.state) else {
         return Err(anyhow!(
@@ -207,6 +211,7 @@ pub(super) async fn generate_all(generate: GenerateArchive, config: &Path) -> Re
         config: config.to_owned(),
         chain: leani_chain::ChainRegistry::standard().get(&generate.network)?,
         publish,
+        packing: tokio::sync::Mutex::default(),
     };
     if run.exports.is_none() {
         return run.pass().await;
@@ -271,6 +276,9 @@ pub(super) struct Run {
     pub(super) config: PathBuf,
     pub(super) chain: Arc<leani_chain::Chain>,
     pub(super) publish: Option<Publish>,
+    /// The packs a following run builds, which its passes do not wait for:
+    /// a merge of years would hold back their releases.
+    pub(super) packing: tokio::sync::Mutex<Option<tokio::task::JoinHandle<Result<Exit>>>>,
 }
 
 /// Where a run of every step publishes the archive, and the key that signs
@@ -301,6 +309,8 @@ impl Publish {
         let logs = Some(dir.join("logs")).filter(|path| path.is_dir());
         let locator = Some(dir.join("locator")).filter(|path| path.is_dir());
         let mut uploaded = upload::Uploaded::open(dir, &self.bucket)?;
+        let owned = dir.to_owned();
+        let _packs = tokio::task::spawn_blocking(move || hold_listing(&owned)).await??;
         let (owned, periods_owned, logs_owned, names) = (
             dir.to_owned(),
             periods.clone(),
@@ -449,6 +459,7 @@ impl Run {
             config,
             chain,
             publish: _,
+            packing: _,
         } = self;
         let (dir, state) = (dir.clone(), state.clone());
         let periods_dir = dir.join("periods");
@@ -539,8 +550,8 @@ impl Run {
         blocking(Box::new(move || index(&dir, Some(&periods_dir)))).await
     }
 
-    /// The steps that read each block from eraE, logs and the locator, as
-    /// far as its mirror goes: a chain's mirror can end before its corpus.
+    /// The steps that read each block from eraE, logs, packs and the locator,
+    /// as far as its mirror goes: a chain's mirror can end before its corpus.
     pub(super) async fn mirrored_steps(&self) -> Result<Exit> {
         let Self {
             dir,
@@ -552,11 +563,12 @@ impl Run {
         let source = EraeSource::new(crate::process::erae_config_for(chain, endpoint.as_ref())?)?;
         let mirrored = source.available_eras().await?;
         // Logs are a contiguous corpus. The locator can fill disjoint runs.
+        let mirrored_from = |era: u64| {
+            let last = *mirrored.last()?;
+            (era..=last).take_while(|era| mirrored.contains(era)).last()
+        };
         if let Some(from_era) = logs_from(dir, &logs_dir)?
-            && let Some(&last) = mirrored.last()
-            && let Some(to_era) = (from_era..=last)
-                .take_while(|era| mirrored.contains(era))
-                .last()
+            && let Some(to_era) = mirrored_from(from_era)
         {
             let logs = logs(
                 dir,
@@ -573,6 +585,17 @@ impl Run {
             }
         }
         let manifest = read_corpus(dir)?;
+        if let Some(from_era) = first_unpacked(dir)?
+            && let Some(mirrored) = mirrored_from(from_era)
+            && let Some(last) = whole_eras(&manifest)?.last()
+            && last.first_block / BLOCKS_PER_ERA >= from_era
+        {
+            let to_era = mirrored.min(last.first_block / BLOCKS_PER_ERA);
+            let packed = self.pack(to_era).await?;
+            if !matches!(packed, Exit::Success) {
+                return Ok(packed);
+            }
+        }
         for (from_block, to_block) in locator_ranges(&manifest.files, &locator_dir, &mirrored)? {
             let located = locator(
                 &locator_dir,
@@ -586,6 +609,43 @@ impl Run {
             if !matches!(located, Exit::Success) {
                 return Ok(located);
             }
+        }
+        Ok(Exit::Success)
+    }
+}
+
+impl Run {
+    /// Build the packs the archive lacks through `to_era`; for a run that
+    /// follows the chain only start to, unless it still builds others.
+    async fn pack(&self, to_era: u64) -> Result<Exit> {
+        let follows = self.exports.is_some();
+        // Beside the passes, half the cores.
+        let jobs = follows
+            .then(|| NonZeroUsize::new(threads(None).get() / 2))
+            .flatten();
+        let options = GeneratePacks {
+            corpus: self.dir.clone(),
+            periods: None,
+            to_era: Some(to_era),
+            erae_endpoint: self.endpoint.clone(),
+            jobs,
+        };
+        let chain = self.chain.clone();
+        let build = async move { packs(options, &chain).await };
+        if !follows {
+            return build.await;
+        }
+        let mut packing = self.packing.lock().await;
+        if let Some(running) = packing.take_if(|running| running.is_finished())
+            && let Err(error) = running.await.map_err(anyhow::Error::from).flatten()
+        {
+            warn!(
+                error = format!("{error:#}"),
+                "a build of packs failed: trying again"
+            );
+        }
+        if packing.is_none() {
+            *packing = Some(tokio::spawn(build));
         }
         Ok(Exit::Success)
     }
@@ -620,6 +680,7 @@ fn announce(
         eprintln!("  base       builds the state after each era holding January 1 periods/ lacks");
     }
     eprintln!("  logs       writes the logs of the eras logs/ lacks");
+    eprintln!("  packs      merges the eras packs/ lacks into files sorted by key");
     eprintln!("  locator    adds the hashes of the eras locator/ lacks");
     eprintln!("  addresses  indexes which eras hold each address, unless periods/ lists it");
     eprintln!("  keys       indexes which eras change each key, by runs of {PERIOD_ERAS} eras");

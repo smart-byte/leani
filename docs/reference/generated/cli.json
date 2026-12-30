@@ -4532,6 +4532,131 @@
                 "subcommands": []
               },
               {
+                "name": "packs",
+                "about": "Write the packs of a corpus to its `packs/` and list them in `packs.json`: files that hold every version of every key over a run of eras in key order, so a read of the state after any block takes a page or two of three files at most, where the eras take a walk",
+                "usage": "Usage: leani archive generate packs [OPTIONS] --corpus <CORPUS>",
+                "arguments": [
+                  {
+                    "id": "corpus",
+                    "long": "corpus",
+                    "short": null,
+                    "help": "The corpus directory `leani archive generate corpus` wrote",
+                    "required": true,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "periods",
+                    "long": "periods",
+                    "short": null,
+                    "help": "The directory of the base the corpus continues, if it does not start at genesis [default: the corpus's `periods`]",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "to_era",
+                    "long": "to-era",
+                    "short": null,
+                    "help": "Last era to pack [default: the corpus's last complete era]",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "erae_endpoint",
+                    "long": "erae-endpoint",
+                    "short": null,
+                    "help": "eraE mirror [default: the chain's public mirror]",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "jobs",
+                    "long": "jobs",
+                    "short": null,
+                    "help": "Threads that merge [default: the machine's cores]",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "network",
+                    "long": "network",
+                    "short": null,
+                    "help": "Chain the archive holds: a built-in chain entry or its alias, such as `sepolia`, for its execution rules, genesis, file names and public eraE mirror. With a step named, it follows the step",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [
+                      "ethereum-mainnet"
+                    ],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "config",
+                    "long": "config",
+                    "short": null,
+                    "help": "Path to the versioned TOML configuration",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "log_format",
+                    "long": "log-format",
+                    "short": null,
+                    "help": "Log rendering format",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [
+                      "pretty"
+                    ],
+                    "possibleValues": [
+                      "pretty",
+                      "json"
+                    ]
+                  },
+                  {
+                    "id": "log_filter",
+                    "long": "log-filter",
+                    "short": null,
+                    "help": "Tracing filter, e.g. `info,leani=debug`",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "help",
+                    "long": "help",
+                    "short": "h",
+                    "help": "Print help (see more with '--help')",
+                    "required": false,
+                    "action": "Help",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "version",
+                    "long": "version",
+                    "short": "V",
+                    "help": "Print version",
+                    "required": false,
+                    "action": "Version",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  }
+                ],
+                "subcommands": []
+              },
+              {
                 "name": "index",
                 "about": "Write an index bundle of a corpus and its periods: each file's footer, index tops and filter chunk hashes, which a node reading the files over the network keeps instead of fetching them. It goes next to the corpus's manifest, named by its hash, and the manifest lists it",
                 "usage": "Usage: leani archive generate index [OPTIONS] --corpus <CORPUS>",
@@ -4678,6 +4803,13 @@
                     "name": "logs",
                     "about": "Write a logs corpus from eraE: per era, each contract's logs grouped by their first topic, so a node answers `eth_getLogs` for named contracts from a few reads per era instead of every block's receipts. It covers the blocks of a state corpus's files, each block's hash checked against the corpus's",
                     "usage": "Usage: leani archive generate help logs",
+                    "arguments": [],
+                    "subcommands": []
+                  },
+                  {
+                    "name": "packs",
+                    "about": "Write the packs of a corpus to its `packs/` and list them in `packs.json`: files that hold every version of every key over a run of eras in key order, so a read of the state after any block takes a page or two of three files at most, where the eras take a walk",
+                    "usage": "Usage: leani archive generate help packs",
                     "arguments": [],
                     "subcommands": []
                   },
@@ -6521,6 +6653,13 @@
                     "name": "logs",
                     "about": "Write a logs corpus from eraE: per era, each contract's logs grouped by their first topic, so a node answers `eth_getLogs` for named contracts from a few reads per era instead of every block's receipts. It covers the blocks of a state corpus's files, each block's hash checked against the corpus's",
                     "usage": "Usage: leani archive help generate logs",
+                    "arguments": [],
+                    "subcommands": []
+                  },
+                  {
+                    "name": "packs",
+                    "about": "Write the packs of a corpus to its `packs/` and list them in `packs.json`: files that hold every version of every key over a run of eras in key order, so a read of the state after any block takes a page or two of three files at most, where the eras take a walk",
+                    "usage": "Usage: leani archive help generate packs",
                     "arguments": [],
                     "subcommands": []
                   },
@@ -9041,6 +9180,13 @@
                     "name": "logs",
                     "about": "Write a logs corpus from eraE: per era, each contract's logs grouped by their first topic, so a node answers `eth_getLogs` for named contracts from a few reads per era instead of every block's receipts. It covers the blocks of a state corpus's files, each block's hash checked against the corpus's",
                     "usage": "Usage: leani help archive generate logs",
+                    "arguments": [],
+                    "subcommands": []
+                  },
+                  {
+                    "name": "packs",
+                    "about": "Write the packs of a corpus to its `packs/` and list them in `packs.json`: files that hold every version of every key over a run of eras in key order, so a read of the state after any block takes a page or two of three files at most, where the eras take a walk",
+                    "usage": "Usage: leani help archive generate packs",
                     "arguments": [],
                     "subcommands": []
                   },

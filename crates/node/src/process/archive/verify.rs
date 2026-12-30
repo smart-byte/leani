@@ -30,10 +30,11 @@ enum Verified {
     Period,
     Addresses,
     Keys,
+    Pack,
 }
 
-/// Check the corpus at `corpus`, the periods at `periods` and the logs
-/// corpus at `logs` file by file, `jobs` at once, then the server `against`
+/// Check the corpus at `corpus` with its packs, the periods at `periods` and
+/// the logs corpus at `logs` file by file, `jobs` at once, then the server `against`
 /// names against them: `Exit::Failure` when one fails, each failure logged.
 pub(super) fn verify(
     corpus: &Path,
@@ -67,20 +68,8 @@ pub(super) fn verify_except(
 ) -> Result<Exit> {
     let manifest = read_corpus(corpus)?;
     let (mut files, skipped) = files_to_verify(corpus, periods, logs, &manifest, uploaded)?;
-    // A period is checked against the eras it spans, each with its sidecar,
-    // and the address index against all of its eras and a list of each.
-    let widest = |kind: fn(&Verified) -> bool| {
-        files
-            .iter()
-            .filter(|(_, _, verified)| kind(verified))
-            .map(|(_, listed, _)| spanned(&manifest, listed).len() as u64)
-            .max()
-            .unwrap_or(0)
-    };
-    let periods_wide = widest(|verified| matches!(verified, Verified::Period));
-    let index_wide = widest(|verified| matches!(verified, Verified::Addresses | Verified::Keys));
     largest_first(&mut files, &manifest);
-    raise_open_files(2 * (periods_wide + 1) * jobs.get() as u64 + 3 * index_wide + 64);
+    raise_open_files(open_at_once(&files, &manifest, jobs));
     let pruned_eras = pruned(corpus)?;
     let next = Mutex::new(files.iter());
     let failures = Mutex::new(Vec::new());
@@ -95,15 +84,28 @@ pub(super) fn verify_except(
                     else {
                         return;
                     };
-                    if let Err(error) = verify_file(
-                        corpus,
-                        directory,
-                        listed,
-                        *verified,
-                        &manifest,
-                        &pruned_eras,
-                        jobs,
-                    ) {
+                    let checked = if let Verified::Pack = verified {
+                        let share = threads(None).get() / jobs;
+                        super::packs::verify_pack(
+                            corpus,
+                            periods,
+                            listed,
+                            &manifest,
+                            &pruned_eras,
+                            NonZeroUsize::new(share).unwrap_or(NonZeroUsize::MIN),
+                        )
+                    } else {
+                        verify_file(
+                            corpus,
+                            directory,
+                            listed,
+                            *verified,
+                            &manifest,
+                            &pruned_eras,
+                            jobs,
+                        )
+                    };
+                    if let Err(error) = checked {
                         failures
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
@@ -178,8 +180,8 @@ fn changed_bundles(corpus: &Path, manifest: &Manifest, uploaded: &BTreeSet<Strin
 /// A listed file to check: its directory, its listing and its check.
 type ToVerify = (PathBuf, ManifestFile, Verified);
 
-/// The files the corpus, `periods` and `logs` list but the pruned ones and
-/// those whose published names `uploaded` holds, and how many those are.
+/// The files the corpus, its packs, `periods` and `logs` list but the pruned
+/// ones and those whose published names `uploaded` holds, and how many those are.
 fn files_to_verify(
     corpus: &Path,
     periods: Option<&Path>,
@@ -229,6 +231,16 @@ fn files_to_verify(
                 .map(|file| (directory.to_owned(), file, Verified::Logs)),
         );
     }
+    let packs = corpus.join(leani_archive::PACKS_DIRECTORY);
+    if let Some(listed) = super::packs::listed_packs(corpus)? {
+        listed.check_corpus(manifest.chain_id, &manifest.files)?;
+        files.extend(
+            listed
+                .files
+                .into_iter()
+                .map(|file| (packs.clone(), file, Verified::Pack)),
+        );
+    }
     // Pruned files were checked before they were uploaded and removed.
     let mut gone = BTreeMap::new();
     for directory in [Some(corpus), periods, logs].into_iter().flatten() {
@@ -240,6 +252,7 @@ fn files_to_verify(
             Verified::Era => "",
             Verified::Period | Verified::Addresses | Verified::Keys => "periods/",
             Verified::Logs => "logs/",
+            Verified::Pack => "packs/",
         };
         !file
             .names()
@@ -252,6 +265,29 @@ fn files_to_verify(
     Ok((files, skipped))
 }
 
+/// The most files checking `files` keeps open, `jobs` of them at once.
+fn open_at_once(files: &[ToVerify], manifest: &Manifest, jobs: NonZeroUsize) -> u64 {
+    // A period is checked against the eras it spans, each with its sidecar,
+    // and the address index against all of its eras and a list of each.
+    let widest = |kind: fn(&Verified) -> bool| {
+        files
+            .iter()
+            .filter(|(_, _, verified)| kind(verified))
+            .map(|(_, listed, _)| spanned(manifest, listed).len() as u64)
+            .max()
+            .unwrap_or(0)
+    };
+    let periods_wide = widest(|verified| matches!(verified, Verified::Period));
+    let index_wide = widest(|verified| matches!(verified, Verified::Addresses | Verified::Keys));
+    // No two packs span an era, so all of them at once is the most.
+    let packs: u64 = files
+        .iter()
+        .filter(|(_, _, verified)| matches!(verified, Verified::Pack))
+        .map(|(_, listed, _)| super::packs::open_files(spanned(manifest, listed).len() as u64))
+        .sum();
+    2 * (periods_wide + 1) * jobs.get() as u64 + 3 * index_wide + packs + 64
+}
+
 /// Order `files` for checking with the longest checks first, a period's or
 /// base's against the eras it spans, so the others fill in around them
 /// instead of trailing them.
@@ -261,7 +297,7 @@ fn largest_first(files: &mut [(PathBuf, ManifestFile, Verified)], manifest: &Man
             Verified::Period | Verified::Addresses | Verified::Keys => spanned(manifest, listed)
                 .iter()
                 .fold(0_u64, |bytes, era| bytes.saturating_add(era.bytes)),
-            Verified::Era | Verified::Logs => 0,
+            Verified::Era | Verified::Logs | Verified::Pack => 0,
         };
         std::cmp::Reverse(listed.bytes.saturating_add(spanned))
     });
@@ -318,6 +354,19 @@ fn verify_index(
     Ok(())
 }
 
+/// Check that the file `name` in `directory` is of the size its listing
+/// names.
+pub(super) fn sized(directory: &Path, name: &str, bytes: u64) -> Result<()> {
+    let size = fs::metadata(directory.join(name))
+        .with_context(|| format!("read {name}"))?
+        .len();
+    ensure!(
+        size == bytes,
+        "{name} is {size} bytes, not the {bytes} its listing names"
+    );
+    Ok(())
+}
+
 /// Check the file `listed` names in `directory` as `verified`, against the
 /// corpus `manifest` in `corpus`: a period against the eras it was
 /// compacted from, a base against the state root of its head and the eras
@@ -333,22 +382,12 @@ fn verify_file(
     pruned_eras: &BTreeSet<String>,
     jobs: NonZeroUsize,
 ) -> Result<()> {
-    let sized = |name: &str, bytes: u64| -> Result<()> {
-        let size = fs::metadata(directory.join(name))
-            .with_context(|| format!("read {name}"))?
-            .len();
-        ensure!(
-            size == bytes,
-            "{name} is {size} bytes, not the {bytes} its listing names"
-        );
-        Ok(())
-    };
-    sized(&listed.name, listed.bytes)?;
+    sized(directory, &listed.name, listed.bytes)?;
     if let Some(sidecar) = &listed.sidecar {
-        sized(&sidecar.name, sidecar.bytes)?;
+        sized(directory, &sidecar.name, sidecar.bytes)?;
     }
     if let Some(reads) = &listed.reads {
-        sized(&reads.name, reads.bytes)?;
+        sized(directory, &reads.name, reads.bytes)?;
     }
     let spanned = spanned(manifest, listed);
     let open = |files: &[&ManifestFile]| {
@@ -379,7 +418,9 @@ fn verify_file(
     let listing = match verified {
         Verified::Era => Listing::Corpus,
         Verified::Logs => Listing::Logs,
-        Verified::Period | Verified::Addresses | Verified::Keys => Listing::Periods,
+        Verified::Period | Verified::Addresses | Verified::Keys | Verified::Pack => {
+            Listing::Periods
+        }
     };
     let file = EraFile::open_local(directory, listed, listing, manifest.chain_id)?;
     file.verify()?;
@@ -441,7 +482,7 @@ fn verify_file(
 /// # Errors
 ///
 /// Returns an error when an era is gone that no prune noted.
-fn prune_took(
+pub(super) fn prune_took(
     corpus: &Path,
     eras: &[&ManifestFile],
     pruned_eras: &BTreeSet<String>,
@@ -549,7 +590,7 @@ pub(super) fn verify_against(
 
 /// The corpus files of `manifest` within the blocks `listed` spans: the
 /// eras a period, base or address index was derived from.
-fn spanned<'a>(manifest: &'a Manifest, listed: &ManifestFile) -> Vec<&'a ManifestFile> {
+pub(super) fn spanned<'a>(manifest: &'a Manifest, listed: &ManifestFile) -> Vec<&'a ManifestFile> {
     manifest
         .files
         .iter()
@@ -562,7 +603,7 @@ fn spanned<'a>(manifest: &'a Manifest, listed: &ManifestFile) -> Vec<&'a Manifes
 /// The hash `manifest` names for the block before `number`: the last hash
 /// of the file or base ending there, zero before block 0, or `None` where
 /// the corpus names none.
-fn parent_of(manifest: &Manifest, number: u64) -> Option<B256> {
+pub(super) fn parent_of(manifest: &Manifest, number: u64) -> Option<B256> {
     let Some(before) = number.checked_sub(1) else {
         return Some(B256::ZERO);
     };
@@ -578,4 +619,48 @@ fn parent_of(manifest: &Manifest, number: u64) -> Option<B256> {
                 .filter(|base| base.last_block == before)
                 .map(|base| base.last_hash)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listed(first_era: u64, end: u64) -> ManifestFile {
+        ManifestFile {
+            name: format!("{first_era}-{end}"),
+            first_block: first_era * 8_192,
+            last_block: end * 8_192 - 1,
+            last_hash: B256::ZERO,
+            bytes: 1,
+            root: B256::ZERO,
+            content_root: None,
+            sidecar: None,
+            reads: None,
+        }
+    }
+
+    #[test]
+    fn packs_checked_at_once_have_room_for_all_their_eras() {
+        let manifest = Manifest {
+            format: leani_retro_bal::FORMAT.to_owned(),
+            chain_id: 1,
+            sequence: 1,
+            piece_bytes: None,
+            bundles: Vec::new(),
+            base: None,
+            anchor: None,
+            owners: Vec::new(),
+            contracts: Vec::new(),
+            files: (0..60).map(|era| listed(era, era + 1)).collect(),
+        };
+        let packs: Vec<ToVerify> = [(0, 30), (30, 50), (50, 60)]
+            .map(|(first, end)| (PathBuf::new(), listed(first, end), Verified::Pack))
+            .into();
+        let jobs = NonZeroUsize::new(3).expect("jobs");
+        let room = open_at_once(&packs, &manifest, jobs);
+        assert!(
+            room >= 2 * 60,
+            "each era and its sidecar stay open, not {room}"
+        );
+    }
 }
