@@ -22,7 +22,7 @@ use evm2::{
 use futures::{StreamExt as _, TryStreamExt as _};
 use leani_archive::{Archive, ArchiveError, At, ChangeValue, Changed, Field, Located, Stop};
 use leani_primitives::{
-    BlockFrame, BlockHash, BlockNumber, BlockRange, Capability, CapabilitySet, TransactionHash,
+    BlockHash, BlockNumber, BlockRange, Capability, CapabilitySet, TransactionHash,
 };
 use leani_retro_bal::Generations;
 use leani_source_api::FilterSet;
@@ -286,7 +286,7 @@ pub(crate) async fn locate_block(
     state: &RpcState,
     hash: BlockHash,
     required: CapabilitySet,
-) -> Result<Option<BlockFrame>, RpcError> {
+) -> Result<Option<Arc<crate::Block>>, RpcError> {
     for located in locate(state, B256::from(*hash.as_array())).await? {
         let Located::Block { block } = located else {
             continue;
@@ -311,7 +311,7 @@ pub(crate) async fn locate_transaction(
     state: &RpcState,
     hash: TransactionHash,
     required: CapabilitySet,
-) -> Result<Option<(BlockFrame, usize)>, RpcError> {
+) -> Result<Option<(Arc<crate::Block>, usize)>, RpcError> {
     for located in locate(state, B256::from(*hash.as_array())).await? {
         let Located::Transaction { block, position } = located else {
             continue;

@@ -9,7 +9,7 @@ use std::{
 
 use alloy_primitives::{Address, U256};
 use leani_archive::{Archive, At, Changed};
-use leani_primitives::{BlockFrame, BlockHash, TransactionHash};
+use leani_primitives::{BlockHash, TransactionHash};
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
@@ -278,7 +278,7 @@ impl Node<'_> {
     async fn locate_tx_with_receipt(
         self,
         hash: &Value,
-    ) -> Result<Option<(TransactionHash, BlockFrame, usize)>, RpcError> {
+    ) -> Result<Option<(TransactionHash, Arc<crate::Block>, usize)>, RpcError> {
         let Some(text) = hash.as_str() else {
             return Ok(None);
         };
@@ -459,10 +459,7 @@ impl Node<'_> {
     /// `ots_getBlockDetails`: the block without its transactions, what it
     /// paid its miner and its uncles' miners, and the fees its transactions
     /// paid.
-    async fn block_details(
-        self,
-        frame: Option<leani_primitives::BlockFrame>,
-    ) -> Result<Value, RpcError> {
+    async fn block_details(self, frame: Option<Arc<crate::Block>>) -> Result<Value, RpcError> {
         let Some(frame) = frame else {
             return Ok(Value::Null);
         };

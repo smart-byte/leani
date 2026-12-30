@@ -50,6 +50,12 @@ record, and documented RPC contracts.
   receipt no longer recover those they do not answer with.
 - Blocks read from eraE are decoded and checked side by side on several
   threads, where a backfill decoded one after the other.
+- A node keeps the blocks it read from history for JSON-RPC lately in memory,
+  up to 128 MiB, with their transactions decoded and the senders recovered so
+  far. The same block, its receipts, its transactions or its header asked
+  again by number no longer read it from its source, and requests that ask
+  for one block at once read it once. `eth_feeHistory` keeps what it read of
+  each block, a few kilobytes, in up to 32 MiB each for HTTP and WebSocket.
 - An archive node warns once a release is older than an hour, down from three
   days, and when its archive ends more than 64 blocks before the newest
   finalized block. Either warning repeats once an hour while it holds, where

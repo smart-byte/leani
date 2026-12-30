@@ -9,7 +9,7 @@ use alloy_consensus::{
     EthereumTxEnvelope, Header as ConsensusHeader, Transaction as _, TxEip4844,
     transaction::Recovered,
 };
-use alloy_eips::{BlockNumHash, eip2718::Decodable2718 as _};
+use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B256, Log, U256};
 use alloy_rpc_types_eth::TransactionInfo;
 use alloy_rpc_types_trace::{
@@ -35,7 +35,7 @@ use evm2_inspectors::tracing::{
     TracingInspector, TracingInspectorConfig, parity::populate_state_diff,
 };
 use leani_archive::{Archive, Stop};
-use leani_primitives::{BlockFrame, BlockNumber, Capability, CapabilitySet, TransactionHash};
+use leani_primitives::{BlockNumber, Capability, CapabilitySet, TransactionHash};
 use serde_json::{Value, json};
 
 use crate::{
@@ -405,7 +405,7 @@ async fn block_transactions(
     state: &RpcState,
     number: BlockNumber,
     logs: bool,
-) -> Result<(BlockFrame, Vec<BlockPlace>), RpcError> {
+) -> Result<(Arc<crate::Block>, Vec<BlockPlace>), RpcError> {
     let required = CapabilitySet::of(Capability::Header)
         .with(Capability::Transactions)
         .with(Capability::Withdrawals);
@@ -420,21 +420,19 @@ async fn block_transactions(
     )
     .await?
     .ok_or_else(|| RpcError::data_unavailable_reason("block_not_retained"))?;
-    let transactions = crate::complete(&frame.transactions, "complete_transactions_not_retained")?
-        .iter()
-        .enumerate()
-        .map(|(position, transaction)| {
-            let encoded = transaction.encoded.as_deref().ok_or_else(|| {
-                RpcError::data_unavailable_reason("canonical_transaction_not_retained")
-            })?;
-            let decoded = BlockTransaction::decode_2718_exact(encoded).map_err(|_| {
-                RpcError::data_unavailable_reason("canonical_transaction_is_invalid")
-            })?;
-            let signer = crate::canonical_signer(&decoded)?;
-            Ok((position, decoded, signer))
-        })
-        .collect::<Result<Vec<_>, RpcError>>()?;
-    Ok((frame, transactions))
+    let read = move || {
+        let transactions =
+            crate::complete(&frame.transactions, "complete_transactions_not_retained")?;
+        frame.recover_signers();
+        let transactions = (0..transactions.len())
+            .map(|position| {
+                let transaction = frame.transaction(position)?.clone();
+                Ok((position, transaction, frame.signer(position)?))
+            })
+            .collect::<Result<Vec<_>, RpcError>>()?;
+        Ok((frame, transactions))
+    };
+    crate::archive::blocking(move |_| read()).await
 }
 
 /// The trace of each of `places`, transactions of `archive`'s block `number`,
