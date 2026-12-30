@@ -1067,9 +1067,10 @@ pub(crate) async fn storage_at(state: &RpcState, params: Option<Value>) -> Resul
     Ok(Value::String(value))
 }
 
-/// `eth_getProof` at a block whose state root consensus attested: the proof
-/// peers or endpoints served, passed on once it checks out against that root.
-/// `latest` is the newest attested block while the head is not attested.
+/// `eth_getProof` at a block the archive keeps proofs of, else at a retained
+/// one whose state root consensus attested: the proof peers or endpoints
+/// served, passed on once it checks out against that root. `latest` is the
+/// newest attested block while the head is not attested.
 pub(crate) async fn get_proof(state: &RpcState, params: Option<Value>) -> Result<Value, RpcError> {
     let values = params
         .as_ref()
@@ -1092,7 +1093,38 @@ pub(crate) async fn get_proof(state: &RpcState, params: Option<Value>) -> Result
         .collect::<Result<Vec<_>, _>>()?;
     let selector = parse_state_selector(&values[2])?;
     let latest = matches!(selector, BlockSelector::Latest);
-    let (mut number, mut expected) = state_block_number(state, selector).await?;
+    let (number, expected) = state_block_number(state, selector).await?;
+    let address = address.into();
+    let mut response = match crate::archive::proof(state, address, &keys, number).await? {
+        Some(response) => {
+            if let Some(hash) = expected {
+                ensure_canonical(state, number, hash).await?;
+            }
+            response
+        }
+        None => retained_proof(state, address, &keys, number, expected, latest).await?,
+    };
+    // Each key as the caller spelled it, as Geth answers.
+    for (entry, key) in response.storage_proof.iter_mut().zip(spelled) {
+        if let Ok(key) = serde_json::from_value(key.clone()) {
+            entry.key = key;
+        }
+    }
+    serde_json::to_value(response)
+        .map_err(|_| RpcError::data_unavailable_reason("state_proof_unavailable"))
+}
+
+/// A peer's or endpoint's proof of `address` and `keys` at block `number`,
+/// one the node retains, which must hash to `expected`; at `latest` that of
+/// the newest attested block while the head is not attested.
+async fn retained_proof(
+    state: &RpcState,
+    address: AlloyAddress,
+    keys: &[B256],
+    mut number: BlockNumber,
+    mut expected: Option<B256>,
+    latest: bool,
+) -> Result<EIP1186AccountProofResponse, RpcError> {
     if !state.config.state.proves() {
         return Err(RpcError::data_unavailable_reason("state_not_indexed"));
     }
@@ -1111,19 +1143,12 @@ pub(crate) async fn get_proof(state: &RpcState, params: Option<Value>) -> Result
     if !block.attested {
         return Err(RpcError::data_unavailable_reason("state_proof_unavailable"));
     }
-    let (mut response, _) = proof(state, address.into(), &keys, &block)
+    let (response, _) = proof(state, address, keys, &block)
         .await
         .ok_or_else(|| RpcError::data_unavailable_reason("state_proof_unavailable"))?;
-    // Each key as the caller spelled it, as Geth answers.
-    for (entry, key) in response.storage_proof.iter_mut().zip(spelled) {
-        if let Ok(key) = serde_json::from_value(key.clone()) {
-            entry.key = key;
-        }
-    }
     // The proof proves the frame's block, which must still be canonical.
     ensure_canonical(state, number, block.hash).await?;
-    serde_json::to_value(response)
-        .map_err(|_| RpcError::data_unavailable_reason("state_proof_unavailable"))
+    Ok(response)
 }
 
 /// `eth_getBlockAccessList` and, with `raw`, `eth_getBlockAccessListRaw`:

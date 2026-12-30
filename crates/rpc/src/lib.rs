@@ -3200,14 +3200,19 @@ fn capabilities(state: &RpcState) -> Value {
             ),
         );
     }
-    // Only a peer's or an endpoint's trie nodes make a proof: the index and
-    // the archive hold values.
+    // The index and an archive's other files hold values alone: a proof takes
+    // the trie nodes of a peer, an endpoint or an archive's state proofs.
+    let archived =
+        (state.config.state.archive.as_ref()).is_some_and(|archive| archive.current().has_proofs());
     methods.insert(
         "eth_getProof".to_owned(),
-        if state.config.state.proves() {
-            json!({"supported": true, "coverage": "proven_retained_blocks"})
-        } else {
-            json!({"supported": false, "reason": "evm_state_unavailable"})
+        match (state.config.state.proves(), archived) {
+            (true, true) => {
+                json!({"supported": true, "coverage": "archived_and_proven_retained_blocks"})
+            }
+            (true, false) => json!({"supported": true, "coverage": "proven_retained_blocks"}),
+            (false, true) => json!({"supported": true, "coverage": "archived"}),
+            (false, false) => json!({"supported": false, "reason": "evm_state_unavailable"}),
         },
     );
     methods.insert(
@@ -12382,6 +12387,142 @@ mod tests {
         for (request, answer) in alone.iter().zip(&answers) {
             assert_eq!(&ask(&without, request).await, answer, "{request:?}");
         }
+    }
+
+    /// `eth_getProof` at a block the archive keeps proofs of needs no peer:
+    /// what an account and its slots hold, or that there are none, leads to
+    /// the state root of the archive's header, or is not answered.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn eth_get_proof_answers_from_the_archives_own_files() {
+        use alloy_primitives::{Address, Bytes};
+        use alloy_rpc_types_eth::EIP1186AccountProofResponse;
+        use alloy_trie::{Nibbles, TrieAccount, proof::verify_proof, root};
+        use leani_archive::{
+            Archive, BLOCKS_PER_ERA, PACKS_DIRECTORY, STATE_PROOFS_DIRECTORY, STATE_PROOFS_FORMAT,
+            STATE_PROOFS_MANIFEST, StateProofs,
+        };
+        use leani_primitives::{
+            StateDiff,
+            alloy::eip7928::{
+                AccountChanges, BalanceChange, BlockAccessIndex, SlotChanges, StorageChange,
+            },
+        };
+        use leani_retro_bal::{CorpusWriter, PackFile, PackSource, RetroBlock, build_proofs};
+
+        const SEPOLIA: u64 = 11_155_111;
+        const WRITTEN: u64 = 4_000;
+        const OTHER: u64 = 5_000;
+        const SLOT: B256 = B256::with_last_byte(3);
+        let (state, _store, directory) = test_state_and_store().await;
+        let holder = Address::repeat_byte(0x10);
+        let account = |number: u64| TrieAccount {
+            balance: U256::from(number + 1),
+            storage_root: root::storage_root_unhashed(
+                (number >= WRITTEN).then_some((SLOT, U256::from(9))),
+            ),
+            ..TrieAccount::default()
+        };
+        let state_root = |number| root::state_root_unhashed([(holder, account(number))]);
+
+        let corpus = directory.path().join("corpus");
+        let none = std::collections::BTreeSet::new();
+        let mut writer =
+            CorpusWriter::open(&corpus, "sepolia", SEPOLIA, &none, &none, 0).expect("writer");
+        let hash = |number: u64| BlockHash::new(B256::from(U256::from(number + 1)).0);
+        for number in 0..BLOCKS_PER_ERA + 2 {
+            let at = BlockAccessIndex(1);
+            let mut changes = AccountChanges::new(holder);
+            changes.balance_changes = vec![BalanceChange::new(at, U256::from(number + 1))];
+            if number == WRITTEN {
+                let written = vec![StorageChange::new(at, U256::from(9))];
+                changes.storage_changes = vec![SlotChanges::new(SLOT.into(), written)];
+            }
+            writer
+                .push(&RetroBlock {
+                    number,
+                    hash: hash(number),
+                    parent_hash: number.checked_sub(1).map_or(BlockHash::ZERO, hash),
+                    timestamp: range_header(number).timestamp,
+                    state_root: state_root(number + u64::from(number == OTHER)).into(),
+                    diffs: vec![StateDiff::retro_account(changes, &[])],
+                })
+                .expect("push");
+        }
+        writer.flush().expect("flush");
+        pack_corpus(&corpus, range_header);
+        let packs = leani_archive::Packs::read(&corpus.join(PACKS_DIRECTORY)).expect("packs");
+        let pack = &packs.files[0];
+        let pack = PackFile::open_local(&corpus.join(PACKS_DIRECTORY), pack, SEPOLIA);
+        let proofs = corpus.join(STATE_PROOFS_DIRECTORY);
+        std::fs::create_dir(&proofs).expect("directory");
+        let sources = [PackSource::Pack(&pack.expect("pack"))];
+        let mut header = |number| Ok(Some(state_root(number)));
+        let file = build_proofs(&sources, &mut header, &proofs, "proofs", 1).expect("proofs");
+        let format = STATE_PROOFS_FORMAT.to_owned();
+        let listing = serde_json::to_vec(&StateProofs { format, file }).expect("json");
+        std::fs::write(proofs.join(STATE_PROOFS_MANIFEST), listing).expect("listing");
+
+        let archive = Arc::new(Archive::open(&corpus).expect("archive"));
+        let router = configured_router(state, false, move |config| {
+            config.chain_id = ChainId(SEPOLIA);
+            config.state.archive = Some(archive.into());
+        });
+        let prove = |address: Address, number: u64| {
+            let params = json!([address, ["0x3", "0x4"], format!("{number:#x}")]);
+            let router = router.clone();
+            async move { call(router, rpc_call("eth_getProof", params)).await.1 }
+        };
+        let proven = |root, key: B256, leaf: Option<Vec<u8>>, nodes: &[Bytes]| {
+            let path = Nibbles::unpack(alloy_primitives::keccak256(key));
+            verify_proof(root, path, leaf, nodes).expect("a proof of the slot");
+        };
+        for number in [0, WRITTEN - 1, WRITTEN, BLOCKS_PER_ERA - 1] {
+            let body = prove(holder, number).await.expect("body");
+            assert_eq!(body["result"]["storageProof"][0]["key"], "0x3", "{body}");
+            let answer: EIP1186AccountProofResponse =
+                serde_json::from_value(body["result"].clone()).expect("a proof");
+            let held = account(number);
+            assert_eq!(
+                (answer.balance, answer.nonce, answer.code_hash),
+                (held.balance, held.nonce, held.code_hash)
+            );
+            assert_eq!(answer.storage_hash, held.storage_root);
+            let path = Nibbles::unpack(alloy_primitives::keccak256(holder));
+            let leaf = Some(alloy_rlp::encode(held));
+            verify_proof(state_root(number), path, leaf, &answer.account_proof)
+                .expect("a proof of the account");
+            let [slot, empty] = &answer.storage_proof[..] else {
+                panic!("{body}");
+            };
+            let value = U256::from(if number < WRITTEN { 0 } else { 9 });
+            assert_eq!((slot.value, empty.value), (value, U256::ZERO));
+            let leaf = (number >= WRITTEN).then(|| alloy_rlp::encode(value));
+            proven(held.storage_root, SLOT, leaf, &slot.proof);
+            let other = B256::with_last_byte(4);
+            proven(held.storage_root, other, None, &empty.proof);
+
+            let body = prove(Address::ZERO, number).await.expect("body");
+            let answer: EIP1186AccountProofResponse =
+                serde_json::from_value(body["result"].clone()).expect("a proof");
+            assert_eq!(answer.balance, U256::ZERO);
+            assert_eq!((answer.code_hash, answer.storage_hash), Default::default());
+            let path = Nibbles::unpack(alloy_primitives::keccak256(Address::ZERO));
+            verify_proof(state_root(number), path, None, &answer.account_proof)
+                .expect("a proof of no account");
+        }
+        assert_unavailable(prove(holder, BLOCKS_PER_ERA).await, "state_not_indexed");
+        let refused = prove(holder, OTHER).await.expect("body");
+        assert_eq!(
+            refused["error"]["data"]["reason"], "archive_read_failed",
+            "{refused}"
+        );
+        let asked = rpc_call("leani_getCapabilities", json!([]));
+        let capabilities = call(router.clone(), asked).await.1.expect("body");
+        assert_eq!(
+            capabilities["result"]["methods"]["eth_getProof"],
+            json!({"supported": true, "coverage": "archived"})
+        );
     }
 
     /// A history source's block at or below the archive's last block counts

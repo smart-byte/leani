@@ -5,7 +5,7 @@
 
 use std::{
     cell::RefCell,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     hash::{BuildHasher, BuildHasherDefault, DefaultHasher},
     ops::{Range, RangeInclusive},
     path::{Path, PathBuf},
@@ -969,6 +969,29 @@ impl PackSet {
                 window.listed.file.name
             ))
         })
+    }
+
+    /// Every slot of `address` that is not zero after `block`, in no order,
+    /// read past what is kept in memory.
+    pub(crate) fn storage_of(
+        &self,
+        address: Address,
+        block: u64,
+    ) -> Result<Vec<(B256, U256)>, ArchiveError> {
+        let slots = state_key(address, Field::Storage([0; 32]))..=*keys_of(address).end();
+        let mut held = HashMap::new();
+        // Oldest first: what a later pack has of a slot takes its place.
+        for window in &self.windows[self.spanned(block)] {
+            Stop::check_current()?;
+            let pack = self.pack(window)?;
+            let place = pack.place(block.min(pack.last_block())).unwrap_or(0);
+            for (key, value) in pack.values_at(&slots, place)? {
+                let slot = key.slot().unwrap_or_default();
+                held.insert(slot, U256::from_be_bytes(word(&value)?));
+            }
+        }
+        held.retain(|_, value| !value.is_zero());
+        Ok(held.into_iter().collect())
     }
 
     /// Bring the pages that answer `keys` at `at`, a block's own changes
