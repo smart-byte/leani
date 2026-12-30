@@ -289,7 +289,9 @@ impl<K: Copy + Eq + Hash, V: Clone> Generations<K, V> {
         drop(self.add(slot, record));
     }
 
-    fn promote(&mut self, slot: &K) -> (Option<V>, Option<HashMap<K, V>>) {
+    /// As [`Self::get`], with the generation that makes way, if one does, for
+    /// the caller to free once it has let go of the lock.
+    pub fn promote(&mut self, slot: &K) -> (Option<V>, Option<HashMap<K, V>>) {
         if let Some(record) = self.young.get(slot) {
             return (Some(record.clone()), None);
         }
@@ -300,10 +302,11 @@ impl<K: Copy + Eq + Hash, V: Clone> Generations<K, V> {
         (Some(record), dropped)
     }
 
-    /// Add `record`, and hand back the generation that makes way, for the
-    /// caller to free once it has let go of the lock: a generation of parsed
-    /// units is millions of allocations.
-    fn add(&mut self, slot: K, record: V) -> Option<HashMap<K, V>> {
+    /// As [`Self::insert`], with the generation that makes way, for the caller
+    /// to free once it has let go of the lock: a generation may be millions of
+    /// allocations. `None` when none does, also for a value too large to
+    /// cache.
+    pub fn add(&mut self, slot: K, record: V) -> Option<HashMap<K, V>> {
         let bytes = (self.charge)(&record).max(1);
         if bytes > self.half {
             return None;

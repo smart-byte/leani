@@ -5,21 +5,21 @@
 //! `eth_maxPriorityFeePerGas` suggest fees from recent tips, as Geth's oracle
 //! does.
 
+use std::sync::{Arc, Mutex, PoisonError};
+
 use alloy_consensus::{
-    Header as ConsensusHeader, Transaction as _, TxEnvelope, transaction::SignerRecoverable as _,
+    Header as ConsensusHeader, Transaction as _, transaction::SignerRecoverable as _,
 };
-use alloy_eips::{
-    eip1559::{BaseFeeParams, INITIAL_BASE_FEE},
-    eip2718::Decodable2718 as _,
-};
+use alloy_eips::eip1559::{BaseFeeParams, INITIAL_BASE_FEE};
 use futures::StreamExt as _;
 use leani_primitives::{
-    BlockFrame, BlockHash, BlockNumber, Capability, CapabilitySet, SLOT_SECONDS,
+    BlockHash, BlockNumber, Capability, CapabilitySet, SLOT_SECONDS, TransactionEnvelope,
 };
+use leani_retro_bal::Generations;
 use reth_chainspec::{EthChainSpec as _, EthereumHardforks as _};
 use serde_json::{Value, json};
 
-use crate::{BlockSelector, RpcError, RpcState};
+use crate::{Block, BlockSelector, RpcError, RpcState, trace::BlockTransaction};
 
 /// Blocks one answer covers at most, as Geth caps it.
 const MAX_BLOCKS: u64 = 1_024;
@@ -65,14 +65,16 @@ pub(crate) async fn suggested_fees(state: &RpcState) -> Result<(u128, u64), RpcE
             }
             break;
         };
+        let frame = Block::from(frame);
         let header = crate::decode_header(&frame)?;
         let base_fee = header.base_fee_per_gas.unwrap_or_default();
         head_base_fee.get_or_insert(base_fee);
         let mut tips = Vec::new();
-        for transaction in
-            crate::complete(&frame.transactions, "complete_transactions_not_retained")?
+        for listed in crate::complete(&frame.transactions, "complete_transactions_not_retained")?
+            .iter()
+            .enumerate()
         {
-            if let Some(decoded) = decoded(transaction)? {
+            if let Some(decoded) = decoded(&frame, listed)? {
                 tips.push((
                     decoded.effective_tip_per_gas(base_fee).unwrap_or_default(),
                     decoded,
@@ -158,8 +160,8 @@ pub(crate) async fn suggested_fees_at(
     };
     let mut prices = Vec::new();
     if let Ok(transactions) = crate::complete(&frame.transactions, "") {
-        for raw in transactions {
-            if let Some(decoded) = decoded(raw)? {
+        for listed in transactions.iter().enumerate() {
+            if let Some(decoded) = decoded(&frame, listed)? {
                 prices.push(decoded.max_fee_per_gas());
             }
         }
@@ -218,6 +220,104 @@ fn parse_request(params: Option<&Value>) -> Result<(u64, BlockSelector, Vec<f64>
     ))
 }
 
+/// What a fee history says of a block, a few kilobytes of a block that takes
+/// hundreds.
+#[derive(Debug)]
+struct BlockFees {
+    hash: BlockHash,
+    header: ConsensusHeader,
+    /// The tip each transaction paid and the gas it used, lowest tip first;
+    /// `None` from a request for no rewards.
+    tips: Option<Vec<(u128, u64)>>,
+}
+
+/// The fees of blocks answered lately, by the hash that fixes them.
+#[derive(Debug)]
+pub(crate) struct KeptFees(Mutex<Generations<BlockHash, Arc<BlockFees>>>);
+
+/// What [`KeptFees`] takes at most: some answers of [`MAX_BLOCKS`].
+const KEPT_FEES_BYTES: u64 = 32 << 20;
+
+impl Default for KeptFees {
+    fn default() -> Self {
+        Self(Mutex::new(Generations::new(KEPT_FEES_BYTES, |fees| {
+            let tips = fees.tips.as_deref().map_or(0, size_of_val);
+            (size_of::<BlockFees>() + tips + fees.header.extra_data.len()) as u64
+        })))
+    }
+}
+
+impl KeptFees {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Generations<BlockHash, Arc<BlockFees>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The fees of the block that hashes to `hash`, if they have the tips
+    /// `rewards` asks for.
+    fn of(&self, hash: &BlockHash, rewards: bool) -> Option<Arc<BlockFees>> {
+        let (fees, dropped) = self.lock().promote(hash);
+        drop(dropped);
+        fees.filter(|fees| fees.tips.is_some() || !rewards)
+    }
+
+    fn keep(&self, fees: Arc<BlockFees>) {
+        let dropped = self.lock().add(fees.hash, fees);
+        drop(dropped);
+    }
+}
+
+/// The hash of canonical block `number` without reading the block: the
+/// store's, unless the archive holds another block at the height of one not
+/// finalized, or the archive's. `None` when neither names one or either
+/// fails, which the read of the block then tells.
+async fn canonical_hash(state: &RpcState, number: BlockNumber) -> Option<BlockHash> {
+    let known = state
+        .store
+        .canonical_block(state.config.chain_id, number)
+        .await
+        .ok()?;
+    if let Some((block, finality)) = known
+        && crate::archived_as(state, block, finality).await.ok()?
+    {
+        return Some(block.hash);
+    }
+    let archived = crate::archive::block_hash(state, number).await.ok()??;
+    Some(BlockHash::new(archived.0))
+}
+
+/// The fees of block `number`, with its tips when `rewards` asks for them.
+async fn block_fees(
+    state: &RpcState,
+    number: BlockNumber,
+    rewards: bool,
+) -> Result<Arc<BlockFees>, RpcError> {
+    if let Some(hash) = canonical_hash(state, number).await
+        && let Some(fees) = state.fees.of(&hash, rewards)
+    {
+        return Ok(fees);
+    }
+    // Rewards need each transaction's tip and gas; the rest is the header's.
+    let required = if rewards {
+        crate::rpc_body_capabilities().with(Capability::Receipts)
+    } else {
+        CapabilitySet::of(Capability::Header)
+    };
+    let frame = crate::resolve_canonical_frame(state, BlockSelector::Number(number), required)
+        .await?
+        .ok_or_else(|| RpcError::data_unavailable_reason("block_not_retained"))?;
+    let hash = frame.block.hash;
+    if let Some(fees) = state.fees.of(&hash, rewards) {
+        return Ok(fees);
+    }
+    let header = crate::decode_header(&frame)?;
+    let tips = rewards
+        .then(|| tips(&frame, header.base_fee_per_gas.unwrap_or_default()))
+        .transpose()?;
+    let fees = Arc::new(BlockFees { hash, header, tips });
+    state.fees.keep(fees.clone());
+    Ok(fees)
+}
+
 /// `eth_feeHistory(blockCount, newestBlock, rewardPercentiles)`.
 pub(crate) async fn eth_fee_history(
     state: &RpcState,
@@ -240,32 +340,28 @@ pub(crate) async fn eth_fee_history(
     }
     let oldest = newest.0.saturating_sub(count - 1);
     let chain = state.config.state.chain_spec.clone();
-    // Rewards need each transaction's tip and gas; the rest is the header's.
-    let required = if percentiles.is_empty() {
-        CapabilitySet::of(Capability::Header)
-    } else {
-        crate::rpc_body_capabilities().with(Capability::Receipts)
-    };
     let mut base_fees = Vec::new();
     let mut ratios = Vec::new();
     let mut blob_fees = Vec::new();
     let mut blob_ratios = Vec::new();
     let mut rewards = Vec::new();
-    let mut last = None;
-    let mut prior_hash = None;
-    let mut frames = futures::stream::iter(oldest..=newest.0)
-        .map(|number| async move {
-            let block = BlockSelector::Number(BlockNumber(number));
-            crate::resolve_canonical_frame(state, block, required)
-                .await?
-                .ok_or_else(|| RpcError::data_unavailable_reason("block_not_retained"))
-        })
+    let mut last: Option<Arc<BlockFees>> = None;
+    let with_rewards = !percentiles.is_empty();
+    let mut blocks = futures::stream::iter(oldest..=newest.0)
+        .map(|number| block_fees(state, BlockNumber(number), with_rewards))
         .buffered(BLOCKS_AT_ONCE);
-    while let Some(frame) = frames.next().await {
-        let frame = frame?;
-        continues(prior_hash, &frame)?;
-        prior_hash = Some(frame.block.hash);
-        let header = crate::decode_header(&frame)?;
+    while let Some(fees) = blocks.next().await {
+        let fees = fees?;
+        let header = &fees.header;
+        // A read that crosses a reorg mixes two branches.
+        if last
+            .as_ref()
+            .is_some_and(|prior| header.parent_hash.0 != prior.hash.0)
+        {
+            return Err(RpcError::data_unavailable_reason(
+                "recent_reorg_during_read",
+            ));
+        }
         let base_fee = header.base_fee_per_gas.unwrap_or_default();
         let blob_params = chain
             .as_ref()
@@ -283,17 +379,13 @@ pub(crate) async fn eth_fee_history(
             header.blob_gas_used.unwrap_or_default() as f64
                 / params.max_blob_gas_per_block().max(1) as f64
         }));
-        if !percentiles.is_empty() {
-            rewards.push(block_rewards(
-                &frame,
-                base_fee,
-                header.gas_used,
-                &percentiles,
-            )?);
+        if let Some(tips) = fees.tips.as_deref().filter(|_| with_rewards) {
+            rewards.push(block_rewards(tips, header.gas_used, &percentiles));
         }
-        last = Some(header);
+        last = Some(fees);
     }
-    let header = last.ok_or_else(|| RpcError::data_unavailable_reason("block_not_retained"))?;
+    let last = last.ok_or_else(|| RpcError::data_unavailable_reason("block_not_retained"))?;
+    let header = &last.header;
     // The block after London's parent, whose header names no base fee, is
     // London's first, at its initial base fee.
     let london_next = chain
@@ -305,7 +397,7 @@ pub(crate) async fn eth_fee_history(
             .or_else(|| london_next.then_some(INITIAL_BASE_FEE))
             .unwrap_or_default(),
     );
-    blob_fees.push(next_blob_fee(chain.as_deref(), &header).unwrap_or_default());
+    blob_fees.push(next_blob_fee(chain.as_deref(), header).unwrap_or_default());
     let mut answer = json!({
         "oldestBlock": crate::hex_quantity(oldest),
         "baseFeePerGas": base_fees.iter().map(|fee| crate::hex_quantity(*fee)).collect::<Vec<_>>(),
@@ -313,21 +405,10 @@ pub(crate) async fn eth_fee_history(
         "baseFeePerBlobGas": blob_fees.iter().map(|fee| format!("{fee:#x}")).collect::<Vec<_>>(),
         "blobGasUsedRatio": blob_ratios,
     });
-    if !percentiles.is_empty() {
+    if with_rewards {
         answer["reward"] = json!(rewards);
     }
     Ok(answer)
-}
-
-/// Refuses `frame` unless its parent is `prior`, the block read before it:
-/// a range read that crosses a reorg mixes two branches.
-fn continues(prior: Option<BlockHash>, frame: &BlockFrame) -> Result<(), RpcError> {
-    if prior.is_some_and(|hash| frame.block.parent_hash != hash) {
-        return Err(RpcError::data_unavailable_reason(
-            "recent_reorg_during_read",
-        ));
-    }
-    Ok(())
 }
 
 /// The blob base fee of the block after `header`. That block is one slot
@@ -342,32 +423,22 @@ fn next_blob_fee(
         .and_then(|params| header.next_block_blob_fee(params))
 }
 
-/// `transaction` decoded, or `None` for a type Ethereum's envelope does not
+/// The `transaction` that `frame` lists at `index`, decoded, or `None` for a type Ethereum's envelope does not
 /// know, such as a rollup's deposits and system transactions, which pay no
 /// tip.
-fn decoded(
-    transaction: &leani_primitives::TransactionEnvelope,
-) -> Result<Option<TxEnvelope>, RpcError> {
+fn decoded<'a>(
+    frame: &'a Block,
+    (index, transaction): (usize, &TransactionEnvelope),
+) -> Result<Option<&'a BlockTransaction>, RpcError> {
     if transaction.transaction_type > 4 {
         return Ok(None);
     }
-    let encoded = transaction
-        .encoded
-        .as_deref()
-        .ok_or_else(|| RpcError::data_unavailable_reason("canonical_transaction_not_retained"))?;
-    TxEnvelope::decode_2718_exact(encoded)
-        .map(Some)
-        .map_err(|_| RpcError::data_unavailable_reason("canonical_transaction_is_invalid"))
+    frame.transaction(index).map(Some)
 }
 
-/// The priority fees at `percentiles` of the block's gas: its transactions
-/// in order of the tip they paid, each counting its gas.
-fn block_rewards(
-    frame: &leani_primitives::BlockFrame,
-    base_fee: u64,
-    gas_used: u64,
-    percentiles: &[f64],
-) -> Result<Vec<String>, RpcError> {
+/// The tip each transaction of `frame` paid and the gas it used, lowest tip
+/// first.
+fn tips(frame: &Block, base_fee: u64) -> Result<Vec<(u128, u64)>, RpcError> {
     let transactions = crate::complete(&frame.transactions, "complete_transactions_not_retained")?;
     let receipts = crate::complete(&frame.receipts, "complete_receipts_not_retained")?;
     if transactions.len() != receipts.len() {
@@ -375,15 +446,13 @@ fn block_rewards(
             "transaction_receipt_count_mismatch",
         ));
     }
-    if transactions.is_empty() {
-        return Ok(percentiles.iter().map(|_| "0x0".to_owned()).collect());
-    }
     let mut paid = transactions
         .iter()
+        .enumerate()
         .zip(receipts)
-        .map(|(transaction, receipt)| {
+        .map(|(listed, receipt)| {
             Ok((
-                decoded(transaction)?
+                decoded(frame, listed)?
                     .and_then(|decoded| decoded.effective_tip_per_gas(base_fee))
                     .unwrap_or_default(),
                 receipt.gas_used.unwrap_or_default(),
@@ -391,8 +460,17 @@ fn block_rewards(
         })
         .collect::<Result<Vec<(u128, u64)>, RpcError>>()?;
     paid.sort_unstable_by_key(|(tip, _)| *tip);
+    Ok(paid)
+}
+
+/// The priority fees at `percentiles` of the block's gas: the transactions
+/// that `paid`, in order of their tips, each counting its gas.
+fn block_rewards(paid: &[(u128, u64)], gas_used: u64, percentiles: &[f64]) -> Vec<String> {
+    let Some((_, first)) = paid.first() else {
+        return percentiles.iter().map(|_| "0x0".to_owned()).collect();
+    };
     let mut rewards = Vec::with_capacity(percentiles.len());
-    let (mut at, mut sum) = (0, paid[0].1);
+    let (mut at, mut sum) = (0, *first);
     for percentile in percentiles {
         #[allow(
             clippy::cast_precision_loss,
@@ -406,7 +484,7 @@ fn block_rewards(
         }
         rewards.push(format!("{:#x}", paid[at].0));
     }
-    Ok(rewards)
+    rewards
 }
 
 #[cfg(test)]
@@ -443,7 +521,7 @@ mod tests {
                 size_bytes: None,
             }]);
         frame.receipts = leani_primitives::Material::Complete(Vec::new());
-        assert!(block_rewards(&frame, 0, 21_000, &[50.0]).is_err());
+        assert!(tips(&frame.into(), 0).is_err());
     }
 
     /// The next block's blob base fee follows the blob parameters in force at
@@ -485,6 +563,75 @@ mod tests {
             json!(format!("{:#x}", after.expect("next blob fee"))),
             "{answer}"
         );
+    }
+
+    /// A block's fees are read once: a request without rewards takes them from
+    /// one with, one with rewards reads the tips one without left out, and a
+    /// block that replaces another in a reorg is read for itself.
+    #[tokio::test]
+    async fn the_fees_of_a_block_are_kept_by_its_hash() {
+        let (state, store, _directory) = test_state_and_store().await;
+        let parent = rpc_frame_with_header(&ConsensusHeader {
+            number: 1,
+            ..Default::default()
+        });
+        store.store_recent_frame(&parent).await.expect("frame");
+        let header = |gas_used| ConsensusHeader {
+            number: 2,
+            parent_hash: B256::from(parent.block.hash.0),
+            timestamp: 1_700_000_001,
+            gas_limit: 100,
+            gas_used,
+            ..Default::default()
+        };
+        let mut frame = rpc_frame_with_header(&header(50));
+        frame.transactions = leani_primitives::Material::Complete(Vec::new());
+        frame.receipts = leani_primitives::Material::Complete(Vec::new());
+        frame.finality = leani_primitives::Finality::Attested;
+        store.store_recent_frame(&frame).await.expect("frame");
+        let read = |rewards| block_fees(&state, BlockNumber(2), rewards);
+
+        let bare = read(false).await.expect("fees");
+        assert!(Arc::ptr_eq(&bare, &read(false).await.expect("kept")));
+        let paid = read(true).await.expect("tips");
+        assert_eq!(paid.tips.as_deref(), Some(&[][..]));
+        assert!(Arc::ptr_eq(&paid, &read(false).await.expect("kept")));
+
+        let other = rpc_frame_with_header(&header(60));
+        store
+            .reorg_recent_frames(state.config.chain_id, &[frame.block], &[other])
+            .await
+            .expect("another branch");
+        assert_eq!(read(false).await.expect("fees").header.gas_used, 60);
+    }
+
+    /// A block of history no archive names the hash of is known by the hash it
+    /// comes with, and a request without rewards leaves the tips one with
+    /// them read.
+    #[tokio::test]
+    async fn the_fees_of_a_block_from_history_are_kept() {
+        let (mut state, _store, _directory) = test_state_and_store().await;
+        let mut frame = rpc_frame_with_header(&ConsensusHeader {
+            number: 7,
+            gas_limit: 100,
+            ..Default::default()
+        });
+        frame.transactions = leani_primitives::Material::Complete(Vec::new());
+        frame.receipts = leani_primitives::Material::Complete(Vec::new());
+        let range = leani_primitives::BlockRange::single(BlockNumber(7));
+        let mut descriptor = leani_testkit::fixture_source_descriptor("mirror", range);
+        descriptor.capabilities = crate::rpc_body_capabilities().with(Capability::Receipts);
+        descriptor.complete_capabilities = descriptor.capabilities;
+        let source = leani_testkit::ScriptedHistorySource::from_frames(descriptor, vec![frame]);
+        state.config.history = Some(crate::tests::test_history(vec![Arc::new(source)]));
+
+        let paid = block_fees(&state, BlockNumber(7), true)
+            .await
+            .expect("fees");
+        for rewards in [false, true] {
+            let kept = block_fees(&state, BlockNumber(7), rewards).await;
+            assert!(Arc::ptr_eq(&paid, &kept.expect("kept")));
+        }
     }
 
     /// Frames that are not one chain, as a reorg between two reads leaves

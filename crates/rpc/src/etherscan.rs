@@ -21,7 +21,6 @@ use std::{
 };
 
 use alloy_consensus::{Header as ConsensusHeader, Transaction as _};
-use alloy_eips::eip2718::Decodable2718 as _;
 use alloy_primitives::{Address, B256, U256, keccak256};
 use alloy_rpc_types_trace::geth::CallConfig;
 use axum::{
@@ -536,7 +535,7 @@ struct Block<'a> {
     header: ConsensusHeader,
     hash: B256,
     /// The block's transactions, decoded at the positions `touched` names.
-    transactions: Vec<Option<(BlockTransaction, Address)>>,
+    transactions: Vec<Option<(&'a BlockTransaction, Address)>>,
     /// The positions of the transactions that touched the address.
     touched: BTreeMap<usize, Touched>,
     receipts: &'a [ReceiptEnvelope],
@@ -548,7 +547,7 @@ impl<'a> Block<'a> {
     /// `frame`'s block, decoding the transactions at the block access
     /// indexes `indexes` names when `decode` asks for them.
     fn of(
-        frame: &'a BlockFrame,
+        frame: &'a crate::Block,
         indexes: &BTreeMap<u64, Touched>,
         head: u64,
         decode: bool,
@@ -566,14 +565,8 @@ impl<'a> Block<'a> {
             .collect();
         let mut transactions = vec![None; listed.len()];
         for position in touched.keys().filter(|_| decode) {
-            let encoded = listed[*position].encoded.as_deref().ok_or_else(|| {
-                RpcError::data_unavailable_reason("canonical_transaction_not_retained")
-            })?;
-            let decoded = BlockTransaction::decode_2718_exact(encoded).map_err(|_| {
-                RpcError::data_unavailable_reason("canonical_transaction_is_invalid")
-            })?;
-            let sender = crate::canonical_signer(&decoded)?;
-            transactions[*position] = Some((decoded, sender));
+            transactions[*position] =
+                Some((frame.transaction(*position)?, frame.signer(*position)?));
         }
         let receipts = match &frame.receipts {
             leani_primitives::Material::Complete(receipts) => receipts.as_slice(),
@@ -595,8 +588,8 @@ impl<'a> Block<'a> {
         self.touched
             .iter()
             .filter_map(|(position, touched)| {
-                let (transaction, sender) = self.transactions[*position].as_ref()?;
-                Some((*position, transaction, *sender, *touched))
+                let (transaction, sender) = self.transactions[*position]?;
+                Some((*position, transaction, sender, *touched))
             })
             .collect()
     }
@@ -610,7 +603,6 @@ impl<'a> Block<'a> {
     /// What every entry about the transaction at `position` holds.
     fn common(&self, position: usize) -> Result<serde_json::Map<String, Value>, RpcError> {
         let (transaction, _) = self.transactions[position]
-            .as_ref()
             .ok_or_else(|| RpcError::archive_failed("an untouched transaction"))?;
         let receipt = self.receipt(position)?;
         let cumulative: u64 = self.receipts[..=position]

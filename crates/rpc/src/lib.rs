@@ -5,6 +5,7 @@
 //! manufacturing partial blocks or receipts that look like complete RPC data.
 
 mod archive;
+mod block;
 mod browser_guard;
 mod call;
 mod etherscan;
@@ -22,7 +23,7 @@ pub use send::{TransactionPeers, TransactionRelays};
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -72,13 +73,13 @@ use leani_source_api::{
     SourceBudget, SourceError, VerificationPolicy, select_source,
 };
 use leani_store_sqlite::{SqliteStore, StoreError};
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+use block::Block;
 use browser_guard::guard_browser_requests;
 
 const JSONRPC_VERSION: &str = "2.0";
@@ -134,9 +135,10 @@ pub fn rpc_compatibility_snapshot(
     frame: &BlockFrame,
     schedule: &BlobSchedule,
 ) -> Result<RpcCompatibilitySnapshot, RpcCompatibilityError> {
-    let block_hashes = rpc_block(frame, false, None).map_err(RpcCompatibilityError::from)?;
-    let block_full = rpc_block(frame, true, None).map_err(RpcCompatibilityError::from)?;
-    let receipts = rpc_receipts(frame, schedule, None)
+    let block = Block::from(frame.clone());
+    let block_hashes = rpc_block(&block, false, None).map_err(RpcCompatibilityError::from)?;
+    let block_full = rpc_block(&block, true, None).map_err(RpcCompatibilityError::from)?;
+    let receipts = rpc_receipts(&block, schedule, None)
         .and_then(serialize_rpc)
         .map_err(RpcCompatibilityError::from)?;
     Ok(RpcCompatibilitySnapshot {
@@ -413,7 +415,19 @@ pub struct HistoricalRpc {
     request_slots: Arc<Semaphore>,
     pins: Option<Arc<dyn PinnedHashes>>,
     frames: Option<Arc<leani_archive::DiskCache>>,
+    blocks: Arc<Mutex<Blocks>>,
+    reading: Arc<Mutex<Reading>>,
 }
+
+/// The blocks a [`HistoricalRpc`] answered with lately, by chain and number.
+type Blocks = leani_retro_bal::Generations<(ChainId, BlockNumber), Arc<Block>>;
+
+/// The blocks being read for [`HistoricalRpc::block`], each with the lock its
+/// reader holds.
+type Reading = HashMap<(ChainId, BlockNumber), std::sync::Weak<tokio::sync::Mutex<()>>>;
+
+/// What the blocks kept in memory take at most.
+const BLOCKS_IN_MEMORY_BYTES: u64 = 128 * 1_024 * 1_024;
 
 impl std::fmt::Debug for HistoricalRpc {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -434,7 +448,7 @@ impl std::fmt::Debug for HistoricalRpc {
             )
             .field("pinned", &self.pins.is_some())
             .field("keeps_frames", &self.frames.is_some())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -474,6 +488,10 @@ impl HistoricalRpc {
             request_slots,
             pins: None,
             frames: None,
+            blocks: Arc::new(Mutex::new(Blocks::new(BLOCKS_IN_MEMORY_BYTES, |block| {
+                block.heap_bytes()
+            }))),
+            reading: Arc::default(),
         })
     }
 
@@ -527,12 +545,7 @@ impl HistoricalRpc {
                 .ok()
             })
             .collect::<Option<Vec<BlockFrame>>>()?;
-        validate_historical_frames(&frames, request).ok()?;
-        // One kept for a request without the senders has none.
-        let groups = request.required.with_derivable();
-        (frames.iter())
-            .all(|frame| frame.group_violation(groups).is_none())
-            .then_some(frames)
+        supplies(&frames, request).then_some(frames)
     }
 
     /// Keep `frames`, sent for `request`, in the cache.
@@ -570,18 +583,19 @@ impl HistoricalRpc {
             return Ok(true);
         };
         let frames = frames.to_vec();
-        tokio::task::spawn_blocking(move || {
+        archive::blocking(move |_| {
             for (number, hash) in frames {
-                match pins.pinned(number) {
-                    Ok(Some(pinned)) if pinned.0 != hash.0 => return Ok(false),
-                    Ok(_) => {}
-                    Err(_) => return Err(HistoricalRpcError::Source),
+                let pinned = pins
+                    .pinned(number)
+                    .map_err(|error| RpcError::archive_failed(&error))?;
+                if pinned.is_some_and(|pinned| pinned.0 != hash.0) {
+                    return Ok(false);
                 }
             }
             Ok(true)
         })
         .await
-        .map_err(|_| HistoricalRpcError::Source)?
+        .map_err(|_| HistoricalRpcError::Source)
     }
 
     fn supports(&self, chain_id: ChainId, required: CapabilitySet) -> bool {
@@ -759,6 +773,79 @@ impl HistoricalRpc {
         })
         .await;
         result.unwrap_or(Err(HistoricalRpcError::Timeout))
+    }
+
+    /// Block `number` with what `required` names. One read lately comes from
+    /// memory, with the senders recovered for its answers so far, and takes
+    /// no request slot. Requests that lack the same block wait for the first
+    /// of them to read it.
+    async fn block(
+        &self,
+        chain_id: ChainId,
+        number: BlockNumber,
+        required: CapabilitySet,
+    ) -> Result<Option<Arc<Block>>, HistoricalRpcError> {
+        if let Some(block) = self.in_memory(chain_id, number, required).await? {
+            return Ok(Some(block));
+        }
+        let read = self.reading(chain_id, number);
+        let _reading = tokio::time::timeout(self.config.timeout, read.lock())
+            .await
+            .map_err(|_| HistoricalRpcError::Timeout)?;
+        if let Some(block) = self.in_memory(chain_id, number, required).await? {
+            return Ok(Some(block));
+        }
+        let range = BlockRange::single(number);
+        let mut frames = self
+            .fetch(chain_id, range, required, FilterSet::default())
+            .await?;
+        let block = frames.pop().map(|frame| Arc::new(Block::from(frame)));
+        if let Some(block) = &block {
+            let mut blocks = self.blocks.lock().unwrap_or_else(PoisonError::into_inner);
+            let dropped = blocks.add((chain_id, number), block.clone());
+            drop(blocks);
+            drop(dropped);
+        }
+        Ok(block)
+    }
+
+    /// Block `number` from memory, if it has what `required` names and the
+    /// hash the pins name.
+    async fn in_memory(
+        &self,
+        chain_id: ChainId,
+        number: BlockNumber,
+        required: CapabilitySet,
+    ) -> Result<Option<Arc<Block>>, HistoricalRpcError> {
+        let (kept, dropped) = self
+            .blocks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .promote(&(chain_id, number));
+        drop(dropped);
+        let range = BlockRange::single(number);
+        let request = self.data_request(chain_id, range, required, FilterSet::default());
+        let Some(block) = kept.filter(|block| supplies(std::slice::from_ref(&***block), &request))
+        else {
+            return Ok(None);
+        };
+        let named = [(number.0, block.block.hash)];
+        let pinned = tokio::time::timeout(self.config.timeout, self.pinned(&named))
+            .await
+            .unwrap_or(Err(HistoricalRpcError::Timeout))?;
+        Ok(pinned.then_some(block))
+    }
+
+    /// The lock of whoever reads block `number`.
+    fn reading(&self, chain_id: ChainId, number: BlockNumber) -> Arc<tokio::sync::Mutex<()>> {
+        let mut reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        reading.retain(|_, lock| lock.strong_count() > 0);
+        let kept = reading.get(&(chain_id, number));
+        kept.and_then(std::sync::Weak::upgrade).unwrap_or_else(|| {
+            let lock = Arc::default();
+            reading.insert((chain_id, number), Arc::downgrade(&lock));
+            lock
+        })
     }
 
     async fn fetch(
@@ -991,6 +1078,14 @@ enum HistoricalRpcError {
     Timeout,
 }
 
+/// Whether `frames`, kept from an earlier request, hold what `request` asks:
+/// ones kept for a request without the senders have none.
+fn supplies(frames: &[BlockFrame], request: &DataRequest) -> bool {
+    let groups = request.required.with_derivable();
+    validate_historical_frames(frames, request).is_ok()
+        && (frames.iter()).all(|frame| frame.group_violation(groups).is_none())
+}
+
 fn validate_historical_frames(
     frames: &[BlockFrame],
     request: &DataRequest,
@@ -1163,6 +1258,8 @@ struct RpcState {
     filters: Arc<filters::Filters>,
     /// The headers of archived blocks calls ran under.
     rules: Arc<archive::KeptRules>,
+    /// What fee histories read of blocks lately.
+    fees: Arc<fees::KeptFees>,
     /// Bounded cache of Otterscan call traces keyed by `(block_hash, tx_hash)`.
     call_traces: Arc<otterscan::CallTraceCache>,
 }
@@ -1196,6 +1293,7 @@ impl RpcState {
             suggested_tip: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
             filters: Arc::default(),
             rules: Arc::default(),
+            fees: Arc::default(),
             call_traces: Arc::default(),
         }
     }
@@ -3406,7 +3504,7 @@ async fn resolve_canonical_frame(
     state: &RpcState,
     selector: BlockSelector,
     required: CapabilitySet,
-) -> Result<Option<BlockFrame>, RpcError> {
+) -> Result<Option<Arc<Block>>, RpcError> {
     let (number, on_demand) = match selector {
         BlockSelector::Latest => (latest_head(state).await?, true),
         BlockSelector::Finalized => (Some(finalized_head(state).await?), true),
@@ -3431,37 +3529,30 @@ async fn resolve_canonical_frame(
     if let Some(frame) = recent
         && archived_as(state, frame.block, frame.finality).await?
     {
-        return Ok(Some(frame));
+        return Ok(Some(Arc::new(frame.into())));
     }
     let unavailable = match &state.config.history {
-        Some(history) if on_demand => match history
-            .fetch(
-                state.config.chain_id,
-                BlockRange::single(number),
-                required,
-                FilterSet::default(),
-            )
-            .await
-        {
-            Ok(mut frames) => {
-                let frame = frames.pop();
-                if let Some(frame) = &frame
-                    && state.config.state.archive.as_ref().is_some_and(|archive| {
-                        frame.block.number.0 <= archive.current().corpus().head()
-                    })
-                {
-                    state
-                        .proven
-                        .remember_archived_block(frame.block.hash, frame.block.number);
+        Some(history) if on_demand => {
+            match history.block(state.config.chain_id, number, required).await {
+                Ok(frame) => {
+                    if let Some(frame) = &frame
+                        && state.config.state.archive.as_ref().is_some_and(|archive| {
+                            frame.block.number.0 <= archive.current().corpus().head()
+                        })
+                    {
+                        state
+                            .proven
+                            .remember_archived_block(frame.block.hash, frame.block.number);
+                    }
+                    return Ok(frame);
                 }
-                return Ok(frame);
+                // No source covers the block, which may not exist yet.
+                Err(HistoricalRpcError::Unavailable) => {
+                    RpcError::history(HistoricalRpcError::Unavailable)
+                }
+                Err(error) => return Err(RpcError::history(error)),
             }
-            // No source covers the block, which may not exist yet.
-            Err(HistoricalRpcError::Unavailable) => {
-                RpcError::history(HistoricalRpcError::Unavailable)
-            }
-            Err(error) => return Err(RpcError::history(error)),
-        },
+        }
         _ => RpcError::data_unavailable_reason("block_not_retained"),
     };
     if above_known_head(state, number).await? {
@@ -3520,7 +3611,7 @@ async fn resolve_any_frame(
     state: &RpcState,
     selector: BlockSelector,
     required: CapabilitySet,
-) -> Result<Option<BlockFrame>, RpcError> {
+) -> Result<Option<Arc<Block>>, RpcError> {
     match selector {
         BlockSelector::Hash(hash) => resolve_hash_frame(state, hash, required).await,
         selector => resolve_canonical_frame(state, selector, required).await,
@@ -3531,7 +3622,7 @@ async fn resolve_hash_frame(
     state: &RpcState,
     hash: BlockHash,
     required: CapabilitySet,
-) -> Result<Option<BlockFrame>, RpcError> {
+) -> Result<Option<Arc<Block>>, RpcError> {
     if let Some(number) = state.proven.archived_block_number(hash)
         && let Some(frame) = Box::pin(resolve_canonical_frame(
             state,
@@ -3548,8 +3639,8 @@ async fn resolve_hash_frame(
         .recent_frame_by_hash(state.config.chain_id, hash)
         .await
         .map_err(|error| RpcError::store(&error))?;
-    if recent.is_some() {
-        return Ok(recent);
+    if let Some(frame) = recent {
+        return Ok(Some(Arc::new(frame.into())));
     }
     if let Some(frame) = Box::pin(archive::locate_block(state, hash, required)).await? {
         if state
@@ -3578,6 +3669,7 @@ async fn resolve_hash_frame(
     history
         .block_by_hash(state.config.chain_id, hash, required)
         .await
+        .map(|frame| frame.map(|frame| Arc::new(frame.into())))
         .map_err(RpcError::history)
 }
 
@@ -3606,7 +3698,7 @@ const fn rpc_receipt_capabilities() -> CapabilitySet {
 /// when its header commits to any.
 async fn rpc_block_with_uncles(
     state: &RpcState,
-    frame: &BlockFrame,
+    frame: &Arc<Block>,
     full: bool,
 ) -> Result<Value, RpcError> {
     let uncles = ommers(state, &decode_header(frame)?)
@@ -3651,7 +3743,7 @@ pub(crate) async fn ommers(
 
 /// The block `frame` holds, naming `uncles` as its uncles' hashes; without
 /// them, a block whose header commits to uncles is unavailable.
-fn rpc_block(frame: &BlockFrame, full: bool, uncles: Option<&[B256]>) -> Result<Value, RpcError> {
+fn rpc_block(frame: &Block, full: bool, uncles: Option<&[B256]>) -> Result<Value, RpcError> {
     let header = decode_header(frame)?;
     let uncles = match uncles {
         _ if header.ommers_hash == EMPTY_OMMER_ROOT_HASH => Vec::new(),
@@ -3664,14 +3756,10 @@ fn rpc_block(frame: &BlockFrame, full: bool, uncles: Option<&[B256]>) -> Result<
     };
     let transactions = complete(&frame.transactions, "complete_transactions_not_retained")?;
     let block_transactions = if full {
+        frame.recover_signers();
         BlockTransactions::Full(
-            // The error of the first transaction that has one, whichever
-            // thread finds one first.
             (0..transactions.len())
-                .into_par_iter()
                 .map(|index| rpc_transaction(frame, index))
-                .collect::<Vec<_>>()
-                .into_iter()
                 .collect::<Result<_, _>>()?,
         )
     } else {
@@ -3754,24 +3842,19 @@ pub(crate) fn canonical_signer(
         .map_err(|_| RpcError::data_unavailable_reason("transaction_signer_recovery_failed"))
 }
 
-fn rpc_transaction(frame: &BlockFrame, index: usize) -> Result<RpcTransaction, RpcError> {
+fn rpc_transaction(frame: &Block, index: usize) -> Result<RpcTransaction, RpcError> {
     let transactions = complete(&frame.transactions, "complete_transactions_not_retained")?;
     let transaction = transactions
         .get(index)
         .ok_or_else(|| RpcError::data_unavailable_reason("transaction_index_not_retained"))?;
-    let encoded = transaction
-        .encoded
-        .as_deref()
-        .ok_or_else(|| RpcError::data_unavailable_reason("canonical_transaction_not_retained"))?;
-    let decoded = TxEnvelope::decode_2718_exact(encoded)
-        .map_err(|_| RpcError::data_unavailable_reason("canonical_transaction_is_invalid"))?;
+    let decoded = frame.transaction(index)?;
     if *decoded.tx_hash() != B256::from(*transaction.hash.as_array()) {
         return Err(RpcError::data_unavailable_reason(
             "canonical_transaction_hash_mismatch",
         ));
     }
-    let signer = canonical_signer(&decoded)?;
-    let recovered = Recovered::new_unchecked(decoded, signer);
+    let signer = frame.signer(index)?;
+    let recovered = Recovered::new_unchecked(TxEnvelope::from(decoded.clone()), signer);
     if transaction
         .from
         .is_some_and(|expected| alloy_primitives::Address::from(expected) != recovered.signer())
@@ -3799,7 +3882,7 @@ fn rpc_transaction(frame: &BlockFrame, index: usize) -> Result<RpcTransaction, R
 }
 
 fn rpc_receipts(
-    frame: &BlockFrame,
+    frame: &Block,
     schedule: &BlobSchedule,
     chain_spec: Option<&reth_chainspec::ChainSpec>,
 ) -> Result<Vec<RpcTransactionReceipt>, RpcError> {
@@ -3839,7 +3922,7 @@ fn rpc_receipts(
 /// Decodes only the receipts at `indices` (preserving caller order) without
 /// RLP-decoding unrelated receipts in the block.
 fn rpc_receipts_at(
-    frame: &BlockFrame,
+    frame: &Block,
     indices: &[usize],
     schedule: &BlobSchedule,
     chain_spec: Option<&reth_chainspec::ChainSpec>,
@@ -3885,7 +3968,7 @@ fn rpc_receipts_at(
 }
 
 fn build_rpc_receipt(
-    frame: &BlockFrame,
+    frame: &Block,
     index: usize,
     transaction: &leani_primitives::TransactionEnvelope,
     receipt: &leani_primitives::ReceiptEnvelope,
@@ -3913,16 +3996,14 @@ fn build_rpc_receipt(
         *next_log_index = next_log_index.saturating_add(1);
         rpc_log
     });
-    let from = match (transaction.from, transaction.encoded.as_deref()) {
-        (Some(from), _) => from.into(),
-        (None, Some(encoded)) => TxEnvelope::decode_2718_exact(encoded)
-            .map_err(|_| RpcError::data_unavailable_reason("canonical_transaction_is_invalid"))
-            .and_then(|transaction| canonical_signer(&transaction))?,
-        (None, None) => {
+    let from = match transaction.from {
+        Some(from) => from.into(),
+        None if transaction.encoded.is_none() => {
             return Err(RpcError::data_unavailable_reason(
                 "transaction_sender_missing",
             ));
         }
+        None => frame.signer(index)?,
     };
     let to = transaction.to.map(alloy_primitives::Address::from);
     let mut rpc = RpcTransactionReceipt {
@@ -4009,7 +4090,7 @@ fn protocol_blob_gas_price(
 async fn find_recent_transaction(
     state: &RpcState,
     hash: TransactionHash,
-) -> Result<Option<(BlockFrame, usize)>, RpcError> {
+) -> Result<Option<(Arc<Block>, usize)>, RpcError> {
     let Some(location) = state
         .store
         .recent_transaction_location(state.config.chain_id, hash)
@@ -4044,14 +4125,14 @@ async fn find_recent_transaction(
             "transaction_locator_conflicts_with_frame",
         ));
     }
-    Ok(Some((frame, index)))
+    Ok(Some((Arc::new(frame.into()), index)))
 }
 
 async fn find_transaction(
     state: &RpcState,
     hash: TransactionHash,
     required: CapabilitySet,
-) -> Result<Option<(BlockFrame, usize)>, RpcError> {
+) -> Result<Option<(Arc<Block>, usize)>, RpcError> {
     if let Some(found) = find_recent_transaction(state, hash).await? {
         return Ok(Some(found));
     }
@@ -4083,7 +4164,7 @@ async fn find_older_transaction(
     state: &RpcState,
     hash: TransactionHash,
     required: CapabilitySet,
-) -> Result<Option<(BlockFrame, usize)>, RpcError> {
+) -> Result<Option<(Arc<Block>, usize)>, RpcError> {
     if let Some(found) = Box::pin(archive::locate_transaction(state, hash, required)).await? {
         return Ok(Some(found));
     }
@@ -4106,7 +4187,7 @@ async fn find_older_transaction(
     };
     let index = usize::try_from(located.transaction_index)
         .map_err(|_| RpcError::data_unavailable_reason("transaction_index_invalid"))?;
-    Ok(Some((located.frame, index)))
+    Ok(Some((Arc::new(located.frame.into()), index)))
 }
 
 fn parse_single_transaction_hash(params: Option<&Value>) -> Result<TransactionHash, RpcError> {
@@ -5303,7 +5384,7 @@ mod tests {
         Arc::new(ScriptedHistorySource::from_frames(descriptor, frames))
     }
 
-    fn test_history(sources: Vec<Arc<dyn HistorySource>>) -> HistoricalRpc {
+    pub(crate) fn test_history(sources: Vec<Arc<dyn HistorySource>>) -> HistoricalRpc {
         HistoricalRpc::new(
             sources,
             HistoricalRpcConfig {
@@ -5963,10 +6044,11 @@ mod tests {
     #[test]
     fn blob_receipts_are_priced_by_the_chains_own_schedule() {
         let mut frame = blob_receipt_frame(1_746_612_311, 107_610_112);
-        let mainnet = rpc_receipts(&frame, &BlobSchedule::mainnet(), None).expect("mainnet");
+        let mainnet =
+            rpc_receipts(&frame.clone().into(), &BlobSchedule::mainnet(), None).expect("mainnet");
         assert_eq!(
             rpc_receipts(
-                &frame,
+                &frame.clone().into(),
                 &BlobSchedule::mainnet(),
                 Some(&reth_chainspec::MAINNET)
             )
@@ -5975,9 +6057,9 @@ mod tests {
             mainnet[0].blob_gas_price
         );
         frame.chain_id = ChainId(11_155_111);
-        assert!(rpc_receipts(&frame, &BlobSchedule::mainnet(), None).is_err());
+        assert!(rpc_receipts(&frame.clone().into(), &BlobSchedule::mainnet(), None).is_err());
         let sepolia = rpc_receipts(
-            &frame,
+            &frame.clone().into(),
             &BlobSchedule::mainnet(),
             Some(&reth_chainspec::SEPOLIA),
         )
@@ -6013,7 +6095,7 @@ mod tests {
     #[test]
     fn type_3_receipt_snapshot_reports_every_receipt_field() {
         let frame = blob_receipt_frame(1_746_612_311, 107_610_112);
-        let receipts = rpc_receipts(&frame, &BlobSchedule::mainnet(), None)
+        let receipts = rpc_receipts(&frame.clone().into(), &BlobSchedule::mainnet(), None)
             .and_then(serialize_rpc)
             .expect("receipts");
         assert_eq!(
@@ -6601,7 +6683,7 @@ mod tests {
 
     /// Block 9 with one transaction, whose sender it does not name, and who
     /// that is.
-    fn frame_without_senders() -> (BlockFrame, String) {
+    pub(crate) fn frame_without_senders() -> (BlockFrame, String) {
         use alloy_eips::eip2718::Encodable2718 as _;
 
         let signed = TxEnvelope::Legacy(alloy_consensus::Signed::new_unhashed(
@@ -6668,7 +6750,8 @@ mod tests {
     async fn blocks_are_answered_without_the_senders_of_their_source() {
         let (mut state, _store, _directory) = test_state_and_store().await;
         let (frame, sender) = frame_without_senders();
-        let receipts = rpc_receipts_at(&frame, &[0], &state.blob_schedule, None).expect("receipt");
+        let receipts = rpc_receipts_at(&frame.clone().into(), &[0], &state.blob_schedule, None)
+            .expect("receipt");
         assert_eq!(format!("{:#x}", receipts[0].from), sender);
         let gives = rpc_body_capabilities().with(Capability::Receipts);
         assert!(!gives.with_derivable().contains(Capability::Senders));
@@ -6746,7 +6829,7 @@ mod tests {
             ..missing.clone()
         }));
 
-        let error = rpc_block(&frame, true, None).expect_err("no transaction reads");
+        let error = rpc_block(&frame.into(), true, None).expect_err("no transaction reads");
 
         assert_eq!(
             error.data.expect("a reason")["reason"],
@@ -11886,19 +11969,67 @@ mod tests {
         );
     }
 
+    /// Requests for one block at once read it once, and one read lately is
+    /// answered from memory, also to a request for less of it. It is read
+    /// again for one that asks more, which takes its place, or once the
+    /// archive's release names another hash for it.
+    #[tokio::test]
+    async fn a_block_read_again_comes_from_memory() {
+        let range = BlockRange::single(BlockNumber(7));
+        let source = |name, capabilities, frame| {
+            let mut descriptor = fixture_source_descriptor(name, range);
+            descriptor.capabilities = capabilities;
+            descriptor.complete_capabilities = capabilities;
+            Arc::new(ScriptedHistorySource::from_frames(descriptor, vec![frame]))
+        };
+        let header = CapabilitySet::of(Capability::Header);
+        let mut bare = rpc_frame(7);
+        bare.transactions = Material::Missing(leani_primitives::MissingReason::NotRequested);
+        bare.receipts = Material::Missing(leani_primitives::MissingReason::NotRequested);
+        let headers = source("headers", header, bare);
+        let whole = source("whole", rpc_block_capabilities(), rpc_frame(7));
+        let pins = Arc::new(Pins(AtomicBool::new(false)));
+        let history = test_history(vec![headers.clone(), whole.clone()]).with_pins(pins.clone());
+        let block = |required| {
+            let block = history.block(ChainId(1), BlockNumber(7), required);
+            async { block.await.map(|block| block.expect("the block")) }
+        };
+        let opened = || (headers.open_calls(), whole.open_calls());
+
+        let (one, other) = tokio::join!(block(header), block(header));
+        assert!(Arc::ptr_eq(&one.expect("read"), &other.expect("shared")));
+        assert_eq!(opened(), (1, 0));
+        let read = block(rpc_block_capabilities()).await.expect("read");
+        assert_eq!(opened(), (1, 1));
+        let again = block(rpc_block_capabilities()).await.expect("kept");
+        let less = block(header).await.expect("kept");
+        assert!(Arc::ptr_eq(&read, &again) && Arc::ptr_eq(&read, &less));
+        assert_eq!(opened(), (1, 1));
+
+        pins.0.store(true, Ordering::Release);
+        assert!(matches!(
+            block(rpc_block_capabilities()).await,
+            Err(HistoricalRpcError::Invalid)
+        ));
+        assert_eq!(opened(), (1, 2));
+    }
+
+    /// Names a hash no fixture block has, once told to.
+    struct Pins(AtomicBool);
+
+    impl PinnedHashes for Pins {
+        fn pinned(&self, _number: u64) -> Result<Option<B256>, String> {
+            Ok(self
+                .0
+                .load(Ordering::Acquire)
+                .then(|| B256::repeat_byte(0xaa)))
+        }
+    }
+
     /// A frame kept from before the archive's release reached its block is
     /// held to the hash the release names once it does, as a fresh one is.
     #[tokio::test]
     async fn a_kept_history_frame_must_carry_the_archives_block_hash() {
-        struct Pins(AtomicBool);
-        impl PinnedHashes for Pins {
-            fn pinned(&self, _number: u64) -> Result<Option<B256>, String> {
-                Ok(self
-                    .0
-                    .load(Ordering::Acquire)
-                    .then(|| B256::repeat_byte(0xaa)))
-            }
-        }
         let directory = tempfile::tempdir().expect("tempdir");
         let range = BlockRange::single(BlockNumber(7));
         let mut descriptor = fixture_source_descriptor("mirror", range);
