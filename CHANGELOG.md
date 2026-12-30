@@ -46,6 +46,8 @@ record, and documented RPC contracts.
 - The senders of a block's transactions are recovered side by side on several
   threads: for blocks read from eraE, and for `eth_getBlockByNumber` and
   `eth_getBlockByHash` with whole transactions.
+- Blocks read from eraE are decoded and checked side by side on several
+  threads, where a backfill decoded one after the other.
 - An archive node warns once a release is older than an hour, down from three
   days, and when its archive ends more than 64 blocks before the newest
   finalized block. Either warning repeats once an hour while it holds, where
