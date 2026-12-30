@@ -39,6 +39,7 @@ use leani_source_api::{
     Partitioning, SourceAcquisitionMetrics, SourceBudget, SourceChunk, SourceDescriptor,
     SourceError, SourcePlan, VerificationPolicy,
 };
+use rayon::prelude::*;
 use reqwest::{
     Client, StatusCode,
     header::{
@@ -1950,8 +1951,8 @@ fn decode_sparse_blocks(
 ) -> Result<Vec<ArchivedBlock>, SourceError> {
     let needed_types = needed_component_types(projection);
     let decode_limit = budget.max_frame_bytes.min(MAX_BLOCK_DECODE_BYTES);
-    let mut blocks = Vec::with_capacity(usize::try_from(range.len()).unwrap_or(0));
-    for number in range.iter() {
+    let decode = |number: u64| {
+        let number = BlockNumber(number);
         if cancellation.is_cancelled() {
             return Err(SourceError::Cancelled);
         }
@@ -1985,14 +1986,17 @@ fn decode_sparse_blocks(
                 _ => {}
             }
         }
-        blocks.push(ArchivedBlock {
+        Ok(ArchivedBlock {
             header: header
                 .ok_or_else(|| SourceError::CorruptFrame("eraE header missing".to_owned()))?,
             body,
             receipts,
-        });
-    }
-    Ok(blocks)
+        })
+    };
+    (range.start().0..=range.end().0)
+        .into_par_iter()
+        .map(decode)
+        .collect()
 }
 
 fn decode_component<T: alloy_rlp::Decodable>(bytes: &[u8]) -> Result<T, SourceError> {
@@ -2040,7 +2044,7 @@ fn decode_verify_normalize(
     }
     check_object_end(object, object_index, range, &headers)?;
     headers
-        .iter()
+        .par_iter()
         .enumerate()
         .map(|(index, header)| {
             let block_receipts = needs_receipts.then(|| receipts[index].as_slice());
@@ -2120,18 +2124,21 @@ fn validate_bodies(headers: &[Header], bodies: &[BlockBody]) -> Result<(), Sourc
             "eraE header/body count mismatch".to_owned(),
         ));
     }
-    for (header, body) in headers.iter().zip(bodies) {
-        if calculate_transaction_root(&body.transactions) != header.transactions_root
-            || body.calculate_ommers_root() != header.ommers_hash
-            || body.calculate_withdrawals_root() != header.withdrawals_root
-        {
-            return Err(SourceError::CorruptFrame(format!(
-                "eraE body commitment mismatch at block {}",
-                header.number
-            )));
-        }
-    }
-    Ok(())
+    headers
+        .par_iter()
+        .zip(bodies)
+        .try_for_each(|(header, body)| {
+            if calculate_transaction_root(&body.transactions) != header.transactions_root
+                || body.calculate_ommers_root() != header.ommers_hash
+                || body.calculate_withdrawals_root() != header.withdrawals_root
+            {
+                return Err(SourceError::CorruptFrame(format!(
+                    "eraE body commitment mismatch at block {}",
+                    header.number
+                )));
+            }
+            Ok(())
+        })
 }
 
 /// Check each block's receipts against its header in the form eraE keeps
@@ -2147,7 +2154,7 @@ fn validate_receipts(
             "eraE header/receipt count mismatch".to_owned(),
         ));
     }
-    for (index, (header, block_receipts)) in headers.iter().zip(receipts).enumerate() {
+    let check = |(index, (header, block_receipts)): (usize, (&Header, &Vec<SlimReceipt>))| {
         if let Some(body) = bodies.get(index) {
             if body.transactions.len() != block_receipts.len() {
                 return Err(SourceError::CorruptFrame(format!(
@@ -2186,8 +2193,11 @@ fn validate_receipts(
                 header.number
             )));
         }
-    }
-    Ok(())
+        Ok(())
+    };
+    (headers.par_iter().zip(receipts))
+        .enumerate()
+        .try_for_each(check)
 }
 
 /// `filename` without the suffix `.NNNN` of a piece, which a mirror may list
