@@ -4657,6 +4657,111 @@
                 "subcommands": []
               },
               {
+                "name": "state-proofs",
+                "about": "Write the file a node with this corpus on its disk answers `eth_getProof` from at old blocks, to the corpus's `state-proofs/`. It is built from the packs, and the state after every block it spans is hashed and compared with the state root in the block's header",
+                "usage": "Usage: leani archive generate state-proofs [OPTIONS] --corpus <CORPUS>",
+                "arguments": [
+                  {
+                    "id": "corpus",
+                    "long": "corpus",
+                    "short": null,
+                    "help": "The corpus directory, with the packs `leani archive generate packs` wrote",
+                    "required": true,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "from_block",
+                    "long": "from-block",
+                    "short": null,
+                    "help": "A block to prove the state after: the file starts at the last block up to it that it can start at [default: the last one of all]",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "jobs",
+                    "long": "jobs",
+                    "short": null,
+                    "help": "Threads that hash [default: the machine's cores]",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "network",
+                    "long": "network",
+                    "short": null,
+                    "help": "Chain the archive holds: a built-in chain entry or its alias, such as `sepolia`, for its execution rules, genesis, file names and public eraE mirror. With a step named, it follows the step",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [
+                      "ethereum-mainnet"
+                    ],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "config",
+                    "long": "config",
+                    "short": null,
+                    "help": "Path to the versioned TOML configuration",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "log_format",
+                    "long": "log-format",
+                    "short": null,
+                    "help": "Log rendering format",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [
+                      "pretty"
+                    ],
+                    "possibleValues": [
+                      "pretty",
+                      "json"
+                    ]
+                  },
+                  {
+                    "id": "log_filter",
+                    "long": "log-filter",
+                    "short": null,
+                    "help": "Tracing filter, e.g. `info,leani=debug`",
+                    "required": false,
+                    "action": "Set",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "help",
+                    "long": "help",
+                    "short": "h",
+                    "help": "Print help (see more with '--help')",
+                    "required": false,
+                    "action": "Help",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  },
+                  {
+                    "id": "version",
+                    "long": "version",
+                    "short": "V",
+                    "help": "Print version",
+                    "required": false,
+                    "action": "Version",
+                    "defaultValues": [],
+                    "possibleValues": []
+                  }
+                ],
+                "subcommands": []
+              },
+              {
                 "name": "index",
                 "about": "Write an index bundle of a corpus and its periods: each file's footer, index tops and filter chunk hashes, which a node reading the files over the network keeps instead of fetching them. It goes next to the corpus's manifest, named by its hash, and the manifest lists it",
                 "usage": "Usage: leani archive generate index [OPTIONS] --corpus <CORPUS>",
@@ -4810,6 +4915,13 @@
                     "name": "packs",
                     "about": "Write the packs of a corpus to its `packs/` and list them in `packs.json`: files that hold every version of every key over a run of eras in key order, so a read of the state after any block takes a page or two of three files at most, where the eras take a walk",
                     "usage": "Usage: leani archive generate help packs",
+                    "arguments": [],
+                    "subcommands": []
+                  },
+                  {
+                    "name": "state-proofs",
+                    "about": "Write the file a node with this corpus on its disk answers `eth_getProof` from at old blocks, to the corpus's `state-proofs/`. It is built from the packs, and the state after every block it spans is hashed and compared with the state root in the block's header",
+                    "usage": "Usage: leani archive generate help state-proofs",
                     "arguments": [],
                     "subcommands": []
                   },
@@ -6660,6 +6772,13 @@
                     "name": "packs",
                     "about": "Write the packs of a corpus to its `packs/` and list them in `packs.json`: files that hold every version of every key over a run of eras in key order, so a read of the state after any block takes a page or two of three files at most, where the eras take a walk",
                     "usage": "Usage: leani archive help generate packs",
+                    "arguments": [],
+                    "subcommands": []
+                  },
+                  {
+                    "name": "state-proofs",
+                    "about": "Write the file a node with this corpus on its disk answers `eth_getProof` from at old blocks, to the corpus's `state-proofs/`. It is built from the packs, and the state after every block it spans is hashed and compared with the state root in the block's header",
+                    "usage": "Usage: leani archive help generate state-proofs",
                     "arguments": [],
                     "subcommands": []
                   },
@@ -9187,6 +9306,13 @@
                     "name": "packs",
                     "about": "Write the packs of a corpus to its `packs/` and list them in `packs.json`: files that hold every version of every key over a run of eras in key order, so a read of the state after any block takes a page or two of three files at most, where the eras take a walk",
                     "usage": "Usage: leani help archive generate packs",
+                    "arguments": [],
+                    "subcommands": []
+                  },
+                  {
+                    "name": "state-proofs",
+                    "about": "Write the file a node with this corpus on its disk answers `eth_getProof` from at old blocks, to the corpus's `state-proofs/`. It is built from the packs, and the state after every block it spans is hashed and compared with the state root in the block's header",
+                    "usage": "Usage: leani help archive generate state-proofs",
                     "arguments": [],
                     "subcommands": []
                   },

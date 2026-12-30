@@ -628,7 +628,7 @@ pub(super) mod tests {
     use super::super::{
         release::release,
         sign::publish,
-        tests::{corpus, corpus_dated, hash, head, header_rlp, holder_root, window_of},
+        tests::{base_window, corpus, corpus_dated, hash, header_rlp, holder_root},
         verify::verify,
     };
     use super::*;
@@ -675,7 +675,11 @@ pub(super) mod tests {
         build_with(corpus, eras, &numbered);
     }
 
-    fn build_with(corpus: &Path, eras: u64, headers: &dyn Fn(Vec<ManifestFile>) -> Headers) {
+    pub(in super::super) fn build_with(
+        corpus: &Path,
+        eras: u64,
+        headers: &dyn Fn(Vec<ManifestFile>) -> Headers,
+    ) {
         build(
             corpus,
             &corpus.join("periods"),
@@ -858,17 +862,7 @@ pub(super) mod tests {
         let directory = tempfile::tempdir().expect("tempdir");
         let state_root = |number| holder_root(number, &[]);
         let number = |number| number;
-        let genesis = corpus_dated(directory.path(), "sepolia", 2, state_root, number);
-        let periods = genesis.join("periods");
-        super::super::base(&genesis, &periods, Some(1), &head(state_root)).expect("base");
-        let window = window_of(
-            directory.path(),
-            &periods,
-            "sepolia-base-00001",
-            2,
-            state_root,
-            number,
-        );
+        let window = base_window(directory.path(), state_root);
         build_with(&window, 4, &|eras| dated(eras, state_root, number));
         let spans: Vec<_> = (listed(&window).iter())
             .map(|(first, end, whole, _)| (*first, *end, *whole))

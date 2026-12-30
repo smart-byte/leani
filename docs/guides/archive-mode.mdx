@@ -294,8 +294,10 @@ mirror changed, has failed, and the next source is asked. A block the node
 kept from following the chain and has not seen finalized is held to that
 hash too, and the sources are asked when it carries another.
 
-`eth_getProof` answers only at blocks the node keeps, from peers or
-`rpc.proof_endpoints`: the files hold no Merkle trie. Calls, estimates,
+`eth_getProof` answers at blocks the node keeps, from peers or
+`rpc.proof_endpoints`, and at older ones on a local archive with
+[state proofs](#prove-old-state): the archive's other files hold no Merkle
+trie. Calls, estimates,
 traces and state reads cover every block: the corpus records where an
 account that holds nothing starts or stops existing, which changes a call's
 gas before Spurious Dragon (block 2,675,000).
@@ -564,6 +566,41 @@ fail. On a local archive, remove `packs/` to read the other files instead, and
 build it again. A publisher whose pack fails its check releases nothing until
 it is replaced, as with any other file: remove `packs/` for the next run to
 build all of them, or where the bucket has the pack, fetch it from there.
+
+## Prove old state
+
+`eth_getProof` at an old block needs the hashes of the whole state after it. A
+node with the archive on its disk answers it from one more file, which this
+command builds from the archive's packs:
+
+```sh
+leani archive generate state-proofs --corpus /srv/leani/corpus --from-block 25165824
+```
+
+It writes to the corpus's `state-proofs/`, and a node that has the corpus as
+its `[archive]` serves those proofs from its next start on. Each answer is
+compared with the state root in the block's header first. Keep the era files and
+the packs: the node reads the headers from the first and the storage of smaller
+contracts from the second.
+
+The file spans the blocks from the start or the end of a pack with the whole
+state up to the last packed block, and `--from-block` picks the last such place
+up to a block. With 3,263 eras of Mainnet those are blocks 0, 16777216 and
+25165824; the last one moves on when that pack grows.
+
+A build hashes the state after every block it spans, stops at the first one
+whose root is not the header's, and so also checks the archive: before
+Amsterdam nothing else shows that the state it holds is the chain's.
+
+The file is several times as large as the packs of its blocks. For Mainnet's
+1.56 million blocks from 25165824 on it takes 127 GB, next to 30 GB of packs. A
+server with 12 threads built it in 83 minutes with 1.8 GB of memory, and needed
+139 GB of free disk space while it ran.
+
+The file does not grow with the archive. Run the command again for newer
+blocks and restart the node: it builds the file anew and then removes the one
+before, so both need room. No release publishes it, and an archive read over
+the network has none.
 
 ## Find transactions by hash
 

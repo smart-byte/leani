@@ -30,6 +30,7 @@ use super::{
     pool, prune, read_corpus,
     release::release_held,
     sign::{read_key, sign_held},
+    state_proofs::state_proofs,
     threads, upload,
     verify::verify_except,
     whole_eras,
@@ -140,6 +141,9 @@ pub(super) async fn generate_archive(generate: GenerateArchive, config: &Path) -
             jobs,
         } => logs(&corpus, &out, from_era, to_era, &chain, erae_endpoint, jobs).await,
         GenerateCommand::Packs(options) => packs(options, &chain).await,
+        GenerateCommand::StateProofs(options) => {
+            tokio::task::spawn_blocking(move || state_proofs(options)).await?
+        }
         GenerateCommand::Index { corpus, periods } => {
             tokio::task::spawn_blocking(move || index(&corpus, periods.as_deref())).await?
         }

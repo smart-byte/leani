@@ -20,6 +20,11 @@ record, and documented RPC contracts.
   files. A release names them in a new field, `packs`, which older nodes
   ignore. Processors read runs of blocks from them, and pinned contracts keep
   their pages of them on disk, which `leani archive pin-estimate` counts.
+- `leani archive generate state-proofs` writes, from a local archive's packs,
+  the file a node answers `eth_getProof` from at the archive's old blocks, from
+  `--from-block` on and once it has restarted. The build hashes the state after
+  every one of those blocks and compares it with the block's header, which also
+  checks what the packs hold.
 - `leani archive serve --max-response-bytes` raises or lowers the 16 MiB one
   JSON-RPC response takes, as `rpc.max_response_bytes` does in a
   configuration file.

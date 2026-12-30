@@ -7374,6 +7374,7 @@ fn open_archive_on(
     // The locator the release publishes, read when none is held locally.
     let mut published = None;
     let packs;
+    let mut proofs = None;
     let corpus = if let (Some(remote), Some((release, _))) = (&config.remote, release) {
         warn_if_stale(&remote.url, &release.release);
         let index = config
@@ -7408,6 +7409,7 @@ fn open_archive_on(
             .context("[archive] names neither a corpus nor a remote corpus")?;
         let corpus = leani_archive::Corpus::open(directory)?;
         packs = leani_archive::PackSet::of_corpus(directory, &corpus)?;
+        proofs = leani_archive::StateProofs::of_corpus(directory, &corpus, packs.as_ref())?;
         match &config.periods {
             Some(periods) => {
                 corpus.with_periods(periods, leani_archive::Periods::read(periods)?)?
@@ -7420,7 +7422,9 @@ fn open_archive_on(
         "the archive's corpus is of chain {}, not the node's chain {chain_id}",
         corpus.chain_id()
     );
-    let mut archive = leani_archive::Archive::new(corpus).with_packs(packs);
+    let mut archive = leani_archive::Archive::new(corpus)
+        .with_packs(packs)
+        .with_proofs(proofs);
     if let (Some((release, moved)), Some(directory)) = (release, kept.tail_directory.as_deref()) {
         archive = archive_tail::attach(
             archive,

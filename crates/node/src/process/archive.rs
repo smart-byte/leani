@@ -31,6 +31,7 @@ mod prune;
 mod release;
 mod serve;
 mod sign;
+mod state_proofs;
 mod upload;
 mod verify;
 

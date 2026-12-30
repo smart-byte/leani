@@ -1097,6 +1097,26 @@ pub(super) fn window_of(
     window
 }
 
+/// [`window_of`] two eras of [`corpus_dated`] and the base after them, two
+/// eras more.
+pub(super) fn base_window(
+    directory: &Path,
+    state_root: impl Fn(u64) -> BlockHash + Copy,
+) -> PathBuf {
+    let number = |number| number;
+    let genesis = corpus_dated(directory, "sepolia", 2, state_root, number);
+    let periods = genesis.join("periods");
+    base(&genesis, &periods, Some(1), &head(state_root)).expect("base");
+    window_of(
+        directory,
+        &periods,
+        "sepolia-base-00001",
+        2,
+        state_root,
+        number,
+    )
+}
+
 /// Block `number` of [`corpus_dated`].
 fn fixture_block(
     number: u64,
