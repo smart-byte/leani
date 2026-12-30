@@ -1,9 +1,10 @@
 //! Reading a pack: the footer and the top at open, then a root page, an
 //! index page and a data page for a key, each checked before use.
 
-use std::{collections::VecDeque, path::Path, sync::Arc};
+use std::{collections::VecDeque, ops::RangeInclusive, path::Path, sync::Arc};
 
 use alloy_primitives::B256;
+use rayon::prelude::*;
 
 use super::{
     BlockFields, MAX_CHILDREN, MAX_PAGE_BYTES, MAX_ROOTS, PackIndexPage, PackKey, PackPage,
@@ -39,11 +40,16 @@ impl PackFile {
     /// Returns an error for a file that is no pack this reader knows or
     /// whose footer does not hash to `root`.
     pub fn open(path: &Path, root: &B256) -> Result<Self, CorpusError> {
+        Self::open_kind(path, root, FileKind::Pack)
+    }
+
+    /// [`Self::open`] for a file of `kind`, laid out as a pack is.
+    pub(super) fn open_kind(path: &Path, root: &B256, kind: FileKind) -> Result<Self, CorpusError> {
         let file = std::fs::File::open(path).map_err(|source| CorpusError::Io {
             path: path.to_owned(),
             source,
         })?;
-        Self::open_range(Arc::new(file), path, root)
+        Self::open_with(File::open(Arc::new(file), path, &root.0)?, kind)
     }
 
     /// Open the pack `file` reads, named `path` in errors, as [`Self::open`]
@@ -57,9 +63,13 @@ impl PackFile {
         path: &Path,
         root: &B256,
     ) -> Result<Self, CorpusError> {
-        let file = File::open(file, path, &root.0)?;
-        if file.kind() != FileKind::Pack {
-            return Err(file.invalid(&format!("it is {}, not a pack", file.kind().named())));
+        Self::open_with(File::open(file, path, &root.0)?, FileKind::Pack)
+    }
+
+    fn open_with(file: File, kind: FileKind) -> Result<Self, CorpusError> {
+        if file.kind() != kind {
+            let (held, wanted) = (file.kind().named(), kind.named());
+            return Err(file.invalid(&format!("it is {held}, not {wanted}")));
         }
         let footer = file.footer();
         if footer.blocks == 0
@@ -178,6 +188,17 @@ impl PackFile {
     /// Where the root pages start.
     pub(super) fn starts(&self) -> impl ExactSizeIterator<Item = &[u8]> {
         (0..self.top.places().len()).map(|n| self.top.separator(n))
+    }
+
+    /// Where the index pages start, about one for every half megabyte of
+    /// decoded pages.
+    pub(super) fn index_starts(&self) -> Result<Vec<Vec<u8>>, CorpusError> {
+        let mut starts = Vec::new();
+        for root in self.top.places() {
+            let root = self.read_root_page(root)?;
+            starts.extend((0..root.places().len()).map(|n| root.separator(n).to_vec()));
+        }
+        Ok(starts)
     }
 
     /// Whether the pack holds every key that has a value at its start: a key
@@ -366,6 +387,89 @@ impl PackFile {
             }
             pages => pages,
         }
+    }
+
+    /// The version of `key` in place at `place`, and the place it starts at.
+    pub(super) fn value_at(
+        &self,
+        key: &PackKey,
+        place: u32,
+    ) -> Result<Option<(u32, Vec<u8>)>, CorpusError> {
+        let Some(root) = self.top.child(key, place) else {
+            return Ok(None);
+        };
+        let Some(index) = self.read_root_page(&root)?.child(key, place) else {
+            return Ok(None);
+        };
+        let Some(page) = self.read_index_page(&index)?.child(key, place) else {
+            return Ok(None);
+        };
+        let page = self.read_page(&page)?;
+        Ok((page.find(key, place)).map(|(from, value)| (from, value.to_vec())))
+    }
+
+    /// Each key of `keys` that has a version at `place` or before it, in
+    /// order, with the one in place there. In a whole pack a key without a
+    /// value there is as good as one it lacks, and is left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a page cannot be read or is not what it must be.
+    #[allow(clippy::type_complexity)]
+    pub fn values_at(
+        &self,
+        keys: &RangeInclusive<PackKey>,
+        place: u32,
+    ) -> Result<Vec<(PackKey, Box<[u8]>)>, CorpusError> {
+        let mut index = Vec::new();
+        for root in self.top.children(keys, place..=place) {
+            let root = self.read_root_page(&root)?;
+            index.extend(root.children(keys, place..=place));
+        }
+        let listed: Vec<_> = (index.par_iter())
+            .map(|index| {
+                let index = self.read_index_page(index)?;
+                let pages: Vec<PackPlace> = index.children(keys, place..=place).collect();
+                let mut held: Vec<(PackKey, Box<[u8]>)> = Vec::new();
+                let end = |page: &PackPlace| page.offset + u64::from(page.bytes);
+                for pages in pages.chunk_by(|page, next| end(page) == next.offset) {
+                    let open = |at: &PackPlace, stored: &[u8]| {
+                        self.parse_page(self.open_page(at, stored)?)
+                    };
+                    for page in self.pages_at(pages, DATA, open)? {
+                        let mut before = None;
+                        for n in 0..page.len() {
+                            before = page.key(n, before.as_ref());
+                            let Some(key) = before.filter(|key| keys.contains(key)) else {
+                                continue;
+                            };
+                            let versions = page.versions_at(n).take_while(|(at, _)| *at <= place);
+                            let Some((_, value)) = versions.last() else {
+                                continue;
+                            };
+                            // A key's versions go on from page to page.
+                            held.pop_if(|(before, _)| *before == key);
+                            // The first may go on from the index page before,
+                            // whose value it then replaces.
+                            if held.is_empty() || !self.whole || !value.is_empty() {
+                                held.push((key, value.into()));
+                            }
+                        }
+                    }
+                }
+                Ok(held)
+            })
+            .collect::<Result<_, CorpusError>>()?;
+        let mut values: Vec<(PackKey, Box<[u8]>)> = Vec::new();
+        for (key, value) in listed.into_iter().flatten() {
+            values.pop_if(|(before, value)| *before == key || self.whole && value.is_empty());
+            if values.last().is_some_and(|(before, _)| *before > key) {
+                return Err(self.invalid("its keys are out of order"));
+            }
+            values.push((key, value));
+        }
+        values.pop_if(|(_, value)| self.whole && value.is_empty());
+        Ok(values)
     }
 
     /// The keys from the first that starts with `low` or comes after it on.

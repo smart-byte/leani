@@ -60,6 +60,7 @@ impl Drop for Aside {
 pub(super) struct PackWriter {
     file: FileWriter,
     aside: Aside,
+    kind: FileKind,
     span: Span,
     whole: bool,
     level: i32,
@@ -77,6 +78,7 @@ pub(super) struct PackWriter {
 impl PackWriter {
     pub(super) fn create(
         path: &Path,
+        kind: FileKind,
         span: Span,
         whole: bool,
         level: i32,
@@ -96,6 +98,7 @@ impl PackWriter {
                 ),
                 path: aside,
             },
+            kind,
             span,
             whole,
             level,
@@ -193,7 +196,7 @@ impl PackWriter {
         let at = self.file.put(TOP, &compress(&top, self.level)?)?;
         let content_root = content_root(&self.span, self.whole, &self.content);
         self.file.finish(&Footer {
-            kind: FileKind::Pack,
+            kind: self.kind,
             chain_id: self.span.chain_id,
             first_block: self.span.first_block,
             blocks: self.span.blocks,

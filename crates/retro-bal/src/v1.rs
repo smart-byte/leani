@@ -103,6 +103,8 @@ pub(crate) enum FileKind {
     KeyIndex = 8,
     /// The state over a window of blocks, by key: see [`crate::pack`].
     Pack = 9,
+    /// The state tries over a window of blocks: see [`crate::pack::proofs`].
+    StateProofs = 10,
 }
 
 impl FileKind {
@@ -118,6 +120,7 @@ impl FileKind {
             Self::Reads => "a reads file",
             Self::KeyIndex => "a key index",
             Self::Pack => "a pack",
+            Self::StateProofs => "a state proof file",
         }
     }
 
@@ -133,6 +136,7 @@ impl FileKind {
             7 => Self::Reads,
             8 => Self::KeyIndex,
             9 => Self::Pack,
+            10 => Self::StateProofs,
             _ => return None,
         })
     }
