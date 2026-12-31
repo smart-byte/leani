@@ -515,13 +515,13 @@ async fn a_unit_many_keys_share_is_read_once() {
     assert_eq!(logs_of(&answered.expect("answer")).len(), 1);
 }
 
-/// A file read through it counts the bytes it takes, and cancels a query
-/// once it took more than `most`.
+/// A file read through it counts the bytes it takes, and once they are more
+/// than `most` cancels a query, or fails when it has none.
 #[derive(Debug)]
 struct Counted {
     file: std::fs::File,
     bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    cancels: Option<(u64, CancellationToken)>,
+    ends: Option<(u64, Option<CancellationToken>)>,
 }
 
 impl leani_retro_bal::RangeRead for Counted {
@@ -533,9 +533,12 @@ impl leani_retro_bal::RangeRead for Counted {
         let before = self
             .bytes
             .fetch_add(buffer.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        if let Some((most, query)) = &self.cancels
+        if let Some((most, query)) = &self.ends
             && before + buffer.len() as u64 > *most
         {
+            let Some(query) = query else {
+                return Err(std::io::ErrorKind::ConnectionReset.into());
+            };
             query.cancel();
         }
         leani_retro_bal::RangeRead::read_exact_at(&self.file, buffer, offset)
@@ -546,7 +549,7 @@ impl leani_retro_bal::RangeRead for Counted {
 /// bytes they took so far.
 fn counted(
     directory: &std::path::Path,
-    cancels: Option<(u64, CancellationToken)>,
+    ends: Option<(u64, Option<CancellationToken>)>,
 ) -> (LogsSource, std::sync::Arc<std::sync::atomic::AtomicU64>) {
     let manifest = leani_retro_bal::Manifest::read_logs(directory)
         .expect("manifest")
@@ -562,7 +565,7 @@ fn counted(
                 std::sync::Arc::new(Counted {
                     file: std::fs::File::open(base.join(name))?,
                     bytes: counter.clone(),
-                    cancels: cancels.clone(),
+                    ends: ends.clone(),
                 });
             Ok(file)
         }),
@@ -699,7 +702,10 @@ async fn a_query_reads_no_more_than_its_answer_takes() {
     }
 
     let caller = CancellationToken::new();
-    let (source, bytes) = counted(directory.path(), Some((20 * log_bytes, caller.clone())));
+    let (source, bytes) = counted(
+        directory.path(),
+        Some((20 * log_bytes, Some(caller.clone()))),
+    );
     assert!(matches!(
         source
             .matching_logs(&query, usize::MAX, BUDGET, caller)
@@ -708,6 +714,13 @@ async fn a_query_reads_no_more_than_its_answer_takes() {
     ));
     let read = bytes.load(std::sync::atomic::Ordering::Relaxed) / log_bytes;
     assert!(read < 300, "{read} units' bytes after its caller left");
+
+    let (source, _) = counted(directory.path(), Some((20 * log_bytes, None)));
+    let answered = matching(&source, &query, usize::MAX, BUDGET).await;
+    assert!(
+        matches!(answered, Err(SourceError::Unavailable(_))),
+        "a read that fails may not the next time"
+    );
 
     let later = &writer.manifest().files[2].name;
     std::fs::remove_file(directory.path().join(later)).expect("the last era goes away");

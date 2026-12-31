@@ -63,8 +63,8 @@ record, and documented RPC contracts.
   each block, a few kilobytes, in up to 32 MiB each for HTTP and WebSocket.
 - `eth_getLogs` for named contracts on a node that reads a logs corpus reads
   the logs that match and the headers of their blocks, several files at once,
-  instead of every block of the range one after another. It reads no file
-  after the one in which the matching logs pass `rpc.max_log_results`.
+  instead of every block of the range one after another. It stops once the
+  matching logs pass `rpc.max_log_results`.
 - An archive node warns once a release is older than an hour, down from three
   days, and when its archive ends more than 64 blocks before the newest
   finalized block. Either warning repeats once an hour while it holds, where
