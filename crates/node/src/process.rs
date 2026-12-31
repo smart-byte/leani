@@ -6877,23 +6877,18 @@ pub(crate) async fn refresh_release(
             ),
         )?;
     }
-    let read_before = live.current();
-    live.replace(archive);
     // Only a release the node recorded moves the tail: the release it
-    // starts on again must hold the tail's head.
+    // starts on again must hold the tail's head. And only one the tail moved
+    // onto is read: the tail may have taken blocks since it was checked that
+    // the release does not hold, and with those it would answer for two
+    // chains. The archive read so far goes on with the tail once it moved.
     // On a thread that may wait: the move reads headers, over the network
     // when the archive is remote and none is cached.
-    let (tail, archive, moved) = (kept.tail.clone(), live.current(), release.clone());
-    let rebased =
-        tokio::task::spawn_blocking(move || archive_tail::rebase(&tail, &archive, &moved.corpus))
-            .await?;
-    if let Err(error) = rebased {
-        // The tail took blocks since it was checked that the release does
-        // not hold: read with that tail, the release would answer for two
-        // chains.
-        live.replace(read_before);
-        return Err(error.context("the newer release is not read: the node keeps the one it read"));
-    }
+    let (tail, next, moved) = (kept.tail.clone(), archive.clone(), release.clone());
+    tokio::task::spawn_blocking(move || archive_tail::rebase(&tail, &next, &moved.corpus))
+        .await?
+        .context("the newer release is not read: the node keeps the one it read")?;
+    live.replace(archive);
     if let (Some(logs), Some(next)) = (logs, next_logs) {
         logs.replace_logs_source(next);
     }
