@@ -76,6 +76,9 @@ record, and documented RPC contracts.
 - The first call or trace a node runs that checks a blob proof, as a rollup
   posting its batch does, no longer waits two seconds for tables to be
   prepared, which also took about 100 MB of memory.
+- History from JSON-RPC endpoints takes a block for finalized only when it
+  read it after the finalized height. A block read before and replaced in a
+  reorg since could count as finalized.
 - The tail of an archive node continues after the release's newest run of
   the era its publisher is writing. It used to start at the last whole era:
   a node took up to an era of blocks from peers that the release already
