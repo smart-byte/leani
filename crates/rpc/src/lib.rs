@@ -3709,11 +3709,10 @@ async fn rpc_block_with_uncles(
     if !full {
         return rpc_block(frame, false, Some(&uncles));
     }
-    // Recovering every sender takes milliseconds of all the pool's threads.
+    // Recovering every sender takes milliseconds of all the pool's threads,
+    // so only as many blocks as archive reads do so at once.
     let frame = frame.clone();
-    tokio::task::spawn_blocking(move || rpc_block(&frame, true, Some(&uncles)))
-        .await
-        .map_err(|_| RpcError::data_unavailable_reason("block_worker_stopped"))?
+    archive::blocking(move |_| rpc_block(&frame, true, Some(&uncles))).await
 }
 
 /// The uncle headers of the block `header` heads, none when it commits to
