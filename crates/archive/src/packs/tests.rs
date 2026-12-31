@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -176,6 +176,59 @@ fn packs_answer_as_the_era_files_do() {
     }
     let past = packed.block_fields(packed_to + 1).expect("fields");
     assert_eq!(past, None);
+}
+
+/// What a read found of a key answers for the blocks it holds for as a read
+/// that finds nothing kept does, the block of the change with it: on both
+/// sides of each change and of where a pack ends, in either order.
+#[test]
+fn a_kept_value_answers_as_a_first_read_does() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let end = BLOCKS_PER_ERA * 3;
+    let corpus = corpus_to(directory.path(), end - 1);
+    let packs = packs_of(corpus, None, &[(1, true), (1, true), (1, false)]);
+    let open = || {
+        let offline = Arc::default();
+        let packs = remote(corpus, &packs, &offline, &Arc::default()).expect("packs");
+        Archive::new(Corpus::open(corpus).expect("corpus")).with_packs(Some(packs))
+    };
+    let edges = [BLOCKS_PER_ERA, 2 * BLOCKS_PER_ERA].map(|edge| edge - 3..edge + 3);
+    let mut blocks: Vec<u64> = (edges.into_iter().flatten())
+        .chain((0..end).step_by(1_291))
+        .collect();
+    let slot = Field::Storage(U256::from(1).to_be_bytes());
+    let mut asked = Vec::new();
+    for address in [EOA, CONTRACT, EMPTY, Address::ZERO] {
+        asked.extend(
+            [Field::Balance, Field::Nonce, Field::Code, slot].map(|field| (address, field)),
+        );
+    }
+    let changes = |archive: &Archive, block: u64| {
+        let ats = [At::index(block, 0), At::block(block)];
+        let order = crate::FilterOrder::Together;
+        let change = |at, (address, field)| archive.last_change(address, field, at, order);
+        ats.map(|at| {
+            let asked = asked
+                .iter()
+                .map(|asked| change(at, *asked).expect("change"));
+            asked.collect::<Vec<_>>()
+        })
+    };
+    let first: HashMap<u64, _> = (blocks.iter())
+        .map(|block| (*block, changes(&open(), *block)))
+        .collect();
+    let kept = open();
+    for _ in 0..2 {
+        for block in &blocks {
+            assert_eq!(changes(&kept, *block), first[block], "{block}");
+            let values = &kept.packs.as_ref().expect("packs").values;
+            for (address, field) in &asked {
+                let key = state_key(*address, *field);
+                assert!(values.at(&key, *block).is_some(), "{address} {block}");
+            }
+        }
+        blocks.reverse();
+    }
 }
 
 /// A window of blocks says of each what a read after it alone does, and

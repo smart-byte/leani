@@ -430,8 +430,8 @@ keeps every era file and its sidecar open, up to 4,096 files (Mainnet has
 about 3,200 eras): the node raises its open file limit to 10,240 when its
 hard limit allows. Filter chunks, decoded index pages, parsed units and
 code share a 512 MB cache. Packs have their own: 768 MB for pages, 256 MB where
-the packs come from a mirror, and 128 MB for codes. Without a followed chain,
-`eth_blockNumber` and `latest` name the corpus's last block.
+the packs come from a mirror, 128 MB for codes and 128 MB for values. Without a
+followed chain, `eth_blockNumber` and `latest` name the corpus's last block.
 
 A node that only serves an archive needs no processors: leave out
 `[[processors]]` and, without live following, set `[sources.live]` to

@@ -6,6 +6,7 @@
 use std::{
     cell::RefCell,
     collections::HashSet,
+    hash::{BuildHasher, BuildHasherDefault, DefaultHasher},
     ops::{Range, RangeInclusive},
     path::{Path, PathBuf},
     sync::{
@@ -42,7 +43,12 @@ const MAX_CHANGES: usize = 8;
 const PAGES_BYTES: u64 = 256 << 20;
 const LOCAL_PAGES_BYTES: u64 = 768 << 20;
 const CODES_BYTES: u64 = 128 << 20;
-/// Parts the kept pages are split in, so threads seldom wait for each other.
+/// Values kept with the blocks they hold for, in bytes, and what one takes: a
+/// page or two of index and a page of data of each pack a read looks in take
+/// a hundred times that.
+const VALUES_BYTES: u64 = 128 << 20;
+const VALUE_BYTES: u64 = 192;
+/// Parts the kept pages and values are split in, so threads seldom wait for each other.
 const SHARDS: usize = 64;
 /// Pages a thread keeps as it used them last: a call reads a few pages again
 /// and again, and going through these costs less than a shard's lock.
@@ -234,14 +240,56 @@ type ReadPage<P> = fn(&PackFile, &PackPlace) -> Result<P, CorpusError>;
 
 type Shard = Mutex<Generations<PageId, Page>>;
 
+/// What a key was from one block to another: its last version, if any, and
+/// which of a set's windows has it.
+#[derive(Clone, Copy, Debug)]
+struct Known {
+    from: u64,
+    until: u64,
+    version: Option<(usize, u64, [u8; 32])>,
+}
+
+/// What reads of a set of packs found of the keys they asked for last.
+#[derive(Debug)]
+struct Values(Vec<Mutex<Generations<PackKey, Known>>>);
+
+impl Default for Values {
+    fn default() -> Self {
+        let shard = || {
+            Mutex::new(Generations::new(VALUES_BYTES / SHARDS as u64, |_| {
+                VALUE_BYTES
+            }))
+        };
+        Self(std::iter::repeat_with(shard).take(SHARDS).collect())
+    }
+}
+
+impl Values {
+    fn shard(&self, key: &PackKey) -> MutexGuard<'_, Generations<PackKey, Known>> {
+        let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(key);
+        self.0[usize::try_from(hash).unwrap_or_default() % SHARDS]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn at(&self, key: &PackKey, block: u64) -> Option<Known> {
+        let known = self.shard(key).get(key)?;
+        (known.from..=known.until).contains(&block).then_some(known)
+    }
+
+    fn keep(&self, key: &PackKey, known: Known) {
+        self.shard(key).insert(*key, known);
+    }
+}
+
 /// What reads of packs keep in memory: the packs opened, and pages decoded
 /// and codes by hashes that name them for good. A node opens its archive
 /// again at each release, most of which list the packs of the one before,
 /// so it opens each with this one.
 #[derive(Debug)]
 pub struct PackCache {
-    /// Those of the set opened last.
-    windows: Mutex<Vec<Window>>,
+    /// Those of the set opened last, and what its reads found.
+    windows: Mutex<(Vec<Window>, Arc<Values>)>,
     pages: Vec<Shard>,
     codes: Mutex<Generations<B256, Bytes>>,
 }
@@ -279,8 +327,8 @@ impl PackCache {
     }
 
     /// The packs of a set that lists `listed`: those the set before it lists
-    /// alike as it opened them.
-    fn windows(&self, listed: Vec<Listed>) -> Vec<Window> {
+    /// alike as it opened them. With them what reads of the same set found.
+    fn windows(&self, listed: Vec<Listed>) -> (Vec<Window>, Arc<Values>) {
         if listed.iter().any(|listed| listed.local) {
             for shard in &self.pages {
                 let mut pages = shard.lock().unwrap_or_else(PoisonError::into_inner);
@@ -288,10 +336,17 @@ impl PackCache {
             }
         }
         let mut kept = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
+        let (before, values) = &*kept;
+        let same = before.iter().map(|window| &window.listed).eq(&listed);
+        let values = if same {
+            Arc::clone(values)
+        } else {
+            Arc::default()
+        };
         let windows: Vec<Window> = listed
             .into_iter()
             .map(|listed| {
-                let opened = kept.iter().find(|window| window.listed == listed);
+                let opened = before.iter().find(|window| window.listed == listed);
                 opened.cloned().unwrap_or_else(|| Window {
                     listed,
                     pack: Arc::default(),
@@ -299,8 +354,8 @@ impl PackCache {
                 })
             })
             .collect();
-        kept.clone_from(&windows);
-        windows
+        *kept = (windows.clone(), Arc::clone(&values));
+        (windows, values)
     }
 }
 
@@ -355,12 +410,12 @@ struct Window {
 }
 
 /// A key's last version up to a block.
-struct Version<'a, T> {
+struct Version<'a> {
     window: &'a Window,
     /// The block that wrote it, or the one before the window when the key
     /// has had it since before that.
     block: u64,
-    value: T,
+    value: [u8; 32],
 }
 
 /// A key's value after a block, each later change of it, and the last block
@@ -385,6 +440,7 @@ pub struct PackSet {
     location: PathBuf,
     opener: Box<Opener>,
     windows: Vec<Window>,
+    values: Arc<Values>,
     cache: Arc<PackCache>,
 }
 
@@ -453,10 +509,12 @@ impl PackSet {
                 file,
             })
             .collect();
+        let (windows, values) = cache.windows(listed);
         Ok(Self {
             location,
             opener,
-            windows: cache.windows(listed),
+            windows,
+            values,
             cache,
         })
     }
@@ -507,9 +565,19 @@ impl PackSet {
         field: Field,
         block: u64,
     ) -> Result<bool, ArchiveError> {
-        let own = self.windows(block).take(1);
-        let version = self.version_in(own, &state_key(address, field), block, |_| ())?;
-        Ok(version.is_some_and(|version| version.block == block))
+        let key = state_key(address, field);
+        if let Some(known) = self.values.at(&key, block) {
+            return Ok(known.version.is_some_and(|(_, since, _)| since == block));
+        }
+        let Some(window) = self.windows(block).next() else {
+            return Ok(false);
+        };
+        let pack = self.pack(window)?;
+        let Some(place) = pack.place(block) else {
+            return Ok(false);
+        };
+        let since = self.find(pack, &key, place, |from, _| pack.block(from))?;
+        Ok(since == Some(block))
     }
 
     /// The windows a key's value after `block` may be in, the newest first:
@@ -625,42 +693,72 @@ impl PackSet {
         .map(Option::flatten)
     }
 
-    /// The last version of `key` up to `block`, its value as `take` has it;
-    /// none for a key without one, whose value is zero. The packs must hold
-    /// the block.
-    fn version<T>(
-        &self,
-        key: &PackKey,
-        block: u64,
-        take: impl Fn(&[u8]) -> T,
-    ) -> Result<Option<Version<'_, T>>, ArchiveError> {
-        self.version_in(self.windows(block), key, block, take)
+    /// What an earlier read found of `key` after `block`, for one `within`
+    /// asks for as [`Self::version`] has it. Before a pack's first block that
+    /// pack is asked, which says less of when the key changed than the one
+    /// before it, and may be the only one at hand.
+    fn kept(&self, key: &PackKey, within: u64, block: u64) -> Option<Known> {
+        let first = |window: &Window| window.listed.file.first_block == within;
+        if within > block && self.window_of(within).is_some_and(first) {
+            return None;
+        }
+        self.values.at(key, block)
     }
 
-    /// The last version of `key` up to `block` that one of `windows` has,
-    /// each looked in before the next.
-    fn version_in<'a, T>(
+    /// The last version of `key`, one of a state value, up to `block`; none
+    /// for a key without one, whose value is zero. The packs must hold the
+    /// block. The windows a read after `within` takes are looked in: that of
+    /// `within`, the block after `block` or `block` itself, has what a key was
+    /// before its first block.
+    fn version(
         &self,
-        windows: impl Iterator<Item = &'a Window>,
         key: &PackKey,
+        within: u64,
         block: u64,
-        take: impl Fn(&[u8]) -> T,
-    ) -> Result<Option<Version<'a, T>>, ArchiveError> {
-        for window in windows {
-            let pack = self.pack(window)?;
+    ) -> Result<Option<Version<'_>>, ArchiveError> {
+        let of = |known: Known| {
+            let (window, block, value) = known.version?;
+            Some(Version {
+                window: &self.windows[window],
+                block,
+                value,
+            })
+        };
+        if let Some(known) = self.kept(key, within, block) {
+            return Ok(of(known));
+        }
+        let windows = self.spanned(within);
+        let mut known = Known {
+            from: self.windows[windows.start].listed.file.first_block,
+            until: block,
+            version: None,
+        };
+        for at in windows.clone().rev() {
+            let pack = self.pack(&self.windows[at])?;
             let Some(place) = pack.place(block.min(pack.last_block())) else {
                 continue;
             };
-            let found = self.find(pack, key, place, |from, value| (from, take(value)))?;
-            if let Some((from, value)) = found {
-                return Ok(Some(Version {
-                    window,
-                    block: pack.block(from),
-                    value,
-                }));
+            let (version, until) = self
+                .find_page(pack, key, place, |page| {
+                    let (version, until) = page.find_until(key, place);
+                    (version.map(|(from, value)| (from, word(value))), until)
+                })?
+                .unwrap_or((None, place));
+            if at + 1 == windows.end {
+                known.until = pack.block(until).min(pack.last_block());
+            }
+            if let Some((from, value)) = version {
+                // A window's first version may be older than its blocks: at
+                // one before them the window that has it says since when.
+                known.from = pack.block(from.max(1));
+                known.version = Some((at, pack.block(from), value?));
+                break;
             }
         }
-        Ok(None)
+        if (known.from..=known.until).contains(&block) {
+            self.values.keep(key, known);
+        }
+        Ok(of(known))
     }
 
     /// The last change of `address`'s `field` up to `at`'s block, or before
@@ -675,13 +773,11 @@ impl PackSet {
         let Some(block) = state_before(at) else {
             return Ok(None);
         };
-        // The block's own window has what a key was before its first block.
-        let windows = self.windows(at.block);
-        let version = self.version_in(windows, &state_key(address, field), block, word)?;
+        let version = self.version(&state_key(address, field), at.block, block)?;
         let Some(version) = version else {
             return Ok(None);
         };
-        let value = version.value?;
+        let value = version.value;
         let value = if field == Field::Code {
             ChangeValue::Code(self.code(version.window, value.into())?)
         } else {
@@ -704,6 +800,12 @@ impl PackSet {
         };
         let pack = self.pack(window)?;
         run.last = last.clamp(first, pack.last_block().max(first));
+        if let Some(known) = self.values.at(key, first)
+            && known.until >= run.last
+        {
+            run.value = known.version.map_or([0; 32], |(_, _, value)| value);
+            return Ok(run);
+        }
         if let Some(place) = pack.place(first) {
             self.find_page(pack, key, place, |page| {
                 let Some((versions, more)) = page.versions(key) else {
@@ -724,8 +826,8 @@ impl PackSet {
             })?
             .transpose()?;
         }
-        if let Some(version) = self.version(key, first, word)? {
-            run.value = version.value?;
+        if let Some(version) = self.version(key, first, first)? {
+            run.value = version.value;
         }
         Ok(run)
     }
@@ -798,11 +900,9 @@ impl PackSet {
     ) -> Result<(Account, Bytes, Option<u64>), ArchiveError> {
         let mut newest = None;
         let mut field = |field| {
-            let version = self.version(&state_key(address, field), block, word)?;
+            let version = self.version(&state_key(address, field), block, block)?;
             newest = newest.max(version.as_ref().map(|version| version.block));
-            version
-                .map(|version| Ok::<_, ArchiveError>((version.window, version.value?)))
-                .transpose()
+            Ok::<_, ArchiveError>(version.map(|version| (version.window, version.value)))
         };
         let of = |field: &Option<(_, [u8; 32])>| field.as_ref().map_or([0; 32], |(_, word)| *word);
         let (balance, nonce) = (field(Field::Balance)?, field(Field::Nonce)?);
@@ -879,6 +979,10 @@ impl PackSet {
         let Some(block) = state_before(at).filter(|_| !keys.is_empty()) else {
             return Ok(());
         };
+        let lacked: Vec<_> = (keys.iter())
+            .map(|(address, field)| state_key(*address, *field))
+            .filter(|key| self.kept(key, at.block, block).is_none())
+            .collect();
         let windows: Vec<_> = self.windows(at.block).collect();
         let packs = self.packs(&windows)?;
         let mut searches = Vec::new();
@@ -889,17 +993,20 @@ impl PackSet {
             let Some(place) = pack.place(block.min(pack.last_block())) else {
                 continue;
             };
-            searches.extend(keys.iter().filter_map(|(address, field)| {
-                Search::new(pack, state_key(*address, *field), place)
-            }));
+            searches.extend(
+                lacked
+                    .iter()
+                    .filter_map(|key| Search::new(pack, *key, place)),
+            );
         }
         self.search(searches)?;
         let mut codes = Vec::new();
         for (address, _) in keys.iter().filter(|(_, field)| *field == Field::Code) {
             let key = state_key(*address, Field::Code);
-            let version = self.version_in(windows.iter().copied(), &key, block, word)?;
-            let Some(version) = version else { continue };
-            let hash = B256::from(version.value?);
+            let Some(version) = self.version(&key, at.block, block)? else {
+                continue;
+            };
+            let hash = B256::from(version.value);
             if !hash.is_zero() && self.cache.codes().get(&hash).is_none() {
                 let pack = self.pack(version.window)?;
                 codes.extend(Search::new(pack, PackKey::code(&hash), 0));
