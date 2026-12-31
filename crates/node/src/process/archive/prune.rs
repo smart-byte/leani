@@ -17,13 +17,14 @@ use super::{read_corpus, remove_if_there, upload::Uploaded};
 /// its `logs`, the files of each bundle range its packs hold whole and the
 /// bucket holds: its eras with their sidecars and its logs, once its bundle,
 /// the address index and the logs corpus hold all of them and the bucket holds
-/// the packs over them, which are here too: without them later ones are built
-/// from the eras. The ranges go in order, from the first the corpus holds
-/// whole up to the first one that does not qualify. Era 0 stays, since a
-/// release takes the genesis hash from it, the anchor's era, whose header a
-/// release checks, and the packs, which later ones are merged from. Each file is named in its directory's
-/// [`PRUNED`] file before it goes, so the listings keep it. Returns how many
-/// files went.
+/// the packs over them. A pack of changes is here too: a later one is merged
+/// from it, and without it from the eras. A whole one may be in the bucket
+/// alone, as no later pack reads its eras again. The ranges go in order, from
+/// the first the corpus holds whole up to the first one that does not
+/// qualify. Era 0 stays, since a release takes the genesis hash from it, the
+/// anchor's era, whose header a release checks, and the packs, which later
+/// ones are merged from. Each file is named in its directory's [`PRUNED`]
+/// file before it goes, so the listings keep it. Returns how many files went.
 ///
 /// # Errors
 ///
@@ -35,8 +36,10 @@ pub(super) fn prune(
     logs: Option<&Path>,
     uploaded: &Uploaded,
 ) -> Result<usize> {
-    let packs = listed_packs(dir)?.map_or_else(Vec::new, |listed| listed.files);
-    let (Some(periods), Some(packed)) = (periods, packs.last()) else {
+    let (Some(periods), Some(packs)) = (periods, listed_packs(dir)?) else {
+        return Ok(0);
+    };
+    let Some(packed) = packs.files.last() else {
         return Ok(0);
     };
     let manifest = read_corpus(dir)?;
@@ -81,8 +84,10 @@ pub(super) fn prune(
             && bundled
             && logged
             && index.last_block >= last
-            && (packs.iter().filter(|pack| pack.first_block <= last)).all(|pack| {
-                held("packs/", pack) && dir.join(PACKS_DIRECTORY).join(&pack.name).is_file()
+            && (packs.files.iter().filter(|pack| pack.first_block <= last)).all(|pack| {
+                held("packs/", pack)
+                    && (packs.whole.contains(&pack.name)
+                        || dir.join(PACKS_DIRECTORY).join(&pack.name).is_file())
             })
             && eras.iter().all(|era| held("", era))
             && era_logs.iter().all(|file| held("logs/", file));
@@ -384,6 +389,41 @@ mod tests {
             prune(dir, Some(&window.periods), Some(&logs), &window.uploaded).expect("prune");
         assert_eq!(removed, 0);
         assert!(window.there(dir, RANGE_ERAS + 3));
+    }
+
+    /// A publisher may keep a whole pack in the bucket alone, but not the pack
+    /// of changes after it, which the next one is merged from.
+    #[test]
+    fn a_range_goes_while_only_its_whole_pack_is_elsewhere() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let dir = directory.path();
+        let window = Window::new(dir);
+        let removed = || prune(dir, Some(&window.periods), None, &window.uploaded).expect("prune");
+        pack(dir, &[PACKED, 6 * RANGE_ERAS]);
+        let packs = dir.join(PACKS_DIRECTORY);
+        let listed = Packs::read(&packs).expect("listing").files;
+        fs::write(
+            dir.join(".uploaded"),
+            fs::read_to_string(dir.join(".uploaded")).expect("ledger")
+                + &format!("packs/{}\n", listed[1].name),
+        )
+        .expect("ledger");
+        let endpoint = url::Url::parse("http://127.0.0.1:1/").expect("url");
+        let bucket = super::super::upload::tests::sepolia(&endpoint);
+        let uploaded = Uploaded::open(dir, &bucket).expect("ledger");
+        fs::remove_file(packs.join(&listed[0].name)).expect("remove");
+        assert!(removed() > 0, "the whole pack's own range");
+        let gone = |era| !window.there(dir, era);
+        assert!(
+            gone(3) && !gone(RANGE_ERAS + 3),
+            "the bucket lacks the second"
+        );
+        fs::remove_file(packs.join(&listed[1].name)).expect("remove");
+        let prune = || prune(dir, Some(&window.periods), None, &uploaded).expect("prune");
+        assert_eq!(prune(), 0, "the pack of changes is not here");
+        fs::write(packs.join(&listed[1].name), b"").expect("pack");
+        prune();
+        assert!(gone(RANGE_ERAS + 3));
     }
 
     /// A build of packs reads the eras no pack holds yet, so their range

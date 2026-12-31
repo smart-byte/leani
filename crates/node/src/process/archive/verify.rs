@@ -251,7 +251,8 @@ fn files_to_verify(
                 .map(|file| (packs.clone(), file, Verified::Pack)),
         );
     }
-    // Pruned files were checked before they were uploaded and removed.
+    // Pruned files were checked before they were uploaded and removed, but
+    // not what is there under the name of one since.
     let mut gone = BTreeMap::new();
     for directory in [Some(corpus), periods, logs].into_iter().flatten() {
         gone.insert(directory.to_owned(), pruned(directory)?);
@@ -267,9 +268,10 @@ fn files_to_verify(
         !file
             .names()
             .all(|name| uploaded.contains(&format!("{prefix}{name}")))
-            && !gone
+            && (!gone
                 .get(directory)
                 .is_some_and(|names: &BTreeSet<String>| names.contains(&file.name))
+                || directory.join(&file.name).exists())
     });
     let skipped = listed - files.len();
     Ok((files, skipped))
