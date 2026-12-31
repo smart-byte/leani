@@ -1524,6 +1524,20 @@ mod tests {
         delay: Duration,
         requests: Arc<std::sync::atomic::AtomicUsize>,
     ) -> Url {
+        switching(blocks, Vec::new(), delay, requests).await
+    }
+
+    /// A [`counted`] endpoint that goes over to the blocks `finalized` once
+    /// asked for the finalized one, the last of them.
+    async fn switching(
+        blocks: Vec<(u64, Value)>,
+        finalized: Vec<(u64, Value)>,
+        delay: Duration,
+        requests: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Url {
+        let switched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let last_finalized = finalized.last().map(|(number, _)| *number);
+        let finalized = Arc::new(finalized.into_iter().collect::<HashMap<_, _>>());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let latest = blocks.iter().map(|(number, _)| *number).max().unwrap();
@@ -1537,6 +1551,7 @@ mod tests {
                 let by_number = by_number.clone();
                 let by_hash = by_hash.clone();
                 let requests = requests.clone();
+                let (switched, finalized) = (switched.clone(), finalized.clone());
                 tokio::spawn(async move {
                     let mut request = vec![0; 16_384];
                     let read = socket.read(&mut request).await.unwrap_or(0);
@@ -1548,6 +1563,9 @@ mod tests {
                     let tag = body["params"][0].as_str().unwrap_or_default();
                     let number = if tag == "latest" {
                         latest
+                    } else if let Some(last) = last_finalized.filter(|_| tag == "finalized") {
+                        switched.store(true, std::sync::atomic::Ordering::Release);
+                        last
                     } else {
                         u64::from_str_radix(tag.trim_start_matches("0x"), 16).unwrap_or(u64::MAX)
                     };
@@ -1560,6 +1578,10 @@ mod tests {
                     } else {
                         by_hash
                             .get(tag)
+                            .or_else(|| {
+                                let switched = switched.load(std::sync::atomic::Ordering::Acquire);
+                                finalized.get(&number).filter(|_| switched)
+                            })
                             .or_else(|| by_number.get(&number))
                             .cloned()
                             .unwrap_or(Value::Null)
@@ -2450,8 +2472,6 @@ mod tests {
         anchor: (u64, B256),
         range: std::ops::RangeInclusive<u64>,
     ) -> Result<Vec<leani_primitives::BlockFrame>, leani_source_api::SourceError> {
-        use leani_source_api::HistorySource as _;
-
         let pool = RpcQuorum::new(vec![endpoint], 1, 1_000).unwrap();
         let source = RpcHistorySource::anchored(
             "rpc",
@@ -2462,6 +2482,15 @@ mod tests {
             WithdrawalsRule::Other,
         )
         .unwrap();
+        headers_of(&source, range).await
+    }
+
+    async fn headers_of(
+        source: &RpcHistorySource,
+        range: std::ops::RangeInclusive<u64>,
+    ) -> Result<Vec<leani_primitives::BlockFrame>, leani_source_api::SourceError> {
+        use leani_source_api::HistorySource as _;
+
         let request = leani_source_api::DataRequest {
             chain_id: leani_primitives::ChainId(1),
             range: leani_primitives::BlockRange::new(
@@ -2497,6 +2526,21 @@ mod tests {
             }
         }
         Ok(frames)
+    }
+
+    /// A branch that is replaced before the finalized height is known never
+    /// counts as finalized.
+    #[tokio::test]
+    async fn a_block_read_before_the_finalized_height_is_not_taken_for_it() {
+        let (replaced, _) = header_chain(8, 0);
+        let (finalized, hashes) = header_chain(8, 1);
+        let endpoint = switching(replaced, finalized, Duration::ZERO, Arc::default()).await;
+        let pool = RpcQuorum::new(vec![endpoint], 1, 1_000).unwrap();
+        let chain = leani_primitives::ChainId(1);
+        let source = RpcHistorySource::new("rpc", chain, pool, 1, WithdrawalsRule::Other).unwrap();
+        let frames = headers_of(&source, 8..=8).await.unwrap();
+        assert_eq!(frames[0].finality, leani_primitives::Finality::Finalized);
+        assert_eq!(B256::from(frames[0].block.hash.0), hashes[7]);
     }
 
     #[tokio::test]

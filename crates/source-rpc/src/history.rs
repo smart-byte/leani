@@ -323,6 +323,17 @@ pub(crate) async fn fetch_range(
     withdrawals: WithdrawalsRule,
 ) -> Result<Vec<leani_primitives::BlockFrame>, SourceError> {
     let observed = unix_now_ms();
+    // Asked before the blocks: one read after it at or below its height is
+    // the finalized one, while one read before may have been reorganized
+    // away since.
+    let finalized = match label {
+        Label::Tagged => quorum
+            .agreed_tag("finalized")
+            .await
+            .ok()
+            .map(|(number, _)| number),
+        Label::Unattested | Label::Finalized => None,
+    };
     let blocks = decode_chain(
         &quorum
             .blocks(chunk.range.start().0, chunk.range.end().0, mode)
@@ -358,14 +369,6 @@ pub(crate) async fn fetch_range(
             }
         },
     }
-    let finalized = match label {
-        Label::Tagged => quorum
-            .agreed_tag("finalized")
-            .await
-            .ok()
-            .map(|(number, _)| number),
-        Label::Unattested | Label::Finalized => None,
-    };
     blocks
         .iter()
         .map(|decoded| {
