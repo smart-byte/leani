@@ -130,6 +130,13 @@ pub(super) async fn packs(options: GeneratePacks, chain: &leani_chain::Chain) ->
         chain,
         erae_endpoint.as_ref(),
     )?)?);
+    let of = read_corpus(&corpus)?.chain_id;
+    ensure!(
+        of == chain.chain_id,
+        "the corpus is of chain {of}, not {}'s chain {}: name its chain with --network",
+        chain.name,
+        chain.chain_id
+    );
     let periods = periods.unwrap_or_else(|| corpus.join("periods"));
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
@@ -1120,6 +1127,26 @@ pub(super) mod tests {
             let published = published.join().expect("join");
             assert!(matches!(published, Ok(Exit::Success)), "{published:?}");
         });
+    }
+
+    /// A build for another chain than the corpus's stops before it reads an
+    /// era: the headers it checks come last, after hours of merging.
+    #[tokio::test]
+    async fn a_corpus_of_another_chain_is_refused() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let corpus = corpus(directory.path(), 1);
+        let options = GeneratePacks {
+            corpus: corpus.clone(),
+            periods: None,
+            to_era: None,
+            erae_endpoint: None,
+            jobs: None,
+        };
+        let chains = leani_chain::ChainRegistry::standard();
+        let sepolia = chains.get("ethereum-sepolia").expect("sepolia");
+        let error = packs(options, &sepolia).await.expect_err("another chain");
+        assert!(format!("{error:#}").contains("--network"), "{error:#}");
+        assert!(!corpus.join(PACKS_DIRECTORY).exists());
     }
 
     /// A header is taken only as the one the corpus names by its hash.
