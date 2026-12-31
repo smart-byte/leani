@@ -645,12 +645,7 @@ impl LogsSource {
             crate::Listing::Logs,
             self.manifest.chain_id,
         )
-        .map_err(|error| match error {
-            CorpusError::Io { path, source } => {
-                SourceError::Unavailable(format!("{}: {source}", path.display()))
-            }
-            other => corrupt(other),
-        })?;
+        .map_err(unread)?;
         Ok(era)
     }
 
@@ -679,7 +674,7 @@ impl LogsSource {
             let (emitter, topic) = keys.get(key);
             let units = era
                 .log_units(emitter, topic, (from, to), &self.cache)
-                .map_err(corrupt)?;
+                .map_err(unread)?;
             for unit in units {
                 // A unit two keys share holds the logs of both.
                 if last.as_ref().is_some_and(|last| last.is(&unit)) {
@@ -695,7 +690,7 @@ impl LogsSource {
                         |emitter, topic| keys.hold(emitter, topic),
                         |topics, data| takes(scope, topics) && held.take_log(topics, data),
                     )
-                    .map_err(corrupt)?;
+                    .map_err(unread)?;
                 held.check()?;
                 logs.extend(read);
                 last = Some(unit);
@@ -714,7 +709,7 @@ impl LogsSource {
             }
             let (hash, parent_hash, timestamp) = era
                 .block(number, &self.cache)
-                .map_err(corrupt)?
+                .map_err(unread)?
                 .ok_or_else(|| lacks_block(file, number))?;
             let frame = self.frame(
                 file,
@@ -1096,7 +1091,8 @@ impl LogsSource {
                     break;
                 }
                 in_order(era.file, &mut logs)?;
-                logs.truncate((most - found).saturating_add(1));
+                let kept = logs.len().min((most - found).saturating_add(1));
+                query.held.give_back(logs.drain(kept..));
                 found += logs.len();
                 let mut by_block: BTreeMap<u64, Vec<Log>> = BTreeMap::new();
                 if era.range.start() == request.range.start() {
@@ -1167,7 +1163,7 @@ impl Query<'_> {
                     let (emitter, topic) = self.keys.get(key);
                     let units = (eras[era].logs)
                         .log_units(emitter, topic, range, &self.source.cache)
-                        .map_err(corrupt)?;
+                        .map_err(unread)?;
                     Ok(((era, key), units))
                 })
                 .collect::<Result<Vec<_>, SourceError>>()?;
@@ -1210,7 +1206,7 @@ impl Query<'_> {
                 break;
             };
             if logs[..*next].iter().map(Vec::len).sum::<usize>() > most {
-                logs.truncate(*next);
+                self.held.give_back(logs.drain(*next..).flatten());
                 break;
             }
             let (now, later) = left.split_at(left.len().min(UNITS_AT_ONCE));
@@ -1229,7 +1225,7 @@ impl Query<'_> {
                                 takes(&self.scope, topics) && self.held.take_log(topics, data)
                             },
                         )
-                        .map_err(corrupt)?;
+                        .map_err(unread)?;
                     self.held.check()?;
                     Ok((*place, logs))
                 })
@@ -1282,7 +1278,7 @@ impl Query<'_> {
                 self.running()?;
                 let header = |(era, number, _): &(&QueryEra<'_>, u64, _)| {
                     let header = era.logs.block(*number, &self.source.cache);
-                    (header.map_err(corrupt)?).ok_or_else(|| lacks_block(era.file, *number))
+                    (header.map_err(unread)?).ok_or_else(|| lacks_block(era.file, *number))
                 };
                 blocks.iter().map(header).collect::<Result<Vec<_>, _>>()
             })
@@ -1295,9 +1291,15 @@ impl Query<'_> {
     }
 }
 
-#[expect(clippy::needless_pass_by_value, reason = "a `map_err` argument")]
-fn corrupt(error: CorpusError) -> SourceError {
-    SourceError::CorruptFrame(error.to_string())
+/// A file that cannot be read may be later, while one that holds something
+/// else than it should does not change.
+fn unread(error: CorpusError) -> SourceError {
+    match error {
+        CorpusError::Io { path, source } => {
+            SourceError::Unavailable(format!("{}: {source}", path.display()))
+        }
+        other => SourceError::CorruptFrame(other.to_string()),
+    }
 }
 
 fn lacks_block(file: &ManifestFile, number: u64) -> SourceError {

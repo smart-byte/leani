@@ -391,11 +391,18 @@ pub trait PinnedHashes: Send + Sync {
     ///
     /// Returns why the hash cannot be read, which leaves the block unserved.
     fn pinned(&self, number: u64) -> Result<Option<B256>, String>;
+
+    /// The last block the pins cover.
+    fn last(&self) -> u64;
 }
 
 impl PinnedHashes for leani_archive::ArchiveHandle {
     fn pinned(&self, number: u64) -> Result<Option<B256>, String> {
         self.current().pinned(number)
+    }
+
+    fn last(&self) -> u64 {
+        self.current().head()
     }
 }
 
@@ -405,6 +412,10 @@ impl PinnedHashes for leani_archive::Archive {
             return Ok(None);
         }
         self.block_hash(number).map_err(|error| error.to_string())
+    }
+
+    fn last(&self) -> u64 {
+        self.head()
     }
 }
 
@@ -1019,7 +1030,27 @@ impl HistoricalRpc {
                 .map_err(|error| historical_source_error(&error))?
         {
             validate_matching_logs(&frames, request, most)?;
-            return self.held_to_pins(frames).await;
+            let frames = self.held_to_pins(frames).await?;
+            // What comes after the last pinned block has to go on from it,
+            // and an answer that skips that block does not tell.
+            let last = self.pins.as_ref().map(|pins| BlockNumber(pins.last()));
+            if let Some(last) = last
+                && request.range.start() < last
+                && frames.iter().all(|frame| frame.block.number != last)
+                && frames.iter().any(|frame| frame.block.number > last)
+            {
+                let mut at = request.clone();
+                at.range = BlockRange::single(last);
+                at.filters.scope.block_range = Some(at.range);
+                let block = source
+                    .matching_logs(&at, most, budget, cancellation)
+                    .await
+                    .map_err(|error| historical_source_error(&error))?
+                    .ok_or(HistoricalRpcError::Invalid)?;
+                validate_matching_logs(&block, &at, most)?;
+                self.held_to_pins(block).await?;
+            }
+            return Ok(frames);
         }
         let plan = source
             .plan(request)
@@ -4542,8 +4573,19 @@ async fn resolve_log_frames(
     } else {
         Vec::new()
     };
-    // An answer that ends before its range holds more than `most` logs.
+    // An answer that ends before its range holds more than `most` logs. Its
+    // blocks still have to be of the recent ones' branch.
     if (frames.last()).is_some_and(|last| last.block.number < history_end) {
+        if let Some(earliest) = recent_earliest.filter(|earliest| range.end() >= *earliest) {
+            let end = BlockRange::single(history_end);
+            let filters = historical_log_filters(end, filter);
+            let end = history
+                .fetch_logs(state.config.chain_id, end, filters, max_range, most)
+                .await
+                .map_err(RpcError::history)?;
+            let recent = read_recent_frames(state, BlockRange::single(earliest)).await?;
+            links(&end, &recent)?;
+        }
         return Ok(frames);
     }
     if let (Some(earliest), Some(latest)) = (recent_earliest, recent_latest) {
@@ -4556,14 +4598,7 @@ async fn resolve_log_frames(
                     .map_err(|_| RpcError::data_unavailable_reason("recent_log_range_invalid"))?,
             )
             .await?;
-            if let (Some(prior), Some(next)) = (frames.last(), recent.first())
-                && next.block.number.0 == prior.block.number.0 + 1
-                && next.block.parent_hash != prior.block.hash
-            {
-                return Err(RpcError::data_unavailable_reason(
-                    "historical_recent_handoff_mismatch",
-                ));
-            }
+            links(&frames, &recent)?;
             frames.extend(recent);
         }
     }
@@ -4583,17 +4618,24 @@ async fn resolve_log_frames(
             )
             .await
             .map_err(RpcError::history)?;
-        if let (Some(prior), Some(next)) = (frames.last(), suffix.first())
-            && next.block.number.0 == prior.block.number.0 + 1
-            && next.block.parent_hash != prior.block.hash
-        {
-            return Err(RpcError::data_unavailable_reason(
-                "historical_recent_handoff_mismatch",
-            ));
-        }
+        links(&frames, &suffix)?;
         frames.extend(suffix);
     }
     Ok(frames)
+}
+
+/// Refuses `next`, read from elsewhere than `prior`, if it follows right
+/// after it but is of another branch.
+fn links(prior: &[BlockFrame], next: &[BlockFrame]) -> Result<(), RpcError> {
+    if let (Some(prior), Some(next)) = (prior.last(), next.first())
+        && next.block.number.0 == prior.block.number.0 + 1
+        && next.block.parent_hash != prior.block.hash
+    {
+        return Err(RpcError::data_unavailable_reason(
+            "historical_recent_handoff_mismatch",
+        ));
+    }
+    Ok(())
 }
 
 async fn read_recent_frames(
@@ -6664,6 +6706,72 @@ mod tests {
                 paged.extend(page);
             }
             assert_eq!(Value::Array(paged), all, "pages of up to {most}");
+        }
+    }
+
+    /// A query across the archive's last block is refused when the logs
+    /// corpus is of another branch there, though no matching log is.
+    #[tokio::test]
+    async fn a_logs_corpus_must_hold_the_archives_last_block() {
+        struct Pins(Vec<BlockHash>);
+        impl PinnedHashes for Pins {
+            fn pinned(&self, number: u64) -> Result<Option<B256>, String> {
+                let hash = usize::try_from(number).ok().and_then(|at| self.0.get(at));
+                Ok(hash.map(|hash| hash.0.into()))
+            }
+
+            fn last(&self) -> u64 {
+                self.0.len() as u64 - 1
+            }
+        }
+        let (mut state, _store, directory) = test_state_and_store().await;
+        let mut frames = vec![frame_with_logs(0, BlockHash::ZERO, 1, 1)];
+        for (number, logs) in [(1, 0), (2, 0), (3, 1)] {
+            let parent = frames[frames.len() - 1].block.hash;
+            frames.push(frame_with_logs(number, parent, logs, 1));
+        }
+        let corpus = logs_corpus(&directory.path().join("logs"), &frames);
+        let contract = hex_bytes(&[0x11; 20]);
+        let query = json!([{"fromBlock": "0x0", "toBlock": "0x3", "address": contract}]);
+        let ours: Vec<BlockHash> = frames[..2].iter().map(|frame| frame.block.hash).collect();
+        for (pins, taken) in [
+            (ours.clone(), true),
+            (vec![ours[0], BlockHash::new([0xa1; 32])], false),
+        ] {
+            let history = test_history(vec![corpus.clone()]).with_pins(Arc::new(Pins(pins)));
+            state.config.history = Some(history);
+            let answer = eth_get_logs(&state, Some(query.clone()), 1 << 20).await;
+            assert_eq!(answer.is_ok(), taken, "{answer:?}");
+        }
+    }
+
+    /// A page of logs that ends within history is refused when that history
+    /// is of another branch than the recent blocks after it.
+    #[tokio::test]
+    async fn a_first_page_of_history_must_link_to_the_recent_window() {
+        for linked in [true, false] {
+            let (mut state, store, directory) = test_state_and_store().await;
+            let first = frame_with_logs(0, BlockHash::ZERO, 4, 1);
+            let second = frame_with_logs(1, first.block.hash, 0, 1);
+            let parent = if linked {
+                second.block.hash
+            } else {
+                BlockHash::new([0xa1; 32])
+            };
+            let recent = frame_with_logs(2, parent, 1, 1);
+            store.store_recent_frame(&recent).await.expect("recent");
+            let corpus = logs_corpus(&directory.path().join("logs"), &[first, second]);
+            state.config.history = Some(test_history(vec![corpus]));
+            state.config.max_log_results = 3;
+            let contract = hex_bytes(&[0x11; 20]);
+            let query = json!([{"fromBlock": "0x0", "toBlock": "0x2", "address": contract}]);
+            let mut position = LogPosition {
+                next: 0,
+                resume: None,
+            };
+            let page = log_page(&state, Some(query), 1 << 20, Some(&mut position)).await;
+            assert_eq!(page.is_ok(), linked, "{page:?}");
+            assert_eq!(position.resume.is_some(), linked);
         }
     }
 
@@ -12238,6 +12346,10 @@ mod tests {
                 .0
                 .load(Ordering::Acquire)
                 .then(|| B256::repeat_byte(0xaa)))
+        }
+
+        fn last(&self) -> u64 {
+            7
         }
     }
 
