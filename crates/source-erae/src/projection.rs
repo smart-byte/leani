@@ -1,7 +1,9 @@
 //! Normalize projected material after checking the complete execution
 //! commitments. Filtered material records a verified predicate over those inputs.
 
-use alloy_consensus::{Block, Header, Transaction as _, transaction::SignerRecoverable};
+use alloy_consensus::{
+    Block, Header, Transaction as _, TxReceipt as _, transaction::SignerRecoverable,
+};
 use alloy_eips::Encodable2718;
 use alloy_primitives::U256;
 use leani_primitives::{
@@ -71,7 +73,7 @@ pub(super) fn normalize_block(
     object: &CatalogObject,
     header: &Header,
     body: Option<&BlockBody>,
-    receipts: Option<&[reth_era::ere::types::execution::SlimReceipt]>,
+    receipts: Option<&[alloy_consensus::ReceiptEnvelope]>,
     observed_at_unix_ms: u64,
     parent_checked: bool,
     projection: &EraeProjection,
@@ -199,10 +201,10 @@ pub(super) fn normalize_block(
             });
         }
         if let Some(receipt) = receipts.and_then(|receipts| receipts.get(index)) {
-            let gas_used = receipt.cumulative_gas_used.saturating_sub(previous_gas);
-            previous_gas = receipt.cumulative_gas_used;
+            let gas_used = receipt.cumulative_gas_used().saturating_sub(previous_gas);
+            previous_gas = receipt.cumulative_gas_used();
             let mut receipt_logs = Vec::new();
-            for source_log in &receipt.logs {
+            for source_log in receipt.logs() {
                 let selected_for_receipt = receipts_requested && transaction_matches;
                 let selected_for_logs = logs_requested
                     && transaction_matches
@@ -240,12 +242,10 @@ pub(super) fn normalize_block(
                 })?;
                 normalized_receipts.push(ReceiptEnvelope {
                     transaction_hash: TransactionHash::new(transaction.tx_hash().0),
-                    transaction_type: receipt.tx_type as u8,
+                    transaction_type: receipt.tx_type() as u8,
                     transaction_index,
-                    encoded: Some(
-                        alloy_consensus::ReceiptEnvelope::from(receipt.clone()).encoded_2718(),
-                    ),
-                    success: receipt.status.as_eip658(),
+                    encoded: Some(receipt.encoded_2718()),
+                    success: receipt.status_or_post_state().as_eip658(),
                     gas_used: Some(gas_used),
                     effective_gas_price: Some(quantity(U256::from(
                         transaction.effective_gas_price(header.base_fee_per_gas),

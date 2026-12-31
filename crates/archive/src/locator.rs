@@ -1967,8 +1967,9 @@ mod tests {
         let endless = bucket(&repeated);
         for kept in [Kept::Published, Kept::OnDisk] {
             assert!(matching(&endless, repeated.len() as u64, key.to_be_bytes(), kept).is_err());
+            let reads = &endless.reads;
+            assert!(reads.swap(0, std::sync::atomic::Ordering::Relaxed) <= 2);
         }
-        assert!(endless.reads.load(std::sync::atomic::Ordering::Relaxed) <= 4);
     }
 
     /// A locator names the segments [`tiers`] gives for its head, four at
