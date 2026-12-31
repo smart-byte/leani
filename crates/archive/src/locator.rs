@@ -74,6 +74,9 @@ const MAX_WINDOW_ENTRIES: u64 = 1 << 16;
 /// chunks, which a node checks against the bucket's chunk hashes.
 const CHUNK_BYTES: usize = 4096 * ENTRY_BYTES;
 const CHUNK_ENTRIES: u64 = (CHUNK_BYTES / ENTRY_BYTES) as u64;
+/// Entries a page of the disk holds, 4 KiB: what a lookup reads at a time of
+/// a bucket on this machine, where a second read costs less than a long one.
+const PAGE_ENTRIES: u64 = 4096 / ENTRY_BYTES as u64;
 /// Chunk hashes a group hash covers: a read of a large bucket checks the
 /// chunk hashes of the groups it reaches, not the bucket's all.
 const GROUP_CHUNKS: usize = 64;
@@ -569,9 +572,9 @@ impl Locator {
         let bucket = usize::from(hash[0]);
         let mut key = [0; 8];
         key.copy_from_slice(&hash[1..9]);
-        let search = |path: &Path, file: &dyn RangeRead| {
+        let search = |path: &Path, file: &dyn RangeRead, kept: Kept| {
             let entries = file.size().map_err(|error| io(path, error))? / ENTRY_BYTES as u64;
-            matching(file, entries, key).map_err(|error| io(path, error))
+            matching(file, entries, key, kept).map_err(|error| io(path, error))
         };
         let found = match &self.buckets {
             Buckets::Directory(directory) => {
@@ -583,7 +586,7 @@ impl Locator {
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                         Err(error) => return Err(io(&path, error)),
                     };
-                    found.extend(search(&path, &file)?);
+                    found.extend(search(&path, &file, Kept::OnDisk)?);
                 }
                 found
             }
@@ -595,7 +598,9 @@ impl Locator {
                     .map(|files| {
                         let (name, file) = &files[bucket];
                         let stop = stop.clone();
-                        scope.spawn(move || stop.enter(|| search(Path::new(name), &**file)))
+                        scope.spawn(move || {
+                            stop.enter(|| search(Path::new(name), &**file, Kept::Published))
+                        })
                     })
                     .collect();
                 reads.into_iter().try_fold(Vec::new(), |mut found, read| {
@@ -884,13 +889,28 @@ fn key_value(entry: &[u8]) -> u64 {
     u64::from_be_bytes(entry[..8].try_into().unwrap_or_default())
 }
 
+/// Where a bucket is read from, which says what a read of it costs.
+#[derive(Clone, Copy)]
+enum Kept {
+    OnDisk,
+    /// Over the network and in whole chunks, which have hashes.
+    Published,
+}
+
 /// The entries of `file`, a bucket of `entries` sorted entries, whose key is
-/// `key`, read in whole chunks; an error past [`MAX_CANDIDATES`] of them.
+/// `key`; an error past [`MAX_CANDIDATES`] of them.
 fn matching(
     file: &dyn RangeRead,
     entries: u64,
     key: [u8; 8],
+    kept: Kept,
 ) -> std::io::Result<Vec<[u8; ENTRY_BYTES]>> {
+    let chunk_entries = match kept {
+        Kept::OnDisk => PAGE_ENTRIES,
+        Kept::Published => CHUNK_ENTRIES,
+    };
+    // Grows with each miss, so keys that do not spread evenly take few reads.
+    let mut near = PAGE_ENTRIES / 2;
     let wanted = u128::from(u64::from_be_bytes(key));
     // Only entries `low..high` may hold the key; theirs lie in
     // `low_key..=high_key`.
@@ -909,13 +929,18 @@ fn matching(
             .checked_div(high_key - low_key + 1)
             .unwrap_or(0);
         let estimate = low + u64::try_from(ahead).unwrap_or(span).min(span - 1);
-        let reach = (2 * span.isqrt() + WINDOW_ENTRIES).min(MAX_WINDOW_ENTRIES / 2);
-        let start = estimate.saturating_sub(reach).max(low) / CHUNK_ENTRIES * CHUNK_ENTRIES;
+        let reach = match kept {
+            Kept::OnDisk => near,
+            Kept::Published => 2 * span.isqrt() + WINDOW_ENTRIES,
+        }
+        .min(MAX_WINDOW_ENTRIES / 2);
+        near = (near * 2).min(MAX_WINDOW_ENTRIES);
+        let start = estimate.saturating_sub(reach).max(low) / chunk_entries * chunk_entries;
         let end = ((estimate + reach)
             .min(high)
             .max(start + 1)
-            .div_ceil(CHUNK_ENTRIES)
-            * CHUNK_ENTRIES)
+            .div_ceil(chunk_entries)
+            * chunk_entries)
             .min(entries);
         let window = read_entries(file, start, end)?;
         let (first, last) = (key_value(&window[0]), key_value(&window[window.len() - 1]));
@@ -932,7 +957,7 @@ fn matching(
             // time: eight bytes of two hashes can match.
             let mut before = if from == 0 { start } else { low };
             while before > low && found.len() <= MAX_CANDIDATES {
-                let chunk = read_entries(file, before.saturating_sub(CHUNK_ENTRIES), before)?;
+                let chunk = read_entries(file, before.saturating_sub(chunk_entries), before)?;
                 let held = chunk.iter().rev().take_while(same).count();
                 found.splice(0..0, chunk[chunk.len() - held..].iter().copied());
                 if held < chunk.len() {
@@ -942,7 +967,7 @@ fn matching(
             }
             let mut after = if to == window.len() { end } else { high };
             while after < high && found.len() <= MAX_CANDIDATES {
-                let chunk = read_entries(file, after, (after + CHUNK_ENTRIES).min(entries))?;
+                let chunk = read_entries(file, after, (after + chunk_entries).min(entries))?;
                 let held = chunk.iter().take_while(same).count();
                 found.extend(&chunk[..held]);
                 if held < chunk.len() {
@@ -1866,8 +1891,8 @@ mod tests {
         }
     }
 
-    /// A lookup finds every entry of its key: in one read where keys spread
-    /// evenly, and in more where they cluster, as they never do among
+    /// A lookup finds every entry of its key: in one read, or two short ones
+    /// on this machine's disk, where keys spread evenly, and in more where they cluster, as they never do among
     /// hashes, or where the entries of one key run on past what a read
     /// takes. More entries of one key than hashes share are refused after
     /// a few reads.
@@ -1892,21 +1917,18 @@ mod tests {
             .into_iter()
             .collect::<Vec<_>>();
         let even = bucket(&spread);
-        let mut reads = 0;
-        for wanted in spread.iter().step_by(997) {
-            let before = even.reads.load(std::sync::atomic::Ordering::Relaxed);
-            let found = matching(
-                &even,
-                spread.len() as u64,
-                wanted[..8].try_into().expect("key"),
-            )
-            .expect("read");
-            assert_eq!(found, [*wanted]);
-            reads = reads.max(even.reads.load(std::sync::atomic::Ordering::Relaxed) - before);
-        }
-        assert_eq!(reads, 1, "keys that spread evenly take one read");
-        let absent = matching(&even, spread.len() as u64, [0xff; 8]).expect("read");
-        assert!(absent.is_empty());
+        let most_reads = |kept| {
+            let taken = spread.iter().step_by(997).map(|wanted| {
+                let before = even.reads.load(std::sync::atomic::Ordering::Relaxed);
+                let key = wanted[..8].try_into().expect("key");
+                let found = matching(&even, spread.len() as u64, key, kept).expect("read");
+                assert_eq!(found, [*wanted]);
+                even.reads.load(std::sync::atomic::Ordering::Relaxed) - before
+            });
+            taken.max()
+        };
+        assert_eq!(most_reads(Kept::Published), Some(1));
+        assert_eq!(most_reads(Kept::OnDisk), Some(2), "of two pages or three");
 
         // Keys crowded at the low end, and one key held 40 times across the
         // end of a chunk.
@@ -1915,24 +1937,27 @@ mod tests {
         crowded.push(entry_of(u64::MAX - 1, 7));
         let skewed = bucket(&crowded);
         let entries = crowded.len() as u64;
+        let both = |file: &Counted, entries: u64, key: [u8; 8]| {
+            let [published, on_disk] = [Kept::Published, Kept::OnDisk]
+                .map(|kept| matching(file, entries, key, kept).expect("read"));
+            assert_eq!(published, on_disk);
+            published
+        };
+        assert!(both(&even, spread.len() as u64, [0xff; 8]).is_empty());
         assert_eq!(
-            matching(&skewed, entries, 12_345_u64.to_be_bytes()).expect("read"),
+            both(&skewed, entries, 12_345_u64.to_be_bytes()),
             [entry_of(12_345, 0)]
         );
         assert_eq!(
-            matching(&skewed, entries, 60_000_u64.to_be_bytes()).expect("read"),
+            both(&skewed, entries, 60_000_u64.to_be_bytes()),
             crowded[53_230..53_270]
         );
         assert_eq!(
-            matching(&skewed, entries, (u64::MAX - 1).to_be_bytes()).expect("read"),
+            both(&skewed, entries, (u64::MAX - 1).to_be_bytes()),
             [entry_of(u64::MAX - 1, 7)]
         );
-        assert!(
-            matching(&skewed, entries, 55_000_u64.to_be_bytes())
-                .expect("read")
-                .is_empty()
-        );
-        assert!(matching(&bucket(&[]), 0, [0; 8]).expect("read").is_empty());
+        assert!(both(&skewed, entries, 55_000_u64.to_be_bytes()).is_empty());
+        assert!(both(&bucket(&[]), 0, [0; 8]).is_empty());
 
         // One key held 300,000 times among keys that spread evenly.
         let key = key_value(&spread[100_000]);
@@ -1940,8 +1965,10 @@ mod tests {
         repeated.extend((0..300_000).map(|block| entry_of(key, block)));
         repeated.extend(&spread[100_001..]);
         let endless = bucket(&repeated);
-        assert!(matching(&endless, repeated.len() as u64, key.to_be_bytes()).is_err());
-        assert!(endless.reads.load(std::sync::atomic::Ordering::Relaxed) <= 2);
+        for kept in [Kept::Published, Kept::OnDisk] {
+            assert!(matching(&endless, repeated.len() as u64, key.to_be_bytes(), kept).is_err());
+        }
+        assert!(endless.reads.load(std::sync::atomic::Ordering::Relaxed) <= 4);
     }
 
     /// A locator names the segments [`tiers`] gives for its head, four at
@@ -2190,7 +2217,9 @@ mod tests {
             (segments[0][1].1.clone(), bucket, hashes)
         };
         let key = |entry: u64| (entry * (u64::MAX / 300_000)).to_be_bytes();
-        let find = |file: &Arc<dyn RangeRead>, entry: u64| matching(&**file, 300_000, key(entry));
+        let find = |file: &Arc<dyn RangeRead>, entry: u64| {
+            matching(&**file, 300_000, key(entry), Kept::Published)
+        };
 
         // The chunks, their group's chunk hashes and, once, the bucket's
         // group hashes.
