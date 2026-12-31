@@ -16,7 +16,7 @@ use leani_retro_bal::{EraFile, Listing, Manifest, ManifestFile};
 use tracing::info;
 use url::Url;
 
-use super::{generate::pruned, raise_open_files, read_corpus, threads};
+use super::{generate::pruned, raise_open_files, read_corpus, release::releasable, threads};
 use crate::process::Exit;
 
 /// What a file `leani archive verify` checks is.
@@ -126,10 +126,20 @@ pub(super) fn verify_except(
     // reaches it; opening each so finds what it would refuse. Pruned ones
     // were opened so before they went.
     if let Some(directory) = periods {
-        let gone = pruned(directory)?;
+        let mut gone = pruned(directory)?;
+        gone.retain(|name| !directory.join(name).exists());
         if let Err(error) = leani_archive::Corpus::open(corpus)
-            .and_then(|read| read.with_periods(directory, Periods::read(directory)?))
-            .and_then(|read| read.open_periods(&gone))
+            .map_err(anyhow::Error::from)
+            .and_then(|read| {
+                // With files left out of a release, so are the periods and
+                // bases it does not name.
+                let listed = if uploaded.is_empty() {
+                    Periods::read(directory)?
+                } else {
+                    releasable(corpus, directory)?
+                };
+                Ok(read.with_periods(directory, listed)?.open_periods(&gone)?)
+            })
         {
             failures.push(format!("{}: {error:#}", directory.display()));
         }

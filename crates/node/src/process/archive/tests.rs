@@ -3709,6 +3709,8 @@ async fn a_published_archive_keeps_what_later_runs_read() {
 
 /// The era of the corpus's anchor stays when the packs and the bucket hold
 /// its whole range: the next release checks the anchor against its header.
+/// Every era stays while a pack over them is not here, which the next one
+/// would be built without.
 #[test]
 fn a_prune_keeps_the_anchors_era() {
     let state_root = |number| holder_root(number, &[]);
@@ -3745,7 +3747,14 @@ fn a_prune_keeps_the_anchors_era() {
         });
     fs::write(corpus.join(".uploaded"), ledger).expect("ledger");
     let uploaded = super::upload::Uploaded::open(&corpus, &bucket).expect("ledger");
-    super::prune::prune(&corpus, Some(&out), None, &uploaded).expect("prune");
+    let prune = || super::prune::prune(&corpus, Some(&out), None, &uploaded).expect("prune");
+    let packs = corpus.join(leani_archive::PACKS_DIRECTORY);
+    let listed = leani_archive::Packs::read(&packs).expect("packs").files;
+    let (pack, aside) = (packs.join(&listed[0].name), packs.join("aside"));
+    fs::rename(&pack, &aside).expect("move");
+    assert_eq!(prune(), 0);
+    fs::rename(&aside, &pack).expect("move back");
+    prune();
     let here = |era: usize| corpus.join(&manifest.files[era].name).exists();
     assert!(here(0) && here(31) && (1..31).all(|era| !here(era)));
     release(&corpus, Some(&out), None, None).expect("a release after it");
@@ -3801,6 +3810,7 @@ fn a_release_with_packs_lists_no_periods() {
     let before = released();
     assert_eq!((before.files.len(), before.keys.len()), (3, 1));
 
+    index(&window, Some(&out)).expect("index");
     let headers = |eras| packs::tests::dated(eras, state_root, |number| number);
     packs::build(
         &window,
@@ -3817,6 +3827,14 @@ fn a_release_with_packs_lists_no_periods() {
     assert_eq!(packed.checked, [packed.files[0].name.clone()]);
     assert!(packed.keys.is_empty());
     assert_eq!(packed.address_indexes, before.address_indexes);
+
+    // A bundle from before the packs serves, whatever else it holds, and
+    // goes on to when an era of it is gone.
+    let bundles = read_corpus(&window).expect("manifest").bundles;
+    let era = window.join(&read_corpus(&window).expect("manifest").files[0].name);
+    fs::remove_file(&era).expect("remove");
+    index(&window, Some(&out)).expect("index");
+    assert_eq!(read_corpus(&window).expect("manifest").bundles, bundles);
 
     let left_out = super::release::unreleased(&window, &out).expect("left out");
     let left_out: Vec<&str> = left_out.iter().map(|name| stem(name)).collect();

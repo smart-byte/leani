@@ -798,9 +798,9 @@ generation of it, and `release.json.sig`:
 
 `packs`, when the release has one, is the packs' part, published in `packs/`:
 its packs end at or below `head`, and a reader takes the eras after them from
-the corpus. A reader that does not know the field reads the eras and periods.
-The periods' part of a release with packs lists its address indexes and the
-base the corpus continues, and no other file.
+the corpus. The periods' part of a release with packs lists its address indexes
+and the base the corpus continues, and no other file, so a reader that does not
+know the field walks the era files.
 
 `locator`, when the release has one, is the hash locator's part, published in
 `locator/`; a release without a locator leaves the field out.
