@@ -9,11 +9,12 @@ use std::{
 
 use alloy_primitives::B256;
 use anyhow::{Context, Result};
-use leani_archive::Periods;
 use leani_retro_bal::{BLOCKS_PER_ERA, EraFile, Listing, ManifestBundle, ManifestFile, RangeRead};
 use tracing::info;
 
-use super::{network, raise_open_files, read_corpus, remove_if_there, whole_eras};
+use super::{
+    network, raise_open_files, read_corpus, release::releasable, remove_if_there, whole_eras,
+};
 use crate::process::Exit;
 
 /// Blocks one index bundle covers: a period's, so the bundle of a closed
@@ -41,7 +42,7 @@ pub(super) fn bundle(
     let network = network(&manifest)?.clone();
     let whole = whole_eras(&manifest)?.to_vec();
     let listed = match periods {
-        Some(directory) => Periods::read(directory)?.files,
+        Some(directory) => releasable(corpus, directory)?.files,
         None => Vec::new(),
     };
     let mut ranges: BTreeMap<u64, Vec<Bundled<'_>>> = BTreeMap::new();
@@ -71,14 +72,15 @@ pub(super) fn bundle(
                     .chain(file.sidecar.as_ref().map(|sidecar| sidecar.name.as_str()))
             })
             .collect();
-        // A bundle whose range holds the same files holds the same bytes,
-        // while its file is the one listed.
+        // A bundle that holds each file of the range serves, while its file is
+        // the one listed: what else it holds may be of files no longer listed,
+        // and the range's own may be gone, uploaded.
         if let Some(kept) = before.iter().find(|bundle| {
             let path = corpus.join(&bundle.name);
             bundle.first_block == range * BUNDLE_BLOCKS
                 && fs::read(&path).is_ok_and(|bytes| leani_retro_bal::digest(&bytes) == bundle.hash)
                 && leani_archive::Bundle::read(&path)
-                    .is_ok_and(|read| read.names().collect::<BTreeSet<_>>() == names)
+                    .is_ok_and(|read| names.is_subset(&read.names().collect()))
         }) {
             bundles.push(kept.clone());
             continue;

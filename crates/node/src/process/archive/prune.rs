@@ -4,6 +4,7 @@
 use std::{collections::BTreeMap, fs, io::Write as _, path::Path};
 
 use anyhow::{Context as _, Result};
+use leani_archive::PACKS_DIRECTORY;
 use leani_retro_bal::{BLOCKS_PER_ERA, Manifest, ManifestAnchor, ManifestFile};
 
 use super::bundles::BUNDLE_BLOCKS;
@@ -16,11 +17,13 @@ use super::{read_corpus, remove_if_there, upload::Uploaded};
 /// its `logs`, the files of each bundle range its packs hold whole and the
 /// bucket holds: its eras with their sidecars and its logs, once its bundle,
 /// the address index and the logs corpus hold all of them and the bucket holds
-/// the packs over them. The ranges go in order, from the first the corpus
-/// holds whole up to the first one that does not qualify. Era 0 stays, since a
+/// the packs over them, which are here too: without them later ones are built
+/// from the eras. The ranges go in order, from the first the corpus holds
+/// whole up to the first one that does not qualify. Era 0 stays, since a
 /// release takes the genesis hash from it, the anchor's era, whose header a
-/// release checks, and the packs, which later ones are merged from. Each file is named in its directory's [`PRUNED`] file
-/// before it goes, so the listings keep it. Returns how many files went.
+/// release checks, and the packs, which later ones are merged from. Each file is named in its directory's
+/// [`PRUNED`] file before it goes, so the listings keep it. Returns how many
+/// files went.
 ///
 /// # Errors
 ///
@@ -78,8 +81,9 @@ pub(super) fn prune(
             && bundled
             && logged
             && index.last_block >= last
-            && (packs.iter().filter(|pack| pack.first_block <= last))
-                .all(|pack| held("packs/", pack))
+            && (packs.iter().filter(|pack| pack.first_block <= last)).all(|pack| {
+                held("packs/", pack) && dir.join(PACKS_DIRECTORY).join(&pack.name).is_file()
+            })
             && eras.iter().all(|era| held("", era))
             && era_logs.iter().all(|file| held("logs/", file));
         if !qualifies {
@@ -216,6 +220,9 @@ mod tests {
         };
         let packs = dir.join(PACKS_DIRECTORY);
         fs::create_dir_all(&packs).expect("packs");
+        for file in &listing.files {
+            fs::write(packs.join(&file.name), b"").expect("pack");
+        }
         fs::write(
             packs.join(PACKS_MANIFEST),
             serde_json::to_vec(&listing).expect("json"),

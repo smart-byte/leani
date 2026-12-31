@@ -1,6 +1,7 @@
 //! Signing an archive's release, and publishing a signed one.
 
 use std::{
+    collections::BTreeSet,
     fs,
     num::NonZeroUsize,
     path::{Path, PathBuf},
@@ -13,8 +14,8 @@ use super::{
     generate::lock_archive,
     packs::hold_listing,
     read_corpus,
-    release::{read_pointer, release_held, replace_synced},
-    verify::verify,
+    release::{read_pointer, release_held, replace_synced, unreleased},
+    verify::verify_except,
 };
 use crate::process::Exit;
 
@@ -77,8 +78,20 @@ pub(super) fn publish(
     }
     let _lock = lock_archive(corpus)?;
     let _packs = hold_listing(corpus)?;
+    let left_out = match layout.periods {
+        Some(periods) => unreleased(corpus, periods)?,
+        None => BTreeSet::new(),
+    };
     if !matches!(
-        verify(corpus, layout.periods, layout.logs, None, jobs, None)?,
+        verify_except(
+            corpus,
+            layout.periods,
+            layout.logs,
+            None,
+            jobs,
+            None,
+            &left_out
+        )?,
         Exit::Success
     ) {
         tracing::error!("a file failed verify: nothing was released");

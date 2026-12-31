@@ -921,7 +921,8 @@ without code, the sender, and one whose balance a run read before the node
 held it are read whole, balance, nonce and code side by side, and so is
 every account before a gas search, an access list, a trace or a simulation
 runs. At a block the archive's packs hold, a key takes a page or few: there a
-round loads every account whole and no contract's whole storage. A call asked
+round loads every account whole. No round over an archive with packs loads a
+contract's whole storage. A call asked
 before loads the accounts and slots it read then before its first round, at
 whatever block it is asked, and a contract it read whole, whole again. All of
 this is for an archive read over the network. An `eth_call` over packs on the

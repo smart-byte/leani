@@ -407,25 +407,39 @@ fn leave_out_packed(listed: &mut Periods, corpus: &Manifest) {
     listed.keys.clear();
 }
 
-/// The published names of the files `periods` lists that a release of the
-/// archive in `corpus` leaves out.
+/// What `periods` lists that a release of the archive in `corpus` may name.
 ///
 /// # Errors
 ///
 /// Returns an error when a manifest or listing cannot be read.
-pub(super) fn unreleased(corpus: &Path, periods: &Path) -> Result<Vec<String>> {
-    if super::packs::listed_packs(corpus)?.is_none() {
-        return Ok(Vec::new());
+pub(super) fn releasable(corpus: &Path, periods: &Path) -> Result<Periods> {
+    let mut listed = Periods::read(periods)?;
+    let manifest = read_corpus(corpus)?;
+    let last = whole_eras(&manifest)?.last().map(|era| era.last_block);
+    let packs = super::packs::listed_packs(corpus)?;
+    if (packs.iter().flat_map(|packs| &packs.files)).any(|pack| Some(pack.last_block) <= last) {
+        leave_out_packed(&mut listed, &manifest);
     }
-    let mut left_out = Periods::read(periods)?;
-    let mut kept = left_out.clone();
-    leave_out_packed(&mut kept, &read_corpus(corpus)?);
-    left_out.files.retain(|file| !kept.files.contains(file));
-    let left_out = left_out.files.iter().chain(&left_out.keys);
-    Ok(left_out
-        .flat_map(ManifestFile::names)
-        .map(|name| format!("periods/{name}"))
-        .collect())
+    Ok(listed)
+}
+
+/// The published names of the files `periods` lists and [`releasable`] does
+/// not.
+///
+/// # Errors
+///
+/// Returns an error when a manifest or listing cannot be read.
+pub(super) fn unreleased(corpus: &Path, periods: &Path) -> Result<BTreeSet<String>> {
+    let names = |listed: Periods| -> BTreeSet<String> {
+        [listed.files, listed.address_indexes, listed.keys]
+            .iter()
+            .flatten()
+            .flat_map(ManifestFile::names)
+            .map(|name| format!("periods/{name}"))
+            .collect()
+    };
+    let kept = names(releasable(corpus, periods)?);
+    Ok(&names(Periods::read(periods)?) - &kept)
 }
 
 /// The periods `directory` lists that end by block `last`, which a release
