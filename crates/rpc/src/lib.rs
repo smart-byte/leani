@@ -3848,11 +3848,6 @@ fn rpc_transaction(frame: &Block, index: usize) -> Result<RpcTransaction, RpcErr
         .get(index)
         .ok_or_else(|| RpcError::data_unavailable_reason("transaction_index_not_retained"))?;
     let decoded = frame.transaction(index)?;
-    if *decoded.tx_hash() != B256::from(*transaction.hash.as_array()) {
-        return Err(RpcError::data_unavailable_reason(
-            "canonical_transaction_hash_mismatch",
-        ));
-    }
     let signer = frame.signer(index)?;
     let recovered = Recovered::new_unchecked(TxEnvelope::from(decoded.clone()), signer);
     if transaction
