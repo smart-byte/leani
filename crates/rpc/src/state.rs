@@ -38,7 +38,8 @@ use serde::Deserialize as _;
 use serde_json::Value;
 
 use crate::{
-    BlockSelector, RpcError, RpcState, finalized_head, parse_block_hash_value, parse_block_selector,
+    BlockSelector, RpcError, RpcState, finalized_head, kept::Kept, parse_block_hash_value,
+    parse_block_selector,
 };
 
 /// Where state reads come from. All are optional: without any, state
@@ -75,7 +76,7 @@ pub struct StateReads {
 /// in between brings a proven account to a later block without a new proof.
 #[derive(Debug, Default)]
 pub(crate) struct ProvenCache {
-    accounts: Mutex<HashMap<AlloyAddress, ProvenAt>>,
+    accounts: Mutex<ProvenAccounts>,
     /// Code by its hash, which fixes it for good.
     code: Mutex<HashMap<B256, Vec<u8>>>,
     /// Slot values by the storage root they were proven under and their
@@ -83,9 +84,8 @@ pub(crate) struct ProvenCache {
     /// any block where an account has that root.
     slots: Mutex<HashMap<(B256, B256), U256>>,
     /// What state reads need of the retained blocks they read lately, by
-    /// block hash, which fixes it. Each is read once though many reads ask
-    /// for it at once.
-    blocks: Mutex<HashMap<B256, Arc<tokio::sync::OnceCell<Arc<Retained>>>>>,
+    /// block hash, which fixes it.
+    blocks: Kept<B256, Retained, PROVEN_CACHE_BLOCKS, PROVEN_CACHE_BLOCK_BYTES>,
     /// Endpoints that failed lately, by host, until when they are asked last.
     failing: Mutex<HashMap<String, std::time::Instant>>,
     /// About how many slots the storage under a root holds, as the proof of
@@ -103,6 +103,13 @@ pub(crate) struct ProvenCache {
     /// Coalesced whole-storage reads for finalized contracts, including the
     /// largest budget tried for a contract that did not fit.
     archived_storages: Mutex<HashMap<(AlloyAddress, u64), Arc<ArchivedWholeStorage>>>,
+}
+
+#[derive(Debug, Default)]
+struct ProvenAccounts {
+    proven: HashMap<AlloyAddress, ProvenAt>,
+    /// Slots of all of them together.
+    slots: usize,
 }
 
 type ArchivedAccount = (U256, u64, Bytes);
@@ -167,6 +174,17 @@ impl Retained {
                 _ => None,
             },
         }
+    }
+
+    /// About how many bytes the block takes in memory.
+    fn held(&self) -> usize {
+        let list = self.list.iter().flatten();
+        size_of::<Self>()
+            + list
+                .map(|diff| {
+                    size_of::<StateDiff>() + diff.schema.capacity() + diff.encoded.capacity()
+                })
+                .sum::<usize>()
     }
 
     fn state_root(&self) -> Option<B256> {
@@ -239,9 +257,10 @@ pub(crate) async fn ensure_canonical(
     }
 }
 
-/// Accounts the cache keeps, more than one call may fetch; a full cache
-/// starts over.
+/// Accounts the cache keeps, more than one call may fetch, and slots of all
+/// of them together; a full cache starts over.
 const PROVEN_CACHE_ACCOUNTS: usize = 32_768;
+const PROVEN_CACHE_ACCOUNT_SLOTS: usize = 512 * 1_024;
 /// Blocks a cached account is replayed across at most.
 const MAX_REPLAY_BLOCKS: u64 = 64;
 /// Blocks an account is replayed across at most from the archive's head: as
@@ -256,8 +275,9 @@ const PROVEN_CACHE_CODES: usize = 1_024;
 /// Slots the cache keeps of one account at one block.
 const PROVEN_CACHE_SLOTS: usize = 4_096;
 /// Blocks the cache keeps, as many as an account is replayed across from the
-/// archive's head; a full cache starts over.
+/// archive's head, and their bytes together: past either the oldest make way.
 const PROVEN_CACHE_BLOCKS: usize = 1_024;
+const PROVEN_CACHE_BLOCK_BYTES: usize = 256 << 20;
 /// Slots the cache keeps by storage root; a full cache starts over.
 const PROVEN_CACHE_ROOT_SLOTS: usize = 65_536;
 /// Whole storages the cache keeps, under a megabyte each; a full cache
@@ -493,6 +513,7 @@ impl ProvenCache {
         self.accounts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .proven
             .get(&address)
             .cloned()
     }
@@ -534,16 +555,6 @@ impl ProvenCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         make_room(&mut codes, PROVEN_CACHE_CODES, &hash);
         codes.insert(hash, code);
-    }
-
-    /// Where the block with `hash` is kept once it is read.
-    fn block(&self, hash: B256) -> Arc<tokio::sync::OnceCell<Arc<Retained>>> {
-        let mut blocks = self
-            .blocks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        make_room(&mut blocks, PROVEN_CACHE_BLOCKS, &hash);
-        blocks.entry(hash).or_default().clone()
     }
 
     fn slot_under(&self, storage_root: B256, slot: B256) -> Option<U256> {
@@ -604,6 +615,10 @@ impl ProvenCache {
             .accounts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ProvenAccounts {
+            proven: accounts,
+            slots,
+        } = &mut *accounts;
         // Slots proven before at the same block still hold there, up to the
         // bound: past it, a proof keeps its own.
         if let Some(kept) = accounts.get(&address)
@@ -614,7 +629,12 @@ impl ProvenCache {
                 proven.account.storage.entry(*slot).or_insert(*value);
             }
         }
-        make_room(&mut accounts, PROVEN_CACHE_ACCOUNTS, &address);
+        *slots -= (accounts.remove(&address)).map_or(0, |kept| kept.account.storage.len());
+        *slots += proven.account.storage.len();
+        if accounts.len() >= PROVEN_CACHE_ACCOUNTS || *slots > PROVEN_CACHE_ACCOUNT_SLOTS {
+            accounts.clear();
+            *slots = proven.account.storage.len();
+        }
         accounts.insert(address, proven);
     }
 }
@@ -2135,17 +2155,18 @@ where
 /// The retained block with `hash`, as the cache or else the store holds it:
 /// none when the store holds no such block, which it may yet come to hold.
 async fn retained(state: &RpcState, hash: B256) -> Result<Option<Arc<Retained>>, RpcError> {
-    let block = state.proven.block(hash);
-    let read = block.get_or_try_init(|| async {
+    let read = state.proven.blocks.get_or_make(hash, async {
         let frame = state
             .store
             .recent_frame_by_hash(state.config.chain_id, BlockHash::new(hash.0))
             .await
             .map_err(|error| Some(RpcError::store(&error)))?;
-        frame.map(|frame| Arc::new(Retained::of(frame))).ok_or(None)
+        let block = Retained::of(frame.ok_or(None)?);
+        let bytes = block.held();
+        Ok((Arc::new(block), bytes))
     });
     match read.await {
-        Ok(block) => Ok(Some(block.clone())),
+        Ok(block) => Ok(Some(block)),
         Err(None) => Ok(None),
         Err(Some(error)) => Err(error),
     }
@@ -3598,6 +3619,39 @@ mod tests {
             );
         }
         assert!(cache.get(address(0)).is_some());
+    }
+
+    /// Accounts of many slots fill the cache before the number of accounts
+    /// does: it then starts over with the newest.
+    #[test]
+    fn the_cache_starts_over_past_its_slots() {
+        let cache = ProvenCache::default();
+        let proven = |hash: u8| ProvenAt {
+            number: BlockNumber(1),
+            hash: B256::repeat_byte(hash),
+            account: ProvenAccount {
+                storage: (0..PROVEN_CACHE_SLOTS as u64)
+                    .map(|slot| (B256::from(U256::from(slot)), U256::ONE))
+                    .collect(),
+                ..ProvenAccount::default()
+            },
+            storage_root: None,
+            steady: true,
+        };
+        let address = AlloyAddress::with_last_byte;
+        let full = u8::try_from(PROVEN_CACHE_ACCOUNT_SLOTS / PROVEN_CACHE_SLOTS).expect("few");
+        for number in 0..full {
+            cache.insert(address(number), proven(1));
+        }
+        // An account proven again takes the place of its slots.
+        cache.insert(address(0), proven(2));
+        assert!(cache.get(address(1)).is_some());
+        cache.insert(address(full), proven(1));
+        assert!(cache.get(address(1)).is_none() && cache.get(address(full)).is_some());
+        assert_eq!(
+            cache.accounts.lock().expect("lock").slots,
+            PROVEN_CACHE_SLOTS
+        );
     }
 
     /// `eth_getProof` at `latest` proves the newest attested block while the
