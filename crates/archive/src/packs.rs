@@ -36,8 +36,11 @@ pub const PACKS_DIRECTORY: &str = "packs";
 /// them has looks in each.
 const MAX_CHANGES: usize = 8;
 
-/// Decoded pages kept across reads, in bytes, and codes.
+/// Decoded pages kept across reads, in bytes, those of packs on this
+/// machine's disk, whose first reads at another block then find most pages of
+/// what did not change since, and codes.
 const PAGES_BYTES: u64 = 256 << 20;
+const LOCAL_PAGES_BYTES: u64 = 768 << 20;
 const CODES_BYTES: u64 = 128 << 20;
 /// Parts the kept pages are split in, so threads seldom wait for each other.
 const SHARDS: usize = 64;
@@ -278,6 +281,12 @@ impl PackCache {
     /// The packs of a set that lists `listed`: those the set before it lists
     /// alike as it opened them.
     fn windows(&self, listed: Vec<Listed>) -> Vec<Window> {
+        if listed.iter().any(|listed| listed.local) {
+            for shard in &self.pages {
+                let mut pages = shard.lock().unwrap_or_else(PoisonError::into_inner);
+                pages.set_budget(LOCAL_PAGES_BYTES / SHARDS as u64);
+            }
+        }
         let mut kept = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
         let windows: Vec<Window> = listed
             .into_iter()

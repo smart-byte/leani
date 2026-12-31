@@ -33,7 +33,9 @@ record, and documented RPC contracts.
   body and receipts are checked at the same time.
 - A large `eth_call` over packs on the node's own disk reads the state it
   lacks side by side, where it read one page after another: a first scan of
-  460 token balances takes about a ninth of the time.
+  460 token balances takes about a ninth of the time. The node keeps up to
+  768 MiB of such packs' pages in memory, three times what it keeps of packs
+  read over the network.
 - Traces on an archive read over the network fetch the state their
   transactions read side by side before they run, as `eth_call` does. They
   used to fetch one key after another, so the trace of a large transaction or
