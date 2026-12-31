@@ -368,7 +368,9 @@ fn block_contents(
     let headers = std::slice::from_ref(header);
     let bodies = std::slice::from_ref(&body);
     validate_bodies(headers, bodies).map_err(|error| error.to_string())?;
-    validate_receipts(headers, bodies, std::slice::from_ref(&receipts))
+    let restored: Vec<alloy_consensus::ReceiptEnvelope> =
+        receipts.iter().cloned().map(Into::into).collect();
+    validate_receipts(headers, bodies, std::slice::from_ref(&restored))
         .map_err(|error| error.to_string())?;
     Ok((body, receipts))
 }

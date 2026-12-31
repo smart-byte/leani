@@ -24,7 +24,7 @@ use std::{
 };
 
 use alloy_consensus::{
-    Header,
+    Header, ReceiptEnvelope,
     proofs::{calculate_receipt_root, calculate_transaction_root},
 };
 use alloy_primitives::{Address as AlloyAddress, U256};
@@ -336,7 +336,8 @@ struct AcquiredBatch {
 struct ArchivedBlock {
     header: Header,
     body: Option<BlockBody>,
-    receipts: Option<Vec<SlimReceipt>>,
+    /// With the blooms eraE leaves out, one hash for each address and topic.
+    receipts: Option<Vec<ReceiptEnvelope>>,
 }
 
 /// Where a source keeps what it read to open an eraE object, so that opening
@@ -1998,17 +1999,32 @@ fn decode_sparse_blocks(
                 _ => {}
             }
         }
+        // Before the blooms take 256 bytes each: a receipt itself takes five.
+        if let (Some(body), Some(receipts)) = (&body, &receipts) {
+            same_count(number.0, body.transactions.len(), receipts.len())?;
+        }
         Ok(ArchivedBlock {
             header: header
                 .ok_or_else(|| SourceError::CorruptFrame("eraE header missing".to_owned()))?,
             body,
-            receipts,
+            receipts: receipts
+                .map(|slim| slim.into_par_iter().map(ReceiptEnvelope::from).collect()),
         })
     };
     (range.start().0..=range.end().0)
         .into_par_iter()
         .map(decode)
         .collect()
+}
+
+/// Refuse a block of another number of receipts than transactions.
+fn same_count(block: u64, transactions: usize, receipts: usize) -> Result<(), SourceError> {
+    if transactions == receipts {
+        return Ok(());
+    }
+    Err(SourceError::CorruptFrame(format!(
+        "eraE transaction/receipt count mismatch at block {block}"
+    )))
 }
 
 fn decode_component<T: alloy_rlp::Decodable>(bytes: &[u8]) -> Result<T, SourceError> {
@@ -2039,20 +2055,27 @@ fn decode_verify_normalize(
             );
         }
         if needs_receipts {
-            let slim = block.receipts.ok_or_else(|| {
+            receipts.push(block.receipts.ok_or_else(|| {
                 SourceError::InvalidPlan(
                     "eraE object omits receipts required by this request".to_owned(),
                 )
-            })?;
-            receipts.push(slim);
+            })?);
         }
     }
     validate_headers(range, &headers)?;
-    if projection.needs_body() {
-        validate_bodies(&headers, &bodies)?;
-    }
     if needs_receipts {
-        validate_receipts(&headers, &bodies, &receipts)?;
+        let (bodies_valid, receipts_valid) = rayon::join(
+            || {
+                (projection.needs_body())
+                    .then(|| validate_bodies(&headers, &bodies))
+                    .transpose()
+            },
+            || validate_receipts(&headers, &bodies, &receipts),
+        );
+        bodies_valid?;
+        receipts_valid?;
+    } else if projection.needs_body() {
+        validate_bodies(&headers, &bodies)?;
     }
     check_object_end(object, object_index, range, &headers)?;
     headers
@@ -2159,23 +2182,18 @@ fn validate_bodies(headers: &[Header], bodies: &[BlockBody]) -> Result<(), Sourc
 fn validate_receipts(
     headers: &[Header],
     bodies: &[BlockBody],
-    receipts: &[Vec<SlimReceipt>],
+    receipts: &[Vec<ReceiptEnvelope>],
 ) -> Result<(), SourceError> {
     if headers.len() != receipts.len() {
         return Err(SourceError::CorruptFrame(
             "eraE header/receipt count mismatch".to_owned(),
         ));
     }
-    let check = |(index, (header, block_receipts)): (usize, (&Header, &Vec<SlimReceipt>))| {
+    let check = |(index, (header, block_receipts)): (usize, (&Header, &Vec<ReceiptEnvelope>))| {
         if let Some(body) = bodies.get(index) {
-            if body.transactions.len() != block_receipts.len() {
-                return Err(SourceError::CorruptFrame(format!(
-                    "eraE transaction/receipt count mismatch at block {}",
-                    header.number
-                )));
-            }
+            same_count(header.number, body.transactions.len(), block_receipts.len())?;
             for (transaction, receipt) in body.transactions.iter().zip(block_receipts) {
-                if transaction.tx_type() != receipt.tx_type {
+                if transaction.tx_type() != receipt.tx_type() {
                     return Err(SourceError::CorruptFrame(format!(
                         "eraE transaction/receipt type mismatch at block {}",
                         header.number
@@ -2183,18 +2201,13 @@ fn validate_receipts(
                 }
             }
         }
-        let with_bloom = block_receipts
-            .iter()
-            .cloned()
-            .map(alloy_consensus::ReceiptEnvelope::from)
-            .collect::<Vec<_>>();
-        if calculate_receipt_root(&with_bloom) != header.receipts_root {
+        if calculate_receipt_root(block_receipts) != header.receipts_root {
             return Err(SourceError::CorruptFrame(format!(
                 "eraE receipts root mismatch at block {}",
                 header.number
             )));
         }
-        let bloom = with_bloom
+        let bloom = block_receipts
             .iter()
             .fold(alloy_primitives::Bloom::ZERO, |total, receipt| {
                 total | alloy_consensus::TxReceipt::bloom(receipt)
