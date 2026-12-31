@@ -2,18 +2,14 @@
 //! of the node's own calls: blocks and receipts, state at a block, the call
 //! tracer and, for an address's transactions, the archive's activity.
 
-use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
-    sync::{Arc, Mutex},
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 use alloy_primitives::{Address, U256};
 use leani_archive::{Archive, At, Changed};
 use leani_primitives::{BlockHash, TransactionHash};
 use serde_json::{Value, json};
-use tokio::sync::OnceCell;
 
-use crate::{BlockSelector, RpcError, RpcState, etherscan, hex_quantity};
+use crate::{BlockSelector, RpcError, RpcState, etherscan, hex_quantity, kept::Kept};
 
 /// The API level this node serves, the least Otterscan takes.
 const API_LEVEL: u64 = 8;
@@ -21,43 +17,25 @@ const API_LEVEL: u64 = 8;
 const MAX_PAGE: u64 = 25;
 /// Blocks of a search page read at once.
 const BLOCKS_AT_ONCE: usize = 25;
-/// Maximum cached call traces kept in memory per RPC server.
-const CALL_TRACE_CACHE_CAP: usize = 128;
+/// `callTracer` outputs by block and transaction hash, so
+/// `ots_getInternalOperations`, `ots_traceTransaction` and
+/// `ots_getTransactionError` never trace the same transaction twice while
+/// staying safe across reorgs: up to 128 of 64 MiB together for each
+/// listener.
+pub(crate) type CallTraces = Kept<(BlockHash, TransactionHash), Value, 128, { 64 << 20 }>;
 
-/// Bounded, `OnceCell`-coalesced cache of `callTracer` outputs keyed by
-/// `(block_hash, tx_hash)` so `ots_getInternalOperations`,
-/// `ots_traceTransaction`, and `ots_getTransactionError` never trace the same
-/// transaction twice while staying safe across reorgs.
-#[derive(Default)]
-pub(crate) struct CallTraceCache {
-    entries: Mutex<CallTraceStore>,
-}
-
-#[derive(Default)]
-struct CallTraceStore {
-    map: HashMap<(BlockHash, TransactionHash), Arc<OnceCell<Arc<Value>>>>,
-    order: VecDeque<(BlockHash, TransactionHash)>,
-}
-
-impl CallTraceCache {
-    fn cell(&self, key: (BlockHash, TransactionHash)) -> Arc<OnceCell<Arc<Value>>> {
-        let mut store = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(cell) = store.map.get(&key) {
-            return cell.clone();
+/// About how many bytes `value` takes in memory.
+fn held(value: &Value) -> usize {
+    size_of::<Value>()
+        + match value {
+            Value::String(text) => text.capacity(),
+            Value::Array(values) => values.iter().map(held).sum(),
+            Value::Object(fields) => fields
+                .iter()
+                .map(|(key, value)| size_of::<String>() + key.capacity() + held(value))
+                .sum(),
+            _ => 0,
         }
-        while store.order.len() >= CALL_TRACE_CACHE_CAP {
-            if let Some(oldest) = store.order.pop_front() {
-                store.map.remove(&oldest);
-            }
-        }
-        let cell = Arc::new(OnceCell::new());
-        store.map.insert(key, cell.clone());
-        store.order.push_back(key);
-        cell
-    }
 }
 
 /// The methods this module answers: what Otterscan asks of a node beyond
@@ -322,17 +300,20 @@ impl Node<'_> {
         tx_hash: TransactionHash,
         hash: &Value,
     ) -> Result<Arc<Value>, RpcError> {
-        let cell = self.state.call_traces.cell((block_hash, tx_hash));
-        cell.get_or_try_init(|| async {
-            self.call(
-                "debug_traceTransaction",
-                json!([hash, {"tracer": "callTracer"}]),
-            )
+        let trace = async {
+            let trace = self
+                .call(
+                    "debug_traceTransaction",
+                    json!([hash, {"tracer": "callTracer"}]),
+                )
+                .await?;
+            let bytes = held(&trace);
+            Ok((Arc::new(trace), bytes))
+        };
+        self.state
+            .call_traces
+            .get_or_make((block_hash, tx_hash), trace)
             .await
-            .map(Arc::new)
-        })
-        .await
-        .cloned()
     }
 
     /// `ots_getTransactionError`: revert output for a failed transaction, or

@@ -116,6 +116,14 @@ record, and documented RPC contracts.
 
 ### Fixed
 
+- Memory no longer grows past a bound with what clients ask for: the call
+  traces the `ots_` methods keep take at most 64 MiB for each listener, and
+  what proofs from peers and endpoints leave behind keeps at most 524,288
+  slots and 256 MiB of blocks. They were counted by traces, accounts and
+  blocks, each of which can be large.
+- An archive node reads a newer release only once the blocks it took from
+  peers since the last one are checked against it. While that check ran, or
+  where it failed, an answer could mix the release's blocks with others.
 - The first call or trace a node runs that checks a blob proof, as a rollup
   posting its batch does, no longer waits two seconds for tables to be
   prepared, which also took about 100 MB of memory.

@@ -12,6 +12,7 @@ mod etherscan;
 mod fees;
 mod filters;
 mod fork;
+mod kept;
 mod otterscan;
 mod send;
 mod simulate;
@@ -1376,7 +1377,7 @@ struct RpcState {
     /// What fee histories read of blocks lately.
     fees: Arc<fees::KeptFees>,
     /// Bounded cache of Otterscan call traces keyed by `(block_hash, tx_hash)`.
-    call_traces: Arc<otterscan::CallTraceCache>,
+    call_traces: Arc<otterscan::CallTraces>,
 }
 
 impl RpcState {
