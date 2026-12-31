@@ -85,6 +85,10 @@ const MAX_INDEX_BYTES: u64 = BLOCKS_PER_FILE * 5 * 8 + 24 + E2STORE_HEADER_BYTES
 /// their normalized frame must meet as well. Bodies stay below 10 MiB even at
 /// the highest gas limits, and the frame budget usually binds first.
 const MAX_BLOCK_DECODE_BYTES: u64 = 32 * 1_024 * 1_024;
+/// The most receipts a block is taken with: they take five bytes each in a
+/// file, but 256 for the bloom their root is checked with. A block's gas pays
+/// for far fewer.
+const MAX_BLOCK_RECEIPTS: usize = 1 << 17;
 /// Compressed input and decoded output have independent bounds. A small
 /// consumer frame buffer must not cause a separate HTTP round trip per block.
 const MAX_ACQUISITION_BLOCKS: u64 = 256;
@@ -1981,7 +1985,15 @@ fn decode_sparse_blocks(
                 COMPRESSED_HEADER => header = Some(decode_component::<Header>(&decompressed)?),
                 COMPRESSED_BODY => body = Some(decode_component::<BlockBody>(&decompressed)?),
                 COMPRESSED_SLIM_RECEIPTS => {
-                    receipts = Some(decode_component::<Vec<SlimReceipt>>(&decompressed)?);
+                    let slim = decode_component::<Vec<SlimReceipt>>(&decompressed)?;
+                    if slim.len() > MAX_BLOCK_RECEIPTS {
+                        return Err(SourceError::CorruptFrame(format!(
+                            "eraE block {} claims {} receipts",
+                            number.0,
+                            slim.len()
+                        )));
+                    }
+                    receipts = Some(slim);
                 }
                 _ => {}
             }
@@ -4889,6 +4901,40 @@ mod tests {
                 },]
             );
             frame.validate_shape().expect("consistent frame");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_block_of_more_receipts_than_gas_pays_for_is_refused() {
+        let receipt = SlimReceipt {
+            tx_type: alloy_consensus::TxType::Legacy,
+            status: true.into(),
+            cumulative_gas_used: 1,
+            logs: Vec::new(),
+        };
+        for (count, taken) in [(3, true), (MAX_BLOCK_RECEIPTS + 1, false)] {
+            let directory = tempfile::tempdir().expect("directory");
+            let receipts = vec![receipt.clone(); count];
+            let number = 18_000_000_u64.next_multiple_of(BLOCKS_PER_FILE);
+            let body = BlockBody::default();
+            let (source, number) =
+                execution_block_at(directory.path(), number, &body, Some(&receipts));
+            let mut request = request(
+                BlockRange::single(number),
+                CapabilitySet::of(Capability::Header).with(Capability::Logs),
+            );
+            request.log_fields = leani_primitives::LogFieldSet::NONE;
+            let plan = source.plan(&request).await.expect("plan");
+            let budget = budget(1 << 25, 1 << 25);
+            let frames = source.open(&plan.chunks[0], budget, CancellationToken::new());
+            let frames = match frames.await {
+                Ok(frames) => frames.try_collect::<Vec<_>>().await,
+                Err(error) => Err(error),
+            };
+            match frames {
+                Ok(_) => assert!(taken),
+                Err(error) => assert!(!taken && error.to_string().contains("claims"), "{error}"),
+            }
         }
     }
 
