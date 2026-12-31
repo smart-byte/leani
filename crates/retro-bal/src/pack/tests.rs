@@ -222,13 +222,8 @@ fn refusal<T: std::fmt::Debug>(end: Result<T, CorpusError>) -> String {
     end.expect_err("refused").to_string()
 }
 
-/// The version of `key` in place at `place` and where it starts, by the pages
-/// the index leads to.
-fn value(
-    pack: &PackFile,
-    key: &PackKey,
-    place: u32,
-) -> Result<Option<(u32, Vec<u8>)>, CorpusError> {
+/// The page the index leads to for `key` at `place`.
+fn page_of(pack: &PackFile, key: &PackKey, place: u32) -> Result<Option<PackPage>, CorpusError> {
     let Some(root) = pack.top().child(key, place) else {
         return Ok(None);
     };
@@ -238,8 +233,18 @@ fn value(
     let Some(page) = pack.read_index_page(&index)?.child(key, place) else {
         return Ok(None);
     };
-    let page = pack.read_page(&page)?;
-    Ok((page.find(key, place)).map(|(from, value)| (from, value.to_vec())))
+    pack.read_page(&page).map(Some)
+}
+
+/// The version of `key` in place at `place` and where it starts.
+fn value(
+    pack: &PackFile,
+    key: &PackKey,
+    place: u32,
+) -> Result<Option<(u32, Vec<u8>)>, CorpusError> {
+    let page = page_of(pack, key, place)?;
+    let found = page.as_ref().and_then(|page| page.find(key, place));
+    Ok(found.map(|(from, value)| (from, value.to_vec())))
 }
 
 /// A key's versions: each a place and the value from there on.
@@ -317,6 +322,40 @@ fn a_read_finds_the_value_after_any_block() {
     assert!(long > 2, "keys that go on over pages");
     let unknown = PackKey::state(&leani_primitives::Address([0xfe; 20]), Field::Nonce);
     assert!(value(&whole, &unknown, 7).expect("read").is_none());
+}
+
+/// A read says up to which place no other version of its key follows, and
+/// says so of every later place but where the page it reads ends with the
+/// key: the next one may go on with it.
+#[test]
+fn a_read_tells_how_long_its_answer_holds() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let all = history(120, 200);
+    let files = eras(directory.path(), &all, 0, 50, 4);
+    let sources: Vec<PackSource<'_>> = files.iter().map(PackSource::Era).collect();
+    let later = pack(directory.path(), &sources[2..], PLAIN);
+    let (mut to_a_change, mut to_the_end, mut unsure) = (0, 0, 0);
+    for (key, changes) in &all {
+        let at = PackKey::state_bytes(key).expect("key");
+        for place in 0..=100_u32 {
+            let next = (changes.range(100..))
+                .map(|(block, _)| u32::try_from(block - 99).expect("place"))
+                .find(|next| *next > place);
+            let Some(page) = page_of(&later, &at, place).expect("page") else {
+                continue;
+            };
+            match (page.find_until(&at, place).1, next) {
+                (u32::MAX, None) => to_the_end += 1,
+                (until, Some(next)) if until == next - 1 && until > place => to_a_change += 1,
+                (until, _) => {
+                    assert_eq!(until, place, "{at:?} at {place}, next {next:?}");
+                    unsure += usize::from(next != Some(place + 1));
+                }
+            }
+        }
+    }
+    let sure = to_a_change + to_the_end;
+    assert!(to_a_change > 0 && to_the_end > 0 && unsure > 0 && unsure < sure / 4);
 }
 
 /// A walk over a pack gives each key once, in order, with a version for each

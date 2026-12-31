@@ -36,6 +36,10 @@ record, and documented RPC contracts.
   460 token balances takes about a ninth of the time. The node keeps up to
   768 MiB of such packs' pages in memory, three times what it keeps of packs
   read over the network.
+- A node keeps the values it read from packs with the blocks they hold for, in
+  up to 128 MiB of memory: a call that reads one again, at the same block or
+  at another where it is the same, looks it up once instead of searching the
+  pages of each pack.
 - Traces on an archive read over the network fetch the state their
   transactions read side by side before they run, as `eth_call` does. They
   used to fetch one key after another, so the trace of a large transaction or

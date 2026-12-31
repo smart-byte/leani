@@ -476,10 +476,29 @@ impl PackPage {
     /// pack has then either if this is the one its index leads to.
     #[must_use]
     pub fn find(&self, key: &PackKey, place: u32) -> Option<(u32, &[u8])> {
-        let range = self.find_key(key)?;
+        self.find_until(key, place).0
+    }
+
+    /// [`Self::find`], and the last place, `place` or a later one, up to
+    /// which the page shows that no other version of `key` follows:
+    /// [`u32::MAX`] when the pack has none after it. The page must be the one
+    /// the pack's index leads to.
+    #[must_use]
+    pub fn find_until(&self, key: &PackKey, place: u32) -> (Option<(u32, &[u8])>, u32) {
+        // A key whose versions start in the next page is looked for there: its
+        // separator is part of a key alone but where one goes on.
+        let Some(range) = self.find_key(key) else {
+            return (None, u32::MAX);
+        };
         let versions = &self.versions[range.clone()];
         let after = versions.partition_point(|(from, _)| *from <= place);
-        after.checked_sub(1).map(|n| self.version(range.start + n))
+        let until = match versions.get(after) {
+            Some((next, _)) => next - 1,
+            None if range.end < self.versions.len() => u32::MAX,
+            None => place,
+        };
+        let version = after.checked_sub(1);
+        (version.map(|n| self.version(range.start + n)), until)
     }
 
     fn find_key(&self, key: &PackKey) -> Option<std::ops::Range<usize>> {
