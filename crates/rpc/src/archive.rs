@@ -2249,7 +2249,9 @@ const RUNNABLE_BYTES: u64 = 64 << 20;
 fn runnable(code: Bytes) -> Bytecode {
     type Kept = Generations<(usize, usize), (Bytes, Bytecode)>;
     static KEPT: LazyLock<Mutex<Kept>> = LazyLock::new(|| {
-        let bytes = |(code, _): &(Bytes, Bytecode)| 2 * code.len() as u64;
+        // An entry takes more than its code when that is short, as that of a
+        // delegated account is.
+        let bytes = |(code, _): &(Bytes, Bytecode)| 512 + 2 * code.len() as u64;
         Mutex::new(Generations::new(RUNNABLE_BYTES, bytes))
     });
     if code.is_empty() {
