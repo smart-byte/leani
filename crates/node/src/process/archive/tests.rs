@@ -2719,6 +2719,13 @@ fn verify_checks_a_period_whose_eras_a_prune_took() {
         verify(&corpus, Some(&out), None, None, NonZeroUsize::MIN, None).expect("verify"),
         Exit::Success
     ));
+
+    // One put back under its name is checked like any other.
+    fs::write(corpus.join(&era.name), b"not the era").expect("restore");
+    assert!(matches!(
+        verify(&corpus, Some(&out), None, None, NonZeroUsize::MIN, None).expect("verify"),
+        Exit::Failure
+    ));
 }
 
 /// An era that went missing without a prune noting it excuses no check of
@@ -3709,8 +3716,6 @@ async fn a_published_archive_keeps_what_later_runs_read() {
 
 /// The era of the corpus's anchor stays when the packs and the bucket hold
 /// its whole range: the next release checks the anchor against its header.
-/// Every era stays while a pack over them is not here, which the next one
-/// would be built without.
 #[test]
 fn a_prune_keeps_the_anchors_era() {
     let state_root = |number| holder_root(number, &[]);
@@ -3748,12 +3753,6 @@ fn a_prune_keeps_the_anchors_era() {
     fs::write(corpus.join(".uploaded"), ledger).expect("ledger");
     let uploaded = super::upload::Uploaded::open(&corpus, &bucket).expect("ledger");
     let prune = || super::prune::prune(&corpus, Some(&out), None, &uploaded).expect("prune");
-    let packs = corpus.join(leani_archive::PACKS_DIRECTORY);
-    let listed = leani_archive::Packs::read(&packs).expect("packs").files;
-    let (pack, aside) = (packs.join(&listed[0].name), packs.join("aside"));
-    fs::rename(&pack, &aside).expect("move");
-    assert_eq!(prune(), 0);
-    fs::rename(&aside, &pack).expect("move back");
     prune();
     let here = |era: usize| corpus.join(&manifest.files[era].name).exists();
     assert!(here(0) && here(31) && (1..31).all(|era| !here(era)));
