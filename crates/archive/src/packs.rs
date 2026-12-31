@@ -44,8 +44,10 @@ const SHARDS: usize = 64;
 /// Pages a thread keeps as it used them last: a call reads a few pages again
 /// and again, and going through these costs less than a shard's lock.
 const RECENT_PAGES: usize = 16;
-/// Threads that read pages a file does not read ahead.
-const READS_AT_ONCE: usize = 64;
+/// Threads that read pages a file does not read ahead, as one on disk does
+/// not: decoding a page takes longer than the disk does to read it, so more
+/// threads than cores only wait for each other.
+const READS_AT_ONCE: usize = 16;
 
 /// The packs of a corpus, oldest first, each from the block after the one
 /// before it on.
@@ -518,8 +520,16 @@ impl PackSet {
     fn pack<'a>(&self, window: &'a Window) -> Result<&'a PackFile, ArchiveError> {
         let listed = &window.listed;
         let pack = window.pack.get_or(|| {
-            let (open, location) = (&self.opener, &self.location);
-            let pack = PackFile::open_listed(open, location, &listed.file, listed.chain_id)?;
+            let location = &self.location;
+            let open = |name: &str| {
+                let file = (self.opener)(name)?;
+                Ok(if listed.local {
+                    Arc::new(OnDisk(file))
+                } else {
+                    file
+                })
+            };
+            let pack = PackFile::open_listed(&open, location, &listed.file, listed.chain_id)?;
             if (pack.whole(), pack.first_parent()) != (listed.whole, listed.parent) {
                 return Err(ArchiveError::Invalid(format!(
                     "{} does not continue the pack before it as its listing says",
@@ -1073,6 +1083,28 @@ impl PackSet {
             .into_iter()
             .chain(ahead.iter().map(load))
             .collect()
+    }
+}
+
+/// A pack on this machine's disk, which a read that may not wait does not
+/// read: it answers from the pages in memory or not at all.
+#[derive(Debug)]
+struct OnDisk(Arc<dyn RangeRead>);
+
+impl RangeRead for OnDisk {
+    fn size(&self) -> std::io::Result<u64> {
+        self.0.size()
+    }
+
+    fn read_exact_at(&self, buffer: &mut [u8], offset: u64) -> std::io::Result<()> {
+        if !crate::waits() {
+            return Err(crate::would_wait());
+        }
+        self.0.read_exact_at(buffer, offset)
+    }
+
+    fn forget(&self, offset: u64, length: usize) {
+        self.0.forget(offset, length);
     }
 }
 

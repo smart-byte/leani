@@ -763,7 +763,7 @@ fn sampled_values(
             .map(|read| read.value)
     };
     let points = || {
-        let values = read_held_first(archive, blocks, point)?;
+        let values = read_held_first(archive, At::block(last), blocks, point)?;
         Ok(blocks
             .iter()
             .copied()
@@ -1629,14 +1629,16 @@ impl Rounds for RangeState {
                 }
             }
         }
-        let loaded = read_held_first(archive, &points, |(address, field)| {
+        let loaded = read_held_first(archive, at, &points, |(address, field)| {
             point_value(archive, *address, *field, at)
         })?;
         self.points
             .borrow_mut()
             .extend(points.into_iter().zip(loaded));
         let hashes = misses.hashes();
-        let loaded = read_held_first(archive, &hashes, |number| archived_hash(archive, *number))?;
+        let loaded = read_held_first(archive, at, &hashes, |number| {
+            archived_hash(archive, *number)
+        })?;
         self.hashes
             .borrow_mut()
             .extend(hashes.into_iter().zip(loaded));
@@ -1831,6 +1833,8 @@ pub(crate) struct ArchiveState {
     speculating: Cell<bool>,
     /// Keys the run still reads itself before it answers with defaults.
     demand: Cell<usize>,
+    /// Keys the first run reads itself before it answers with defaults.
+    first_reads: usize,
     misses: RefCell<Misses>,
     carried: RefCell<Misses>,
     /// The accounts and slots read since the last speculative run started.
@@ -1869,6 +1873,7 @@ impl ArchiveState {
             hashes: RefCell::default(),
             speculating: Cell::new(false),
             demand: Cell::new(0),
+            first_reads: 0,
             misses: RefCell::default(),
             carried: RefCell::default(),
             read: RefCell::default(),
@@ -1885,6 +1890,14 @@ impl ArchiveState {
     /// This state for a call `sender` sends.
     pub(crate) const fn sent_by(mut self, sender: Option<AlloyAddress>) -> Self {
         self.sender = sender;
+        self
+    }
+
+    /// This state over packs on this machine's disk: the first run reads
+    /// [`FIRST_READS`] keys itself, and only a call that lacks more takes
+    /// rounds.
+    pub(crate) const fn on_disk(mut self) -> Self {
+        self.first_reads = FIRST_READS;
         self
     }
 
@@ -1947,7 +1960,7 @@ impl ArchiveState {
         let (archive, at) = (&self.archive, self.at);
         let fields: Vec<_> = keys.iter().flat_map(RoundKey::fields).collect();
         archive.fetch(&fields, at)?;
-        let loaded = read_held_first(archive, &keys, |key| key.read(archive, at))?;
+        let loaded = read_held_first(archive, at, &keys, |key| key.read(archive, at))?;
         for (key, value) in keys.into_iter().zip(loaded) {
             self.hold(key, value);
         }
@@ -2062,6 +2075,10 @@ impl ArchiveState {
     /// many of its slots, a list's when few: a contract held whole, or
     /// refused for no fewer slots before, is not asked again.
     fn ask_whole(&self, contracts: Vec<(AlloyAddress, usize)>) -> Result<(), ArchiveError> {
+        // Packs hold no contract's storage side by side.
+        if self.archive.reads_packs(self.at) {
+            return Ok(());
+        }
         let contracts: Vec<_> = contracts
             .into_iter()
             .filter(
@@ -2104,6 +2121,10 @@ impl Rounds for ArchiveState {
 
     fn carried(&self) -> Misses {
         self.carried.take()
+    }
+
+    fn first_reads(&self) -> usize {
+        self.first_reads
     }
 
     fn demand(&self, keys: usize) {
@@ -2339,6 +2360,10 @@ const MAX_ROUNDS: usize = 64;
 /// hundreds the call never reads, each a walk over the archive's files.
 /// Most calls lack fewer than this at first, and take a round less for it.
 const FIRST_ROUND_KEYS: usize = 64;
+/// Keys memory lacks that a call reads from packs on this machine's disk
+/// one after another before it takes rounds: a small call's keys take less
+/// time than the run a round costs, and the threads that load it.
+const FIRST_READS: usize = 16;
 /// Keys that count as few: a round of so many slots at most may be a step
 /// along a chain, and a run in a chain first reads so many itself.
 const FEW_KEYS: usize = 8;
@@ -2509,6 +2534,10 @@ pub(crate) trait Rounds {
     /// While `on`, answer what is not loaded yet with a default (zero, an
     /// absent account, a zero hash) and note it among the misses.
     fn speculate(&self, on: bool);
+    /// The keys the first run reads itself, as [`Self::demand`] has it.
+    fn first_reads(&self) -> usize {
+        0
+    }
     /// Have the next run read the first `keys` it lacks itself, one after
     /// another, before it answers with defaults.
     fn demand(&self, _keys: usize) {}
@@ -2538,7 +2567,8 @@ pub(crate) trait Rounds {
 /// answer. After [`CHAIN_ROUNDS`] rounds in a row that lacked one slot of
 /// the same contract, a run reads the first keys it lacks itself, as many as a first round loads and
 /// [`ROUND_GROWTH`] times more each round the chain goes on: a chain costs
-/// few runs, and what follows it still loads at once. After [`MAX_ROUNDS`]
+/// few runs, and what follows it still loads at once. The first run reads
+/// [`Rounds::first_reads`] keys itself. After [`MAX_ROUNDS`]
 /// or a load that fails, a last run reads what is left on demand, as a run
 /// without rounds would.
 pub(crate) fn in_rounds<D: Rounds, T>(db: &D, mut run: impl FnMut(&D) -> T) -> T {
@@ -2549,7 +2579,7 @@ pub(crate) fn in_rounds<D: Rounds, T>(db: &D, mut run: impl FnMut(&D) -> T) -> T
     }
     let mut keys = FIRST_ROUND_KEYS;
     let mut left: HashSet<Miss> = HashSet::new();
-    let (mut chain, mut demand) = (0, 0_usize);
+    let (mut chain, mut demand) = (0, db.first_reads());
     let mut linked = None;
     for _ in 0..MAX_ROUNDS {
         db.demand(demand);
@@ -2639,16 +2669,18 @@ fn read_at_once<T: Sync, R: Send>(
 
 /// [`read_at_once`], after the keys `archive` answers from memory: the
 /// caller reads those, and threads only the rest. A thread costs more than
-/// a read from memory, and a call asked again reads nothing else.
+/// a read from memory, and a call asked again reads nothing else. `last` is
+/// the latest position `read` reads.
 fn read_held_first<T: Sync, R: Send>(
     archive: &Archive,
+    last: At,
     items: &[T],
     read: impl Fn(&T) -> Result<R, ArchiveError> + Sync,
 ) -> Result<Vec<R>, ArchiveError> {
     Stop::check_current()?;
     let mut reads: Vec<Option<R>> = items
         .iter()
-        .map(|item| archive.from_memory(|| read(item)))
+        .map(|item| archive.from_memory_at(last, || read(item)))
         .collect();
     let lacked: Vec<usize> = (0..items.len()).filter(|at| reads[*at].is_none()).collect();
     for (at, read) in lacked
@@ -2923,8 +2955,8 @@ impl DatabaseRef for ArchiveState {
         }
         // A key memory holds costs a run less than a round does.
         if self.speculating.get()
-            && let Some(info) =
-                (self.archive).from_memory(|| account_info(&self.archive, *address, self.at))
+            && let Some(info) = (self.archive)
+                .from_memory_at(self.at, || account_info(&self.archive, *address, self.at))
         {
             self.accounts.borrow_mut().insert(*address, info.clone());
             return Ok(info);
@@ -2974,8 +3006,9 @@ impl DatabaseRef for ArchiveState {
             return Ok(value);
         }
         if self.speculating.get()
-            && let Some(slot) = (self.archive)
-                .from_memory(|| self.archive.storage(*address, B256::from(*index), self.at))
+            && let Some(slot) = (self.archive).from_memory_at(self.at, || {
+                self.archive.storage(*address, B256::from(*index), self.at)
+            })
         {
             self.storage
                 .borrow_mut()
@@ -3010,12 +3043,19 @@ impl DatabaseRef for ArchiveState {
         if let Some(hash) = self.hashes.borrow().get(&number) {
             return Ok(*hash);
         }
+        let read = || archived_hash(&self.archive, number);
+        if self.speculating.get()
+            && let Some(hash) = self.archive.from_memory_at(At::block(number), read)
+        {
+            self.hashes.borrow_mut().insert(number, hash);
+            return Ok(hash);
+        }
         if self.defaults() {
             self.misses.borrow_mut().note(Miss::Hash(number));
             return Ok(B256::ZERO);
         }
         self.stop.check()?;
-        let hash = archived_hash(&self.archive, number)?;
+        let hash = read()?;
         self.hashes.borrow_mut().insert(number, hash);
         Ok(hash)
     }
@@ -3151,15 +3191,17 @@ pub(crate) async fn answer(
         }
         None => At::block(number.0),
     };
-    // Rounds let a call's reads wait on the network side by side; where
-    // files are read from disk, a read costs less than the runs that
-    // would find it, so the call runs once and reads on demand.
+    // Rounds let a call's reads wait on the network side by side, and a
+    // disk serves the pages of packs side by side too. A read from a local
+    // file without packs costs less than the runs that would find it, so
+    // there the call runs once and reads on demand.
     // A simulation supplies its own calls. Inspecting the placeholder
     // request would read unrelated accounts even for an empty block.
-    let rounds = archive.waits_at(at) && !simulates;
+    let remote = archive.waits_at(at) && !simulates;
+    let on_disk = !remote && matches!(answer, call::Answer::Output) && archive.reads_packs(at);
     // What the call read when it last ran, at whatever block, loads at once
     // before the first round.
-    let name = rounds
+    let name = remote
         .then(|| call::kept_name(&request, &overrides, &answer))
         .flatten();
     let kept = match name {
@@ -3168,15 +3210,17 @@ pub(crate) async fn answer(
     };
     let (result, read) = blocking(move |stop| {
         let db = ArchiveState::new(archive, at, stop.clone()).sent_by(request.from);
-        // Each field of an account is a walk of its own: the rounds' runs
-        // tell which balances and nonces they read, so a contract they only
-        // run is loaded by its code.
-        let db = if rounds && !db.archive.reads_packs(at) {
+        let db = if on_disk {
+            db.on_disk()
+        } else if remote && !db.archive.reads_packs(at) {
+            // Each field of an account is a walk of its own: the rounds' runs
+            // tell which balances and nonces they read, so a contract they
+            // only run is loaded by its code.
             db.code_first()
         } else {
             db
         };
-        if rounds {
+        if remote {
             whole_overridden(&db, &overrides);
             if let Some(kept) = &kept {
                 db.carry(kept);
@@ -3192,8 +3236,11 @@ pub(crate) async fn answer(
                 request.clone(),
             )
         };
-        let result = if rounds {
+        let result = if remote || on_disk {
             let output = in_rounds(&db, |db| {
+                if !db.code_first {
+                    return call(db, call::Answer::Output);
+                }
                 let read = |account| db.field_read(account);
                 call::inspect(
                     call::Overridden::new(db, &overrides),
@@ -3343,7 +3390,7 @@ pub(crate) mod tests {
     fn keys_memory_holds_are_read_by_the_rounds_caller() {
         let (directory, _) = contract_archive(1, &[]);
         let here = std::thread::current().id();
-        let read = read_held_first(&networked(&directory), &[(); 64], |()| {
+        let read = read_held_first(&networked(&directory), At::block(3), &[(); 64], |()| {
             std::thread::yield_now();
             Ok(std::thread::current().id())
         });
@@ -3361,7 +3408,7 @@ pub(crate) mod tests {
         // Over the network every other key is in memory.
         for (archive, over_network) in [(&networked, true), (&*local, false)] {
             let reads: Vec<AtomicUsize> = items.iter().map(|_| AtomicUsize::new(0)).collect();
-            let read = read_held_first(archive, &items, |item| {
+            let read = read_held_first(archive, At::block(3), &items, |item| {
                 let before = reads[*item].fetch_add(1, Ordering::Relaxed);
                 if before == 0 && over_network && item % 2 == 1 {
                     return Err(ArchiveError::Invalid("not in memory".to_owned()));
@@ -3377,7 +3424,7 @@ pub(crate) mod tests {
         let stop = Stop::at(None);
         stop.stop();
         let read = stop.enter(|| {
-            read_held_first(&networked, &items, |_| -> Result<(), _> {
+            read_held_first(&networked, At::block(3), &items, |_| -> Result<(), _> {
                 unreachable!("a read")
             })
         });
@@ -3597,6 +3644,13 @@ pub(crate) mod tests {
     pub(crate) fn contracts_archive(
         contracts: Vec<(AlloyAddress, Vec<(u64, U256)>)>,
     ) -> (tempfile::TempDir, Arc<Archive>) {
+        archive_of(4, slots_written(contracts))
+    }
+
+    /// The changes that write each of `contracts` the slots it holds.
+    fn slots_written(
+        contracts: Vec<(AlloyAddress, Vec<(u64, U256)>)>,
+    ) -> Vec<leani_primitives::alloy::eip7928::AccountChanges> {
         use leani_primitives::alloy::eip7928::{
             AccountChanges, BlockAccessIndex, SlotChanges, StorageChange,
         };
@@ -3605,7 +3659,7 @@ pub(crate) mod tests {
             let change = StorageChange::new(BlockAccessIndex(1), value);
             SlotChanges::new(U256::from(slot), vec![change])
         };
-        let changes = contracts
+        contracts
             .into_iter()
             .map(|(contract, slots)| {
                 let mut changes = AccountChanges::new(contract);
@@ -3615,12 +3669,12 @@ pub(crate) mod tests {
                     .collect();
                 changes
             })
-            .collect();
-        archive_of(changes)
+            .collect()
     }
 
-    /// An archive of four blocks, the first of which makes `changes`.
+    /// An archive of `blocks` blocks, the first of which makes `changes`.
     fn archive_of(
+        blocks: u64,
         changes: Vec<leani_primitives::alloy::eip7928::AccountChanges>,
     ) -> (tempfile::TempDir, Arc<Archive>) {
         use leani_primitives::{BlockHash, StateDiff};
@@ -3636,7 +3690,7 @@ pub(crate) mod tests {
             .into_iter()
             .map(|changes| StateDiff::retro_account(changes, &[]))
             .collect();
-        for number in 0..4_u64 {
+        for number in 0..blocks {
             let diffs = if number == 0 {
                 changes.clone()
             } else {
@@ -3686,6 +3740,44 @@ pub(crate) mod tests {
             })
         });
         (db, sum, runs.get())
+    }
+
+    /// Over packs on disk a call reads its first keys itself and is done in
+    /// one run when it lacks no more, or when memory holds them. One that
+    /// lacks more loads the rest in a round.
+    #[test]
+    fn a_call_over_packs_on_disk_takes_rounds_only_for_many_keys() {
+        /// Slots from one read to the next, more than a page holds.
+        const APART: u64 = 200;
+
+        let few = FIRST_READS as u64;
+        let slots = (0..(few + 20) * APART).map(|slot| (slot, held(slot)));
+        let changes = slots_written(vec![(CONTRACT, slots.collect())]);
+        let (directory, _) = archive_of(leani_archive::BLOCKS_PER_ERA, changes);
+        crate::tests::pack_corpus(directory.path(), |number| alloy_consensus::Header {
+            number,
+            timestamp: number,
+            ..Default::default()
+        });
+        let open = || Arc::new(Archive::open(directory.path()).expect("archive"));
+        let runs_of = |archive: &Arc<Archive>, slots: u64| {
+            let db = ArchiveState::new(archive.clone(), At::block(3), Stop::default()).on_disk();
+            let runs = Cell::new(0);
+            let read = in_rounds(&db, |db| {
+                runs.set(runs.get() + 1);
+                (0..slots)
+                    .map(|slot| db.get_storage(&CONTRACT, &U256::from(slot * APART)))
+                    .collect::<Result<Vec<_>, _>>()
+            });
+            let slots: Vec<_> = (0..slots).map(|slot| held(slot * APART)).collect();
+            assert_eq!(read.expect("slots"), slots);
+            runs.get()
+        };
+
+        assert_eq!(runs_of(&open(), few), 1);
+        let archive = open();
+        assert_eq!(runs_of(&archive, few + 20), 2);
+        assert_eq!(runs_of(&archive, few + 20), 1, "from memory");
     }
 
     /// A contract a speculating run lacks stands in until its round loads
@@ -3740,7 +3832,7 @@ pub(crate) mod tests {
         contract.code_changes = vec![CodeChange::new(first, Bytes::from_static(code))];
         let mut holder = AccountChanges::new(HOLDER);
         holder.balance_changes = vec![BalanceChange::new(first, U256::from(7))];
-        let (directory, _) = archive_of(vec![contract, holder]);
+        let (directory, _) = archive_of(4, vec![contract, holder]);
         let archive = Arc::new(networked(&directory));
         (directory, archive)
     }
@@ -3962,7 +4054,7 @@ pub(crate) mod tests {
                     SlotChanges::new(U256::from(slot), vec![change])
                 })
                 .to_vec();
-            let (directory, local) = archive_of(vec![contract]);
+            let (directory, local) = archive_of(4, vec![contract]);
             let network = Arc::new(networked(&directory));
             for (archive, over_network) in [(network, true), (local, false)] {
                 let stop = Stop::at(None);
