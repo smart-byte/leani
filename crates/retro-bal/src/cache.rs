@@ -278,6 +278,12 @@ impl<K: Copy + Eq + Hash, V: Clone> Generations<K, V> {
         }
     }
 
+    /// Keep up to `budget` bytes from here on; a smaller one takes effect as
+    /// values are added.
+    pub const fn set_budget(&mut self, budget: u64) {
+        self.half = budget / 2;
+    }
+
     /// Return the cached value and renew it, or `None` if it is absent.
     pub fn get(&mut self, slot: &K) -> Option<V> {
         self.promote(slot).0
@@ -335,6 +341,16 @@ mod tests {
 
     const VALUES: usize = 4_096;
     const VALUE: usize = 256;
+
+    #[test]
+    fn a_larger_budget_keeps_what_the_smaller_one_would_drop() {
+        let mut cache = Generations::new(4, |value: &u64| *value);
+        for (budget, all) in [(4, false), (16, true), (4, false)] {
+            cache.set_budget(budget);
+            (0..8).for_each(|key| cache.insert(key, 1));
+            assert_eq!((0..8).all(|key| cache.get(&key).is_some()), all);
+        }
+    }
 
     #[test]
     fn promotion_and_replacement_use_the_current_charge() {
