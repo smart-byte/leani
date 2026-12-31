@@ -268,6 +268,10 @@ pub(super) fn build(
     spans: Spans,
 ) -> Result<Exit> {
     let manifest = read_corpus(corpus)?;
+    ensure!(
+        manifest.owners.is_empty() && manifest.contracts.is_empty(),
+        "the corpus keeps only some accounts, which its packs would not tell"
+    );
     let eras = whole_eras(&manifest)?;
     let eras = &eras[..=last_whole_era(eras, to_era)?];
     let directory = corpus.join(PACKS_DIRECTORY);
@@ -892,6 +896,27 @@ pub(super) mod tests {
                 "after block {block}"
             );
         }
+    }
+
+    /// A corpus of some accounts builds no packs: they would say the others
+    /// hold nothing.
+    #[test]
+    fn a_corpus_of_some_accounts_builds_no_packs() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let corpus = corpus(directory.path(), 2);
+        let mut manifest = read_corpus(&corpus).expect("manifest");
+        manifest.contracts = vec![Address::repeat_byte(1)];
+        manifest.write(&corpus).expect("manifest");
+        let error = build(
+            &corpus,
+            &corpus.join("periods"),
+            None,
+            &numbered,
+            NonZeroUsize::MIN,
+            SMALL,
+        )
+        .expect_err("some accounts");
+        assert!(error.to_string().contains("only some accounts"), "{error}");
     }
 
     /// A pack that holds something else than the corpus's eras, or is of

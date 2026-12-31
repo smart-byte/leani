@@ -62,6 +62,8 @@ pub(super) async fn generate_archive(generate: GenerateArchive, config: &Path) -
             threads,
             repack,
         } => {
+            fs::create_dir_all(&corpus).with_context(|| format!("create {}", corpus.display()))?;
+            let _lock = lock_archive(&corpus)?;
             crate::process::replay::run(crate::process::replay::ReplayOptions {
                 state,
                 corpus,
@@ -144,6 +146,7 @@ pub(super) async fn generate_archive(generate: GenerateArchive, config: &Path) -
             tokio::task::spawn_blocking(move || state_proofs(options)).await?
         }
         GenerateCommand::Index { corpus, periods } => {
+            let _lock = lock_archive(&corpus)?;
             tokio::task::spawn_blocking(move || index(&corpus, periods.as_deref())).await?
         }
     }
