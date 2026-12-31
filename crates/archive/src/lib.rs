@@ -196,7 +196,7 @@ pub(crate) const STOP_CHECK: std::time::Duration = std::time::Duration::from_mil
 thread_local! {
     static CURRENT: std::cell::RefCell<Option<Stop>> = const { std::cell::RefCell::new(None) };
     /// Whether this thread's reads fail where they would wait: for a
-    /// request, or for the disk cache.
+    /// request, for the disk cache, or for a pack on disk.
     static KEPT_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether ranges read or written on this thread are marked pinned in
     /// [`DiskCache`] so LRU eviction drops unpinned ranges first.
@@ -223,8 +223,8 @@ pub(crate) fn is_pinning() -> bool {
 }
 
 /// `read` with this thread's reads failing where they would wait for a
-/// request to a server or for the disk cache, so it answers from memory or
-/// not at all.
+/// request to a server, for the disk cache or for a pack on disk, so it
+/// answers from memory or not at all.
 pub(crate) fn without_waiting<T>(read: impl FnOnce() -> T) -> T {
     struct Before(bool);
     impl Drop for Before {
@@ -236,7 +236,8 @@ pub(crate) fn without_waiting<T>(read: impl FnOnce() -> T) -> T {
     read()
 }
 
-/// Whether this thread's reads may wait for a request or the disk cache.
+/// Whether this thread's reads may wait for a request, the disk cache or a
+/// pack on disk.
 pub(crate) fn waits() -> bool {
     !KEPT_ONLY.get()
 }
@@ -245,7 +246,7 @@ pub(crate) fn waits() -> bool {
 pub(crate) fn would_wait() -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::WouldBlock,
-        "the read would wait for a request or the disk cache",
+        "the read would wait for a request or a disk",
     )
 }
 
@@ -476,6 +477,20 @@ impl Archive {
         (self.corpus.prefetch() > 1)
             .then(|| without_waiting(read).ok())
             .flatten()
+    }
+
+    /// [`Self::from_memory`] for a `read` at `at`, which local packs that
+    /// hold the state there answer from the pages in memory too.
+    pub fn from_memory_at<T>(
+        &self,
+        at: At,
+        read: impl FnOnce() -> Result<T, ArchiveError>,
+    ) -> Option<T> {
+        if self.reads_packs(at) {
+            without_waiting(read).ok()
+        } else {
+            self.from_memory(read)
+        }
     }
 
     /// The hash of block `number`, from the pack that spans it or the

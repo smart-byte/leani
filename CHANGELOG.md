@@ -31,6 +31,9 @@ record, and documented RPC contracts.
 - Receipts from eraE are checked in about half the time for one block: each
   receipt's bloom is computed once, where it was computed twice, and a block's
   body and receipts are checked at the same time.
+- A large `eth_call` over packs on the node's own disk reads the state it
+  lacks side by side, where it read one page after another: a first scan of
+  460 token balances takes about a ninth of the time.
 - Traces on an archive read over the network fetch the state their
   transactions read side by side before they run, as `eth_call` does. They
   used to fetch one key after another, so the trace of a large transaction or

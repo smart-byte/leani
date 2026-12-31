@@ -11760,7 +11760,7 @@ mod tests {
 
     /// Write a pack of the whole eras of the corpus in `corpus`, whose
     /// blocks have the headers `header` gives, and list it.
-    fn pack_corpus(corpus: &std::path::Path, header: impl Fn(u64) -> ConsensusHeader) {
+    pub(crate) fn pack_corpus(corpus: &std::path::Path, header: impl Fn(u64) -> ConsensusHeader) {
         use leani_archive::{
             BLOCKS_PER_ERA, BlockFields, PACKS_DIRECTORY, PACKS_FORMAT, PACKS_MANIFEST, Packs,
         };
@@ -12362,6 +12362,12 @@ mod tests {
         let corpus = directory.path().join("range-corpus");
         pack_corpus(&corpus, range_header);
         let open = || Arc::new(leani_archive::Archive::open(&corpus).expect("archive"));
+        let archive = open();
+        let at = leani_archive::At::block(12);
+        let code = || archive.code(reader, at);
+        assert!(archive.from_memory_at(at, code).is_none(), "on disk");
+        code().expect("read");
+        assert!(archive.from_memory_at(at, code).is_some());
         let packed = router(open(), Some(headers));
         for (request, answer) in alone.iter().chain(&others).zip(&answers) {
             assert_eq!(&ask(&packed, request).await, answer, "{request:?}");
