@@ -27,8 +27,8 @@ use super::{
     bundles::{BUNDLE_BLOCKS, index},
     chain_state::ArchiveChainState,
     generate::{
-        GENERATE_LOCK, Publish, Run, bases_to_build, follow, generate_all, index_listed,
-        locator_ranges, logs_from, pruned, replay_logs, utc_year,
+        GENERATE_LOCK, Publish, Run, follow, generate_all, index_listed, locator_ranges, logs_from,
+        pruned, replay_logs,
     },
     indexes::{addresses, index_addresses, keys},
     logs::{in_order, pinned_log_block},
@@ -41,7 +41,7 @@ use super::{
     verify::{verify, verify_against, verify_except},
 };
 use crate::{
-    cli::{ArchiveCommand, GenerateArchive, PERIOD_ERAS},
+    cli::{ArchiveCommand, GenerateArchive},
     config::{Config, StarterFinalityConfig},
     process::Exit,
 };
@@ -759,7 +759,6 @@ async fn publication_finishes_a_signed_switch_before_building_the_next_era() {
         let publish = Publish {
             bucket: super::upload::tests::sepolia(&endpoint),
             key_file: dir.path().join("publisher.key"),
-            long_runs: Vec::new(),
         };
         fs::write(&file, &pending).expect("pending");
         fs::write(&receipt, &previous).expect("receipt");
@@ -810,7 +809,6 @@ async fn publication_rotates_signers_and_repairs_a_missing_signature_between_era
     let publish = Publish {
         bucket: super::upload::tests::sepolia(&endpoint),
         key_file: dir.path().join("publisher.key"),
-        long_runs: Vec::new(),
     };
     let pass = async || {
         assert!(matches!(
@@ -3266,7 +3264,6 @@ fn a_corpus_continuing_a_base_is_generated_and_released_from_it() {
     let out = window.join("periods");
 
     periods(&window, &out, 2, 0, NonZeroUsize::MIN).expect("periods");
-    assert_eq!(bases_to_build(&window, &out).expect("bases"), [4]);
     base(&window, &out, Some(4), &head(state_root)).expect("base on the window");
     addresses(&window, &out, None, NonZeroUsize::MIN).expect("address index");
     index(&window, Some(&out)).expect("bundles");
@@ -3346,17 +3343,13 @@ fn a_corpus_continuing_a_base_is_generated_and_released_from_it() {
 }
 
 /// Every step goes on from what it finds: the logs and locator of the
-/// eras they lack, from the first such era, a base after each era
-/// holding January 1 that none is listed after, and an address index
-/// only when none is listed through the last whole era.
+/// eras they lack, from the first such era, and an address index only when
+/// none is listed through the last whole era.
 #[test]
 fn every_step_goes_on_from_what_it_finds() {
     let state_root = |number| holder_root(number, &[]);
     let directory = tempfile::tempdir().expect("tempdir");
-    // January 1 2016 falls in era 1.
-    let corpus = corpus_dated(directory.path(), "sepolia", 3, state_root, |number| {
-        1_451_606_400 - (BLOCKS_PER_ERA + 100) * 12 + number * 12
-    });
+    let corpus = corpus_of(directory.path(), "sepolia", 3, state_root);
     let manifest = read_corpus(&corpus).expect("manifest");
     let last = manifest.files.last().expect("a file").last_block;
     let (logs, locator) = (
@@ -3422,10 +3415,7 @@ fn every_step_goes_on_from_what_it_finds() {
         "skip the partial era replay already added after the gap"
     );
     let out = directory.path().join("periods");
-    assert_eq!(bases_to_build(&corpus, &out).expect("bases"), [1]);
     assert!(!index_listed(&corpus, &out).expect("index"));
-    base(&corpus, &out, Some(1), &head(state_root)).expect("base");
-    assert!(bases_to_build(&corpus, &out).expect("bases").is_empty());
     addresses(&corpus, &out, None, NonZeroUsize::MIN).expect("addresses");
     assert!(index_listed(&corpus, &out).expect("index"));
     // An index that ends with the corpus but starts after its first
@@ -3440,8 +3430,8 @@ fn every_step_goes_on_from_what_it_finds() {
 
 /// A published archive keeps on its bucket every file its release
 /// names, and here what later runs read: the eras of the bundle ranges
-/// before the newest base's go with their period, era 0 and the base
-/// stay, and the listings keep what went. A file the bucket held at its
+/// its packs hold go, era 0 and the packs stay, and the listings keep what
+/// went. A file the bucket held at its
 /// size before the run stays as it is. A later run on what is left
 /// extends the index from it, releases the new era and uploads only
 /// what changed.
@@ -3455,23 +3445,11 @@ async fn a_published_archive_keeps_what_later_runs_read() {
     fs::write(&key, alloy_primitives::hex::encode([0x42; 32])).expect("key");
     fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).expect("mode");
     let state_root = |number| holder_root(number, &[]);
-    // Era 33 holds the first block of a year, so a base is built there.
-    let new_year = 1_640_995_200;
-    let timestamp = move |number: u64| {
-        if number / BLOCKS_PER_ERA < 33 {
-            new_year - 1
-        } else {
-            new_year + number
-        }
-    };
-    let corpus = corpus_dated(directory.path(), "sepolia", 36, state_root, timestamp);
+    let timestamp = |number| number;
+    let corpus = corpus_of(directory.path(), "sepolia", 36, state_root);
     let out = corpus.join("periods");
     let headers = |eras| packs::tests::dated(eras, state_root, timestamp);
     let steps = || -> Result<()> {
-        periods(&corpus, &out, PERIOD_ERAS, 0, NonZeroUsize::MIN)?;
-        for era in bases_to_build(&corpus, &out)? {
-            base(&corpus, &out, Some(era as u64), &head(state_root))?;
-        }
         addresses(&corpus, &out, None, NonZeroUsize::MIN)?;
         packs::build(
             &corpus,
@@ -3529,8 +3507,6 @@ async fn a_published_archive_keeps_what_later_runs_read() {
     let publish = Publish {
         bucket: super::upload::tests::sepolia(&endpoint),
         key_file: key,
-        // The corpus is shorter than a long period.
-        long_runs: Vec::new(),
     };
     let exports = directory.path().join("erae");
     fs::create_dir_all(&exports).expect("erae");
@@ -3625,19 +3601,7 @@ async fn a_published_archive_keeps_what_later_runs_read() {
     );
     assert!(
         eras[32..].iter().all(|era| here(&era.name)),
-        "the base's range stays"
-    );
-    let listed = Periods::read(&out).expect("periods").files;
-    let period = listed
-        .iter()
-        .find(|file| stem(&file.name) == "sepolia-period-00000-00031")
-        .expect("the period stays listed");
-    assert!(!out.join(&period.name).exists(), "its file went");
-    assert!(
-        listed
-            .iter()
-            .any(|file| stem(&file.name) == "sepolia-base-00033" && out.join(&file.name).exists()),
-        "the newest base stays"
+        "the range the packs end in stays"
     );
     assert!(pruned(&corpus).expect("pruned").contains(&eras[1].name));
     assert!(
@@ -3692,7 +3656,7 @@ async fn a_published_archive_keeps_what_later_runs_read() {
     )
     .expect("parse");
     assert_eq!(release.head.block, 37 * BLOCKS_PER_ERA - 1);
-    let (listed, index, _, _) = listed_periods(&out).expect("listing");
+    let (_, index, _, _) = listed_periods(&out).expect("listing");
     assert_eq!(
         index.iter().map(|segment| &segment.name).next(),
         Some(kept),
@@ -3715,8 +3679,8 @@ async fn a_published_archive_keeps_what_later_runs_read() {
         "what the newer release names stays"
     );
     assert!(
-        listed.contains_key("sepolia-period-00000-00031"),
-        "an edit of the listing keeps what went"
+        pruned(&corpus).expect("pruned").contains(&eras[1].name),
+        "a later run keeps what went listed"
     );
     let packs_now = packed();
     assert_eq!(
@@ -3741,6 +3705,127 @@ async fn a_published_archive_keeps_what_later_runs_read() {
         unheld.lock().expect("unheld").is_empty(),
         "a pack built meanwhile is not listed before a pass ends"
     );
+}
+
+/// The era of the corpus's anchor stays when the packs and the bucket hold
+/// its whole range: the next release checks the anchor against its header.
+#[test]
+fn a_prune_keeps_the_anchors_era() {
+    let state_root = |number| holder_root(number, &[]);
+    let directory = tempfile::tempdir().expect("tempdir");
+    let corpus = corpus_of(directory.path(), "sepolia", 32, state_root);
+    let out = corpus.join("periods");
+    addresses(&corpus, &out, None, NonZeroUsize::MIN).expect("address index");
+    let headers = |eras| packs::tests::dated(eras, state_root, |number| number);
+    let jobs = NonZeroUsize::MIN;
+    packs::build(&corpus, &out, None, &headers, jobs, packs::SPANS).expect("packs");
+    index(&corpus, Some(&out)).expect("index");
+    let mut manifest = read_corpus(&corpus).expect("manifest");
+    let last = manifest.files[31].clone();
+    manifest.anchor = Some(leani_retro_bal::ManifestAnchor {
+        block: last.last_block,
+        hash: last.last_hash,
+    });
+    manifest.write(&corpus).expect("anchor");
+    release(&corpus, Some(&out), None, None).expect("release");
+
+    let endpoint = Url::parse("http://127.0.0.1:1/").expect("url");
+    let bucket = super::upload::tests::sepolia(&endpoint);
+    let layout = leani_archive::Layout {
+        corpus: &corpus,
+        periods: Some(&out),
+        logs: None,
+        locator: None,
+    };
+    let names = leani_archive::published(layout).expect("published");
+    let ledger = names
+        .iter()
+        .fold(format!("# {}\n", bucket.url()), |ledger, (name, _)| {
+            ledger + name + "\n"
+        });
+    fs::write(corpus.join(".uploaded"), ledger).expect("ledger");
+    let uploaded = super::upload::Uploaded::open(&corpus, &bucket).expect("ledger");
+    super::prune::prune(&corpus, Some(&out), None, &uploaded).expect("prune");
+    let here = |era: usize| corpus.join(&manifest.files[era].name).exists();
+    assert!(here(0) && here(31) && (1..31).all(|era| !here(era)));
+    release(&corpus, Some(&out), None, None).expect("a release after it");
+}
+
+/// A release of a corpus with packs lists the address indexes and the base
+/// the corpus continues, not the periods, later bases and key indexes its
+/// directory still has.
+#[test]
+fn a_release_with_packs_lists_no_periods() {
+    let state_root = |number| holder_root(number, &[]);
+    let directory = tempfile::tempdir().expect("tempdir");
+    let genesis = corpus_of(directory.path(), "sepolia", 2, state_root);
+    let genesis_periods = genesis.join("periods");
+    base(&genesis, &genesis_periods, Some(1), &head(state_root)).expect("base through era 1");
+    let window = window_of(
+        directory.path(),
+        &genesis_periods,
+        "sepolia-base-00001",
+        2,
+        state_root,
+        |number| number,
+    );
+    let out = window.join("periods");
+    periods(&window, &out, 2, 0, NonZeroUsize::MIN).expect("periods");
+    base(&window, &out, Some(3), &head(state_root)).expect("a later base");
+    keys(&window, &out, 2, 0, NonZeroUsize::MIN).expect("key index");
+    addresses(&window, &out, None, NonZeroUsize::MIN).expect("address index");
+    let last = read_corpus(&window)
+        .expect("manifest")
+        .files
+        .last()
+        .expect("last")
+        .clone();
+    CorpusWriter::open(
+        &window,
+        "sepolia",
+        1,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        last.last_block + 1,
+    )
+    .expect("writer")
+    .anchor(last.last_block, BlockHash::new(last.last_hash.0))
+    .expect("anchor");
+    let released = || {
+        release(&window, Some(&out), None, None).expect("release");
+        let pointer = fs::read(window.join(leani_archive::RELEASE)).expect("release");
+        let pointer = leani_archive::Release::parse(&pointer).expect("parse");
+        let part = pointer.periods.expect("periods").name;
+        Periods::parse(&fs::read(window.join(part)).expect("part")).expect("parse")
+    };
+    let before = released();
+    assert_eq!((before.files.len(), before.keys.len()), (3, 1));
+
+    let headers = |eras| packs::tests::dated(eras, state_root, |number| number);
+    packs::build(
+        &window,
+        &out,
+        None,
+        &headers,
+        NonZeroUsize::MIN,
+        packs::SPANS,
+    )
+    .expect("packs");
+    let packed = released();
+    let names: Vec<&str> = packed.files.iter().map(|file| stem(&file.name)).collect();
+    assert_eq!(names, ["sepolia-base-00001"]);
+    assert_eq!(packed.checked, [packed.files[0].name.clone()]);
+    assert!(packed.keys.is_empty());
+    assert_eq!(packed.address_indexes, before.address_indexes);
+
+    let left_out = super::release::unreleased(&window, &out).expect("left out");
+    let left_out: Vec<&str> = left_out.iter().map(|name| stem(name)).collect();
+    let of = |file: &ManifestFile| format!("periods/{}", stem(&file.name));
+    let later: Vec<String> = (before.files[1..].iter().chain(&before.keys))
+        .map(of)
+        .collect();
+    assert!(later.iter().all(|name| left_out.contains(&name.as_str())));
+    assert!(!left_out.contains(&"periods/sepolia-base-00001"));
 }
 
 /// Following the chain writes new eras' eraE files into the mirror the
@@ -3768,21 +3853,6 @@ async fn following_needs_an_erae_folder() {
     .await
     .expect_err("a remote mirror");
     assert!(refused.to_string().contains("file://"), "{refused:#}");
-}
-
-/// A Unix time's year is its UTC year, at a year's edges and a leap day.
-#[test]
-fn a_timestamps_year_is_its_utc_year() {
-    for (timestamp, year) in [
-        (0, 1970),
-        (1_451_606_399, 2015),
-        (1_451_606_400, 2016),
-        (1_456_790_399, 2016),
-        (1_767_225_599, 2025),
-        (1_767_225_600, 2026),
-    ] {
-        assert_eq!(utc_year(timestamp).expect("year"), year, "{timestamp}");
-    }
 }
 
 /// A base listed but not checked starts no chain, though it names the
@@ -4295,7 +4365,7 @@ fn archive_serve_reads_blocks_from_its_archives_erae_first() {
         [
             (
                 "archive-erae",
-                Some("https://archive.leani.dev/v1/ethereum-sepolia/erae/")
+                Some("https://archive.leani.dev/v2/ethereum-sepolia/erae/")
             ),
             ("erae", None)
         ]
@@ -4416,7 +4486,7 @@ fn archive_serve_trusts_only_its_default_archives_publisher() {
     assert_eq!(
         remote(&["--no-live"]),
         (
-            "https://archive.leani.dev/v1/ethereum-mainnet/".to_owned(),
+            "https://archive.leani.dev/v2/ethereum-mainnet/".to_owned(),
             vec!["0xD8170Fe83DA7B3a1b93e2D2A551160B70bC06576".to_owned()]
         ),
         "the chain's archive on archive.leani.dev and its publisher"
@@ -4430,7 +4500,7 @@ fn archive_serve_trusts_only_its_default_archives_publisher() {
             "0xa4C6920ec1f3Cc45fFb69F00c87a00AF5DBC4Ecb",
         ]),
         (
-            "https://archive.leani.dev/v1/ethereum-sepolia/".to_owned(),
+            "https://archive.leani.dev/v2/ethereum-sepolia/".to_owned(),
             vec!["0xa4C6920ec1f3Cc45fFb69F00c87a00AF5DBC4Ecb".to_owned()]
         ),
         "the named signer alone"

@@ -689,10 +689,11 @@ them. For any other
 setting, write a configuration for `leani serve`.")]
     Serve(Box<ServeArchive>),
     /// Generate what an archive holds, a step at a time or all of it: its
-    /// corpus re-executed from eraE, its periods and bases, its logs corpus,
-    /// a hash locator, an address index and an index bundle. With no step
-    /// named, every step runs in order, each going on from what an earlier
-    /// run left.
+    /// corpus re-executed from eraE, its logs corpus, packs, a hash locator,
+    /// an address index and an index bundle. With no step named, these run in
+    /// order, each going on from what an earlier run left. The steps `periods`,
+    /// `base` and `keys` are for an archive without packs and run only when
+    /// named.
     Generate(Box<GenerateArchive>),
     /// Write the release of a corpus, its periods and its logs corpus: the
     /// one file a node reads a remote archive by, which names the corpus's
@@ -855,7 +856,7 @@ previous release.")]
     /// `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
     #[command(after_help = "Examples:
   leani archive upload --dir /srv/upload --release /srv/leani/corpus \\
-    --to https://<account-id>.r2.cloudflarestorage.com/leani-archive/v1/ethereum-sepolia/")]
+    --to https://<account-id>.r2.cloudflarestorage.com/leani-archive/v2/ethereum-sepolia/")]
     Upload {
         /// The directory `leani archive publish --out` laid out.
         #[arg(long)]
@@ -984,10 +985,6 @@ without a verifier are listed, not counted.")]
 
 pub use leani_retro_bal::PERIOD_ERAS;
 
-/// Era files per longer period a run of every step compacts next to those
-/// of [`PERIOD_ERAS`]: a read crosses one with one lookup instead of four.
-pub const LONG_PERIOD_ERAS: u64 = 128;
-
 /// `leani archive generate`: one step, or with none named every step in
 /// order.
 #[derive(Clone, Debug, Args)]
@@ -1000,7 +997,7 @@ pub const LONG_PERIOD_ERAS: u64 = 128;
   leani --config follow.toml archive generate --dir /srv/leani/archive --state /srv/leani/state \\
     --erae-endpoint file:///srv/leani/erae/ --follow --yes
   leani --config sepolia.toml archive generate --network sepolia --dir ./archive --state ./state \\
-    --publish-to https://<account-id>.r2.cloudflarestorage.com/leani-archive/v1/ethereum-sepolia/ \\
+    --publish-to https://<account-id>.r2.cloudflarestorage.com/leani-archive/v2/ethereum-sepolia/ \\
     --key-file ./publisher.key --yes
   leani --config sepolia.toml archive generate corpus --network sepolia --state ./state --corpus ./archive
 
@@ -1016,8 +1013,8 @@ pub struct GenerateArchive {
     /// eraE mirror. With a step named, it follows the step.
     #[arg(long, global = true, default_value = "ethereum-mainnet")]
     pub network: String,
-    /// The archive's directory: its corpus, with its periods and bases in
-    /// `periods/`, its logs corpus in `logs/` and its locator in `locator/`,
+    /// The archive's directory: its corpus, with its packs in `packs/`, its
+    /// address index in `periods/`, its logs corpus in `logs/` and its locator in `locator/`,
     /// as `leani archive publish` reads it.
     #[arg(long, required = true)]
     pub dir: Option<PathBuf>,
@@ -1037,8 +1034,7 @@ pub struct GenerateArchive {
     /// step again each `--every`, first writing the eraE files of the eras
     /// finalized since into the mirror `--erae-endpoint` names, a
     /// `file://` folder (`leani erae export`, with `--config`'s verified
-    /// finality). A run that fails is tried again on the next. It builds
-    /// no base: `generate base` does.
+    /// finality). A run that fails is tried again on the next.
     #[arg(long)]
     pub follow: bool,
     /// How long `--follow` waits between runs.
@@ -1049,8 +1045,8 @@ pub struct GenerateArchive {
     /// URL: the endpoint, then the bucket and the archive's prefix. The
     /// files the bucket lacks go up, with `--follow` the eraE files of the
     /// mirror's eras the bucket's `erae/` folder lacks and its catalog, then
-    /// the signed release; the files of whole eras before the newest base
-    /// that later runs do not read are then removed here, and stay listed.
+    /// the signed release; the files of the eras its packs hold, which
+    /// later runs do not read, are then removed here, and stay listed.
     /// The access key comes from `AWS_ACCESS_KEY_ID` and
     /// `AWS_SECRET_ACCESS_KEY`.
     #[arg(
@@ -1416,15 +1412,15 @@ pub struct GenerateStateProofs {
 pub struct ServeArchive {
     /// The URL of the archive's directory, which holds its signed
     /// `release.json` [default: the chain's archive on
-    /// `https://archive.leani.dev/v1/`, such as
-    /// `https://archive.leani.dev/v1/ethereum-sepolia/`, for Mainnet and
+    /// `https://archive.leani.dev/v2/`, such as
+    /// `https://archive.leani.dev/v2/ethereum-sepolia/`, for Mainnet and
     /// Sepolia]. Another archive, and any other chain's, needs the
     /// `--signer` of its releases.
     #[arg(long, requires = "signers")]
     pub remote: Option<url::Url>,
     /// An address whose signature of the archive's releases this node
     /// trusts; repeat it for several [default: the publisher of
-    /// `https://archive.leani.dev/v1/`].
+    /// `https://archive.leani.dev/v2/`].
     #[arg(long = "signer", value_name = "ADDRESS")]
     pub signers: Vec<String>,
     /// How many distinct signers must have signed a release.
@@ -1545,7 +1541,7 @@ pub struct ServeArchive {
 /// `leani archive pin-estimate`'s flags.
 #[derive(Args, Clone, Debug)]
 pub struct PinEstimateArgs {
-    /// Custom remote archive directory URL [default: `https://archive.leani.dev/v1/<network>/`].
+    /// Custom remote archive directory URL [default: `https://archive.leani.dev/v2/<network>/`].
     #[arg(long, requires = "signers")]
     pub remote: Option<url::Url>,
     /// Trusted release signer address; repeat for several.
@@ -1592,7 +1588,7 @@ pub struct ExportDiffsArgs {
     /// Local retro-BAL corpus directory (skips remote archive fetches when set).
     #[arg(long)]
     pub corpus: Option<PathBuf>,
-    /// Remote archive URL [default: `https://archive.leani.dev/v1/<network>/`].
+    /// Remote archive URL [default: `https://archive.leani.dev/v2/<network>/`].
     #[arg(long, requires = "signers")]
     pub remote: Option<url::Url>,
     /// Trusted release signer address(es) for `--remote`.
@@ -1641,7 +1637,7 @@ pub struct SimulateRangeArgs {
     /// Local retro-BAL corpus directory (skips remote archive fetches when set).
     #[arg(long)]
     pub corpus: Option<PathBuf>,
-    /// Remote archive URL [default: `https://archive.leani.dev/v1/<network>/`].
+    /// Remote archive URL [default: `https://archive.leani.dev/v2/<network>/`].
     #[arg(long, requires = "signers")]
     pub remote: Option<url::Url>,
     /// Trusted release signer address(es) for `--remote`.

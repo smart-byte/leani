@@ -36,6 +36,17 @@ record, and documented RPC contracts.
 - Receipts from eraE are checked in about half the time for one block: each
   receipt's bloom is computed once, where it was computed twice, and a block's
   body and receipts are checked at the same time.
+- **Breaking:** the archives nodes read by default are the ones at
+  `https://archive.leani.dev/v2/`. They hold packs in place of periods, yearly
+  bases and key indexes, which makes Mainnet's about 250 GB smaller. Nothing
+  has to be rebuilt; a node downloads what it cached of `/v1/` again. A
+  configuration that names `https://archive.leani.dev/v1/` works until that
+  address is taken down: name `/v2/` there.
+- **Breaking:** a run of every step of `leani archive generate` no longer
+  builds periods, bases and key indexes, a release with packs lists none but
+  the base its corpus continues, and `--publish-to` removes the eras packs in
+  the bucket hold instead of those before the newest base. The commands that
+  build each stay, for an archive without packs.
 - A large `eth_call` over packs on the node's own disk reads the state it
   lacks side by side, where it read one page after another: a first scan of
   460 token balances takes about a ninth of the time. The node keeps up to

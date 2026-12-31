@@ -184,20 +184,20 @@ separate option.
 
 Commands and answers may change before 1.0. The corpus `leani archive generate corpus` writes and the files the
 other `leani archive generate` steps build follow
-[version 1 of their format](/docs/reference/retro-bal-format/). Files of
-that format are published at `https://archive.leani.dev/v1/` for Ethereum
-Mainnet and Sepolia, so version 1 is frozen: a change its readers would
-misread takes a new version, in which archives are written again.
+[version 1 of their format](/docs/reference/retro-bal-format/), which is
+frozen: a change its readers would misread takes a new version, in which
+archives are written again. The project's archives of Ethereum Mainnet and
+Sepolia are at `https://archive.leani.dev/v2/`. They hold packs in place of
+the period files, bases and key indexes of those at `/v1/`, which releases
+before 0.2.0-rc.5 read.
 
 The archive uses several sets of files.
 
 - a **retro-BAL corpus** that `leani archive generate corpus` writes: every change of every
   balance, nonce, code and storage slot, one file per era of 8,192 blocks,
   indexed by key (see [the corpus format](/docs/reference/retro-bal-format/));
-- **period files, bases, an address index and key indexes** that `leani archive generate`
-  builds from the corpus: a period holds each key's last change over 32 era files, a
-  base the state after an era as one file, the address index which eras hold each
-  address, and a key index which eras of a run of 32 change each key;
+- **an address index** that `leani archive generate` builds from the corpus:
+  which eras hold each address;
 - **packs** that `leani archive generate` builds from the corpus and its
   blocks' headers: every version of every key over up to 2,048 eras, sorted
   by key, so a read takes one page of one file in place of a walk;
@@ -205,38 +205,35 @@ The archive uses several sets of files.
   already reads as a history source.
 
 `leani archive generate` makes them all in one run, each step going on from
-what an earlier run left: the corpus through the newest finalized block, its
-periods, a base after each era holding January 1, a logs corpus, a hash
-locator, the address index, the key indexes, the packs and an index bundle, laid out in one directory as
-`leani archive publish` reads it. It says what each step will do and asks
+what an earlier run left: the corpus through the newest finalized block, a
+logs corpus, packs, a hash locator, the address index and an index bundle,
+laid out in one directory as `leani archive publish` reads it. It says what each step will do and asks
 before it starts; `--yes` does not ask. A run that stops, or is stopped,
 goes on where it was when started again: each file appears whole or not at
 all, and a locator addition cut short is finished or dropped whole. Each
-step is also a command of its own, `leani archive generate periods` and so
+step is also a command of its own, `leani archive generate packs` and so
 on, described below.
 
 ```sh
 leani archive generate --dir /srv/leani/archive --state /srv/leani/state
 ```
 
-With `--follow` it keeps the archive at the chain's newest finalized block:
-it runs every step again after a pause of `--every`, a minute by default,
-so each block the chain finalizes, every 6.4 minutes on Mainnet, is released
-within minutes, first writing the eraE files of the eras finalized since into the mirror folder
-`--erae-endpoint` names, as `leani erae export` does, from execution P2P
-checked against the verified finality of `--config`. Logs, the locator and a
-base's head come from those files, so the folder starts as a copy of the
-public mirror, which the follow continues. For the era being written, which
-has no eraE file yet, it writes the blocks of each run as an eraE file into
-the folder's `open/`, a run that grew again whole; the release lists these
-files, and a node reads them until the era's file replaces them. A run that fails is tried again
-on the next. A following run builds no base, which would hold back its
-releases for as long as the base takes: build the one after the era holding
-January 1 with `leani archive generate base`. It builds packs beside its
-other steps, and a release lists those that are done. The pass that finds one
-done checks it, and uploads it when it publishes, before its own release,
-which takes the longer the larger the pack. Run it as a service and publish what it writes with
-`leani archive publish`:
+With `--follow` it keeps the archive at the chain's newest finalized block: it
+runs every step again after a pause of `--every`, a minute by default, so each
+block the chain finalizes, every 6.4 minutes on Mainnet, is released within
+minutes, first writing the eraE files of the eras finalized since into the
+mirror folder `--erae-endpoint` names, as `leani erae export` does, from
+execution P2P checked against the verified finality of `--config`. Logs, the
+locator and the packs' block fields come from those files, so the folder
+starts as a copy of the public mirror, which the follow continues. For the era
+being written, which has no eraE file yet, it writes the blocks of each run as
+an eraE file into the folder's `open/`, a run that grew again whole; the
+release lists these files, and a node reads them until the era's file replaces
+them. A run that fails is tried again on the next. A following run builds
+packs beside its other steps, and a release lists those that are done. The
+pass that finds one done checks it, and uploads it when it publishes, before
+its own release, which takes the longer the larger the pack. Run it as a
+service and publish what it writes with `leani archive publish`:
 
 ```ini
 [Unit]
@@ -253,13 +250,14 @@ Restart=always
 WantedBy=multi-user.target
 ```
 
-A read at block N takes the key's last change at or before N, checking files
-newest first: era files, then whole periods, then a base, which ends the
-walk. A file whose key filter rules the key out costs one 4 KiB filter chunk
-and nothing more. Without a base the read walks back to block 0, whose
-changes are the genesis allocation. With packs, a read at a block they hold
-takes no walk but one page of the pack that spans the block and, when the key
-did not change there, one of each of the at most two packs before it.
+A read at block N takes the key's last change at or before N. At a block the
+packs hold it takes one page of the pack that spans the block and, when the
+key did not change there, one of each of the at most two packs before it. At
+a later block the read first checks the eras after
+the packs, newest first: a file whose key filter rules the key out costs one
+4 KiB filter chunk and nothing more. An archive without packs is walked file
+by file, through the [periods and a base](#read-an-archive-without-packs) if
+it has them, else back to block 0, whose changes are the genesis allocation.
 
 ## What it serves
 
@@ -309,7 +307,7 @@ gas before Spurious Dragon (block 2,675,000).
 It needs no configuration file.
 
 Without `--remote` it reads the chain's archive on
-`https://archive.leani.dev/v1/` and trusts the releases its publisher signed,
+`https://archive.leani.dev/v2/` and trusts the releases its publisher signed,
 `0xD8170Fe83DA7B3a1b93e2D2A551160B70bC06576`, unless `--signer` names the
 addresses to trust instead. That archive exists for Mainnet (`ethereum-mainnet`)
 and Sepolia (`ethereum-sepolia`) only. Any other chain needs `--remote` and
@@ -470,15 +468,63 @@ cached data still need the remote archive. Of an archive with packs, the
 node keeps the contracts' pages of those and their codes, in place of those
 of the periods and bases the packs span.
 
+**A pack** holds what a read asks for next to each other: for each key its
+value at the start of a run of eras and every version after it. Two pages of
+index, which a node keeps, lead to the page that answers a read at any block
+of the run.
+
+```sh
+leani archive generate packs --corpus /srv/leani/corpus --erae-endpoint file:///srv/erae/
+```
+
+It writes to the corpus's `packs/` and lists what it wrote in `packs.json`
+there. Packs of up to 2,048 eras each start with the whole state; one or two
+smaller ones hold the changes of the up to 256 eras after them. Run it again
+as the corpus grows: with each era more it writes the smallest again, every 16
+eras the one before it, and every 256 eras it merges both into the newest of
+the large ones, which reads and writes that whole file. The headers of the
+blocks it adds come from the eraE mirror, since a pack also holds what a call
+reads of its block's header. A pack no longer listed is removed by the build
+after the next release.
+
+The first packs are built from every era file: for Mainnet through era 3262
+that took 47 minutes and 4.9 GB of memory on 12 threads, and they are 277 GB,
+106 and 140 GB with the whole state and 27 and 3 GB with changes. A build
+writes a file next to the one it replaces, which goes only after the next
+release, so keep room for the largest one twice. A run with `--publish-to`
+removes eras its bucket holds, but not before the bucket has packs of them. An
+archive that lost eras before it had packs builds none: build them from a whole
+copy of the archive and put that copy's `packs/` into its directory. To go on,
+a build needs only the newest of the large packs and the ones after it there.
+Without the file of that large one the changes after it go on past 256 eras,
+until a build finds the file again.
+
+A node takes packs wherever an archive has them and reads everything else as
+before: which transaction made a change, an address's activity and the blocks
+after the last pack come from the era files. Reads that need a damaged pack
+fail. On a local archive with all of its eras, remove `packs/`, and
+`state-proofs/` if it has one, to read the other files instead, and build it
+again. A publisher whose pack fails its check releases nothing until it is
+replaced, as with any other file: fetch it from the bucket if that has it. One
+that runs with `--publish-to` must not remove `packs/`, since the eras it
+removed are needed to build them again.
+
+### Read an archive without packs
+
+Periods, bases and key indexes shorten the walk over an archive's era files.
+`leani archive generate` does not build them, as packs answer the same reads
+with a page or two, and a release with packs lists none of them but the base
+its corpus continues. Each has a command of its own, for a corpus that has no
+packs.
+
 A read costs one key filter lookup per file between its starting point and
 the block, and an index page and unit only in the files that changed the key
 or whose filter mistakes it for one that did, about 1 in 100.
 
 **Period files** each hold the last change of every key over 32 consecutive
 eras, about 36 days, so a read crosses a period with one lookup. A period
-file takes about a third of its eras' bytes. A run of every step also
-compacts a period of each 128 eras, which a read takes in place of the four
-it spans, and keeps a range's era files until that period is listed. **A base** holds the state after
+file takes about a third of its eras' bytes, and one of 128 eras, with
+`--eras 128`, takes the place of the four it spans. **A base** holds the state after
 an era: with one, a read never walks past it, and it can live on a web server
 like the rest. A key that changes thousands of times in an era, such as a
 block builder's balance, keeps its changes in fragments of about 16 KiB, so a
@@ -527,46 +573,6 @@ takes about half a minute with 8 jobs; the indexes of every run through era
 in the newest 32 eras, where the periods back to the year's base are the
 most, 10.6 instead of 23.9. With the periods of 128 eras as well, 9.7 GB
 each for 2026, those reads ask 4.4 and 4.6 records, 28 KiB.
-
-**A pack** holds what a read asks for next to each other: for each key its
-value at the start of a run of eras and every version after it. Two pages of
-index, which a node keeps, lead to the page that answers a read at any block
-of the run.
-
-```sh
-leani archive generate packs --corpus /srv/leani/corpus --erae-endpoint file:///srv/erae/
-```
-
-It writes to the corpus's `packs/` and lists what it wrote in `packs.json`
-there. Packs of up to 2,048 eras each start with the whole state; one or two
-smaller ones hold the changes of the up to 256 eras after them. Run it again
-as the corpus grows: with each era more it writes the smallest again, every 16
-eras the one before it, and every 256 eras it merges both into the newest of
-the large ones, which reads and writes that whole file. The headers of the
-blocks it adds come from the eraE mirror, since a pack also holds what a call
-reads of its block's header. A pack no longer listed is removed by the build
-after the next release.
-
-The first packs are built from every era file: for Mainnet through era 3262
-that took 47 minutes and 4.9 GB of memory on 12 threads, and they are 277 GB,
-106 and 140 GB with the whole state and 27 and 3 GB with changes. A build
-writes a file next to the one it replaces, which goes only after the next
-release, so keep room for the largest one twice. A run with `--publish-to`
-removes eras its bucket holds, but not before the bucket has packs of them. An
-archive that lost eras before it had packs builds none: build them from a whole
-copy of the archive and put that copy's `packs/` into its directory. To go on,
-a build needs only the newest of the large packs and the ones after it there.
-Without the file of that large one the changes after it go on past 256 eras,
-until a build finds the file again.
-
-A node takes packs wherever an archive has them and reads everything else as
-before: which transaction made a change, an address's activity and the blocks
-after the last pack come from the era files. Reads that need a damaged pack
-fail. On a local archive, remove `packs/`, with `state-proofs/` where there is
-one, to read the other files instead, and build it again. A publisher whose
-pack fails its check releases nothing until it is replaced, as with any other
-file: remove `packs/` for the next run to build all of them, or where the
-bucket has the pack, fetch it from there.
 
 ## Prove old state
 

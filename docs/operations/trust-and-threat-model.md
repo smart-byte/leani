@@ -54,7 +54,7 @@ the corpus comes from; see [archive mode](/docs/guides/archive-mode/).
 
 - A node with `[archive.remote]` trusts the release signers it is configured
   with, `threshold` of them, and no others. `leani archive serve` reads
-  `https://archive.leani.dev/v1/` for Mainnet and Sepolia only, and trusts that
+  `https://archive.leani.dev/v2/` for Mainnet and Sepolia only, and trusts that
   archive's built-in signer addresses unless `--signer` names others; any other
   chain or archive needs `--remote` and `--signer`. The built-in address is listed in
   [serve a remote archive](/docs/guides/archive-mode/#serve-a-remote-archive-with-one-command).

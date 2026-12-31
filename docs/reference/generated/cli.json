@@ -3035,7 +3035,7 @@
                 "id": "remote",
                 "long": "remote",
                 "short": null,
-                "help": "The URL of the archive's directory, which holds its signed `release.json` [default: the chain's archive on `https://archive.leani.dev/v1/`, such as `https://archive.leani.dev/v1/ethereum-sepolia/`, for Mainnet and Sepolia]. Another archive, and any other chain's, needs the `--signer` of its releases",
+                "help": "The URL of the archive's directory, which holds its signed `release.json` [default: the chain's archive on `https://archive.leani.dev/v2/`, such as `https://archive.leani.dev/v2/ethereum-sepolia/`, for Mainnet and Sepolia]. Another archive, and any other chain's, needs the `--signer` of its releases",
                 "required": false,
                 "action": "Set",
                 "defaultValues": [],
@@ -3045,7 +3045,7 @@
                 "id": "signers",
                 "long": "signer",
                 "short": null,
-                "help": "An address whose signature of the archive's releases this node trusts; repeat it for several [default: the publisher of `https://archive.leani.dev/v1/`]",
+                "help": "An address whose signature of the archive's releases this node trusts; repeat it for several [default: the publisher of `https://archive.leani.dev/v2/`]",
                 "required": false,
                 "action": "Append",
                 "defaultValues": [],
@@ -3379,7 +3379,7 @@
           },
           {
             "name": "generate",
-            "about": "Generate what an archive holds, a step at a time or all of it: its corpus re-executed from eraE, its periods and bases, its logs corpus, a hash locator, an address index and an index bundle. With no step named, every step runs in order, each going on from what an earlier run left",
+            "about": "Generate what an archive holds, a step at a time or all of it: its corpus re-executed from eraE, its logs corpus, packs, a hash locator, an address index and an index bundle. With no step named, these run in order, each going on from what an earlier run left. The steps `periods`, `base` and `keys` are for an archive without packs and run only when named",
             "usage": "Usage: leani archive generate [OPTIONS] --dir <DIR> --state <STATE>\n       leani archive generate <COMMAND>",
             "arguments": [
               {
@@ -3398,7 +3398,7 @@
                 "id": "dir",
                 "long": "dir",
                 "short": null,
-                "help": "The archive's directory: its corpus, with its periods and bases in `periods/`, its logs corpus in `logs/` and its locator in `locator/`, as `leani archive publish` reads it",
+                "help": "The archive's directory: its corpus, with its packs in `packs/`, its address index in `periods/`, its logs corpus in `logs/` and its locator in `locator/`, as `leani archive publish` reads it",
                 "required": true,
                 "action": "Set",
                 "defaultValues": [],
@@ -3453,7 +3453,7 @@
                 "id": "follow",
                 "long": "follow",
                 "short": null,
-                "help": "Keep the archive at the chain's newest finalized block: run every step again each `--every`, first writing the eraE files of the eras finalized since into the mirror `--erae-endpoint` names, a `file://` folder (`leani erae export`, with `--config`'s verified finality). A run that fails is tried again on the next. It builds no base: `generate base` does",
+                "help": "Keep the archive at the chain's newest finalized block: run every step again each `--every`, first writing the eraE files of the eras finalized since into the mirror `--erae-endpoint` names, a `file://` folder (`leani erae export`, with `--config`'s verified finality). A run that fails is tried again on the next",
                 "required": false,
                 "action": "SetTrue",
                 "defaultValues": [
@@ -3480,7 +3480,7 @@
                 "id": "publish_to",
                 "long": "publish-to",
                 "short": null,
-                "help": "After each run of every step, publish the archive to an S3-compatible bucket, such as Cloudflare R2, named by a path-style URL: the endpoint, then the bucket and the archive's prefix. The files the bucket lacks go up, with `--follow` the eraE files of the mirror's eras the bucket's `erae/` folder lacks and its catalog, then the signed release; the files of whole eras before the newest base that later runs do not read are then removed here, and stay listed. The access key comes from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`",
+                "help": "After each run of every step, publish the archive to an S3-compatible bucket, such as Cloudflare R2, named by a path-style URL: the endpoint, then the bucket and the archive's prefix. The files the bucket lacks go up, with `--follow` the eraE files of the mirror's eras the bucket's `erae/` folder lacks and its catalog, then the signed release; the files of the eras its packs hold, which later runs do not read, are then removed here, and stay listed. The access key comes from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`",
                 "required": false,
                 "action": "Set",
                 "defaultValues": [],
@@ -6090,7 +6090,7 @@
                 "id": "remote",
                 "long": "remote",
                 "short": null,
-                "help": "Custom remote archive directory URL [default: `https://archive.leani.dev/v1/<network>/`]",
+                "help": "Custom remote archive directory URL [default: `https://archive.leani.dev/v2/<network>/`]",
                 "required": false,
                 "action": "Set",
                 "defaultValues": [],
@@ -6269,7 +6269,7 @@
                 "id": "remote",
                 "long": "remote",
                 "short": null,
-                "help": "Remote archive URL [default: `https://archive.leani.dev/v1/<network>/`]",
+                "help": "Remote archive URL [default: `https://archive.leani.dev/v2/<network>/`]",
                 "required": false,
                 "action": "Set",
                 "defaultValues": [],
@@ -6463,7 +6463,7 @@
                 "id": "remote",
                 "long": "remote",
                 "short": null,
-                "help": "Remote archive URL [default: `https://archive.leani.dev/v1/<network>/`]",
+                "help": "Remote archive URL [default: `https://archive.leani.dev/v2/<network>/`]",
                 "required": false,
                 "action": "Set",
                 "defaultValues": [],
@@ -6715,7 +6715,7 @@
               },
               {
                 "name": "generate",
-                "about": "Generate what an archive holds, a step at a time or all of it: its corpus re-executed from eraE, its periods and bases, its logs corpus, a hash locator, an address index and an index bundle. With no step named, every step runs in order, each going on from what an earlier run left",
+                "about": "Generate what an archive holds, a step at a time or all of it: its corpus re-executed from eraE, its logs corpus, packs, a hash locator, an address index and an index bundle. With no step named, these run in order, each going on from what an earlier run left. The steps `periods`, `base` and `keys` are for an archive without packs and run only when named",
                 "usage": "Usage: leani archive help generate [COMMAND]",
                 "arguments": [],
                 "subcommands": [
@@ -9249,7 +9249,7 @@
               },
               {
                 "name": "generate",
-                "about": "Generate what an archive holds, a step at a time or all of it: its corpus re-executed from eraE, its periods and bases, its logs corpus, a hash locator, an address index and an index bundle. With no step named, every step runs in order, each going on from what an earlier run left",
+                "about": "Generate what an archive holds, a step at a time or all of it: its corpus re-executed from eraE, its logs corpus, packs, a hash locator, an address index and an index bundle. With no step named, these run in order, each going on from what an earlier run left. The steps `periods`, `base` and `keys` are for an archive without packs and run only when named",
                 "usage": "Usage: leani help archive generate [COMMAND]",
                 "arguments": [],
                 "subcommands": [

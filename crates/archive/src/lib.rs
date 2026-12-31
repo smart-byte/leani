@@ -782,8 +782,8 @@ impl Archive {
     /// slot the answer lacks is zero. `None` for a storage the archive does
     /// not read whole, whose slots are read one by one with
     /// [`Self::storage`]: a large one, one at a position within a block,
-    /// one past the corpus's last block or before its first, and one that
-    /// packs hold, where a slot costs a page or two.
+    /// one past the corpus's last block or before its first, and one of an
+    /// archive with packs, where a slot costs a page or two.
     ///
     /// # Errors
     ///
@@ -819,7 +819,7 @@ impl Archive {
         limits: &corpus::WholeStorage,
     ) -> Result<Option<HashMap<U256, U256>>, ArchiveError> {
         let held = self.corpus.first_block()..=self.corpus.head();
-        if at.index.is_some() || !held.contains(&at.block) || self.reads_packs(at) {
+        if at.index.is_some() || !held.contains(&at.block) || self.packs.is_some() {
             return Ok(None);
         }
         let slots = self.corpus.whole_storage(address, at, limits)?;
