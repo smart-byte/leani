@@ -2,11 +2,13 @@
 #![cfg(unix)]
 
 use std::{
+    collections::BTreeSet,
     fs,
     io::{Read as _, Write as _},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
+    sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
@@ -49,12 +51,21 @@ impl Drop for Node {
     }
 }
 
+/// A free port no other test here was given: a probed port is free again
+/// until its node binds it, and a test that probes meanwhile may get the same
+/// one and talk to the other's node.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("port probe")
-        .local_addr()
-        .expect("probed address")
-        .port()
+    static GIVEN: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+    loop {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .expect("port probe")
+            .local_addr()
+            .expect("probed address")
+            .port();
+        if GIVEN.lock().expect("given ports").insert(port) {
+            return port;
+        }
+    }
 }
 
 /// A node serving one block-summary processor from its own store: no live
