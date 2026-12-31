@@ -562,10 +562,11 @@ until a build finds the file again.
 A node takes packs wherever an archive has them and reads everything else as
 before: which transaction made a change, an address's activity and the blocks
 after the last pack come from the era files. Reads that need a damaged pack
-fail. On a local archive, remove `packs/` to read the other files instead, and
-build it again. A publisher whose pack fails its check releases nothing until
-it is replaced, as with any other file: remove `packs/` for the next run to
-build all of them, or where the bucket has the pack, fetch it from there.
+fail. On a local archive, remove `packs/`, with `state-proofs/` where there is
+one, to read the other files instead, and build it again. A publisher whose
+pack fails its check releases nothing until it is replaced, as with any other
+file: remove `packs/` for the next run to build all of them, or where the
+bucket has the pack, fetch it from there.
 
 ## Prove old state
 
@@ -583,10 +584,10 @@ compared with the state root in the block's header first. Keep the era files and
 the packs: the node reads the headers from the first and the storage of smaller
 contracts from the second.
 
-The file spans the blocks from the start or the end of a pack with the whole
-state up to the last packed block, and `--from-block` picks the last such place
-up to a block. With 3,263 eras of Mainnet those are blocks 0, 16777216 and
-25165824; the last one moves on when that pack grows.
+The file spans the blocks from the start or the end of the last pack with the
+whole state up to the last packed block, and `--from-block` picks the later of
+the two that holds a block. With 3,263 eras of Mainnet those are blocks 16777216
+and 25165824; both move on when a next pack with the whole state starts.
 
 A build hashes the state after every block it spans, stops at the first one
 whose root is not the header's, and so also checks the archive: before
