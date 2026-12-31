@@ -10,8 +10,10 @@ status: preview
 ---
 
 **Experimental.** Files of version 1 are published at
-`https://archive.leani.dev/v1/` for Ethereum Mainnet and Sepolia, so version
+`https://archive.leani.dev/v2/` for Ethereum Mainnet and Sepolia, so version
 1 is frozen: a change a version 1 reader would misread takes a new version.
+The number in the address is the archives' own: those at `/v2/` hold
+[packs](#packs), those at `/v1/` periods, bases and key indexes instead.
 The tools that write and read it are experimental and may change before 1.0.
 
 Status: implemented, version 1. A corpus is a directory of `*.erarb` era
@@ -797,6 +799,8 @@ generation of it, and `release.json.sig`:
 `packs`, when the release has one, is the packs' part, published in `packs/`:
 its packs end at or below `head`, and a reader takes the eras after them from
 the corpus. A reader that does not know the field reads the eras and periods.
+The periods' part of a release with packs lists its address indexes and the
+base the corpus continues, and no other file.
 
 `locator`, when the release has one, is the hash locator's part, published in
 `locator/`; a release without a locator leaves the field out.

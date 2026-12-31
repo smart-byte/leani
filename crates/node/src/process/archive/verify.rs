@@ -56,7 +56,7 @@ pub(super) fn verify(
 }
 
 /// [`verify`] of the files whose published names `uploaded` lacks: the
-/// others were checked before they went up.
+/// others were checked before they went up, or do not go up.
 pub(super) fn verify_except(
     corpus: &Path,
     periods: Option<&Path>,

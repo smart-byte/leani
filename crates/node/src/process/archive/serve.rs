@@ -150,7 +150,7 @@ pub(super) fn archive_node_config(
 
 /// The host `leani archive serve` reads a chain's archive from without
 /// `--remote`, each chain under its registry name.
-pub(super) const DEFAULT_ARCHIVE: &str = "https://archive.leani.dev/v1/";
+pub(super) const DEFAULT_ARCHIVE: &str = "https://archive.leani.dev/v2/";
 
 /// The addresses that sign the releases on [`DEFAULT_ARCHIVE`], one of which
 /// suffices: what `leani archive serve` trusts without `--signer`.

@@ -13,7 +13,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, ensure};
 use leani_primitives::BlockNumber;
-use leani_retro_bal::{BLOCKS_PER_ERA, EraFile, Listing, Manifest, ManifestFile};
+use leani_retro_bal::{BLOCKS_PER_ERA, Manifest, ManifestFile};
 use leani_source_erae::EraeSource;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -21,14 +21,13 @@ use url::Url;
 
 use super::{
     bundles::index,
-    first_era,
     indexes::{addresses, keys},
     locator::locator,
     logs::logs,
     packs::{first_unpacked, hold_listing, packs},
     periods::{base, listed_periods, periods},
     pool, prune, read_corpus,
-    release::release_held,
+    release::{release_held, unreleased},
     sign::{read_key, sign_held},
     state_proofs::state_proofs,
     threads, upload,
@@ -36,7 +35,7 @@ use super::{
     whole_eras,
 };
 use crate::{
-    cli::{GenerateArchive, GenerateCommand, GeneratePacks, LONG_PERIOD_ERAS, PERIOD_ERAS},
+    cli::{GenerateArchive, GenerateCommand, GeneratePacks},
     process::Exit,
 };
 
@@ -152,9 +151,7 @@ pub(super) async fn generate_archive(generate: GenerateArchive, config: &Path) -
 
 /// Every step of generating the archive in `generate.dir` in order, each
 /// going on from what it finds: the corpus through `--to-block`, the
-/// periods of its complete runs of eras, a base after each era holding
-/// January 1 unless it follows the chain, the logs, locator and packs of the
-/// eras they lack, the address index through the last whole era and the
+/// logs, locator and packs of the eras they lack, the address index through the last whole era and the
 /// index bundle. A run that follows the chain builds packs beside its
 /// passes.
 pub(super) async fn generate_all(generate: GenerateArchive, config: &Path) -> Result<Exit> {
@@ -185,7 +182,6 @@ pub(super) async fn generate_all(generate: GenerateArchive, config: &Path) -> Re
             Ok(Publish {
                 bucket: upload::Bucket::from_env(to, generate.region.clone())?,
                 key_file,
-                long_runs: vec![LONG_PERIOD_ERAS],
             })
         })
         .transpose()?;
@@ -194,7 +190,6 @@ pub(super) async fn generate_all(generate: GenerateArchive, config: &Path) -> Re
         &state,
         generate.to_block,
         publish.as_ref().map(|publish| publish.bucket.url()),
-        generate.follow,
         generate.yes,
     )?;
     if generate.follow {
@@ -290,10 +285,6 @@ pub(super) struct Run {
 pub(super) struct Publish {
     pub(super) bucket: upload::Bucket,
     pub(super) key_file: PathBuf,
-    /// The runs of eras longer than a bundle range the job compacts
-    /// periods of: a range's files stay until each such period over it is
-    /// listed, since it is compacted from them.
-    pub(super) long_runs: Vec<u64>,
 }
 
 /// Files [`Publish::pass`] checks at once.
@@ -315,12 +306,11 @@ impl Publish {
         let mut uploaded = upload::Uploaded::open(dir, &self.bucket)?;
         let owned = dir.to_owned();
         let _packs = tokio::task::spawn_blocking(move || hold_listing(&owned)).await??;
-        let (owned, periods_owned, logs_owned, names) = (
-            dir.to_owned(),
-            periods.clone(),
-            logs.clone(),
-            uploaded.names().clone(),
-        );
+        let mut unchecked = uploaded.names().clone();
+        if let Some(periods) = &periods {
+            unchecked.extend(unreleased(dir, periods)?);
+        }
+        let (owned, periods_owned, logs_owned) = (dir.to_owned(), periods.clone(), logs.clone());
         let checked = tokio::task::spawn_blocking(move || {
             verify_except(
                 &owned,
@@ -329,7 +319,7 @@ impl Publish {
                 None,
                 PUBLISH_CHECKS,
                 None,
-                &names,
+                &unchecked,
             )
         })
         .await??;
@@ -384,13 +374,7 @@ impl Publish {
             released,
             "published the archive"
         );
-        let removed = prune::prune(
-            dir,
-            periods.as_deref(),
-            logs.as_deref(),
-            &uploaded,
-            &self.long_runs,
-        )?;
+        let removed = prune::prune(dir, periods.as_deref(), logs.as_deref(), &uploaded)?;
         if removed > 0 {
             info!(
                 removed,
@@ -459,7 +443,7 @@ impl Run {
             state,
             to_block,
             endpoint,
-            exports,
+            exports: _,
             config,
             chain,
             publish: _,
@@ -498,37 +482,6 @@ impl Run {
         let blocking = |step: Box<dyn FnOnce() -> Result<Exit> + Send>| async move {
             tokio::task::spawn_blocking(step).await?
         };
-        for eras in [PERIOD_ERAS, LONG_PERIOD_ERAS] {
-            let (from, out) = (dir.clone(), periods_dir.clone());
-            let compacted = blocking(Box::new(move || {
-                periods(&from, &out, eras, 0, NonZeroUsize::MIN)
-            }))
-            .await?;
-            if !matches!(compacted, Exit::Success) {
-                return Ok(compacted);
-            }
-        }
-        // A base takes long enough to build that the releases a following
-        // run held back for it would end behind the blocks peers serve.
-        let bases = if exports.is_some() {
-            Vec::new()
-        } else {
-            bases_to_build(&dir, &periods_dir)?
-        };
-        for era in bases {
-            let base = base_from_erae(
-                dir.clone(),
-                periods_dir.clone(),
-                Some(era as u64),
-                chain,
-                endpoint.clone(),
-                None,
-            )
-            .await?;
-            if !matches!(base, Exit::Success) {
-                return Ok(base);
-            }
-        }
         let mirrored = self.mirrored_steps().await?;
         if !matches!(mirrored, Exit::Success) {
             return Ok(mirrored);
@@ -542,14 +495,6 @@ impl Run {
             if !matches!(addresses, Exit::Success) {
                 return Ok(addresses);
             }
-        }
-        let (from, out) = (dir.clone(), periods_dir.clone());
-        let keys = blocking(Box::new(move || {
-            keys(&from, &out, PERIOD_ERAS, 0, NonZeroUsize::MIN)
-        }))
-        .await?;
-        if !matches!(keys, Exit::Success) {
-            return Ok(keys);
         }
         blocking(Box::new(move || index(&dir, Some(&periods_dir)))).await
     }
@@ -662,7 +607,6 @@ fn announce(
     state: &Path,
     to_block: Option<u64>,
     publish: Option<String>,
-    follow: bool,
     yes: bool,
 ) -> Result<()> {
     let through = to_block.map_or_else(
@@ -677,18 +621,11 @@ fn announce(
         "  corpus     re-executes the blocks through {through}, its state in {}",
         state.display()
     );
-    eprintln!(
-        "  periods    compacts each complete run of {PERIOD_ERAS} eras and of {LONG_PERIOD_ERAS} not in periods/"
-    );
-    if !follow {
-        eprintln!("  base       builds the state after each era holding January 1 periods/ lacks");
-    }
     eprintln!("  logs       writes the logs of the eras logs/ lacks");
     eprintln!("  packs      merges the eras packs/ lacks into files sorted by key");
     eprintln!("  locator    adds the hashes of the eras locator/ lacks");
     eprintln!("  addresses  indexes which eras hold each address, unless periods/ lists it");
-    eprintln!("  keys       indexes which eras change each key, by runs of {PERIOD_ERAS} eras");
-    eprintln!("  index      writes the index bundle of the corpus and its periods");
+    eprintln!("  index      writes the index bundle of the corpus");
     if let Some(bucket) = publish {
         eprintln!(
             "  publish    uploads what {bucket} lacks, the signed release last, then removes the files later runs do not read"
@@ -739,56 +676,6 @@ pub(super) fn pruned(directory: &Path) -> Result<BTreeSet<String>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
         Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
     }
-}
-
-/// The whole eras of the corpus in `corpus` holding January 1 of a year
-/// that the periods directory `out` lists no checked base after, oldest
-/// first: an archive keeps a base each year.
-pub(super) fn bases_to_build(corpus: &Path, out: &Path) -> Result<Vec<usize>> {
-    let manifest = read_corpus(corpus)?;
-    let headers = leani_retro_bal::RecordCache::new(1 << 20);
-    let (listed, _, _, checked) = listed_periods(out)?;
-    let pruned = pruned(corpus)?;
-    let mut eras = Vec::new();
-    let mut year_before = None;
-    let whole = whole_eras(&manifest)?;
-    let first = first_era(whole);
-    for (era, file) in whole
-        .iter()
-        .enumerate()
-        .map(|(at, file)| (first + at, file))
-    {
-        // Pruned eras lie before the newest base, whose years have theirs.
-        if pruned.contains(&file.name) {
-            year_before = None;
-            continue;
-        }
-        let (_, timestamp, _) =
-            EraFile::open_local(corpus, file, Listing::Corpus, manifest.chain_id)?
-                .header(file.last_block, &headers)?
-                .with_context(|| format!("{} lacks the header of its last block", file.name))?;
-        let year = utc_year(timestamp)?;
-        if year_before.is_some_and(|before| year > before)
-            && !listed.values().any(|entry| {
-                entry.first_block == 0
-                    && entry.last_block == file.last_block
-                    && checked.contains(&entry.name)
-            })
-        {
-            eras.push(era);
-        }
-        year_before = Some(year);
-    }
-    Ok(eras)
-}
-
-/// The year of Unix time `timestamp`, UTC.
-pub(super) fn utc_year(timestamp: u64) -> Result<i32> {
-    i64::try_from(timestamp)
-        .ok()
-        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
-        .map(|time| chrono::Datelike::year(&time))
-        .with_context(|| format!("timestamp {timestamp} is past the calendar"))
 }
 
 /// Whether the periods directory `out` lists address index segments that

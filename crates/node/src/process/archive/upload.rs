@@ -2905,11 +2905,7 @@ pub(super) mod tests {
                 exports: Some(path.join("mirror")),
                 config,
                 chain: registry.get("mainnet").expect("mainnet"),
-                publish: Some(Publish {
-                    bucket,
-                    key_file,
-                    long_runs: Vec::new(),
-                }),
+                publish: Some(Publish { bucket, key_file }),
                 packing: tokio::sync::Mutex::default(),
             };
             assert!(run.pass().await.is_err());

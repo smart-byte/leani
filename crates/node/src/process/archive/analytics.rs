@@ -94,9 +94,10 @@ fn open_archive(
         genesis_hash: Some(chain.genesis_hash),
     };
     let release = leani_archive::read_release(&remote_url, &trust, expected, runtime, None)?;
-    let corpus =
-        leani_archive::open_remote(&remote_url, &release, runtime, &LocalCopies::default())?;
-    Ok(Arc::new(Archive::new(corpus)))
+    let local = LocalCopies::default();
+    let corpus = leani_archive::open_remote(&remote_url, &release, runtime, &local)?;
+    let packs = leani_archive::open_remote_packs(&remote_url, &release, &corpus, runtime, &local)?;
+    Ok(Arc::new(Archive::new(corpus).with_packs(packs)))
 }
 
 /// `leani archive export-diffs`: stream historical contract state diffs to

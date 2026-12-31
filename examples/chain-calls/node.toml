@@ -24,7 +24,7 @@ maximum_physical_bytes = "2GiB"
 # docs:start chain-call-config
 # The chain's state at any block, read from the archive leani publishes.
 [archive.remote]
-url = "https://archive.leani.dev/v1/ethereum-mainnet/"
+url = "https://archive.leani.dev/v2/ethereum-mainnet/"
 signers = ["0xD8170Fe83DA7B3a1b93e2D2A551160B70bC06576"]
 
 # What the node keeps on disk of the ranges it read.
@@ -37,7 +37,7 @@ id = "archive-erae"
 kind = "era_e"
 priority = 0
 trust = "trusted_dataset"
-endpoint = "https://archive.leani.dev/v1/ethereum-mainnet/erae/"
+endpoint = "https://archive.leani.dev/v2/ethereum-mainnet/erae/"
 
 [[processors]]
 id = "example-chain-call"

@@ -94,13 +94,15 @@ pub(super) fn release_held(
         previous.as_ref().and_then(part)
     };
     let last = head.last_block;
+    let packs_part = released_packs(corpus, last, kept(|kept| kept.packs.as_ref()))?;
+    let packed = packs_part.is_some().then_some(&manifest);
+    let released = kept(|kept| kept.periods.as_ref());
     let periods_part = periods
-        .map(|directory| released_periods(directory, last, kept(|kept| kept.periods.as_ref())))
+        .map(|directory| released_periods(directory, last, packed, released))
         .transpose()?;
     let logs_part = logs
         .map(|directory| released_logs(directory, last, kept(|kept| kept.logs.as_ref())))
         .transpose()?;
-    let packs_part = released_packs(corpus, last, kept(|kept| kept.packs.as_ref()))?;
     let released_head = ReleaseHead {
         block: head.last_block,
         hash: head.last_hash,
@@ -398,11 +400,42 @@ fn write_part(
     })
 }
 
+/// Take from `listed` what a release of `corpus` with packs leaves out.
+fn leave_out_packed(listed: &mut Periods, corpus: &Manifest) {
+    let continued = corpus.base.as_ref().map(|base| &base.name);
+    listed.files.retain(|file| Some(&file.name) == continued);
+    listed.keys.clear();
+}
+
+/// The published names of the files `periods` lists that a release of the
+/// archive in `corpus` leaves out.
+///
+/// # Errors
+///
+/// Returns an error when a manifest or listing cannot be read.
+pub(super) fn unreleased(corpus: &Path, periods: &Path) -> Result<Vec<String>> {
+    if super::packs::listed_packs(corpus)?.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut left_out = Periods::read(periods)?;
+    let mut kept = left_out.clone();
+    leave_out_packed(&mut kept, &read_corpus(corpus)?);
+    left_out.files.retain(|file| !kept.files.contains(file));
+    let left_out = left_out.files.iter().chain(&left_out.keys);
+    Ok(left_out
+        .flat_map(ManifestFile::names)
+        .map(|name| format!("periods/{name}"))
+        .collect())
+}
+
 /// The periods `directory` lists that end by block `last`, which a release
-/// of the corpus through `last` takes, written as its part.
+/// of the corpus through `last` takes, written as its part. Of a corpus with
+/// packs, whose manifest `packed` is, they are the address indexes and the
+/// base it continues: packs answer what the other files are read for.
 fn released_periods(
     directory: &Path,
     last: u64,
+    packed: Option<&Manifest>,
     previous: Option<&leani_archive::ReleasePart>,
 ) -> Result<leani_archive::ReleasePart> {
     let mut listed = Periods::read(directory)?;
@@ -411,6 +444,9 @@ fn released_periods(
         .address_indexes
         .retain(|index| index.last_block <= last);
     listed.keys.retain(|index| index.last_block <= last);
+    if let Some(corpus) = packed {
+        leave_out_packed(&mut listed, corpus);
+    }
     let names: Vec<String> = listed.files.iter().map(|file| file.name.clone()).collect();
     listed.checked.retain(|name| names.contains(name));
     part(
