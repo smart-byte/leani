@@ -71,6 +71,11 @@ impl Block {
         })?;
         let transaction = BlockTransaction::decode_2718_exact(encoded)
             .map_err(|_| RpcError::data_unavailable_reason("canonical_transaction_is_invalid"))?;
+        if transaction.tx_hash().0 != *listed.hash.as_array() {
+            return Err(RpcError::data_unavailable_reason(
+                "canonical_transaction_hash_mismatch",
+            ));
+        }
         Ok(read.transaction.get_or_init(|| transaction))
     }
 
@@ -128,5 +133,19 @@ mod tests {
         ));
         assert!(block.transaction(1).is_err());
         assert!(block.signer(1).is_err());
+    }
+
+    /// Bytes of another transaction than the block lists have neither fields
+    /// nor a sender to give.
+    #[test]
+    fn a_transaction_must_be_the_one_listed() {
+        let (mut frame, _) = crate::tests::frame_without_senders();
+        let Material::Complete(transactions) = &mut frame.transactions else {
+            panic!("the fixture has its transactions");
+        };
+        transactions[0].hash = leani_primitives::TransactionHash::new([1; 32]);
+        let block = Block::from(frame);
+        assert!(block.transaction(0).is_err());
+        assert!(block.signer(0).is_err());
     }
 }

@@ -306,10 +306,12 @@ async fn block_fees(
         .await?
         .ok_or_else(|| RpcError::data_unavailable_reason("block_not_retained"))?;
     let hash = frame.block.hash;
+    // Fails for a frame that names another block's hash, whose fees may be
+    // the ones kept.
+    let header = crate::decode_header(&frame)?;
     if let Some(fees) = state.fees.of(&hash, rewards) {
         return Ok(fees);
     }
-    let header = crate::decode_header(&frame)?;
     let tips = rewards
         .then(|| tips(&frame, header.base_fee_per_gas.unwrap_or_default()))
         .transpose()?;
@@ -631,6 +633,33 @@ mod tests {
         for rewards in [false, true] {
             let kept = block_fees(&state, BlockNumber(7), rewards).await;
             assert!(Arc::ptr_eq(&paid, &kept.expect("kept")));
+        }
+    }
+
+    /// A frame that names another block's hash has no fees, though that
+    /// block's are kept.
+    #[tokio::test]
+    async fn fees_are_not_taken_from_a_frame_with_another_blocks_hash() {
+        let (mut state, _store, _directory) = test_state_and_store().await;
+        let of = |number| {
+            rpc_frame_with_header(&ConsensusHeader {
+                number,
+                gas_limit: 100,
+                ..Default::default()
+            })
+        };
+        let (first, mut second) = (of(7), of(8));
+        second.block.hash = first.block.hash;
+        second.block.parent_hash = first.block.hash;
+        for (frame, taken) in [(first, true), (second, false)] {
+            let number = frame.block.number;
+            let range = leani_primitives::BlockRange::single(number);
+            let mut descriptor = leani_testkit::fixture_source_descriptor("mirror", range);
+            descriptor.capabilities = CapabilitySet::of(Capability::Header);
+            descriptor.complete_capabilities = descriptor.capabilities;
+            let source = leani_testkit::ScriptedHistorySource::from_frames(descriptor, vec![frame]);
+            state.config.history = Some(crate::tests::test_history(vec![Arc::new(source)]));
+            assert_eq!(block_fees(&state, number, false).await.is_ok(), taken);
         }
     }
 
