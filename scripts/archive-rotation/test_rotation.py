@@ -34,7 +34,7 @@ def fixture():
     return dict(format="leani.archive.release.v1", chain_id=1,
                 genesis_hash="0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3",
                 sequence=1, head=dict(block=8191, hash="0x" + "7" * 64),
-                corpus=part("manifest"), logs=part("logs/manifest"),
+                corpus=part("manifest"), packs=part("packs/packs"), logs=part("logs/manifest"),
                 locator=part("locator/manifest"), periods=part("periods/periods"))
 
 
@@ -72,7 +72,7 @@ class Rotation(unittest.TestCase):
             control.verify(BIN, *self.pair, [self.addr["old"]], 1, self.network)
         self.snapshot, self.origin, self.mirror = [self.work / n for n in ("writer", "origin", "mirror")]
         self.snapshot.mkdir()
-        for kind in ("corpus", "logs", "periods", "locator", "open"):
+        for kind in ("corpus", "packs", "logs", "periods", "locator", "open"):
             if part := doc.get(kind):
                 dst = self.snapshot / part["name"]
                 dst.parent.mkdir(exist_ok=True)
@@ -140,7 +140,7 @@ class Rotation(unittest.TestCase):
 
     def test_manifest_corruption_even_if_all_three_copies_agree(self):
         document = control.decode(self.raw)
-        for kind in ("corpus", "periods", "logs", "locator", "open"):
+        for kind in ("corpus", "packs", "periods", "logs", "locator", "open"):
             if not (part := document.get(kind)):
                 continue
             with self.subTest(kind=kind):
