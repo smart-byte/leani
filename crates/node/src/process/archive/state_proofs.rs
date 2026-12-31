@@ -74,8 +74,9 @@ pub(super) fn state_proofs(options: GenerateStateProofs) -> Result<Exit> {
             Err(error) => warn!(%error, "the state proofs cannot be read, builds them again"),
         }
     }
+    // The state a window starts from is checked with the block before it.
     let missing = (manifest.files.iter())
-        .filter(|era| first <= era.last_block && era.first_block <= last)
+        .filter(|era| first.saturating_sub(1) <= era.last_block && era.first_block <= last)
         .find(|era| !corpus.join(&era.name).is_file());
     if let Some(era) = missing {
         bail!(
@@ -133,15 +134,17 @@ fn start(manifest: &Manifest, packs: &Packs, block: u64) -> Result<(u64, bool, u
     // The state before a window is proven too where the corpus has its header.
     let own_first = manifest.files.first().map_or(0, |era| era.first_block);
     let proves = |first: u64| first - u64::from(first > own_first);
-    (packs.files.iter().enumerate())
-        .filter(|(_, pack)| packs.whole.contains(&pack.name))
-        .flat_map(|(n, pack)| [(pack.last_block + 1, false, n), (pack.first_block, true, n)])
-        .filter(|(first, ..)| *first <= last && proves(*first) <= block)
-        .max()
+    // A build goes on over packs of changes, not into another whole one.
+    let (n, pack) = (packs.files.iter().enumerate())
+        .rfind(|(_, pack)| packs.whole.contains(&pack.name))
+        .context("the archive has no whole pack")?;
+    [(pack.last_block + 1, false, n), (pack.first_block, true, n)]
+        .into_iter()
+        .find(|(first, ..)| *first <= last && proves(*first) <= block)
         .with_context(|| {
             format!(
-                "the packs' first block is {}",
-                packs.files.first().map_or(0, |pack| pack.first_block)
+                "proofs start with the last whole pack at the earliest, at block {}",
+                proves(pack.first_block)
             )
         })
 }
@@ -175,7 +178,10 @@ fn remove_others(directory: &Path, stem: &str, kept: Option<&str>) -> Result<()>
         let entry = entry?;
         let name = entry.file_name();
         let other = (name.to_str()).is_some_and(|name| {
-            name.starts_with(stem) && name.contains(".proofs") && Some(name) != kept
+            let ending = [".proofs", ".proofs.partial", ".proofs.scratch"];
+            name.starts_with(stem)
+                && ending.iter().any(|ending| name.ends_with(ending))
+                && Some(name) != kept
         });
         if other {
             let path = entry.path();
@@ -282,10 +288,10 @@ mod tests {
         assert_eq!(kept(&corpus), first);
         proves(&corpus, 4 * BLOCKS_PER_ERA - 1..7 * BLOCKS_PER_ERA);
 
-        let notes = left.join("mainnet-state-proofs-notes.txt");
-        fs::write(&notes, "not a build's").expect("notes");
+        let backup = left.join(format!("{}.backup", first[0]));
+        fs::write(&backup, "not a build's").expect("backup");
         build(&corpus, Some(4 * BLOCKS_PER_ERA - 2)).expect("proofs");
-        fs::remove_file(notes).expect("the notes");
+        fs::remove_file(backup).expect("the backup");
         let second = kept(&corpus);
         assert_eq!(second.len(), 1, "{second:?}");
         assert!(second[0].starts_with("mainnet-state-proofs-00000-00006-"));
@@ -311,6 +317,29 @@ mod tests {
         fs::rename(corpus.join(PACKS_DIRECTORY), directory.path().join("packs")).expect("packs");
         let refused = Archive::open(&corpus).expect_err("no packs").to_string();
         assert!(refused.contains("up to block 16383"), "{refused}");
+    }
+
+    /// Proofs of an earlier whole pack would go on over the next one, which
+    /// states every value anew.
+    #[test]
+    fn state_proofs_start_with_the_last_whole_pack_at_the_earliest() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let corpus = corpus_of(directory.path(), "mainnet", 9, state_root);
+        build_with(&corpus, 9, &|eras| dated(eras, state_root, |number| number));
+        let refused = build(&corpus, Some(0)).expect_err("too early").to_string();
+        assert!(refused.contains("at block 32767"), "{refused}");
+        build(&corpus, Some(32_767)).expect("proofs");
+        proves(&corpus, 32_767..9 * BLOCKS_PER_ERA);
+
+        let before = &read_corpus(&corpus).expect("manifest").files[3].name;
+        fs::remove_file(corpus.join(before)).expect("remove");
+        let again = build(&corpus, Some(5 * BLOCKS_PER_ERA)).expect("the same proofs");
+        assert!(matches!(again, Exit::Success));
+        fs::remove_dir_all(corpus.join(STATE_PROOFS_DIRECTORY)).expect("remove");
+        let refused = build(&corpus, Some(32_767))
+            .expect_err("an era short")
+            .to_string();
+        assert!(refused.contains("is not in the corpus"), "{refused}");
     }
 
     /// A corpus that continues a base has no header of the base's last block,
