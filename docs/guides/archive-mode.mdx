@@ -881,8 +881,9 @@ round loads every account whole and no contract's whole storage. A call asked
 before loads the accounts and slots it read then before its first round, at
 whatever block it is asked, and a contract it read whole, whole again. All of
 this is for an archive read over the network. An `eth_call` over packs on the
-node's own disk reads the first 16 keys memory lacks itself, one after
-another, and takes rounds for the rest; one that lacks no more runs once. On
+node's own disk reads the first 16 keys it has to wait on the disk for itself,
+one after another, and takes rounds for the rest; one that waits for no more
+runs once. On
 other local files every call runs once and reads each key when it gets there.
 
 ### Publish to an S3-compatible bucket

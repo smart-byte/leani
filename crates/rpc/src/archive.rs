@@ -1833,8 +1833,10 @@ pub(crate) struct ArchiveState {
     speculating: Cell<bool>,
     /// Keys the run still reads itself before it answers with defaults.
     demand: Cell<usize>,
-    /// Keys the first run reads itself before it answers with defaults.
+    /// Keys the first run reads itself before it answers with defaults, and
+    /// how long a read takes at most that is not one of them.
     first_reads: usize,
+    quick_read: Duration,
     misses: RefCell<Misses>,
     carried: RefCell<Misses>,
     /// The accounts and slots read since the last speculative run started.
@@ -1874,6 +1876,7 @@ impl ArchiveState {
             speculating: Cell::new(false),
             demand: Cell::new(0),
             first_reads: 0,
+            quick_read: Duration::ZERO,
             misses: RefCell::default(),
             carried: RefCell::default(),
             read: RefCell::default(),
@@ -1894,10 +1897,11 @@ impl ArchiveState {
     }
 
     /// This state over packs on this machine's disk: the first run reads
-    /// [`FIRST_READS`] keys itself, and only a call that lacks more takes
-    /// rounds.
+    /// [`FIRST_READS`] keys the disk has to be waited for itself, and only a
+    /// call that lacks more takes rounds.
     pub(crate) const fn on_disk(mut self) -> Self {
         self.first_reads = FIRST_READS;
+        self.quick_read = QUICK_READ;
         self
     }
 
@@ -2049,6 +2053,17 @@ impl ArchiveState {
         };
         self.demand.set(left);
         false
+    }
+
+    /// `read` of a key [`Self::defaults`] left to the run, which may read
+    /// another one for it when this was quick.
+    fn read_itself<T>(&self, read: impl FnOnce() -> T) -> T {
+        let started = Instant::now();
+        let value = read();
+        if self.speculating.get() && started.elapsed() < self.quick_read {
+            self.demand.set(self.demand.get() + 1);
+        }
+        value
     }
 
     /// `index` of `address` from the contract's whole storage, which the
@@ -2364,6 +2379,10 @@ const FIRST_ROUND_KEYS: usize = 64;
 /// one after another before it takes rounds: a small call's keys take less
 /// time than the run a round costs, and the threads that load it.
 const FIRST_READS: usize = 16;
+/// How long a read of a key takes at most that the system had in memory: less
+/// than a disk takes for the two pages or more that lead to it and have it,
+/// and more than decoding them.
+const QUICK_READ: Duration = Duration::from_micros(100);
 /// Keys that count as few: a round of so many slots at most may be a step
 /// along a chain, and a run in a chain first reads so many itself.
 const FEW_KEYS: usize = 8;
@@ -2979,7 +2998,7 @@ impl DatabaseRef for ArchiveState {
             return Ok(call::stands_in(address, self.sender).then(call::stand_in));
         }
         self.stop.check()?;
-        let info = account_info(&self.archive, *address, self.at)?;
+        let info = self.read_itself(|| account_info(&self.archive, *address, self.at))?;
         self.accounts.borrow_mut().insert(*address, info.clone());
         Ok(info)
     }
@@ -3030,10 +3049,8 @@ impl DatabaseRef for ArchiveState {
         {
             return Ok(value);
         }
-        let value = self
-            .archive
-            .storage(*address, B256::from(*index), self.at)?
-            .value;
+        let read = || (self.archive).storage(*address, B256::from(*index), self.at);
+        let value = self.read_itself(read)?.value;
         self.storage.borrow_mut().insert((*address, *index), value);
         Ok(value)
     }
@@ -3055,7 +3072,7 @@ impl DatabaseRef for ArchiveState {
             return Ok(B256::ZERO);
         }
         self.stop.check()?;
-        let hash = read()?;
+        let hash = self.read_itself(read)?;
         self.hashes.borrow_mut().insert(number, hash);
         Ok(hash)
     }
@@ -3743,8 +3760,8 @@ pub(crate) mod tests {
     }
 
     /// Over packs on disk a call reads its first keys itself and is done in
-    /// one run when it lacks no more, or when memory holds them. One that
-    /// lacks more loads the rest in a round.
+    /// one run when it lacks no more, when memory holds them, or when its
+    /// reads are quick. One that lacks more loads the rest in a round.
     #[test]
     fn a_call_over_packs_on_disk_takes_rounds_only_for_many_keys() {
         /// Slots from one read to the next, more than a page holds.
@@ -3760,8 +3777,9 @@ pub(crate) mod tests {
             ..Default::default()
         });
         let open = || Arc::new(Archive::open(directory.path()).expect("archive"));
-        let runs_of = |archive: &Arc<Archive>, slots: u64| {
+        let runs_of = |archive: &Arc<Archive>, slots: u64, quick_read| {
             let db = ArchiveState::new(archive.clone(), At::block(3), Stop::default()).on_disk();
+            let db = ArchiveState { quick_read, ..db };
             let runs = Cell::new(0);
             let read = in_rounds(&db, |db| {
                 runs.set(runs.get() + 1);
@@ -3774,10 +3792,12 @@ pub(crate) mod tests {
             runs.get()
         };
 
-        assert_eq!(runs_of(&open(), few), 1);
+        let (none, all) = (Duration::ZERO, Duration::MAX);
+        assert_eq!(runs_of(&open(), few, none), 1);
+        assert_eq!(runs_of(&open(), few + 20, all), 1, "quick reads");
         let archive = open();
-        assert_eq!(runs_of(&archive, few + 20), 2);
-        assert_eq!(runs_of(&archive, few + 20), 1, "from memory");
+        assert_eq!(runs_of(&archive, few + 20, none), 2);
+        assert_eq!(runs_of(&archive, few + 20, none), 1, "from memory");
     }
 
     /// A contract a speculating run lacks stands in until its round loads
