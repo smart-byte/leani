@@ -17,6 +17,8 @@ record, and documented RPC contracts.
 
 ### Changed
 
+- A lookup of a transaction or block hash in a locator on the node's own disk
+  reads 8 KiB of each file or a little more, where it read 128 to 384 KiB.
 - Traces on an archive read over the network fetch the state their
   transactions read side by side before they run, as `eth_call` does. They
   used to fetch one key after another, so the trace of a large transaction or
