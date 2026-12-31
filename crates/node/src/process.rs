@@ -12488,13 +12488,26 @@ mod tests {
     async fn a_port_another_process_serves_is_refused() {
         // Like a Node.js dev server, which listens on every address: macOS
         // lets a loopback listener share its port.
-        let other = std::net::TcpListener::bind("0.0.0.0:0").expect("listener");
-        let port = other.local_addr().expect("address").port();
-        let loopback = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let served = || {
+            let other = std::net::TcpListener::bind("0.0.0.0:0").expect("listener");
+            let port = other.local_addr().expect("address").port();
+            (other, std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+        };
+        let (other, loopback) = served();
         let error = bind_listener(loopback).await.expect_err("a served port");
         assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse, "{error}");
         drop(other);
-        bind_listener(loopback).await.expect("a free port");
+        let mut bound = bind_listener(loopback).await;
+        for _ in 0..10 {
+            if bound.is_ok() {
+                break;
+            }
+            // Another program may take a freed port first.
+            let (other, loopback) = served();
+            drop(other);
+            bound = bind_listener(loopback).await;
+        }
+        bound.expect("a free port");
     }
 
     #[tokio::test]
