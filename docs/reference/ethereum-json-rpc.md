@@ -234,6 +234,8 @@ proof, so a node without peers and proof endpoints answers it too.
 
 A key neither place holds fails with `-32004` and reason `state_not_indexed`,
 `state_proof_unavailable`, or `block_not_retained`. It never reads as zero.
+`state_proof_unavailable` carries `"retryable": true` where peers or endpoints
+may still prove the state, as those of a block a few seconds old do.
 A read whose block a reorg replaces meanwhile fails with `block_reorged`.
 State reads, including those in range calls, have a 60-second deadline.
 On timeout they fail with `-32004`, reason `state_read_timeout`,
