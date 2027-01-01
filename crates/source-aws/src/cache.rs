@@ -170,15 +170,16 @@ impl RangeCache {
         F: Fn(Vec<Range<u64>>) -> Fut,
         Fut: Future<Output = object_store::Result<Vec<Bytes>>>,
     {
-        let mut read = self.get(object, size, ranges.clone()).await;
-        let missing = (0..ranges.len())
-            .filter(|&index| read[index].is_none())
-            .collect::<Vec<_>>();
+        let mut read = vec![None; ranges.len()];
+        let missing = (0..ranges.len()).collect();
+        let missing = self.fill(object, size, &ranges, missing, &mut read).await;
         let Turns {
             fetch: mine,
             wait: theirs,
         } = self.fly(object, size, &ranges, &missing);
-        let indices = mine.iter().map(|(index, _)| *index).collect::<Vec<_>>();
+        // Another caller may have kept one since the look above.
+        let indices = mine.iter().map(|(index, _)| *index).collect();
+        let indices = self.fill(object, size, &ranges, indices, &mut read).await;
         for (index, bytes) in self
             .fetch_kept(object, size, &ranges, &indices, &fetch)
             .await?
@@ -186,27 +187,11 @@ impl RangeCache {
             read[index] = Some(bytes);
         }
         drop(mine);
-        if theirs.is_empty() {
-            return Ok(read.into_iter().map(Option::unwrap_or_default).collect());
-        }
         for (_, lock) in &theirs {
             drop(lock.lock().await);
         }
-        let waited = theirs.iter().map(|(index, _)| *index).collect::<Vec<_>>();
-        let late = self
-            .get(
-                object,
-                size,
-                waited.iter().map(|&index| ranges[index].clone()).collect(),
-            )
-            .await;
-        let mut again = Vec::new();
-        for (index, bytes) in waited.into_iter().zip(late) {
-            match bytes {
-                Some(bytes) => read[index] = Some(bytes),
-                None => again.push(index),
-            }
-        }
+        let waited = theirs.iter().map(|(index, _)| *index).collect();
+        let again = self.fill(object, size, &ranges, waited, &mut read).await;
         for (index, bytes) in self
             .fetch_kept(object, size, &ranges, &again, &fetch)
             .await?
@@ -214,6 +199,28 @@ impl RangeCache {
             read[index] = Some(bytes);
         }
         Ok(read.into_iter().map(Option::unwrap_or_default).collect())
+    }
+
+    /// Put the kept ones of the `indices` of `ranges` into `read`, and return
+    /// the others.
+    async fn fill(
+        self: &Arc<Self>,
+        object: &str,
+        size: u64,
+        ranges: &[Range<u64>],
+        mut indices: Vec<usize>,
+        read: &mut [Option<Bytes>],
+    ) -> Vec<usize> {
+        if indices.is_empty() {
+            return indices;
+        }
+        let wanted = indices.iter().map(|&index| ranges[index].clone());
+        let kept = self.get(object, size, wanted.collect()).await;
+        for (&index, bytes) in indices.iter().zip(kept) {
+            read[index] = bytes;
+        }
+        indices.retain(|&index| read[index].is_none());
+        indices
     }
 
     /// Which of the `missing` indices of `ranges` this caller fetches.
@@ -506,6 +513,31 @@ mod tests {
         put(&cache, 90..120).await;
         assert!(kept(&cache, 0..30).await);
         assert!(!kept(&cache, 30..60).await);
+    }
+
+    /// The range is kept after the second reader looked for it and before it
+    /// takes its turn to fetch: one blocking thread answers that look first.
+    #[test]
+    fn a_range_kept_since_a_reader_looked_is_not_fetched_again() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let (cache, fetches) = (cache(1_000), AtomicU64::new(0));
+            let read = || {
+                cache.read("object", 1_000, vec![0..5, 5..10], |ranges| {
+                    fetches.fetch_add(1, Ordering::Relaxed);
+                    std::future::ready(Ok(vec![Bytes::from_static(&[7; 5]); ranges.len()]))
+                })
+            };
+            let second = read();
+            tokio::pin!(second);
+            assert!(futures::poll!(&mut second).is_pending());
+            let first = read().await.expect("first");
+            assert_eq!(second.await.expect("second"), first);
+            assert_eq!(fetches.load(Ordering::Relaxed), 1);
+        });
     }
 
     #[tokio::test]
