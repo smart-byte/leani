@@ -1184,11 +1184,11 @@ async fn retained_proof(
         return Err(RpcError::data_unavailable_reason("block_reorged"));
     }
     if !block.attested {
-        return Err(RpcError::data_unavailable_reason("state_proof_unavailable"));
+        return Err(unproven(state));
     }
     let (response, _) = proof(state, address, keys, &block)
         .await
-        .ok_or_else(|| RpcError::data_unavailable_reason("state_proof_unavailable"))?;
+        .ok_or_else(|| unproven(state))?;
     // The proof proves the frame's block, which must still be canonical.
     ensure_canonical(state, number, block.hash).await?;
     Ok(response)
@@ -1655,7 +1655,7 @@ pub(crate) async fn prove(
         return Ok(account);
     }
     if !state.config.state.proves() {
-        return Err(RpcError::data_unavailable_reason("state_proof_unavailable"));
+        return Err(unproven(state));
     }
     if block.attested
         && let Some(account) = proven_at(state, address, slots, block).await
@@ -1666,7 +1666,7 @@ pub(crate) async fn prove(
     // the access lists in between, which a block not yet attested holds at
     // its own level. Without a list of its own nothing is brought to it.
     if !block.listed {
-        return Err(RpcError::data_unavailable_reason("state_proof_unavailable"));
+        return Err(unproven(state));
     }
     for parent in parents(state, block).await? {
         if parent.attested
@@ -1676,7 +1676,13 @@ pub(crate) async fn prove(
             return Ok(account);
         }
     }
-    Err(RpcError::data_unavailable_reason("state_proof_unavailable"))
+    Err(unproven(state))
+}
+
+/// That nobody proved the state. Peers and endpoints may a moment later, as
+/// when consensus has not attested the block or they do not have it yet.
+fn unproven(state: &RpcState) -> RpcError {
+    RpcError::state_proof_unavailable(state.config.state.proves())
 }
 
 /// `address` and `slots` from the first proof at `block` that checks out,
@@ -2500,7 +2506,7 @@ pub(crate) async fn proven_code(
     };
     let code = peers_first(from_peers, from_endpoints)
         .await
-        .ok_or_else(|| RpcError::data_unavailable_reason("state_proof_unavailable"))?;
+        .ok_or_else(|| unproven(state))?;
     state.proven.insert_code(account.code_hash, code.clone());
     keep_code(state, account.code_hash, &code).await;
     Ok(code)

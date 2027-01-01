@@ -23,6 +23,8 @@ record, and documented RPC contracts.
   under a millisecond, where it took 16 to 160. A node with an `account-state`
   processor does not. The HTTP and WebSocket listeners and the reducers share
   what is proven.
+- `state_proof_unavailable` errors say `"retryable": true` where peers or proof
+  endpoints may prove the state a moment later.
 
 ### Fixed
 

@@ -5214,6 +5214,18 @@ impl RpcError {
         }
     }
 
+    fn state_proof_unavailable(retryable: bool) -> Self {
+        Self {
+            code: DATA_UNAVAILABLE,
+            message: Cow::Borrowed("Data unavailable"),
+            data: Some(json!({
+                "reason": "state_proof_unavailable",
+                "retryable": retryable,
+            })),
+            over_budget: false,
+        }
+    }
+
     /// A state read that ran past [`state::STATE_READ_DEADLINE`]. What it
     /// fetched is kept, so the same request finds it there.
     fn state_read_timeout() -> Self {
@@ -14280,7 +14292,9 @@ mod tests {
             rpc_call("eth_getBalance", json!([weth, number])),
         )
         .await;
-        assert_unavailable(body, "state_proof_unavailable");
+        let body = body.expect("body");
+        assert_eq!(body["error"]["data"]["retryable"], true, "{body}");
+        assert_unavailable(Some(body), "state_proof_unavailable");
         let (_, body) = call(router, rpc_call("eth_call", call_request)).await;
         assert_unavailable(body, "state_proof_unavailable");
     }
