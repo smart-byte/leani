@@ -18,6 +18,11 @@ record, and documented RPC contracts.
   where startup used to fail until `finality.checkpoint` was refreshed. The
   archive's signers then also vouch for the chain the node follows.
 
+### Fixed
+
+- AWS public history no longer downloads a byte range twice when a second
+  reader asks for it just as the first one has kept it.
+
 ## [0.2.0-rc.5] - 2027-01-01
 
 ### Added
