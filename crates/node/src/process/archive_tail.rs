@@ -7,15 +7,16 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context as _, Result, bail};
-use futures::TryStreamExt as _;
+use futures::{TryStreamExt as _, stream::BoxStream};
 use leani_archive::Tail;
 use leani_finality_beacon_api::VerifiedFinalityAnchor;
 use leani_primitives::{
     BlockFrame, BlockNumber, BlockRange, Capability, CapabilitySet, ChainId, Finality, Material,
 };
 use leani_retro_bal::RetroBlock;
-use leani_source_api::HistorySource as _;
+use leani_source_api::{HistorySource as _, SourceError};
 use leani_source_p2p::P2pHistoryAnchor;
+use reth_ethereum_primitives::Block;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -319,6 +320,39 @@ fn verified_retained_prefix(retained: Vec<BlockFrame>, start: u64) -> Vec<BlockF
 }
 
 impl PeerTailBlocks {
+    /// What peers hold from `first` up to `finalized`'s block.
+    fn history(
+        &self,
+        first: BlockNumber,
+        finalized: &P2pHistoryAnchor,
+    ) -> Result<leani_source_p2p::RethP2pHistorySource> {
+        // The live session's peers, as the processors' history bridge borrows
+        // them: a session of its own would advertise the finalized block as
+        // the node's head.
+        Ok(leani_source_p2p::RethP2pHistorySource::from_live_source(
+            self.source.as_ref().clone(),
+            BlockRange::new(first, finalized.block.number)?,
+            finalized.clone(),
+        )?)
+    }
+
+    /// The blocks from `first` up to `finalized`'s, in order, to execute.
+    pub(super) async fn execution_blocks(
+        &self,
+        first: BlockNumber,
+        finalized: &P2pHistoryAnchor,
+        cancellation: &CancellationToken,
+    ) -> Result<BoxStream<'static, Result<Vec<Block>, SourceError>>> {
+        Ok(self
+            .history(first, finalized)?
+            .execution_blocks(
+                BlockRange::new(first, finalized.block.number)?,
+                FEED_BUDGET,
+                cancellation.clone(),
+            )
+            .await?)
+    }
+
     /// The frames of `range` peers send, as [`TailBlocks::frames`] gives them.
     async fn peer_frames(
         &self,
@@ -326,14 +360,7 @@ impl PeerTailBlocks {
         finalized: &P2pHistoryAnchor,
         cancellation: &CancellationToken,
     ) -> Result<Vec<BlockFrame>> {
-        // The live session's peers, as the processors' history bridge borrows
-        // them: a session of its own would advertise the finalized block as
-        // the node's head.
-        let history = leani_source_p2p::RethP2pHistorySource::from_live_source(
-            self.source.as_ref().clone(),
-            BlockRange::new(range.start(), finalized.block.number)?,
-            finalized.clone(),
-        )?;
+        let history = self.history(range.start(), finalized)?;
         let request = leani_source_api::DataRequest {
             chain_id: self.chain_id,
             range,

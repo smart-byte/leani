@@ -959,8 +959,9 @@ pub fn parse_word(text: &str) -> Option<[u8; 32]> {
     let digits = text
         .strip_prefix("0x")
         .filter(|digits| !digits.is_empty() && digits.len() <= 64)?;
-    let mut word = [0; 32];
-    hex::decode_to_slice(format!("{digits:0>64}"), &mut word).ok()?;
+    let (mut padded, mut word) = ([b'0'; 64], [0; 32]);
+    padded[64 - digits.len()..].copy_from_slice(digits.as_bytes());
+    hex::decode_to_slice(padded, &mut word).ok()?;
     Some(word)
 }
 

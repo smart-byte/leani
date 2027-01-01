@@ -14,6 +14,7 @@ mod filters;
 mod follow;
 mod fork;
 mod kept;
+mod local;
 mod otterscan;
 mod send;
 mod simulate;
@@ -1328,16 +1329,21 @@ async fn latest_head(state: &RpcState) -> Result<Option<BlockNumber>, RpcError> 
 /// [`RpcConfig::max_head_age`]: `Some(None)` while the node knows no block
 /// of the chain it follows, `None` for a fresh head and without a limit.
 pub(crate) async fn stale_head(state: &RpcState) -> Result<Option<Option<Duration>>, RpcError> {
-    let Some(limit) = state.config.max_head_age else {
+    if state.config.max_head_age.is_none() {
         return Ok(None);
-    };
-    let Some(tip) = canonical_head(state).await? else {
-        return Ok(Some(None));
-    };
+    }
+    Ok(match canonical_head(state).await? {
+        Some(tip) => stale_age(state, tip).map(Some),
+        None => Some(None),
+    })
+}
+
+/// How long ago `tip` was, when that passes [`RpcConfig::max_head_age`].
+fn stale_age(state: &RpcState, tip: BlockRef) -> Option<Duration> {
     let age = SystemTime::now()
         .duration_since(UNIX_EPOCH + Duration::from_secs(tip.timestamp))
         .unwrap_or_default();
-    Ok((age > limit).then_some(Some(age)))
+    (age > state.config.max_head_age?).then_some(age)
 }
 
 /// Dynamically shared live readiness for JSON-RPC metadata.
@@ -4925,7 +4931,7 @@ fn parse_fixed_hex<const N: usize>(value: &str) -> Result<[u8; N], RpcError> {
 }
 
 fn hex_bytes(value: &[u8]) -> String {
-    format!("0x{}", hex::encode(value))
+    alloy_primitives::hex::encode_prefixed(value)
 }
 
 fn require_no_params(params: Option<Value>) -> Result<(), RpcError> {

@@ -7,6 +7,7 @@ mod archive_tail;
 mod backfill;
 mod chain_follower;
 mod erae_export;
+mod head_state;
 mod peer_history;
 mod processor_admin;
 mod replay;
@@ -7364,6 +7365,43 @@ async fn open_archive(
     .await?
 }
 
+/// The corpus of `config`'s archive and its bases for a reader of whole
+/// files, which the disk cache keeps nothing of: they would take the place of
+/// what the node's reads ask again.
+fn whole_files(
+    config: &crate::config::ArchiveConfig,
+    release: Option<&leani_archive::VerifiedRelease>,
+    runtime: &tokio::runtime::Handle,
+) -> Result<leani_archive::Corpus> {
+    if let (Some(remote), Some(release)) = (&config.remote, release) {
+        let local = leani_archive::LocalCopies {
+            corpus: config.corpus.clone(),
+            periods: config.periods.clone(),
+            ..leani_archive::LocalCopies::default()
+        };
+        return Ok(leani_archive::open_remote(
+            &remote.url,
+            release,
+            runtime,
+            &local,
+        )?);
+    }
+    local_corpus(config)
+}
+
+/// The corpus on the node's own disk that `config` names, with its periods.
+fn local_corpus(config: &crate::config::ArchiveConfig) -> Result<leani_archive::Corpus> {
+    let directory = config
+        .corpus
+        .as_deref()
+        .context("[archive] names neither a corpus nor a remote corpus")?;
+    let corpus = leani_archive::Corpus::open(directory)?;
+    Ok(match &config.periods {
+        Some(periods) => corpus.with_periods(periods, leani_archive::Periods::read(periods)?)?,
+        None => corpus,
+    })
+}
+
 /// [`open_archive`] on `release`, with whether the node recorded it, which
 /// moves the tail onto it at once; `None` opens a local corpus.
 fn open_archive_on(
@@ -7406,19 +7444,11 @@ fn open_archive_on(
         }
         corpus
     } else {
-        let directory = config
-            .corpus
-            .as_deref()
-            .context("[archive] names neither a corpus nor a remote corpus")?;
-        let corpus = leani_archive::Corpus::open(directory)?;
+        let corpus = local_corpus(config)?;
+        let directory = config.corpus.as_deref().unwrap_or(Path::new("."));
         packs = leani_archive::PackSet::of_corpus(directory, &corpus)?;
         proofs = leani_archive::StateProofs::of_corpus(directory, &corpus, packs.as_ref())?;
-        match &config.periods {
-            Some(periods) => {
-                corpus.with_periods(periods, leani_archive::Periods::read(periods)?)?
-            }
-            None => corpus,
-        }
+        corpus
     };
     anyhow::ensure!(
         corpus.chain_id() == chain_id,
@@ -7626,6 +7656,21 @@ async fn serve_config(
             Some(opened)
         }
         None => None,
+    };
+    let head_opened = match (config.get().head_state(), config.get().archive.clone()) {
+        (Some(directory), Some(archive)) => {
+            let release = kept.release.clone();
+            let runtime = tokio::runtime::Handle::current();
+            let files = Arc::new(move || {
+                let release = release
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                whole_files(&archive, release.as_deref(), &runtime)
+            });
+            Some(head_state::open(directory, &*config.get().chain_entry()?, files).await?)
+        }
+        _ => None,
     };
     let live_required =
         config.get().sources.live.kind.primary() != crate::config::LiveSourceKind::Disabled;
@@ -7917,6 +7962,29 @@ async fn serve_config(
             Ok(())
         });
     }
+    let head_state = head_opened.as_ref().map(|head| head.state().clone());
+    if let (Some(head), Some(follower)) = (head_opened, &follower)
+        && let Some(anchors) = follower.anchors()
+    {
+        let blocks = archive_tail::PeerTailBlocks {
+            source: follower.execution().clone(),
+            store: store.clone(),
+            anchors,
+            chain_id: leani_primitives::ChainId(config.get().chain.chain_id),
+        };
+        let follow = head_state::follow(
+            head,
+            store.clone(),
+            blocks.chain_id,
+            blocks,
+            committed_events.subscribe(),
+            cancellation.clone(),
+        );
+        background.spawn("head state", async move {
+            follow.await;
+            Ok(())
+        });
+    }
     // Only the network lanes publish the P2P history bridge's anchors, and
     // `run_network_lanes` gives up before the first one off Ethereum mainnet.
     let p2p_bridge_expected = network_lanes && config.get().chain.chain_id == 1;
@@ -8171,6 +8239,7 @@ async fn serve_config(
         )
         .with_peers_of(execution_source.as_ref()),
         state: leani_rpc::StateReads {
+            head: head_state,
             index: processors.iter().find_map(|processor| {
                 processor
                     .as_any()
@@ -10817,15 +10886,21 @@ const COMPLETE_EXECUTION: leani_primitives::CapabilitySet =
 /// peers, the state of a block consensus has not attested yet by bringing
 /// its attested parent's state forward with the access lists in between,
 /// where the live source `serves` them: before Amsterdam no peer does;
-/// processors fetch what they need.
+/// processors fetch what they need. A node that holds the newest state
+/// executes every block.
 fn live_retention(
     processors: &[std::sync::Arc<dyn leani_processor_api::Processor>],
     state_from_peers: bool,
+    holds_state: bool,
     serves: leani_primitives::CapabilitySet,
 ) -> leani_primitives::CapabilitySet {
     let lists = leani_primitives::Capability::StateDiffs;
     if !processors.is_empty() {
-        leani_primitives::CapabilitySet::NONE
+        if holds_state {
+            head_state::EXECUTED
+        } else {
+            leani_primitives::CapabilitySet::NONE
+        }
     } else if state_from_peers && serves.contains(lists) {
         COMPLETE_EXECUTION.with(lists)
     } else {
@@ -11008,6 +11083,7 @@ async fn run_network_lanes(
             retain: live_retention(
                 &processors,
                 config.state_from_peers(),
+                config.head_state().is_some(),
                 live_source
                     .descriptor()
                     .complete_capabilities
@@ -12372,6 +12448,7 @@ mod tests {
             index: None,
             locator: None,
             logs: None,
+            head_state: None,
             local: None,
         });
         assert!(!super::rpc_history_enabled(&config), "state only");
@@ -12400,6 +12477,7 @@ mod tests {
             index: None,
             locator: None,
             logs: None,
+            head_state: None,
             local: None,
         });
         assert!(config.state_from_peers());
@@ -12424,6 +12502,7 @@ mod tests {
             index: None,
             locator: None,
             logs: None,
+            head_state: None,
             local: None,
         });
         assert_eq!(
@@ -12452,6 +12531,7 @@ mod tests {
             index: None,
             locator: None,
             logs: None,
+            head_state: None,
             local: None,
         });
         assert_eq!(super::contract_log_range(&config), 1_024, "state only");
@@ -12469,10 +12549,10 @@ mod tests {
     #[test]
     fn a_node_without_processors_keeps_whole_blocks() {
         let lists = COMPLETE_EXECUTION.with(leani_primitives::Capability::StateDiffs);
-        assert_eq!(live_retention(&[], false, lists), COMPLETE_EXECUTION);
-        assert_eq!(live_retention(&[], true, lists), lists);
+        assert_eq!(live_retention(&[], false, false, lists), COMPLETE_EXECUTION);
+        assert_eq!(live_retention(&[], true, false, lists), lists);
         assert_eq!(
-            live_retention(&[], true, COMPLETE_EXECUTION),
+            live_retention(&[], true, false, COMPLETE_EXECUTION),
             COMPLETE_EXECUTION,
             "a source without access lists, as before Amsterdam"
         );
@@ -12485,8 +12565,13 @@ mod tests {
             .expect("processor"),
         );
         assert_eq!(
-            live_retention(&[processor], true, lists),
+            live_retention(std::slice::from_ref(&processor), true, false, lists),
             leani_primitives::CapabilitySet::NONE
+        );
+        assert_eq!(
+            live_retention(&[processor], true, true, lists),
+            head_state::EXECUTED,
+            "the node executes the blocks itself"
         );
     }
 

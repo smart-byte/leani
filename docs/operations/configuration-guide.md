@@ -1535,6 +1535,12 @@ serves an archive needs no processors. It is experimental. Its keys:
   lookups by hash. Path, no default.
 - `logs`: a logs corpus that `leani archive generate logs` wrote, which answers
   `eth_getLogs` for named contracts. Path, no default.
+- `head_state`: a directory for the chain's whole state, which the node fills
+  from the archive's newest base when it is empty, or the `--state` directory
+  of a corpus replay. The node executes every new block on it and answers
+  reads at the newest blocks from it; see
+  [Keep the newest state on your own disk](/docs/guides/archive-mode/#keep-the-newest-state-on-your-own-disk).
+  It needs `sources.live.kind = "p2p"` and a finality source.
 - `remote`: a table, `[archive.remote]`, for an archive on a web server. No
   default; without it, the node reads only the local directories above.
 - `local`: a table, `[archive.local]`, for what a node keeps of a remote archive

@@ -46,6 +46,9 @@ use crate::{
 /// methods answer that the state is unavailable, never zero.
 #[derive(Clone, Debug, Default)]
 pub struct StateReads {
+    /// The whole state of the chain's newest blocks, which answers first and
+    /// alone where it holds the block asked for.
+    pub head: Option<leani_state_replay::HeadState>,
     /// An `account-state` instance whose indexed values answer first.
     pub index: Option<Arc<AccountStateProcessor>>,
     /// Peers that serve recent state, asked before the endpoints for keys
@@ -660,7 +663,7 @@ impl ProvenCache {
 impl StateReads {
     #[must_use]
     pub fn configured(&self) -> bool {
-        self.index.is_some() || self.proves() || self.archive.is_some()
+        self.head.is_some() || self.index.is_some() || self.proves() || self.archive.is_some()
     }
 
     /// Whether peers or endpoints prove state at retained blocks.
@@ -953,14 +956,19 @@ pub(crate) async fn account_field(
     field: AccountField,
 ) -> Result<Value, RpcError> {
     let (address, selector) = address_and_block(params.as_ref())?;
-    let (number, expected) = state_block_number(state, selector).await?;
-    let mut value = account_value(state, address, number, field).await?;
-    if let Some(hash) = expected {
-        ensure_canonical(state, number, hash).await?;
-    }
-    if crate::archive::covering(state, number).is_none() {
-        state.keys_read.answered_read(address.into(), None);
-    }
+    let mut value = if let Some(value) = held_value(state, address, selector, field).await? {
+        value
+    } else {
+        let (number, expected) = state_block_number(state, selector).await?;
+        let value = account_value(state, address, number, field).await?;
+        if let Some(hash) = expected {
+            ensure_canonical(state, number, hash).await?;
+        }
+        if crate::archive::covering(state, number).is_none() {
+            state.keys_read.answered_read(address.into(), None);
+        }
+        value
+    };
     let pending = params
         .as_ref()
         .and_then(|params| params.get(1))
@@ -977,13 +985,37 @@ pub(crate) async fn account_field(
 
 /// The nonce of `address` at the latest block.
 pub(crate) async fn latest_nonce(state: &RpcState, address: AlloyAddress) -> Result<u64, RpcError> {
-    let (number, _) = state_block_number(state, BlockSelector::Latest).await?;
+    let latest = BlockSelector::Latest;
+    if let Some(nonce) = held_value(state, address.into(), latest, AccountField::Nonce).await? {
+        return nonce_of(&nonce);
+    }
+    let (number, _) = state_block_number(state, latest).await?;
     nonce_of(&account_value(state, address.into(), number, AccountField::Nonce).await?)
 }
 
 fn nonce_of(quantity: &str) -> Result<u64, RpcError> {
     u64::from_str_radix(quantity.trim_start_matches("0x"), 16)
         .map_err(|_| RpcError::archive_failed("a nonce past 64 bits"))
+}
+
+/// `field` of `address` at the block `selector` names, when the node holds
+/// that block's state.
+async fn held_value(
+    state: &RpcState,
+    address: Address,
+    selector: BlockSelector,
+    field: AccountField,
+) -> Result<Option<String>, RpcError> {
+    let Some(block) = crate::local::block(state, selector).await? else {
+        return Ok(None);
+    };
+    let code = matches!(field, AccountField::Code);
+    let (balance, nonce, code) = crate::local::account(block.state, address.into(), code).await?;
+    Ok(Some(match field {
+        AccountField::Balance => hex_u256(balance),
+        AccountField::Nonce => crate::hex_quantity(nonce),
+        AccountField::Code => crate::hex_bytes(&code),
+    }))
 }
 
 async fn account_value(
@@ -1037,6 +1069,15 @@ pub(crate) async fn account_info(
     params: Option<Value>,
 ) -> Result<Value, RpcError> {
     let (address, selector) = address_and_block(params.as_ref())?;
+    if let Some(block) = crate::local::block(state, selector).await? {
+        let (balance, nonce, code) =
+            crate::local::account(block.state, address.into(), true).await?;
+        return Ok(serde_json::json!({
+            "balance": hex_u256(balance),
+            "nonce": crate::hex_quantity(nonce),
+            "code": crate::hex_bytes(&code),
+        }));
+    }
     let (number, expected) = state_block_number(state, selector).await?;
     let (balance, nonce, code) = if let Some(archive) = crate::archive::covering(state, number) {
         let alloy = AlloyAddress::from(address);
@@ -1088,6 +1129,11 @@ pub(crate) async fn storage_at(state: &RpcState, params: Option<Value>) -> Resul
     let selector = values
         .get(2)
         .map_or(Ok(BlockSelector::Latest), parse_state_selector)?;
+    if let Some(block) = crate::local::block(state, selector).await? {
+        let slot = U256::from_be_bytes(slot);
+        let value = crate::local::slot(block.state, address.into(), slot).await?;
+        return Ok(Value::String(crate::hex_bytes(&value.to_be_bytes::<32>())));
+    }
     let (number, expected) = state_block_number(state, selector).await?;
     let value = if let Some(entity) = indexed_slot(state, address, slot, number).await? {
         crate::hex_bytes(&entity.value)

@@ -407,6 +407,43 @@ When a signed release includes a hash locator, `leani archive serve` uses it
 automatically to look up transactions and blocks by hash. To supply your own
 locator or read archive files from disk, configure `leani serve`.
 
+### Keep the newest state on your own disk
+
+Without this, the node asks peers for what a first call at a new block reads.
+Give it a directory for the chain's whole state, and it executes each new
+block on it and answers from it alone:
+
+```sh
+leani archive serve --head-state ./head-state
+```
+
+`head_state` under `[archive]` names the directory in a configuration file.
+Mainnet's state takes about 90 GB there. The node fills an empty directory from
+the newest base its archive lists, a file with the whole state after one block
+that was checked against that block's state root when it was built. It
+downloads that base once, goes on after an interruption, and writes the state
+to `./head-state.importing` until it is whole.
+
+What changed since that block comes from the archive's era files, and the
+node executes only the blocks after the last of them, which it takes from
+execution peers. A node that was off for more than a few hours catches up the
+same way. Until it has caught up, reads answer as they do without the
+directory.
+
+The directory may also be the `--state` of
+[`leani archive generate corpus`](/docs/guides/address-state-history/#1-replay-the-chain),
+at any block after the merge. An archive that lists no base needs that.
+
+Every block is checked against its header: its gas, receipts, logs and, from
+Amsterdam on, its access list. Blocks that are not final stay in memory, and
+only final ones are written, so a reorg changes nothing on disk. The state
+has no Merkle tree: its root is not checked, and `eth_getProof` still comes
+from peers or a proof endpoint. Blocks before the last finalized one are read
+from the archive.
+
+Only one process may use the directory: to build a corpus from the same state,
+stop the node or give it a copy.
+
 ## Configure it
 
 ```toml

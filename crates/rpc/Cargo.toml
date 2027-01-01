@@ -31,6 +31,7 @@ leani-retro-bal = { path = "../retro-bal" }
 leani-store-sqlite = { path = "../store-sqlite" }
 leani-source-api = { path = "../source-api" }
 leani-source-rpc = { path = "../source-rpc" }
+leani-state-replay = { path = "../state-replay" }
 reth-chainspec.workspace = true
 reth-evm.workspace = true
 reth-evm-ethereum.workspace = true
@@ -42,6 +43,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+leani-state-replay = { path = "../state-replay", features = ["testing"] }
 leani-store-history = { path = "../store-history" }
 leani-testkit = { path = "../testkit" }
 tempfile.workspace = true

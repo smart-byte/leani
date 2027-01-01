@@ -194,7 +194,9 @@ access list (EIP-7928): the post-value of each balance, nonce, code, and
 storage slot the block changed. Leani fetches the list over eth/71, accepts it
 only when it hashes to the verified header's `block_access_list_hash`, and
 delivers it as `StateDiffs` material. State methods answer from two places,
-in order:
+in order, and before both from the
+[whole newest state](/docs/guides/archive-mode/#keep-the-newest-state-on-your-own-disk)
+on a node that keeps it, at the blocks since the last finalized one:
 
 1. **The index.** An `account-state` processor keeps the values it is
    configured for: accounts, whole contracts, single slots, mapping entries,
@@ -270,15 +272,15 @@ overrides are refused with `-32602`.
 
 ### State at the newest block
 
-A node that reads recent state from peers, and has no `account-state`
-processor, follows what it was asked for. At each new block whose state can be
-proven, it proves again the accounts and slots that calls and state reads used
-in the last five minutes, so the next such call finds them in memory. A call
-that read a contract pinned in `[archive.local]` is followed for longer: for as
-long as it is among the last 4,096 the node was asked. At one block it asks for
-up to 512 proofs, the latest calls first. The first call for new state still
-waits on peers. Proofs are asked of peers alone ahead of a call, never of
-`rpc.proof_endpoints`.
+A node that reads recent state from peers, and has neither an `account-state`
+processor nor the whole newest state on its disk, follows what it was asked
+for. At each new block whose state can be proven, it proves again the accounts
+and slots that calls and state reads used in the last five minutes, so the next
+such call finds them in memory. A call that read a contract pinned in
+`[archive.local]` is followed for longer: for as long as it is among the last
+4,096 the node was asked. At one block it asks for up to 512 proofs, the latest
+calls first. The first call for new state still waits on peers. Proofs are
+asked of peers alone ahead of a call, never of `rpc.proof_endpoints`.
 
 ### Requests, block tags, and missing blocks
 

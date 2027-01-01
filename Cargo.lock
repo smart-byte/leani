@@ -5098,6 +5098,7 @@ dependencies = [
  "leani-retro-bal",
  "leani-source-api",
  "leani-source-rpc",
+ "leani-state-replay",
  "leani-store-history",
  "leani-store-sqlite",
  "leani-testkit",

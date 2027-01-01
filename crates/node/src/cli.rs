@@ -1471,6 +1471,13 @@ pub struct ServeArchive {
     /// execution peer, light client or endpoint is asked anything.
     #[arg(long)]
     pub no_live: bool,
+    /// Directory for the chain's whole state: an empty one, which the node
+    /// fills from the archive's newest base, or the `--state` of
+    /// `leani archive generate corpus`. The node follows the chain on it, so
+    /// reads and calls at the newest blocks take nothing from the archive or
+    /// from peers.
+    #[arg(long, value_name = "DIR", conflicts_with = "no_live")]
+    pub head_state: Option<PathBuf>,
     /// An endpoint asked for `eth_getProof` at the blocks the node follows,
     /// for a read no execution peer answers within half a second; repeat it
     /// for several. None by default. An answer counts only when its proof
