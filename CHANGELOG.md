@@ -6,6 +6,8 @@ record, and documented RPC contracts.
 
 ## [Unreleased]
 
+## [0.2.0-rc.5] - 2027-01-01
+
 ### Added
 
 - An archive node answers `trace_replayBlockTransactions`: each transaction's
