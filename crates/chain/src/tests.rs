@@ -42,6 +42,7 @@ fn mainnet_entry_matches_its_beacon_chain() {
             ("deneb", 269_568, 4),
             ("electra", 364_032, 5),
             ("fulu", 411_392, 6),
+            ("gloas", 505_600, 7),
         ]
     );
     assert_eq!(beacon.blob_schedule, [(412_672, 15), (419_072, 21)]);
@@ -99,7 +100,7 @@ fn execution_and_consensus_glamsterdam_activate_together() {
         };
         assert_eq!(amsterdam, gloas, "{}", chain.name);
     }
-    // Sepolia forked at epoch 353024; Hoodi forks at epoch 143616.
+    // Sepolia forked at epoch 353024; Hoodi at 143616; Mainnet forks at 505600.
     let sepolia = ChainRegistry::standard().get("sepolia").unwrap();
     assert_eq!(
         sepolia.beacon().unwrap().fork("gloas").unwrap().epoch,
@@ -109,6 +110,37 @@ fn execution_and_consensus_glamsterdam_activate_together() {
     assert_eq!(
         hoodi.beacon().unwrap().fork("gloas").unwrap().epoch,
         143_616
+    );
+    assert_eq!(
+        ethereum_mainnet()
+            .beacon()
+            .unwrap()
+            .fork("gloas")
+            .unwrap()
+            .epoch,
+        505_600
+    );
+}
+
+#[test]
+fn mainnet_announces_glamsterdam_in_its_fork_id() {
+    use reth_chainspec::{ForkHash, ForkId, Head};
+
+    let spec = ethereum_chain_spec(&ethereum_mainnet()).unwrap();
+    let at = |timestamp| {
+        spec.fork_id(&Head {
+            number: 26_755_071,
+            timestamp,
+            ..Head::default()
+        })
+    };
+    assert_eq!(at(1_800_974_422).next, 1_800_974_423);
+    assert_eq!(
+        at(1_800_974_423),
+        ForkId {
+            hash: ForkHash([0xb5, 0x80, 0x19, 0xc7]),
+            next: 0
+        }
     );
 }
 

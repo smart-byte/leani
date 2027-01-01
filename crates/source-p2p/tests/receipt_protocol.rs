@@ -16,7 +16,6 @@ use futures::StreamExt as _;
 use leani_primitives::{BlockHash, BlockNumber, BlockRange};
 use leani_source_api::SourceBudget;
 use leani_source_p2p::{RethP2pConfig, RethP2pSource, parse_trusted_peer};
-use reth_chainspec::MAINNET;
 use reth_ethereum_primitives::BlockBody;
 use reth_network::{
     EthNetworkPrimitives, NetworkConfigBuilder, NetworkEvent, NetworkEventListenerProvider as _,
@@ -67,6 +66,16 @@ async fn probe_receipts_use_the_negotiated_protocol() {
     let range = BlockRange::new(BlockNumber(10), BlockNumber(11)).unwrap();
     let expected_tip = BlockHash::new(headers[1].hash_slow().0);
 
+    // An Ethereum chain with Amsterdam scheduled negotiates eth/71; an op-stack
+    // chain, which has no access lists, stays on eth/69.
+    let mut chain = (*leani_chain::ChainRegistry::standard()
+        .get("op-mainnet")
+        .expect("op-mainnet is built in"))
+    .clone();
+    chain.execution.discv4 = false;
+    chain.execution.dns_tree = None;
+    let chain_spec = leani_chain::execution_chain_spec(&chain).unwrap();
+
     let mut peer_config =
         NetworkConfigBuilder::<EthNetworkPrimitives>::new(rng_secret_key(), Runtime::test())
             .listener_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
@@ -78,7 +87,7 @@ async fn probe_receipts_use_the_negotiated_protocol() {
                 timestamp: 112,
                 ..Head::default()
             })
-            .build_with_noop_provider(MAINNET.clone());
+            .build_with_noop_provider(chain_spec);
     peer_config.hello_message.protocols = vec![
         EthVersion::Eth69.into(),
         EthVersion::Eth70.into(),
@@ -144,7 +153,8 @@ async fn probe_receipts_use_the_negotiated_protocol() {
             }
         }
     });
-    let source = RethP2pSource::mainnet(RethP2pConfig {
+    chain.execution.bootnodes = vec![record.clone()];
+    let config = RethP2pConfig {
         minimum_peers: 1,
         preferred_peers: 1,
         body_serving_peer_target: 1,
@@ -157,8 +167,8 @@ async fn probe_receipts_use_the_negotiated_protocol() {
         retries: 1,
         persistent_retries: false,
         ..RethP2pConfig::default()
-    })
-    .unwrap();
+    };
+    let source = RethP2pSource::new(Arc::new(chain), config).unwrap();
     let probe = source.probe_fixed_range(
         range,
         Some(expected_tip),

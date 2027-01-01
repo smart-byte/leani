@@ -586,7 +586,7 @@ pub fn ethereum_mainnet() -> Arc<Chain> {
 /// Returns an error for a chain without a built-in execution spec.
 pub fn ethereum_chain_spec(chain: &Chain) -> Result<Arc<reth_chainspec::ChainSpec>, ChainError> {
     let spec = match (chain.family, chain.chain_id) {
-        (Family::Ethereum, 1) => reth_chainspec::MAINNET.clone(),
+        (Family::Ethereum, 1) => mainnet_chain_spec(),
         (Family::Ethereum, 11_155_111) => reth_chainspec::SEPOLIA.clone(),
         (Family::Ethereum, 560_048) => reth_chainspec::HOODI.clone(),
         _ => {
@@ -603,6 +603,24 @@ pub fn ethereum_chain_spec(chain: &Chain) -> Result<Arc<reth_chainspec::ChainSpe
         )));
     }
     Ok(spec)
+}
+
+/// Reth's Mainnet spec with Glamsterdam, which the Reth release this workspace
+/// builds on does not schedule.
+fn mainnet_chain_spec() -> Arc<reth_chainspec::ChainSpec> {
+    use reth_chainspec::{ChainSpec, EthereumHardfork, ForkCondition};
+
+    /// 2027-01-26 14:40:23 UTC, the start of epoch 505,600.
+    const AMSTERDAM_TIMESTAMP: u64 = 1_800_974_423;
+    static SPEC: LazyLock<Arc<ChainSpec>> = LazyLock::new(|| {
+        let mut spec = ChainSpec::clone(&reth_chainspec::MAINNET);
+        spec.hardforks.insert(
+            EthereumHardfork::Amsterdam,
+            ForkCondition::Timestamp(AMSTERDAM_TIMESTAMP),
+        );
+        Arc::new(spec)
+    });
+    SPEC.clone()
 }
 
 /// The execution chain spec a chain's peers handshake with: genesis, fork
