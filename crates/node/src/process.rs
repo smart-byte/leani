@@ -1,6 +1,7 @@
 //! Process-wide diagnostics, structured logging, cancellation, and exit policy.
 
 mod archive;
+mod archive_anchor;
 mod archive_lists;
 mod archive_tail;
 mod backfill;
@@ -4289,6 +4290,7 @@ async fn mainnet_e2e(
             handles.network_telemetry.clone(),
             leani_finality_beacon_api::CheckpointOrigin::Operator,
             readiness.finality_anchor_write_failures(),
+            None,
             &cancellation,
         )?);
         let verified = follower.anchors();
@@ -6188,7 +6190,8 @@ struct Listeners {
 }
 
 /// Warn when the anchor a restart would bootstrap from expires within three
-/// days: after that, startup needs a refreshed `finality.checkpoint`.
+/// days: after that, startup needs a refreshed `finality.checkpoint`, or an
+/// archive to take a newer one from.
 fn finality_anchor_warnings(config: &Config, now: SystemTime) -> Vec<String> {
     use leani_finality_beacon_api::{
         DEFAULT_MAX_CHECKPOINT_AGE, FINALITY_ANCHOR_FILE, parse_checkpoint_root,
@@ -6249,11 +6252,16 @@ fn finality_anchor_warnings(config: &Config, now: SystemTime) -> Vec<String> {
         .saturating_add(DEFAULT_MAX_CHECKPOINT_AGE.as_secs());
     let now = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     if expires <= now {
+        let startup = if config.archive.is_some() {
+            "startup takes a newer one from the archive"
+        } else {
+            "startup fails until finality.checkpoint is refreshed"
+        };
         warnings.push(format!(
-            "{anchor} expired {} hours ago; startup fails until finality.checkpoint is refreshed",
+            "{anchor} expired {} hours ago; {startup}",
             (now - expires) / 3_600
         ));
-    } else if expires - now <= WARNING_WINDOW.as_secs() {
+    } else if config.archive.is_none() && expires - now <= WARNING_WINDOW.as_secs() {
         warnings.push(format!(
             "{anchor} expires in {} hours; a later restart needs a refreshed finality.checkpoint",
             (expires - now) / 3_600
@@ -7748,6 +7756,7 @@ async fn serve_config(
                 network_telemetry.clone(),
                 leani_finality_beacon_api::CheckpointOrigin::Operator,
                 readiness.finality_anchor_write_failures(),
+                archive.clone(),
                 &cancellation,
             )
             .map(Arc::new)
@@ -8990,6 +8999,7 @@ pub(crate) fn spawn_embedded_network_runtime(
         network_telemetry.clone(),
         checkpoint_origin,
         readiness.finality_anchor_write_failures(),
+        None,
         &cancellation,
     )?);
     let execution_source = follower.execution().clone();
@@ -13309,8 +13319,8 @@ mod tests {
         let checkpoint_time = MAINNET_GENESIS_TIME + checkpoint_slot * 12;
         let at = |seconds: u64| UNIX_EPOCH + Duration::from_secs(seconds);
 
-        assert!(finality_anchor_warnings(&config, at(checkpoint_time + 10 * DAY)).is_empty());
-        let warnings = finality_anchor_warnings(&config, at(checkpoint_time + 12 * DAY));
+        assert!(finality_anchor_warnings(&config, at(checkpoint_time + DAY)).is_empty());
+        let warnings = finality_anchor_warnings(&config, at(checkpoint_time + 3 * DAY));
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
             warnings[0].contains("configured checkpoint"),
@@ -13333,12 +13343,22 @@ mod tests {
             },
         )
         .expect("persist anchor");
-        assert!(finality_anchor_warnings(&config, at(checkpoint_time + 12 * DAY)).is_empty());
-        let warnings = finality_anchor_warnings(&config, at(checkpoint_time + 22 * DAY));
+        assert!(finality_anchor_warnings(&config, at(checkpoint_time + 11 * DAY)).is_empty());
+        let warnings = finality_anchor_warnings(&config, at(checkpoint_time + 13 * DAY));
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("persisted"), "{warnings:?}");
         let expired = finality_anchor_warnings(&config, at(checkpoint_time + 30 * DAY));
-        assert!(expired[0].contains("expired"), "{expired:?}");
+        assert!(expired[0].contains("startup fails"), "{expired:?}");
+
+        // An archive names a newer anchor by itself.
+        config.archive =
+            Some(toml::from_str(r#"corpus = "corpus""#).expect("archive configuration"));
+        assert!(finality_anchor_warnings(&config, at(checkpoint_time + 13 * DAY)).is_empty());
+        let expired = finality_anchor_warnings(&config, at(checkpoint_time + 30 * DAY));
+        assert!(
+            expired[0].contains("expired") && expired[0].contains("the archive"),
+            "{expired:?}"
+        );
 
         config.finality.kind = crate::config::FinalitySourceKind::Disabled;
         assert!(finality_anchor_warnings(&config, at(checkpoint_time + 30 * DAY)).is_empty());

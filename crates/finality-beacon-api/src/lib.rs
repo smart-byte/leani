@@ -81,7 +81,9 @@ const SLOTS_PER_EPOCH: u64 = 32;
 const CLOCK_SKEW_SLOTS: u64 = 1;
 /// How long a poll waits after the first verified endpoint for the others.
 const AGREEMENT_GRACE: Duration = Duration::from_secs(2);
-pub const DEFAULT_MAX_CHECKPOINT_AGE: Duration = Duration::from_hours(336);
+/// Oldest checkpoint a light client starts from: two days inside the
+/// weak-subjectivity period from Gloas on, about seven days (EIP-8061).
+pub const DEFAULT_MAX_CHECKPOINT_AGE: Duration = Duration::from_hours(5 * 24);
 /// Members of the Ethereum mainnet sync committee.
 const SYNC_COMMITTEE_SIZE: u64 = 512;
 /// Sync-committee signatures an optimistic update needs before its attested
@@ -1462,7 +1464,14 @@ async fn get_json<T: DeserializeOwned>(
     })
 }
 
-fn verify_checkpoint_age(
+/// Check that a light client may start from the beacon block at `slot`: that
+/// it is at most `max_age` old at `now`.
+///
+/// # Errors
+///
+/// Returns [`BeaconApiError::CheckpointTooOld`] for an older one, and an error
+/// for a time that does not fit the clock.
+pub fn verify_checkpoint_age(
     network: &BeaconNetwork,
     slot: u64,
     max_age: Duration,
@@ -1872,6 +1881,8 @@ mod tests {
     const UNSERVED_ROOT: [u8; 32] = [0x11; 32];
     const SLOTS_PER_PERIOD: u64 = 8_192;
     const DAY: u64 = 86_400;
+    /// The fixtures span more days than the default age limit accepts.
+    const FIXTURE_MAX_AGE: Duration = Duration::from_hours(14 * 24);
     const BOOTSTRAP_JSON: &str = include_str!("../tests/fixtures/helios/bootstrap.json");
     const UPDATES_JSON: &str = include_str!("../tests/fixtures/helios/updates.json");
     const FINALITY_JSON: &str = include_str!("../tests/fixtures/helios/finality.json");
@@ -2103,6 +2114,7 @@ mod tests {
                 .collect(),
         );
         config.anchor = anchor;
+        config.max_checkpoint_age = FIXTURE_MAX_AGE;
         VerifiedBeaconApi::with_transport(config, transport.clone(), clock).expect("source")
     }
 
@@ -2781,7 +2793,7 @@ mod tests {
         let newer = checkpoint([0xdd; 32], Some(slot + 64), LocallyVerified);
         assert_eq!(resolve(newer, now), StartAnchor::configured(newer));
         // Past the age limit.
-        let expired = UNIX_EPOCH + Duration::from_secs(slot_time(slot) + 15 * DAY);
+        let expired = UNIX_EPOCH + Duration::from_secs(slot_time(slot) + 6 * DAY);
         let lineage = checkpoint([0xcc; 32], Some(slot - 64), Operator);
         assert_eq!(resolve(lineage, expired), StartAnchor::configured(lineage));
         // Without an anchor file.
@@ -2962,7 +2974,7 @@ mod tests {
             &mainnet(),
             BOOTSTRAP_ROOT.into(),
             &bootstrap.data,
-            DEFAULT_MAX_CHECKPOINT_AGE,
+            FIXTURE_MAX_AGE,
             now,
         )
         .expect("verified bootstrap");

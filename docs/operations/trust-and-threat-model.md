@@ -68,6 +68,12 @@ the corpus comes from; see [archive mode](/docs/guides/archive-mode/).
   against the chain: the signature shows who published them, not that they are
   right. From Amsterdam on, the replay that writes the corpus checks each
   block's access list hash against its header.
+- The light client checks the chain's head without the archive while its
+  checkpoint, or the newest anchor it verified, is at most 5 days old. Past
+  that, a node with an `[archive]` starts it from the beacon block the archive
+  names, so whoever vouches for the archive then vouches for the chain the node
+  follows too. Set a fresh `finality.checkpoint` before such a start to keep
+  the two apart.
 - With `rpc.state_from_peers`, which is on when `[archive]` is set unless it is
   set to `false`, recent state comes from execution P2P peers, with proofs
   checked against the verified state root. The peers learn the hashed addresses

@@ -51,7 +51,8 @@ const UNISWAP_PROCESSOR_INSTANCE: &str = "cli-uniswap-v3-prices";
 const CHECKPOINT_CACHE_MAX_AGE: Duration = Duration::from_hours(12);
 /// Largest checkpoint provider response body read.
 const MAX_CHECKPOINT_RESPONSE_BYTES: usize = 1_024 * 1_024;
-const LOCALLY_VERIFIED_CHECKPOINT_MAX_AGE: Duration = Duration::from_hours(13 * 24);
+const LOCALLY_VERIFIED_CHECKPOINT_MAX_AGE: Duration =
+    leani_finality_beacon_api::DEFAULT_MAX_CHECKPOINT_AGE.saturating_sub(Duration::from_hours(24));
 const MAINNET_SLOT_SECONDS: u64 = 12;
 const ATTESTED_UPDATE_MAX_AGE: Duration = Duration::from_secs(90);
 const FINALIZED_UPDATE_MAX_AGE: Duration = Duration::from_mins(30);
@@ -6270,7 +6271,7 @@ mod tests {
             &checkpoint,
             &options,
             false,
-            now + LOCALLY_VERIFIED_CHECKPOINT_MAX_AGE.as_secs() + 1
+            now + leani_finality_beacon_api::DEFAULT_MAX_CHECKPOINT_AGE.as_secs()
         ));
     }
 

@@ -6,6 +6,18 @@ record, and documented RPC contracts.
 
 ## [Unreleased]
 
+### Changed
+
+- The light client starts from a finality checkpoint or persisted anchor at
+  most 5 days old, down from 14 days. From Gloas on, a chain's validators can
+  change enough within about seven days that an older one no longer proves
+  which chain is canonical. A node that was stopped for longer than 5 days
+  needs a fresh `finality.checkpoint`, unless it has an `[archive]`.
+- A node with an `[archive]` whose checkpoint and persisted anchor are past
+  that limit starts its light client from the newest epoch the archive covers,
+  where startup used to fail until `finality.checkpoint` was refreshed. The
+  archive's signers then also vouch for the chain the node follows.
+
 ## [0.2.0-rc.5] - 2027-01-01
 
 ### Added
