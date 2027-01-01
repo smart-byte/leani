@@ -28,6 +28,10 @@ record, and documented RPC contracts.
 - `leani archive serve --max-response-bytes` raises or lowers the 16 MiB one
   JSON-RPC response takes, as `rpc.max_response_bytes` does in a
   configuration file.
+- The Mainnet chain entry schedules Glamsterdam: Gloas at epoch 505,600
+  (2027-01-26 14:40:23 UTC) on the consensus side and Amsterdam at the same
+  time on the execution side, as the network's configuration does. A node
+  without these dates stops following Mainnet at the fork.
 
 ### Changed
 

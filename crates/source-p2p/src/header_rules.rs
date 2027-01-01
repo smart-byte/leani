@@ -24,9 +24,8 @@ const MAX_CLOCK_SKEW_SECONDS: u64 = 2;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum HeaderVerdict {
     Valid,
-    /// The header carries fields of a fork the chain spec does not schedule,
-    /// such as Amsterdam's before its mainnet timestamp is configured. The
-    /// block waits for an attested head instead.
+    /// The header carries fields of a fork the chain spec does not schedule.
+    /// The block waits for an attested head instead.
     UnknownFork(String),
     Invalid(String),
 }
