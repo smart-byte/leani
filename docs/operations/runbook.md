@@ -567,8 +567,9 @@ timeout, up to 30 days.
 
 `finality.checkpoint`, with `finality.checkpoint_slot`, is the trust root, and
 it is needed only for the first start. That start verifies a light-client
-bootstrap for the checkpoint, which must be at most 14 days (336 hours) older
-than its slot.
+bootstrap for the checkpoint, which must be at most 5 days (120 hours) old:
+from Gloas on, the chain's validators can change enough within about seven days
+that an older one no longer proves which chain is canonical.
 
 From then on, the finality source keeps one bootstrapped light client, one per
 endpoint for `beacon_api`, and advances it with every finality update, plus
@@ -599,7 +600,7 @@ anchor instead of the configured checkpoint when both hold:
 
 - the anchor was verified from the configured checkpoint, so it is newer by
   construction; and
-- the anchor is at most 14 days old.
+- the anchor is at most 5 days old.
 
 An anchor verified from another checkpoint is never used: changing
 `finality.checkpoint` re-anchors the node on the new root, and the node logs a
@@ -616,9 +617,22 @@ configured checkpoint's own age is not checked. A missing, corrupt, or
 unreadable file, or an anchor past the limit, falls back to the configured
 checkpoint with a warning. So does a persisted anchor whose bootstrap no
 endpoint or peer serves. Startup fails only when the configured checkpoint is
-unusable too, for example because it is older than 14 days.
+unusable too, for example because it is older than 5 days.
 `leani source probe finality` and the benchmark's history probe start from
 the persisted anchor by the same rules, but never write the file.
+
+A node with an `[archive]` needs no new checkpoint for that. When the anchor it
+would start from is past the limit, it takes the newest epoch its archive
+covers: the archive's state names that epoch's beacon block (EIP-4788). The
+node writes it to `finality-anchor.json` in place of the old anchor, logs
+`the light client starts from the archive`, and verifies finality from there.
+It refuses an archive whose newest epoch is past the limit too, or that holds
+another block than the anchor the node verified last, and logs why. Before
+each further attempt it asks the archive again, so a newer release is enough
+to recover. Up to the limit the light client catches up from its own anchor,
+which takes one small update for every 27 hours. From such a start on, the
+archive's signers also vouch for the chain the node follows (see
+[archive mode](/docs/operations/trust-and-threat-model/#archive-mode)).
 
 The persisted anchor stops advancing while verified finality stalls, while the
 node is stopped, and while writing the file fails. A failed write is logged
@@ -635,7 +649,7 @@ and counted, and never fails finality itself. Watch these:
   remain;
 - `leani doctor` warns when the anchor a restart would use expires within
   three days: the persisted anchor, or the configured checkpoint if none
-  applies.
+  applies. With an `[archive]` it warns only once that anchor has expired.
 
 To refresh the trust root, take a recent finalized checkpoint root and slot
 from independent providers, set `finality.checkpoint` and
@@ -807,8 +821,8 @@ node does not know, which it logs once as
 endpoint fails with an error naming the fork, such as
 ``serves `heze` light-client data``. No peer is banned for it. Upgrade to a
 release that supports the fork before its mainnet activation. Upgraded
-within 14 days, the node resumes from its persisted finality anchor; later,
-it needs a fresh `finality.checkpoint`.
+within 5 days, the node resumes from its persisted finality anchor; later, it
+needs a fresh `finality.checkpoint` or an `[archive]`.
 
 ### Finality contradicts the followed chain
 

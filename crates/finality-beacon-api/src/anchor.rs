@@ -32,7 +32,8 @@ const FINALITY_ANCHOR_VERSION: u32 = 1;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PersistedFinalityAnchor {
     pub anchor: VerifiedFinalityAnchor,
-    /// Configured weak-subjectivity checkpoint the anchor was verified from.
+    /// Configured weak-subjectivity checkpoint the anchor was verified from,
+    /// or stands in for when an archive named it.
     pub checkpoint_root: [u8; 32],
 }
 

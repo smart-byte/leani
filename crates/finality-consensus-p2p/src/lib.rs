@@ -2756,6 +2756,8 @@ mod tests {
     const SLOTS_PER_PERIOD: u64 = 8_192;
     const SLOT_SECONDS: u64 = 12;
     const DAY: u64 = 86_400;
+    /// The fixtures span more days than the default age limit accepts.
+    const FIXTURE_MAX_AGE: Duration = Duration::from_hours(14 * 24);
     /// An earlier checkpoint root that no scripted peer serves.
     const UNSERVED_ROOT: [u8; 32] = [0x11; 32];
 
@@ -3125,6 +3127,7 @@ mod tests {
             ConsensusP2pConfig {
                 minimum_peers: 1,
                 poll_interval,
+                max_checkpoint_age: FIXTURE_MAX_AGE,
                 anchor,
                 ..ConsensusP2pConfig::new(leani_chain::ethereum_mainnet())
             },
@@ -3521,7 +3524,7 @@ mod tests {
             &MAINNET_BEACON,
             bootstrap_root(),
             &fixture_bootstrap(),
-            DEFAULT_MAX_CHECKPOINT_AGE,
+            FIXTURE_MAX_AGE,
             now,
         )
         .expect("verified bootstrap");

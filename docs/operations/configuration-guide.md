@@ -602,7 +602,7 @@ pool of execution nodes prepared to accept indexing traffic; compact and
 advanced configurations leave it unset by default.
 
 Finality checkpoints are bootstrap trust anchors, not evergreen config
-defaults. The first start needs a checkpoint at most 14 days old; later starts
+defaults. The first start needs a checkpoint at most 5 days old; later starts
 bootstrap from the newest verified anchor the node persisted (see the
 runbook's [checkpoint lifecycle](/docs/operations/runbook/#checkpoint-lifecycle)).
 Enabled finality requires a recent 32-byte checkpoint root other than all

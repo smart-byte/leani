@@ -70,7 +70,7 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: Verified finality anchor is close to its 14-day age limit
+          summary: Verified finality anchor is close to its 5-day age limit
           description: A restart can bootstrap from the newest verified anchor for less than three days. Restore verified finality, or refresh finality.checkpoint before restarting.
 
       - alert: LeaniOutboxBacklog

@@ -1,6 +1,7 @@
 //! The chain a node follows, which its processors and its archive both
 //! read: the execution P2P source and the node's verified finality. It
-//! takes nothing from either.
+//! takes nothing from either, except that the archive names the light
+//! client's start once every checkpoint the node holds is too old.
 
 use std::{
     sync::{
@@ -12,6 +13,7 @@ use std::{
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use futures::{FutureExt as _, StreamExt as _, future::BoxFuture, stream};
+use leani_archive::ArchiveHandle;
 use leani_finality_beacon_api::{
     AnchorFile, AnchorUpdate, BeaconApiConfig, CheckpointOrigin, FINALITY_ANCHOR_FILE,
     TrustedCheckpoint, VerifiedBeaconApi, VerifiedFinalityAnchor, anchor_update,
@@ -28,6 +30,7 @@ use tokio::sync::{broadcast, watch};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{info, warn};
 
+use super::archive_anchor;
 use crate::config::{Config, FinalitySourceKind};
 
 /// Events a consumer of followed finality may fall behind by before its
@@ -69,7 +72,8 @@ impl ChainFollower {
     /// Build the execution P2P source of `config` and, when it names verified
     /// finality, follow that until `cancellation`: from the checkpoint it
     /// trusts as `origin` says, persisting the anchors it verifies and
-    /// counting failed writes in `anchor_write_failures`.
+    /// counting failed writes in `anchor_write_failures`. Each probe takes a
+    /// newer start from `archive` when the one it has is too old.
     ///
     /// # Errors
     ///
@@ -79,6 +83,7 @@ impl ChainFollower {
         telemetry: NetworkTelemetry,
         origin: CheckpointOrigin,
         anchor_write_failures: Arc<AtomicU64>,
+        archive: Option<ArchiveHandle>,
         cancellation: &CancellationToken,
     ) -> Result<Self> {
         let attested_heads = AttestedHeadPublisher::new();
@@ -130,13 +135,23 @@ impl ChainFollower {
         // Whether the last probe's source is the Beacon API fallback: once
         // the source of one side stalls, the next probe asks the other first.
         let on_endpoints = Arc::new(AtomicBool::new(false));
+        let (chain, path) = (
+            config.chain_entry()?,
+            config.data_dir.join(FINALITY_ANCHOR_FILE),
+        );
         let probe = move |checkpoint, stalled: bool| {
+            let renewed = archive.clone().map(|archive| {
+                archive_anchor::renew_start(archive, chain.clone(), path.clone(), checkpoint)
+            });
             let verified = next.take().map_or_else(
                 || rebuild().and_then(|verified| verified.context("the finality kind changed")),
                 Ok,
             );
             let (fallback, on_endpoints) = (fallback.clone(), on_endpoints.clone());
             async move {
+                if let Some(renewed) = renewed {
+                    renewed.await;
+                }
                 let endpoints_first =
                     stalled && fallback.is_some() && !on_endpoints.load(Ordering::Relaxed);
                 let error = if endpoints_first {
