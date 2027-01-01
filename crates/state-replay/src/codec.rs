@@ -8,8 +8,9 @@ use evm2::{AccountInfo, bytecode::Bytecode};
 
 use crate::ReplayError;
 
-/// Blocks whose hashes `BLOCKHASH` can read.
-pub const RECENT_BLOCKS: usize = 256;
+/// Blocks whose hashes are kept: the newest, and the 256 before it that
+/// `BLOCKHASH` reads in a call at it.
+pub const RECENT_BLOCKS: usize = 257;
 /// The flag of an account record whose code hash follows the nonce; the low
 /// four bits hold the nonce's length.
 const HAS_CODE: u8 = 0x80;
@@ -188,7 +189,7 @@ mod tests {
     }
 
     #[test]
-    fn recent_hashes_cover_the_last_256_blocks() {
+    fn recent_hashes_cover_what_a_call_reads() {
         let mut head = Head {
             number: 0,
             recent: VecDeque::from([B256::repeat_byte(0)]),
@@ -199,8 +200,8 @@ mod tests {
         assert_eq!(head.number, 300);
         assert_eq!(head.recent.len(), RECENT_BLOCKS);
         assert_eq!(head.block_hash(300), Some(B256::from(U256::from(300))));
-        assert_eq!(head.block_hash(45), Some(B256::from(U256::from(45))));
-        assert_eq!(head.block_hash(44), None);
+        assert_eq!(head.block_hash(44), Some(B256::from(U256::from(44))));
+        assert_eq!(head.block_hash(43), None);
         assert_eq!(head.block_hash(301), None);
         assert_eq!(Head::decode(&head.encode()).expect("decode"), head);
         assert!(Head::decode(&[0; 8]).is_err());

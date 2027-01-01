@@ -6,6 +6,12 @@ record, and documented RPC contracts.
 
 ## [Unreleased]
 
+### Added
+
+- `leani archive generate corpus --base` goes on with an import that was
+  interrupted, where it used to start over, and reads the base on several
+  threads.
+
 ### Changed
 
 - The light client starts from a finality checkpoint or persisted anchor at

@@ -12,6 +12,7 @@ publish = false
 [dependencies]
 alloy-consensus.workspace = true
 alloy-eip7928.workspace = true
+alloy-eips.workspace = true
 alloy-primitives.workspace = true
 # Native precompiles, which the pure Rust ones match: libsecp256k1 for
 # ECRECOVER and blst for BLS and KZG. c-kzg would take over KZG and prepare
@@ -27,6 +28,10 @@ reth-evm-ethereum.workspace = true
 reth-primitives-traits.workspace = true
 snap.workspace = true
 thiserror.workspace = true
+
+[features]
+# Short chains of valid blocks for the tests of crates that read a state.
+testing = []
 
 [dev-dependencies]
 alloy-rpc-types-eth.workspace = true

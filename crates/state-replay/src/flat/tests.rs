@@ -407,69 +407,142 @@ fn a_state_closed_while_another_thread_spawns_opens_again() {
     assert_eq!(refused, 0, "opens refused by a lock this process released");
 }
 
-/// An imported base reads back from the state at its head: an account with
-/// code, one with storage only, and the code by its hash; a state that holds
-/// blocks takes no import.
+/// A base's head in an import's tests.
+fn import_head(number: u64) -> Head {
+    Head {
+        number,
+        recent: std::collections::VecDeque::from([B256::repeat_byte(9)]),
+    }
+}
+
+/// An account with a balance, code and the slots 1 and 2.
+fn fill_part(import: &Import<'_>, part: &std::ops::RangeInclusive<u8>, code: &[u8]) {
+    let mut writer = import.part(part, 1).expect("part");
+    for byte in part.clone() {
+        let address = Address::repeat_byte(byte);
+        let hash = alloy_primitives::keccak256(code);
+        let balance = U256::from(byte);
+        writer.account(&address, balance, 1, hash).expect("account");
+        for (slot, value) in [(1, 7), (2, 14), (3, 0)] {
+            writer
+                .slot(&address, &U256::from(slot), &U256::from(value))
+                .expect("slot");
+        }
+    }
+    let hash = alloy_primitives::keccak256(code);
+    if part.contains(&hash[0]) {
+        writer.code(&hash, code).expect("code");
+    }
+    writer.finish().expect("finish");
+}
+
+fn assert_filled(path: &Path, code: &[u8]) {
+    let snapshot = Snapshot::open(path).expect("snapshot");
+    assert_eq!(snapshot.head(), &import_head(7));
+    for byte in 0..=255 {
+        let address = Address::repeat_byte(byte);
+        let account = snapshot.account(&address).expect("read").expect("account");
+        assert_eq!((account.balance, account.nonce), (U256::from(byte), 1));
+        let read = snapshot.code(&account.code_hash).expect("code");
+        assert_eq!(read.original_bytes().as_ref(), code);
+        for (slot, value) in [(1, 7), (2, 14), (3, 0)] {
+            assert_eq!(
+                snapshot.storage(&address, &U256::from(slot)).expect("slot"),
+                U256::from(value)
+            );
+        }
+    }
+    drop(snapshot);
+    let state = FlatState::open(path).expect("state");
+    let reader = state.reader().expect("reader");
+    for byte in [0, 17, 255] {
+        assert_eq!(
+            reader
+                .storage_slots(Address::repeat_byte(byte))
+                .expect("slots"),
+            [1, 2].map(U256::from)
+        );
+    }
+}
+
+/// Parts filled in any order, and some after a restart, read back as one
+/// state; only an import of the same base goes on with what is there, and
+/// none ends before its last part or starts on a state that holds blocks.
 #[test]
-fn an_imported_base_reads_back_at_its_head() {
+fn an_interrupted_import_goes_on_with_the_parts_it_lacks() {
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("state");
     let code = [0x60_u8, 0x01, 0x60, 0x00];
-    let hash = alloy_primitives::keccak256(code);
-    let (deployed, holder) = (Address::repeat_byte(0x11), Address::repeat_byte(0x22));
-    let head = Head {
-        number: 8_191,
-        recent: std::collections::VecDeque::from([B256::repeat_byte(9)]),
-    };
-    {
+    let filled = {
         let state = FlatState::open(&path).expect("state");
-        let mut import = state.import(head.clone()).expect("import");
-        import.code(&hash, &code).expect("code");
-        import
-            .account(&deployed, U256::from(5), 1, hash)
-            .expect("account");
-        import
-            .slot(&deployed, &U256::from(1), &U256::from(7))
-            .expect("slot");
-        import
-            .account(&holder, U256::ZERO, 0, alloy_primitives::KECCAK256_EMPTY)
-            .expect("storage-only account");
-        import
-            .slot(&holder, &U256::from(2), &U256::from(3))
-            .expect("slot");
-        assert_eq!(import.finish().expect("finish"), head);
-        assert!(
-            state.import(head.clone()).is_err(),
-            "a state with blocks takes no import"
+        let import = state.import(import_head(7)).expect("import");
+        let parts = import.parts();
+        assert_eq!(
+            parts.iter().cloned().flatten().collect::<Vec<_>>(),
+            (0..=255).collect::<Vec<_>>()
         );
-    }
-    let snapshot = Snapshot::open(&path).expect("snapshot");
-    assert_eq!(snapshot.head().number, 8_191);
-    let account = snapshot.account(&deployed).expect("read").expect("account");
-    assert_eq!(
-        (account.balance, account.nonce, account.code_hash),
-        (U256::from(5), 1, hash)
-    );
-    assert_eq!(
-        snapshot.storage(&deployed, &U256::from(1)).expect("slot"),
-        U256::from(7)
-    );
+        for part in parts[30..].iter().rev() {
+            fill_part(&import, part, &code);
+        }
+        // Lost: its writer ends before the part does.
+        let mut lost = import.part(&parts[3], 1).expect("part");
+        let address = Address::repeat_byte(*parts[3].start());
+        lost.account(&address, U256::from(99), 9, KECCAK256_EMPTY)
+            .expect("account");
+        assert_eq!(import.parts(), parts[..30]);
+        assert!(import.finish().is_err(), "parts are missing");
+        parts[30..].to_vec()
+    };
+    let state = FlatState::open(&path).expect("state");
     assert!(
-        snapshot.account(&holder).expect("read").is_some(),
-        "a storage-only account exists"
+        state.import(import_head(8)).is_err(),
+        "what another base left is no start"
     );
-    assert_eq!(
-        snapshot.storage(&holder, &U256::from(2)).expect("slot"),
-        U256::from(3)
+    let import = state.import(import_head(7)).expect("import");
+    let parts = import.parts();
+    assert_eq!(parts.len() + filled.len(), 64);
+    for part in &parts {
+        assert!(!filled.contains(part));
+        fill_part(&import, part, &code);
+    }
+    assert_eq!(import.finish().expect("finish"), import_head(7));
+    // Interrupted before its caller moved the state into place.
+    let import = state.import(import_head(7)).expect("import");
+    assert_eq!(import.parts(), []);
+    import.finish().expect("finish");
+    assert!(
+        state.import(import_head(8)).is_err(),
+        "a state with blocks takes no import"
     );
-    assert_eq!(
-        snapshot
-            .code(&hash)
-            .expect("code")
-            .original_bytes()
-            .as_ref(),
-        &code
+    assert_eq!(state.imported(), Some(import_head(7)));
+    fs::remove_file(path.join(IMPORT)).expect("mark");
+    assert_eq!(state.imported(), None);
+    assert!(
+        state.import(import_head(7)).is_err(),
+        "what was not written part by part may lack keys of any"
     );
+    drop(state);
+    assert_filled(&path, &code);
+}
+
+/// A key of another part, or one before the last, is refused: a reader would
+/// not find it.
+#[test]
+fn a_part_takes_only_its_own_keys_in_order() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let state = FlatState::open(&directory.path().join("state")).expect("state");
+    let import = state.import(import_head(7)).expect("import");
+    let parts = import.parts();
+    let mut part = import.part(&parts[1], 1).expect("part");
+    let [before, low, high] = [3, 4, 5].map(Address::repeat_byte);
+    let (one, two) = (U256::from(1), U256::from(2));
+    assert!(part.account(&before, one, 1, KECCAK256_EMPTY).is_err());
+    assert!(part.slot(&before, &one, &one).is_err());
+    part.account(&high, one, 1, KECCAK256_EMPTY)
+        .expect("account");
+    assert!(part.account(&low, one, 1, KECCAK256_EMPTY).is_err());
+    part.slot(&high, &two, &one).expect("slot");
+    assert!(part.slot(&high, &one, &one).is_err());
 }
 
 /// A pending commit is what readers of the state read at once, but the

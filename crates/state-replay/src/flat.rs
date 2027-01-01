@@ -16,15 +16,19 @@ mod tests;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs::{self, File, OpenOptions},
     io::Write,
+    ops::{Bound, RangeInclusive},
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
-use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
+use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256, keccak256};
 use evm2::{
     AccountInfo,
     block::bundle_state::{BundleState, OriginalValuesKnown},
@@ -38,6 +42,7 @@ use self::run::{Lookup, Merged, RangeCursor, Run, RunWriter, key_hash, merge_run
 use crate::{
     ReplayError,
     codec::{Head, compress_code, decode_account, decode_word, decompress_code, encode_account},
+    head::HotBlock,
 };
 
 const ACCOUNT: u8 = 0;
@@ -144,6 +149,9 @@ impl Inner {
 
 #[derive(Clone, Debug)]
 struct Version {
+    /// Blocks the state does not hold yet, newest first: none in the version
+    /// the state itself is at, only in those [`StateReader::over`] makes.
+    layers: Vec<Arc<Layer>>,
     /// Newest first.
     deltas: Vec<Delta>,
     /// One run or none per key range.
@@ -159,6 +167,62 @@ impl Version {
         }
         version
     }
+}
+
+/// What one block changed, in memory: what a run of that block alone would
+/// hold.
+#[derive(Debug)]
+pub(crate) struct Layer {
+    entries: HashMap<Vec<u8>, Option<Vec<u8>>>,
+    wipes: HashSet<[u8; 20]>,
+}
+
+impl Layer {
+    /// The changes of the plain state `bundle` reaches.
+    pub(crate) fn of(bundle: &BundleState) -> Result<Self, ReplayError> {
+        let (entries, wipes) = plain_entries(bundle)?;
+        Ok(Self {
+            entries: entries.into_iter().collect(),
+            wipes: wipes.into_iter().collect(),
+        })
+    }
+
+    /// Whether the block took an account's storage with the account.
+    pub(crate) fn destroys(&self) -> bool {
+        !self.wipes.is_empty()
+    }
+
+    /// Every account and slot the block changed, with what it left there.
+    pub(crate) fn changes(&self) -> impl Iterator<Item = Result<StateKey, ReplayError>> {
+        self.entries.iter().filter_map(|(key, value)| {
+            let address = || Address::from_slice(&key[1..21]);
+            match key[0] {
+                ACCOUNT => Some(
+                    decode_account_at(value.as_deref())
+                        .map(|account| StateKey::Account(address(), account)),
+                ),
+                STORAGE => Some(decode_slot(value.as_deref()).map(|value| {
+                    StateKey::Slot(address(), U256::from_be_slice(&key[21..]), value)
+                })),
+                _ => None,
+            }
+        })
+    }
+}
+
+/// A key of the state with its value.
+pub(crate) enum StateKey {
+    Account(Address, Option<AccountInfo>),
+    Slot(Address, U256, U256),
+}
+
+fn decode_account_at(value: Option<&[u8]>) -> Result<Option<AccountInfo>, ReplayError> {
+    value.map(decode_account).transpose()
+}
+
+/// A slot without an entry holds zero.
+fn decode_slot(value: Option<&[u8]>) -> Result<U256, ReplayError> {
+    value.map_or(Ok(U256::ZERO), |value| decode_word(value, "storage value"))
 }
 
 #[derive(Clone, Debug)]
@@ -336,24 +400,54 @@ impl FlatState {
         Ok(head)
     }
 
+    /// The head of a state that an import fills or filled, `None` for
+    /// another's.
+    #[must_use]
+    pub fn imported(&self) -> Option<Head> {
+        let path = self.shared.path.join(IMPORT);
+        self.head().filter(|_| path.exists())
+    }
+
     /// Start filling this empty state with what a base holds, to end at
-    /// `head`: entries go to disk in batches, the head with each, so the
-    /// caller fills a state no reader opens until [`Import::finish`].
+    /// `head`, a part at a time: the head goes to disk with the first part, so
+    /// the caller fills a state no reader opens until [`Import::finish`]. An
+    /// import to the same head that was interrupted goes on with the parts it
+    /// lacks, and one that finished lacks none.
     ///
     /// # Errors
     ///
-    /// Returns an error when the state already holds blocks.
+    /// Returns an error when the state holds another block, and when it cannot
+    /// be written.
     pub fn import(&self, head: Head) -> Result<Import<'_>, ReplayError> {
-        if self.head().is_some() {
-            return Err(ReplayError::Corrupt(
-                "the state already holds blocks".to_owned(),
-            ));
+        match self.head() {
+            None => fs::write(self.shared.path.join(IMPORT), [])?,
+            Some(_) if self.imported().as_ref() == Some(&head) => {}
+            Some(_) => {
+                return Err(ReplayError::Corrupt(
+                    "the state already holds blocks".to_owned(),
+                ));
+            }
         }
+        let version = self.shared.lock().version.clone();
+        let filled = (version.base.iter().enumerate())
+            .filter(|(_, base)| base.is_some())
+            .fold(0, |filled, (partition, _)| filled | 1 << partition);
         Ok(Import {
             state: self,
             head,
-            entries: Vec::new(),
+            filled: AtomicU64::new(filled),
         })
+    }
+
+    /// Start taking what final blocks after this state's head left, for
+    /// [`Changes::write`] to write at once.
+    #[must_use]
+    pub(crate) fn changes(&self) -> Changes<'_> {
+        Changes {
+            state: self,
+            entries: Vec::new(),
+            accounts: Vec::new(),
+        }
     }
 
     /// A consistent view of the state as of its head.
@@ -375,9 +469,10 @@ impl FlatState {
         };
         Ok(StateReader {
             version,
-            head: RefCell::new(head),
+            head: RefCell::new(Arc::new(head)),
             lookups: Cell::new(0),
             looking: Cell::new(Duration::ZERO),
+            hot: None,
         })
     }
 
@@ -393,6 +488,48 @@ impl FlatState {
     pub fn commit(&self, bundle: &BundleState, head: &Head) -> Result<(), ReplayError> {
         let (entries, wipes) = plain_entries(bundle)?;
         self.shared.write_commit(entries, wipes, head)
+    }
+
+    /// Write what `layers`, oldest first, leave together as
+    /// [`FlatState::commit`] writes a bundle.
+    ///
+    /// # Errors
+    ///
+    /// As [`FlatState::commit`].
+    pub(crate) fn commit_layers(
+        &self,
+        layers: &[Arc<Layer>],
+        head: &Head,
+    ) -> Result<(), ReplayError> {
+        let mut entries = BTreeMap::<&[u8], &Option<Vec<u8>>>::new();
+        let mut wipes = HashSet::new();
+        for layer in layers {
+            for address in &layer.wipes {
+                let low = storage_key(&Address::from(*address), &U256::ZERO);
+                let high = storage_key(&Address::from(*address), &U256::MAX);
+                let slots = (
+                    Bound::Included(low.as_slice()),
+                    Bound::Included(high.as_slice()),
+                );
+                let gone: Vec<&[u8]> = entries
+                    .range::<[u8], _>(slots)
+                    .map(|(key, _)| *key)
+                    .collect();
+                for key in gone {
+                    entries.remove(key);
+                }
+                wipes.insert(*address);
+            }
+            for (key, value) in &layer.entries {
+                entries.insert(key, value);
+            }
+        }
+        let entries = entries
+            .into_iter()
+            .map(|(key, value)| (key.to_vec(), value.clone()))
+            .collect();
+        self.shared
+            .write_commit(entries, wipes.into_iter().collect(), head)
     }
 
     /// Write `bundle` as [`FlatState::commit`] does, for readers to read at
@@ -858,6 +995,15 @@ impl Shared {
 impl Version {
     /// The newest value of `key`, or `None` where it is absent or deleted.
     fn newest(&self, key: &[u8]) -> Result<Option<Vec<u8>>, ReplayError> {
+        let owner = slot_owner(key);
+        for layer in &self.layers {
+            if let Some(value) = layer.entries.get(key) {
+                return Ok(value.clone());
+            }
+            if owner.is_some_and(|owner| layer.wipes.contains(&owner)) {
+                return Ok(None);
+            }
+        }
         newest_in(
             self.deltas.iter().map(|delta| &delta.run),
             self.base[partition(key)].as_ref(),
@@ -888,9 +1034,7 @@ fn newest_in<'a>(
     key: &[u8],
 ) -> Result<Option<Vec<u8>>, ReplayError> {
     let hash = key_hash(key);
-    let address: Option<[u8; 20]> = (key[0] == STORAGE)
-        .then(|| key[1..21].try_into().ok())
-        .flatten();
+    let address = slot_owner(key);
     for run in deltas {
         match run.get(key, hash)? {
             Lookup::Value(value) => return Ok(Some(value)),
@@ -908,6 +1052,13 @@ fn newest_in<'a>(
         }),
         None => Ok(None),
     }
+}
+
+/// The account a storage key's slot belongs to, `None` for another key.
+fn slot_owner(key: &[u8]) -> Option<[u8; 20]> {
+    (key[0] == STORAGE)
+        .then(|| key[1..21].try_into().ok())
+        .flatten()
 }
 
 fn next_id(inner: &mut Inner) -> u64 {
@@ -959,9 +1110,11 @@ fn backlogged(version: &Version) -> bool {
 pub struct StateReader {
     version: Arc<Version>,
     /// The batch's last block, whose recent hashes `BLOCKHASH` reads.
-    head: RefCell<Head>,
+    head: RefCell<Arc<Head>>,
     lookups: Cell<u64>,
     looking: Cell<Duration>,
+    /// Asked before the runs.
+    hot: Option<HotBlock>,
 }
 
 /// The runs of one state: what every [`StateReader`] of a batch reads.
@@ -971,20 +1124,56 @@ pub(crate) struct View(Arc<Version>);
 impl View {
     /// A reader of these runs whose `BLOCKHASH` reads `head`'s recent
     /// hashes, and which counts its own lookups.
-    pub(crate) fn reader(&self, head: Head) -> StateReader {
+    pub(crate) fn reader(&self, head: impl Into<Arc<Head>>) -> StateReader {
         StateReader {
             version: self.0.clone(),
-            head: RefCell::new(head),
+            head: RefCell::new(head.into()),
             lookups: Cell::new(0),
             looking: Cell::new(Duration::ZERO),
+            hot: None,
         }
     }
 }
 
 impl StateReader {
+    /// A reader of this one's runs under `layers`, newest first: the state
+    /// after the newest of them, whose block is `head`.
+    pub(crate) fn over(&self, layers: Vec<Arc<Layer>>, head: Head) -> Self {
+        let version = Version {
+            layers,
+            ..(*self.version).clone()
+        };
+        View(Arc::new(version)).reader(head)
+    }
+
+    /// This reader, asking what `hot` keeps of its block first.
+    pub(crate) fn with_hot(mut self, hot: HotBlock) -> Self {
+        self.hot = Some(hot);
+        self
+    }
+
     #[must_use]
     pub fn head(&self) -> Head {
-        self.head.borrow().clone()
+        Head::clone(&self.head.borrow())
+    }
+
+    /// The account when memory holds it, which no read of the disk then
+    /// waits for, and the default one when it holds that none exists; `None`
+    /// says nothing about the account.
+    #[must_use]
+    pub fn kept_account(&self, address: &Address) -> Option<AccountInfo> {
+        Some(
+            self.hot
+                .as_ref()?
+                .kept_account(address)?
+                .unwrap_or_default(),
+        )
+    }
+
+    /// The slot's value when memory holds it, as [`Self::kept_account`].
+    #[must_use]
+    pub fn kept_slot(&self, address: &Address, slot: &U256) -> Option<U256> {
+        self.hot.as_ref()?.kept_slot(address, slot)
     }
 
     /// The runs this reader reads, for readers on other threads.
@@ -1000,7 +1189,7 @@ impl StateReader {
 
     /// Record that the batch executed `hash`, the head's child.
     pub fn advance(&self, hash: B256) {
-        self.head.borrow_mut().advance(hash);
+        Arc::make_mut(&mut self.head.borrow_mut()).advance(hash);
     }
 
     /// Every slot of `address` with a non-zero value, in slot order.
@@ -1012,6 +1201,19 @@ impl StateReader {
         let low = storage_key(&address, &U256::ZERO);
         let high = storage_key(&address, &U256::MAX);
         let mut seen = BTreeMap::new();
+        let address = address.into_array();
+        let mut wiped = false;
+        for layer in &self.version.layers {
+            for (key, value) in &layer.entries {
+                if slot_owner(key) == Some(address) {
+                    seen.entry(key[21..].to_vec()).or_insert(value.is_some());
+                }
+            }
+            wiped = layer.wipes.contains(&address);
+            if wiped {
+                break;
+            }
+        }
         let mut visit = |run: &Arc<Run>| -> Result<(), ReplayError> {
             let mut cursor = RangeCursor::new(run.clone(), low.clone(), None);
             while let Some((key, value)) = cursor.next()? {
@@ -1022,14 +1224,12 @@ impl StateReader {
             }
             Ok(())
         };
-        let address = address.into_array();
-        let mut wiped = false;
         for delta in &self.version.deltas {
-            visit(&delta.run)?;
-            if delta.run.wipes(&address) {
-                wiped = true;
+            if wiped {
                 break;
             }
+            visit(&delta.run)?;
+            wiped = delta.run.wipes(&address);
         }
         if !wiped && let Some(base) = &self.version.base[partition(&low)] {
             visit(base)?;
@@ -1054,24 +1254,35 @@ impl DatabaseRef for StateReader {
     type Error = ReplayError;
 
     fn get_account(&self, address: &Address) -> Result<Option<AccountInfo>, ReplayError> {
-        self.lookup(&account_key(address))?
-            .map(|bytes| decode_account(&bytes))
-            .transpose()
+        let read = || decode_account_at(self.lookup(&account_key(address))?.as_deref());
+        match &self.hot {
+            Some(hot) => hot.account(*address, read),
+            None => read(),
+        }
     }
 
     fn get_code_by_hash(&self, code_hash: &B256) -> Result<Bytecode, ReplayError> {
         if *code_hash == KECCAK256_EMPTY {
             return Ok(Bytecode::default());
         }
-        let compressed = self
-            .lookup(&code_key(code_hash))?
-            .ok_or_else(|| ReplayError::Corrupt(format!("code {code_hash} is missing")))?;
-        decompress_code(&compressed, *code_hash)
+        let read = || {
+            let compressed = self
+                .lookup(&code_key(code_hash))?
+                .ok_or_else(|| ReplayError::Corrupt(format!("code {code_hash} is missing")))?;
+            decompress_code(&compressed, *code_hash)
+        };
+        match &self.hot {
+            Some(hot) => hot.code(*code_hash, read),
+            None => read(),
+        }
     }
 
     fn get_storage(&self, address: &Address, index: &Word) -> Result<Word, ReplayError> {
-        self.lookup(&storage_key(address, index))?
-            .map_or(Ok(U256::ZERO), |value| decode_word(&value, "storage value"))
+        let read = || decode_slot(self.lookup(&storage_key(address, index))?.as_deref());
+        match &self.hot {
+            Some(hot) => hot.slot(*address, *index, read),
+            None => read(),
+        }
     }
 
     fn get_block_hash(&self, number: &Word) -> Result<B256, ReplayError> {
@@ -1161,7 +1372,11 @@ impl Manifest {
                 })
             })
             .collect::<Result<Vec<_>, ReplayError>>()?;
-        Ok(Version { deltas, base })
+        Ok(Version {
+            layers: Vec::new(),
+            deltas,
+            base,
+        })
     }
 }
 
@@ -1248,35 +1463,102 @@ fn sync_directory(directory: &Path) -> Result<(), ReplayError> {
     Ok(File::open(directory)?.sync_all()?)
 }
 
-/// Entries an import holds before it writes them as a run.
-const IMPORT_BATCH: usize = 4 << 20;
+/// A file in a state that an import fills or filled part by part. Without it,
+/// a part there may lack keys.
+const IMPORT: &str = "IMPORT";
 
-/// A base's codes, accounts and slots going into an empty state.
+/// A base's accounts, slots and codes going into an empty state.
 #[derive(Debug)]
 pub struct Import<'a> {
     state: &'a FlatState,
     head: Head,
-    entries: Vec<Entry>,
+    /// A bit for each part that is written.
+    filled: AtomicU64,
 }
 
 impl Import<'_> {
-    /// The code that hashes to `hash`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when a batch cannot be written.
-    pub fn code(&mut self, hash: &B256, code: &[u8]) -> Result<(), ReplayError> {
-        self.entries
-            .push((code_key(hash), Some(compress_code(code)?)));
-        self.flush_full()
+    /// The parts to fill, in any order and on any thread: each is the accounts
+    /// whose address, and the codes whose hash, starts with one of these bytes.
+    #[must_use]
+    pub fn parts(&self) -> Vec<RangeInclusive<u8>> {
+        let filled = self.filled.load(Ordering::Acquire);
+        (0..PARTITIONS)
+            .filter(|partition| filled & 1 << partition == 0)
+            .filter_map(|partition| {
+                let bytes = 256 / PARTITIONS;
+                let low = u8::try_from(partition * bytes).ok()?;
+                Some(low..=low + u8::try_from(bytes - 1).ok()?)
+            })
+            .collect()
     }
 
-    /// An account's fields: every account a base holds has one, storage
-    /// only or empty ones too, so execution finds the account.
+    /// Start writing `part`, one of [`Self::parts`], which holds about `keys`
+    /// accounts, slots and codes.
     ///
     /// # Errors
     ///
-    /// Returns an error when a batch cannot be written.
+    /// Returns an error when its files cannot be created.
+    pub fn part(
+        &self,
+        part: &RangeInclusive<u8>,
+        keys: u64,
+    ) -> Result<ImportPart<'_>, ReplayError> {
+        let shared = &self.state.shared;
+        let [accounts, rest] = {
+            let mut inner = shared.lock();
+            [(); 2].map(|()| next_id(&mut inner))
+        };
+        Ok(ImportPart {
+            import: self,
+            partition: partition(&[ACCOUNT, *part.start()]),
+            accounts: RunWriter::create(&shared.path, accounts, keys)?,
+            rest: RunWriter::create(&shared.path, rest, keys)?,
+        })
+    }
+
+    /// The state holds the base at its head, every part written.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a part is missing or the state cannot be written.
+    pub fn finish(self) -> Result<Head, ReplayError> {
+        if !self.parts().is_empty() {
+            return Err(ReplayError::Corrupt(
+                "an import ended before its last part".to_owned(),
+            ));
+        }
+        self.state.shared.install_run(None, &self.head)?;
+        Ok(self.head)
+    }
+}
+
+/// One part of an [`Import`]: its accounts and their slots in order, then its
+/// codes by hash. Accounts and the rest are written side by side, as a run
+/// holds every account before the first slot.
+#[derive(Debug)]
+pub struct ImportPart<'a> {
+    import: &'a Import<'a>,
+    partition: usize,
+    accounts: RunWriter,
+    rest: RunWriter,
+}
+
+impl ImportPart<'_> {
+    fn check(&self, key: &[u8]) -> Result<(), ReplayError> {
+        if partition(key) == self.partition {
+            return Ok(());
+        }
+        Err(ReplayError::Corrupt(
+            "an import's key belongs to another part".to_owned(),
+        ))
+    }
+
+    /// An account's fields: every account a base holds has one, storage only
+    /// or empty ones too, so execution finds the account.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the account is out of order or cannot be written.
     pub fn account(
         &mut self,
         address: &Address,
@@ -1290,51 +1572,173 @@ impl Import<'_> {
             code_hash,
             ..AccountInfo::default()
         };
-        self.entries
-            .push((account_key(address), Some(encode_account(&info))));
-        self.flush_full()
+        let key = account_key(address);
+        self.check(&key)?;
+        self.accounts.add(&key, Some(&encode_account(&info)))
     }
 
     /// A slot's value; zero ones are left out, as the state holds them.
     ///
     /// # Errors
     ///
-    /// Returns an error when a batch cannot be written.
+    /// Returns an error when the slot is out of order or cannot be written.
     pub fn slot(
         &mut self,
         address: &Address,
         slot: &U256,
         value: &U256,
     ) -> Result<(), ReplayError> {
-        if !value.is_zero() {
-            self.entries.push((
-                storage_key(address, slot),
-                Some(value.to_be_bytes_trimmed_vec()),
-            ));
+        if value.is_zero() {
+            return Ok(());
         }
-        self.flush_full()
+        let key = storage_key(address, slot);
+        self.check(&key)?;
+        self.rest
+            .add(&key, Some(value.to_be_bytes_trimmed_vec().as_slice()))
     }
 
-    fn flush_full(&mut self) -> Result<(), ReplayError> {
-        if self.entries.len() >= IMPORT_BATCH {
-            self.state.shared.write_commit(
-                std::mem::take(&mut self.entries),
-                Vec::new(),
-                &self.head,
-            )?;
+    /// The code that hashes to `hash`, after the part's last slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the code is out of order or cannot be written.
+    pub fn code(&mut self, hash: &B256, code: &[u8]) -> Result<(), ReplayError> {
+        let key = code_key(hash);
+        self.check(&key)?;
+        self.rest.add(&key, Some(&compress_code(code)?))
+    }
+
+    /// Make the part the state's: an import that stops later keeps it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the part cannot be written.
+    pub fn finish(mut self) -> Result<(), ReplayError> {
+        self.accounts.append(self.rest)?;
+        let run = self.accounts.finish(Vec::new())?;
+        let shared = &self.import.state.shared;
+        let mut inner = shared.lock();
+        let mut version = (*inner.version).clone();
+        version.base[self.partition] = run;
+        inner.head = Some(self.import.head.clone());
+        shared.install(&mut inner, version, Vec::new())?;
+        drop(inner);
+        let part = 1 << self.partition;
+        self.import.filled.fetch_or(part, Ordering::AcqRel);
+        Ok(())
+    }
+}
+
+/// An account's fields that blocks changed.
+#[derive(Debug)]
+struct Changed {
+    address: Address,
+    balance: Option<U256>,
+    nonce: Option<u64>,
+    code_hash: Option<B256>,
+    exists: Option<bool>,
+}
+
+/// What final blocks left of the accounts and slots they changed, going into
+/// a state at once. Nothing is written before [`Follower::advance`] has them
+/// all.
+///
+/// [`Follower::advance`]: crate::Follower::advance
+#[derive(Debug)]
+pub struct Changes<'a> {
+    state: &'a FlatState,
+    entries: Vec<Entry>,
+    accounts: Vec<Changed>,
+}
+
+impl Changes<'_> {
+    /// The fields of an account the blocks changed, `None` for the others:
+    /// its code, empty when it holds none any more, and whether it exists
+    /// without balance, nonce and code.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the code cannot be compressed.
+    pub fn account(
+        &mut self,
+        address: &Address,
+        balance: Option<U256>,
+        nonce: Option<u64>,
+        code: Option<&[u8]>,
+        exists: Option<bool>,
+    ) -> Result<(), ReplayError> {
+        let code_hash = code.map(keccak256);
+        if let (Some(hash), Some(code)) = (&code_hash, code.filter(|code| !code.is_empty())) {
+            self.entries
+                .push((code_key(hash), Some(compress_code(code)?)));
+        }
+        if balance.is_some() || nonce.is_some() || code_hash.is_some() || exists.is_some() {
+            self.accounts.push(Changed {
+                address: *address,
+                balance,
+                nonce,
+                code_hash,
+                exists,
+            });
         }
         Ok(())
     }
 
-    /// Write the last batch; the state then holds the base at its head.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the batch cannot be written.
-    pub fn finish(self) -> Result<Head, ReplayError> {
+    /// The value the blocks left in a slot.
+    pub fn slot(&mut self, address: &Address, slot: &U256, value: &U256) {
+        self.entries.push((
+            storage_key(address, slot),
+            (!value.is_zero()).then(|| value.to_be_bytes_trimmed_vec()),
+        ));
+    }
+
+    /// Write everything as one commit with `head`, reading what the accounts
+    /// held before on `threads` threads.
+    pub(crate) fn write(mut self, head: &Head, threads: usize) -> Result<(), ReplayError> {
+        let before = self.state.reader()?.view();
+        let share = self.accounts.len().div_ceil(threads.max(1)).max(1);
+        let accounts = std::thread::scope(|scope| {
+            let parts: Vec<_> = self
+                .accounts
+                .chunks(share)
+                .map(|accounts| {
+                    let before = before.clone();
+                    scope.spawn(move || {
+                        let before = before.reader(head.clone());
+                        accounts
+                            .iter()
+                            .map(|changed| changed.entry(&before))
+                            .collect::<Result<Vec<_>, ReplayError>>()
+                    })
+                })
+                .collect();
+            parts
+                .into_iter()
+                .map(|part| {
+                    part.join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect::<Result<Vec<_>, ReplayError>>()
+        })?;
+        self.entries.extend(accounts.into_iter().flatten());
         self.state
             .shared
-            .write_commit(self.entries, Vec::new(), &self.head)?;
-        Ok(self.head)
+            .write_commit(self.entries, Vec::new(), head)
+    }
+}
+
+impl Changed {
+    /// The account as the blocks left it, none when nothing is left of it.
+    fn entry(&self, before: &StateReader) -> Result<Entry, ReplayError> {
+        let mut info = before.get_account(&self.address)?.unwrap_or_default();
+        info.balance = self.balance.unwrap_or(info.balance);
+        info.nonce = self.nonce.unwrap_or(info.nonce);
+        info.code_hash = self.code_hash.unwrap_or(info.code_hash);
+        let empty = info.balance.is_zero() && info.nonce == 0 && info.code_hash == KECCAK256_EMPTY;
+        let exists = !empty || self.exists == Some(true);
+        Ok((
+            account_key(&self.address),
+            exists.then(|| encode_account(&info)),
+        ))
     }
 }

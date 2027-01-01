@@ -1184,6 +1184,78 @@ fn a_base_reads_back_accounts_codes_and_head() {
     let _ = UNIT_BYTES;
 }
 
+/// A base read from any account on hands out that account and every later
+/// one whole, on any number of threads.
+#[test]
+fn a_base_reads_on_from_any_account() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("mainnet-base-00001.erarb");
+    let (mut accounts, codes) = base_accounts();
+    accounts.extend((0x80..=0xff).map(|byte| {
+        LeanAccount {
+            address: [byte; 20],
+            balance: Some(word(7)),
+            storage: (0..60_u8)
+                .map(|slot| LeanSlot {
+                    slot: [slot; 32],
+                    preimages: vec![],
+                    value: [&[1], keccak256([byte, slot]).as_slice()].concat()[..32].to_vec(),
+                })
+                .collect(),
+            ..LeanAccount::default()
+        }
+    }));
+    let extras = LeanExtras {
+        head: Some((vec![0xf9; 600], vec![[8; 32]; 256])),
+        sources: (0, vec![[1; 32]]),
+    };
+    let (base, _) = write_lean(
+        &path,
+        None,
+        FileKind::Base,
+        span(0, 8_192),
+        with_codes(&accounts, &codes),
+        &extras,
+        3,
+    )
+    .expect("writes");
+    let file = open(&path, &base.root);
+    let units = file.key_units().expect("units");
+    let part = |first: std::ops::RangeInclusive<u8>, threads| {
+        let mut read: Vec<LeanAccount> = Vec::new();
+        file.for_each_record_of(&units, &first, threads, Ok, |record| {
+            if record.continuation {
+                let open = read.last_mut().expect("an account to continue");
+                open.storage.extend(record.account.storage);
+            } else {
+                read.push(record.account);
+            }
+            Ok::<_, crate::CorpusError>(())
+        })
+        .expect("read");
+        read
+    };
+    assert_eq!(part(0..=255, 1), accounts);
+    for threads in [1, 8] {
+        for bytes in [1, 4, 64] {
+            let read: Vec<_> = (0..256 / bytes)
+                .flat_map(|index| {
+                    let low = u8::try_from(index * bytes).expect("a byte");
+                    part(
+                        low..=low + u8::try_from(bytes - 1).expect("a byte"),
+                        threads,
+                    )
+                })
+                .collect();
+            assert_eq!(read, accounts, "{bytes} bytes, {threads} threads");
+        }
+    }
+    assert!(
+        super::read::units_of(&units, &(0xf0..=0xff)).len() < units.len() / 2,
+        "units of other parts are not read"
+    );
+}
+
 /// A period's sidecar attributes its slots to their holders by ordinal, and
 /// the ordinal leads to the unit holding the slot.
 #[test]
@@ -2382,6 +2454,21 @@ fn busy_era(
     )
     .expect("opens");
     (file, reads)
+}
+
+/// The pages of an index lie side by side, so listing its units takes them
+/// with one read.
+#[test]
+fn an_indexes_pages_come_with_one_read() {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("mainnet-00001-aaaaaaaa.erarb");
+    let (file, reads) = busy_era(&path, &[7; 32], 300, 1_000);
+    let before = reads.1.load(Relaxed);
+    let units = file.file().key_units().expect("units");
+    assert!(units.len() > super::index::LEAF_ENTRIES);
+    assert_eq!(reads.1.load(Relaxed) - before, 1);
 }
 
 /// A key busy enough that its units fill more than one index page reads

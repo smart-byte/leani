@@ -7,9 +7,11 @@ use std::{
     fs,
     io::{BufRead as _, BufReader, BufWriter, Write as _},
     num::NonZeroUsize,
+    ops::RangeInclusive,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
+        atomic::{AtomicUsize, Ordering},
         mpsc::{Receiver, SyncSender, TryRecvError, sync_channel},
     },
     time::{Duration, Instant},
@@ -98,14 +100,11 @@ fn staged(state: &Path) -> Result<(PathBuf, PathBuf)> {
 }
 
 /// Fill a new state at `state` from the base at `base`, and return the entry
-/// that lists the base with its root in the `periods.json` next to it. The
-/// state fills a directory beside it named after it, moved into place once
-/// whole, so an interrupted import leaves no state behind; the next import
-/// clears such a directory, and refuses one that holds no replay state. A
-/// state still at the base's head, which an import left before the replay
-/// wrote a block, is kept; one at that height on another branch is refused,
-/// as is a base of another chain than `chain_id`.
-#[allow(clippy::too_many_lines)]
+/// that lists the base with its root in the `periods.json` next to it, as
+/// [`import_state`] fills it. A state still at the base's head, which an
+/// import left before the replay wrote a block, is kept; one at that height
+/// on another branch is refused, as is a base of another chain than
+/// `chain_id`.
 fn import_base(base: &Path, state: &Path, chain_id: u64) -> Result<leani_retro_bal::ManifestBase> {
     let directory = base.parent().unwrap_or(Path::new("."));
     let name = base
@@ -136,8 +135,14 @@ fn import_base(base: &Path, state: &Path, chain_id: u64) -> Result<leani_retro_b
             .content_root
             .with_context(|| format!("{name} is listed without its content root"))?,
     };
-    let head = leani_retro_bal::base_head(directory, &listed, periods.chain_id)?;
+    let base = leani_retro_bal::EraFile::open_local(
+        directory,
+        &listed,
+        leani_retro_bal::Listing::Periods,
+        periods.chain_id,
+    )?;
     if state.exists() {
+        let head = base.base_head()?;
         let at = leani_state_replay::Snapshot::head_of(state).context("read the state's head")?;
         ensure!(
             at.number == head.number && at.recent.back() == head.hashes.last(),
@@ -149,6 +154,26 @@ fn import_base(base: &Path, state: &Path, chain_id: u64) -> Result<leani_retro_b
         );
         return Ok(continued);
     }
+    import_state(&base, state, rayon::current_num_threads(), &|| false)?;
+    Ok(continued)
+}
+
+/// Fill a new state at `state` with what `base` holds, which `threads`
+/// threads read ahead, until `stopped` says so. The state fills a directory
+/// beside it named after it, moved into place once whole. An import of the
+/// same base that was interrupted goes on there; what one of another base
+/// left is cleared, and a directory that holds no replay state is refused.
+pub(super) fn import_state(
+    base: &leani_retro_bal::EraFile,
+    state: &Path,
+    threads: usize,
+    stopped: &(dyn Fn() -> bool + Sync),
+) -> Result<()> {
+    let head = base.base_head()?;
+    let head = leani_state_replay::Head {
+        number: head.number,
+        recent: head.hashes.into_iter().collect(),
+    };
     let (state, importing) = staged(state)?;
     let state = state.as_path();
     if importing.exists() {
@@ -162,47 +187,162 @@ fn import_base(base: &Path, state: &Path, chain_id: u64) -> Result<leani_retro_b
         // Its lock refuses an import another process still runs.
         let interrupted = leani_state_replay::FlatState::open(&importing)
             .with_context(|| format!("open the interrupted import {}", importing.display()))?;
-        std::fs::remove_dir_all(&importing)
-            .with_context(|| format!("remove {}", importing.display()))?;
+        if interrupted.imported().as_ref() != Some(&head) {
+            std::fs::remove_dir_all(&importing)
+                .with_context(|| format!("remove {}", importing.display()))?;
+        }
         drop(interrupted);
     }
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let flat = leani_state_replay::FlatState::open(&importing)?;
-    let mut import = flat.import(leani_state_replay::Head {
-        number: head.number,
-        recent: head.hashes.into_iter().collect(),
-    })?;
-    let (mut accounts, mut slots) = (0_u64, 0_u64);
-    leani_retro_bal::read_base(directory, &listed, periods.chain_id, |item| -> Result<()> {
-        match item {
-            leani_retro_bal::BaseItem::Code(hash, code) => import.code(&hash, &code)?,
-            leani_retro_bal::BaseItem::Record(record) => {
-                let address = record.address.0.into();
-                if let Some((balance, nonce, code_hash)) = record.account {
-                    accounts += 1;
-                    import.account(&address, balance, nonce, code_hash)?;
+    let import = flat.import(head)?;
+    let whole = base.base_parts()?;
+    let mut parts: Vec<_> = import
+        .parts()
+        .into_iter()
+        .map(|part| (whole.keys(&part), part))
+        .collect();
+    info!(
+        base = %base.path().display(),
+        block = base.last_block(),
+        parts = parts.len(),
+        "importing the base"
+    );
+    // The largest go first, so that no thread ends long after the others.
+    parts.sort_by_key(|(keys, _)| std::cmp::Reverse(*keys));
+    let progress = ImportProgress {
+        keys: parts.iter().map(|(keys, _)| keys).sum(),
+        read: Mutex::new((Counts::default(), started)),
+    };
+    let writers = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZero::get)
+        .min(IMPORT_WRITERS);
+    let next = AtomicUsize::new(0);
+    let failed = OnceLock::new();
+    let stopped = || stopped() || failed.get().is_some();
+    std::thread::scope(|scope| {
+        for _ in 0..writers {
+            scope.spawn(|| {
+                while let Some((keys, part)) = parts.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let written = import
+                        .part(part, *keys)
+                        .map_err(Into::into)
+                        .and_then(|into| {
+                            let readers = threads.div_ceil(writers);
+                            import_part(&whole, part, into, readers, &progress, &stopped)
+                        });
+                    if let Err(error) = written {
+                        // The first one: the others end because of it.
+                        let _ = failed.set(error);
+                        return;
+                    }
                 }
-                for (slot, value) in &record.storage {
-                    slots += 1;
-                    import.slot(&address, slot, value)?;
-                }
-            }
+            });
         }
-        Ok(())
-    })?;
+    });
+    if let Some(error) = failed.into_inner() {
+        return Err(error);
+    }
     let head = import.finish()?;
+    let (read, _) = progress
+        .read
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner);
     drop(flat);
     std::fs::rename(&importing, state)
         .with_context(|| format!("move {} into place", importing.display()))?;
     info!(
-        base = %name,
         head = head.number,
-        accounts,
-        slots,
+        accounts = read.accounts,
+        slots = read.slots,
         seconds = started.elapsed().as_secs(),
         "imported the base"
     );
-    Ok(continued)
+    Ok(())
+}
+
+/// Threads that write an import's parts, each of which holds some 100 MB.
+const IMPORT_WRITERS: usize = 16;
+
+/// Keys a thread reads before it adds them to what an import has read.
+const COUNTED_KEYS: u64 = 1 << 16;
+
+#[derive(Default)]
+struct Counts {
+    keys: u64,
+    accounts: u64,
+    slots: u64,
+}
+
+struct ImportProgress {
+    /// Keys of the parts to read.
+    keys: u64,
+    /// What all threads have read, and when that was last logged.
+    read: Mutex<(Counts, Instant)>,
+}
+
+/// Read `part` of `base` into `into`.
+fn import_part(
+    base: &leani_retro_bal::BaseParts<'_>,
+    part: &RangeInclusive<u8>,
+    mut into: leani_state_replay::ImportPart<'_>,
+    readers: usize,
+    progress: &ImportProgress,
+    stopped: &(dyn Fn() -> bool + Sync),
+) -> Result<()> {
+    let mut counts = Counts::default();
+    base.read(part, readers, |item| -> Result<()> {
+        ensure!(!stopped(), "the import was stopped");
+        match item {
+            leani_retro_bal::BaseItem::Code(hash, code) => {
+                into.code(&hash, &code)?;
+                counts.keys += 1;
+            }
+            leani_retro_bal::BaseItem::Record(record) => {
+                let address: alloy_primitives::Address = record.address.0.into();
+                let slots = record.storage.len() as u64;
+                counts.slots += slots;
+                counts.keys += slots;
+                if let Some((balance, nonce, code_hash)) = record.account {
+                    into.account(&address, balance, nonce, code_hash)?;
+                    counts.accounts += 1;
+                    counts.keys += u64::from(!balance.is_zero())
+                        + u64::from(nonce > 0)
+                        + u64::from(code_hash != alloy_primitives::KECCAK256_EMPTY);
+                }
+                for (slot, value) in &record.storage {
+                    into.slot(&address, slot, value)?;
+                }
+            }
+        }
+        if counts.keys >= COUNTED_KEYS {
+            progress.add(&counts);
+            counts = Counts::default();
+        }
+        Ok(())
+    })?;
+    progress.add(&counts);
+    into.finish()?;
+    Ok(())
+}
+
+impl ImportProgress {
+    fn add(&self, counts: &Counts) {
+        let mut read = self.read.lock().unwrap_or_else(PoisonError::into_inner);
+        let (all, logged) = &mut *read;
+        all.keys += counts.keys;
+        all.accounts += counts.accounts;
+        all.slots += counts.slots;
+        if logged.elapsed() >= PROGRESS_INTERVAL {
+            info!(
+                percent = (all.keys * 100 / self.keys.max(1)).min(99),
+                accounts = all.accounts,
+                slots = all.slots,
+                "importing the base"
+            );
+            *logged = Instant::now();
+        }
+    }
 }
 
 /// The corpus at `corpus` a replay writes from `next_block` on: one that
@@ -1551,7 +1691,7 @@ mod tests {
         {
             let forked = leani_state_replay::FlatState::open(&directory.path().join("forked"))
                 .expect("state");
-            let mut import = forked
+            let import = forked
                 .import(leani_state_replay::Head {
                     number: last,
                     recent: std::collections::VecDeque::from([
@@ -1559,14 +1699,12 @@ mod tests {
                     ]),
                 })
                 .expect("import");
-            import
-                .account(
-                    &holder,
-                    alloy_primitives::U256::ZERO,
-                    0,
-                    alloy_primitives::KECCAK256_EMPTY,
-                )
-                .expect("account");
+            for part in import.parts() {
+                import
+                    .part(&part, 0)
+                    .and_then(leani_state_replay::ImportPart::finish)
+                    .expect("empty part");
+            }
             import.finish().expect("finish");
         }
         assert!(

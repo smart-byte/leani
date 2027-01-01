@@ -42,8 +42,8 @@ pub(crate) use self::unit::{compress, decompress};
 pub use self::{
     compact::{BuiltBase, Compacted, Compaction, build_base, compact_eras},
     era::{
-        BaseHead, BaseItem, BaseRecord, Change, ChangeValue, EraFile, Field, Listing, Slots,
-        StorageUnit, base_head, read_base,
+        AccountEnd, BaseHead, BaseItem, BaseParts, BaseRecord, Change, ChangeValue, EraFile, Field,
+        Listing, Slots, StorageUnit,
     },
     reads::{ReadEntry, ReadsFile},
 };

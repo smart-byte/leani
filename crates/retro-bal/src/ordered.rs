@@ -13,14 +13,14 @@ use crate::CorpusError;
 /// # Errors
 ///
 /// Returns the first error of a piece in their order, or `consume`'s.
-pub(crate) fn in_order<T: Send>(
+pub(crate) fn in_order<T: Send, E: From<CorpusError>>(
     pieces: usize,
     workers: usize,
     ahead: usize,
     produce: impl Fn(usize, &mut dyn FnMut(T) -> Result<(), CorpusError>) -> Result<(), CorpusError>
     + Sync,
-    mut consume: impl FnMut(T) -> Result<(), CorpusError>,
-) -> Result<(), CorpusError> {
+    mut consume: impl FnMut(T) -> Result<(), E>,
+) -> Result<(), E> {
     let stopped = || CorpusError::Invalid {
         path: PathBuf::new(),
         reason: "work on a piece of it stopped".to_owned(),
@@ -87,7 +87,7 @@ mod tests {
                     Ok(())
                 },
             );
-            (taken, end.map_err(|error| error.to_string()))
+            (taken, end.map_err(|error: CorpusError| error.to_string()))
         };
         let alone = numbers(1, None);
         assert_eq!(alone.0.len(), (0..20).map(|piece| piece % 7).sum::<usize>());

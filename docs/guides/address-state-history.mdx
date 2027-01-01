@@ -82,8 +82,9 @@ leani archive generate corpus --state ./replay-state-2026 --corpus ./corpus-2026
   --base ./periods/mainnet-base-02946-<root>.erarb
 ```
 
-Run again with `--base` before it has written a block, it continues the
-state it imported; a state at any other block continues without `--base`.
+Run again with `--base` after an interruption, it goes on with the import,
+or, before it has written a block, with the state it imported; a state at any
+other block continues without `--base`.
 
 A corpus keeps one set of owners and contracts, recorded in its manifest:
 following an address

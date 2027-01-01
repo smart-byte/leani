@@ -50,7 +50,7 @@ pub(super) fn key_hash(bytes: &[u8]) -> u64 {
     hash ^ (hash >> 31)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Bloom {
     words: Vec<u64>,
 }
@@ -155,6 +155,7 @@ fn run_path(directory: &Path, id: u64) -> PathBuf {
     directory.join(format!("{id:010}.run"))
 }
 
+#[derive(Debug)]
 pub(super) struct RunWriter {
     directory: PathBuf,
     id: u64,
@@ -277,17 +278,47 @@ impl RunWriter {
         put_varint(&mut self.index, entries);
     }
 
+    /// End the last block: nothing more is added to it.
+    fn close(&mut self) -> Result<(), ReplayError> {
+        self.flush_block()?;
+        if let Some((length, entries)) = self.pending.take() {
+            let last = std::mem::take(&mut self.last);
+            self.index_entry(&last, length, entries);
+        }
+        Ok(())
+    }
+
+    /// End this run with what `next` holds, whose keys all follow its own and
+    /// which was created for as many; `next`'s file is gone then.
+    pub(super) fn append(&mut self, mut next: Self) -> Result<(), ReplayError> {
+        self.close()?;
+        next.close()?;
+        self.file.flush()?;
+        drop(
+            next.file
+                .into_inner()
+                .map_err(std::io::IntoInnerError::into_error)?,
+        );
+        let path = run_path(&next.directory, next.id);
+        std::io::copy(&mut File::open(&path)?, self.file.get_mut())?;
+        fs::remove_file(path)?;
+        self.index.append(&mut next.index);
+        for (word, other) in self.bloom.words.iter_mut().zip(next.bloom.words) {
+            *word |= other;
+        }
+        self.written += next.written;
+        self.blocks += next.blocks;
+        self.entries += next.entries;
+        Ok(())
+    }
+
     /// Write the index, filter, `wipes` and footer and sync the file; `None`
     /// when the run holds nothing.
     pub(super) fn finish(
         mut self,
         mut wipes: Vec<[u8; 20]>,
     ) -> Result<Option<Arc<Run>>, ReplayError> {
-        self.flush_block()?;
-        if let Some((length, entries)) = self.pending.take() {
-            let last = std::mem::take(&mut self.last);
-            self.index_entry(&last, length, entries);
-        }
+        self.close()?;
         wipes.sort_unstable();
         wipes.dedup();
         let path = run_path(&self.directory, self.id);

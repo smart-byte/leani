@@ -370,12 +370,13 @@ impl<'a> Named<'a> {
         for source in sources {
             match source {
                 PackSource::Base(base) => {
-                    base.file().for_each_code(|hash, code| {
-                        if hashes.contains(&hash) {
-                            self.keep(hash, &code)?;
-                        }
-                        Ok::<_, CorpusError>(())
-                    })?;
+                    base.file()
+                        .for_each_code(rayon::current_num_threads(), |hash, code| {
+                            if hashes.contains(&hash) {
+                                self.keep(hash, &code)?;
+                            }
+                            Ok::<_, CorpusError>(())
+                        })?;
                 }
                 PackSource::End(pack) | PackSource::Pack(pack) => {
                     let mut codes = pack.keys_from(&[CODES])?;
