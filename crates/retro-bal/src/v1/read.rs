@@ -4,6 +4,7 @@
 
 use std::{
     collections::VecDeque,
+    ops::{Range, RangeInclusive},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
 };
@@ -31,7 +32,7 @@ use crate::{
 
 /// Bytes of consecutive units, as stored, one read takes when a reader goes
 /// through all of a file's units.
-const WINDOW_BYTES: u64 = 1 << 20;
+const WINDOW_BYTES: u64 = 4 << 20;
 
 /// The end of the window of `units` from `start` on that one read takes:
 /// as many consecutive units as `bytes` hold, at least one.
@@ -47,9 +48,81 @@ pub(crate) fn window_end(units: &[Child], start: usize, bytes: u64) -> usize {
     end.min(units.len().max(start))
 }
 
+/// Those of `units` that may hold positions starting with a byte in `first`.
+pub(crate) fn units_of<'a>(units: &'a [Child], first: &RangeInclusive<u8>) -> &'a [Child] {
+    let start = units
+        .partition_point(|unit| unit.separator.as_slice() <= [*first.start()].as_slice())
+        .saturating_sub(1);
+    let end = units.partition_point(|unit| {
+        unit.separator
+            .first()
+            .is_none_or(|byte| byte <= first.end())
+    });
+    &units[start.min(end)..end]
+}
+
+/// Add to `children` those of the next index page, which come after them: a
+/// page listed twice would multiply on every level.
+fn take_page(children: &mut Vec<Child>, page: Vec<Child>) -> Result<(), &'static str> {
+    if let (Some(last), Some(next)) = (children.last(), page.first())
+        && next.separator <= last.separator
+    {
+        return Err("does not come after the one before");
+    }
+    children.extend(page);
+    Ok(())
+}
+
+/// The windows of `units`, as [`window_end`] ends them.
+fn windows(units: &[Child]) -> Vec<Range<usize>> {
+    let (mut windows, mut start) = (Vec::new(), 0);
+    while start < units.len() {
+        let end = window_end(units, start, WINDOW_BYTES);
+        windows.push(start..end);
+        start = end;
+    }
+    windows
+}
+
 /// A unit's first and last positions and the keys it starts, as the index
 /// bounds it.
 pub(crate) type Bounds = (Vec<u8>, Vec<u8>, u64);
+
+/// Checks that the accounts of a period or base and a split account's slots
+/// come in order.
+struct RecordOrder<'a> {
+    file: &'a File,
+    last: Option<([u8; 20], Option<[u8; 32]>)>,
+}
+
+impl<'a> RecordOrder<'a> {
+    const fn new(file: &'a File) -> Self {
+        Self { file, last: None }
+    }
+
+    fn check(&mut self, record: &LeanRecord) -> Result<(), CorpusError> {
+        let address = record.account.address;
+        let first_slot = record.account.storage.first().map(|slot| slot.slot);
+        if record.continuation {
+            let (_, last_slot) = self
+                .last
+                .filter(|(open, _)| *open == address)
+                .ok_or_else(|| self.file.invalid("a record continues no account"))?;
+            if last_slot >= first_slot {
+                return Err(self.file.invalid("a continuation's slots are out of order"));
+            }
+        } else if self.last.is_some_and(|(open, _)| open >= address) {
+            return Err(self.file.invalid("its accounts are out of order"));
+        }
+        let previous = self
+            .last
+            .and_then(|(_, slot)| slot)
+            .filter(|_| record.continuation);
+        let last_slot = record.account.storage.last().map(|slot| slot.slot);
+        self.last = Some((address, last_slot.or(previous)));
+        Ok(())
+    }
+}
 
 /// A code and the hash a code unit keeps it by.
 type KeptCode<'a> = ([u8; 32], &'a [u8]);
@@ -69,6 +142,9 @@ const MAX_TOPS_BYTES: u64 = 4 << 20;
 /// Largest decoded unit, as large as the largest record a writer writes: a
 /// fragment ends with a whole block's changes.
 const MAX_UNIT_BYTES: usize = 64 << 20;
+/// Records and slots a thread reads ahead before it waits for its turn: some
+/// eight times what a window of a base holds.
+const MAX_AHEAD: usize = 1 << 20;
 /// Sections each kind of file must hold.
 const KNOWN: [[u8; 2]; 17] = [
     crate::pack::TOP,
@@ -666,6 +742,10 @@ impl File {
         Ok(top.iter().map(|page| page.separator.as_slice()))
     }
 
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Every unit the key index lists, in order.
     pub(crate) fn key_units(&self) -> Result<Vec<Child>, CorpusError> {
         self.all_units(self.key_top()?, KEYS)
@@ -679,24 +759,43 @@ impl File {
         let mut pages = top.clone();
         for _ in 1..*depth {
             let mut next = Vec::new();
-            for page in &pages {
-                let record = self.record(page.at, types.inner)?;
-                next.extend(
-                    decode_inner(&record)
-                        .map_err(|reason| self.invalid(&format!("an inner page {reason}")))?,
-                );
-            }
+            self.for_each_page(&pages, types.inner, |page| {
+                decode_inner(page)
+                    .and_then(|children| take_page(&mut next, children))
+                    .map_err(|reason| self.invalid(&format!("an inner page {reason}")))
+            })?;
             pages = next;
         }
         let mut units = Vec::new();
-        for page in &pages {
-            let record = self.record(page.at, types.leaf)?;
-            units.extend(
-                decode_leaf(&record)
-                    .map_err(|reason| self.invalid(&format!("a leaf page {reason}")))?,
-            );
-        }
+        self.for_each_page(&pages, types.leaf, |page| {
+            decode_leaf(page)
+                .and_then(|children| take_page(&mut units, children))
+                .map_err(|reason| self.invalid(&format!("a leaf page {reason}")))
+        })?;
         Ok(units)
+    }
+
+    /// Pass each of `pages`, records of type `kind`, to `each`, those that
+    /// lie side by side taken with one read.
+    fn for_each_page(
+        &self,
+        pages: &[Child],
+        kind: [u8; 2],
+        mut each: impl FnMut(&[u8]) -> Result<(), CorpusError>,
+    ) -> Result<(), CorpusError> {
+        let adjacent =
+            |a: &Child, b: &Child| a.at.offset.checked_add(a.at.bytes.into()) == Some(b.at.offset);
+        for pages in pages.chunk_by(adjacent) {
+            let mut start = 0;
+            while start < pages.len() {
+                let end = window_end(pages, start, WINDOW_BYTES);
+                for page in self.records(&pages[start..end], kind)? {
+                    each(&page)?;
+                }
+                start = end;
+            }
+        }
+        Ok(())
     }
 
     /// The era's first parent and the locations of its header chunks.
@@ -953,45 +1052,61 @@ impl File {
         units: &[Child],
         mut each: impl FnMut(LeanRecord) -> Result<(), E>,
     ) -> Result<(), E> {
-        let mut last: Option<([u8; 20], Option<[u8; 32]>)> = None;
+        let mut order = RecordOrder::new(self);
         let mut start = 0;
         while start < units.len() {
             let end = window_end(units, start, WINDOW_BYTES);
             let payloads = self.records(&units[start..end], LEAN_UNIT)?;
             start = end;
             // Decoded one unit at a time: a unit holds up to 64 MiB.
-            for record in payloads
-                .iter()
-                .map(|payload| self.lean_records_of(payload))
-                .flat_map(|records| match records {
-                    Ok(records) => records.into_iter().map(Ok).collect::<Vec<_>>(),
-                    Err(error) => vec![Err(error)],
-                })
-            {
-                let record = record?;
-                let address = record.account.address;
-                let first_slot = record.account.storage.first().map(|slot| slot.slot);
-                if record.continuation {
-                    let (_, last_slot) = last
-                        .filter(|(open, _)| *open == address)
-                        .ok_or_else(|| self.invalid("a record continues no account"))?;
-                    if last_slot >= first_slot {
-                        return Err(self
-                            .invalid("a continuation's slots are out of order")
-                            .into());
-                    }
-                } else if last.is_some_and(|(open, _)| open >= address) {
-                    return Err(self.invalid("its accounts are out of order").into());
+            for payload in &payloads {
+                for record in self.lean_records_of(payload)? {
+                    order.check(&record)?;
+                    each(record)?;
                 }
-                let previous = last
-                    .and_then(|(_, slot)| slot)
-                    .filter(|_| record.continuation);
-                let last_slot = record.account.storage.last().map(|slot| slot.slot);
-                last = Some((address, last_slot.or(previous)));
-                each(record)?;
             }
         }
         Ok(())
+    }
+
+    /// [`Self::for_each_record`] for the accounts whose address starts with a
+    /// byte in `first`, of the file's key `units`, each as `taken` takes it
+    /// from its record. `threads` threads read, decode and take ahead. Whoever
+    /// `each` hands them to checks their order.
+    pub(crate) fn for_each_record_of<T: Send, E: From<CorpusError>>(
+        &self,
+        units: &[Child],
+        first: &RangeInclusive<u8>,
+        threads: usize,
+        taken: impl Fn(LeanRecord) -> Result<T, CorpusError> + Sync,
+        mut each: impl FnMut(T) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let units = units_of(units, first);
+        let windows = windows(units);
+        crate::ordered::in_order(
+            windows.len(),
+            threads,
+            1,
+            |window, send| {
+                // Taken whole before its turn, as most of the time goes there,
+                // unless it decompresses to far more than a real one does.
+                let (mut ahead, mut held) = (Vec::new(), 0);
+                for payload in self.records(&units[windows[window].clone()], LEAN_UNIT)? {
+                    for record in self.lean_records_of(&payload)? {
+                        if first.contains(&record.account.address[0]) {
+                            held += 1 + record.account.storage.len();
+                            ahead.push(taken(record)?);
+                        }
+                    }
+                    if held > MAX_AHEAD {
+                        send(std::mem::take(&mut ahead))?;
+                        held = 0;
+                    }
+                }
+                send(ahead)
+            },
+            |ahead| ahead.into_iter().try_for_each(&mut each),
+        )
     }
 
     /// Every code of the file's code section, by hash.
@@ -1000,7 +1115,7 @@ impl File {
         &self,
     ) -> Result<std::collections::BTreeMap<[u8; 32], Vec<u8>>, CorpusError> {
         let mut codes = std::collections::BTreeMap::new();
-        self.for_each_code(|hash, code| -> Result<(), CorpusError> {
+        self.for_each_code(3, |hash, code| -> Result<(), CorpusError> {
             codes.insert(hash, code);
             Ok(())
         })?;
@@ -1010,54 +1125,79 @@ impl File {
     /// The hashes of the codes in the file's code section, each code checked
     /// against its hash as it streams past.
     pub(crate) fn code_hashes(&self) -> Result<std::collections::BTreeSet<[u8; 32]>, CorpusError> {
-        self.for_each_code(|_, _| Ok(()))
+        self.for_each_code(rayon::current_num_threads(), |_, _| Ok(()))
     }
 
     /// Each code of the file's code section in hash order, checked against
-    /// its hash; return the hashes.
+    /// its hash, with `threads` threads that read and decode ahead; return
+    /// the hashes.
     pub(crate) fn for_each_code<E: From<CorpusError>>(
         &self,
+        threads: usize,
         mut each: impl FnMut([u8; 32], Vec<u8>) -> Result<(), E>,
     ) -> Result<std::collections::BTreeSet<[u8; 32]>, E> {
-        let top = self.top(CODES.top)?;
         let mut hashes = std::collections::BTreeSet::new();
-        if top.1.is_empty() {
-            return Ok(hashes);
-        }
-        let units = self.all_units(&top, CODES)?;
-        let mut start = 0;
-        while start < units.len() {
-            let end = window_end(&units, start, WINDOW_BYTES);
-            let payloads = self.records(&units[start..end], CODE_UNIT)?;
-            start = end;
-            // A unit per thread at a time: a unit holds up to 64 MiB.
-            for payloads in payloads.chunks(rayon::current_num_threads()) {
-                let decoded = payloads
-                    .par_iter()
-                    .map(|payload| {
-                        let unit = self.decode(payload)?;
-                        for (hash, code) in self.codes_in(&unit)? {
-                            if alloy_primitives::keccak256(code).0 != hash {
-                                return Err(
-                                    self.invalid("a code does not hash to the hash it is kept by")
-                                );
-                            }
-                        }
-                        Ok(unit)
-                    })
-                    .collect::<Result<Vec<_>, CorpusError>>()?;
-                for unit in &decoded {
-                    for (hash, code) in self.codes_in(unit)? {
-                        if hashes.last().is_some_and(|last| *last >= hash) {
-                            return Err(self.invalid("its codes are out of order").into());
-                        }
-                        hashes.insert(hash);
-                        each(hash, code.to_vec())?;
-                    }
-                }
-            }
-        }
+        self.for_each_code_of(&self.code_units()?, threads, |hash, code| {
+            hashes.insert(hash);
+            each(hash, code)
+        })?;
         Ok(hashes)
+    }
+
+    /// Every unit of the file's code section, in order.
+    pub(crate) fn code_units(&self) -> Result<Vec<Child>, CorpusError> {
+        let top = self.top(CODES.top)?;
+        if top.1.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.all_units(&top, CODES)
+    }
+
+    /// [`Self::for_each_code`] over `units`, consecutive ones of the section.
+    pub(crate) fn for_each_code_of<E: From<CorpusError>>(
+        &self,
+        units: &[Child],
+        threads: usize,
+        mut each: impl FnMut([u8; 32], Vec<u8>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let windows = windows(units);
+        let mut last = None;
+        crate::ordered::in_order(
+            windows.len(),
+            threads,
+            1,
+            |window, send| {
+                self.records(&units[windows[window].clone()], CODE_UNIT)?
+                    .iter()
+                    .try_for_each(|payload| {
+                        let unit = self.decode(payload)?;
+                        let codes = self.codes_in(&unit)?;
+                        if codes
+                            .iter()
+                            .any(|(hash, code)| alloy_primitives::keccak256(code).0 != *hash)
+                        {
+                            return Err(
+                                self.invalid("a code does not hash to the hash it is kept by")
+                            );
+                        }
+                        send(
+                            codes
+                                .into_iter()
+                                .map(|(hash, code)| (hash, code.to_vec()))
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+            },
+            |codes| {
+                for (hash, code) in codes {
+                    if last.replace(hash).is_some_and(|last| last >= hash) {
+                        return Err(self.invalid("its codes are out of order").into());
+                    }
+                    each(hash, code)?;
+                }
+                Ok(())
+            },
+        )
     }
 
     /// A base's last header as RLP and the hashes of its last 256 blocks,
@@ -1473,10 +1613,13 @@ impl File {
             content.headers(&payload);
         }
         accounts(&mut content)?;
-        self.for_each_code(|hash, code| -> Result<(), CorpusError> {
-            content.code(&hash, &code);
-            Ok(())
-        })?;
+        self.for_each_code(
+            rayon::current_num_threads(),
+            |hash, code| -> Result<(), CorpusError> {
+                content.code(&hash, &code);
+                Ok(())
+            },
+        )?;
         Ok(content.finish(
             self.footer.kind,
             self.footer.chain_id,
@@ -1920,6 +2063,28 @@ impl Iterator for Groups<'_> {
 #[cfg(test)]
 mod tests {
     use super::{super::put_varint, *};
+
+    #[test]
+    fn an_index_that_lists_a_page_twice_is_refused() {
+        let page = |separators: [u8; 2]| {
+            separators.map(|separator| Child {
+                separator: vec![separator],
+                ordinal: 0,
+                keys: 0,
+                at: Location {
+                    offset: 0,
+                    bytes: 1,
+                    hash: Default::default(),
+                },
+            })
+        };
+        let mut children = Vec::new();
+        for next in [[1, 2], [3, 4]] {
+            assert_eq!(take_page(&mut children, page(next).into()), Ok(()));
+        }
+        assert!(take_page(&mut children, page([3, 4]).into()).is_err());
+        assert_eq!(children.len(), 4);
+    }
 
     /// An owner unit lists each owner's key ordinals in increasing order:
     /// one that repeats an ordinal is refused.

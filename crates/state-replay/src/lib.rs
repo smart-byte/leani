@@ -11,8 +11,11 @@
 mod codec;
 mod execute;
 mod flat;
+mod head;
 mod predict;
 mod speculate;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 mod watch;
 
 use std::{collections::VecDeque, path::Path, sync::Arc};
@@ -26,7 +29,8 @@ use execute::Executor;
 
 pub use codec::{Head, RECENT_BLOCKS};
 pub use execute::{Ahead, BlockStats, ExecutedBlock, OwnedSlots, UncheckedBlock, genesis_diffs};
-pub use flat::{FlatState, Import, Snapshot, StateReader, retry_busy};
+pub use flat::{Changes, FlatState, Import, ImportPart, Snapshot, StateReader, retry_busy};
+pub use head::{Follower, HeadState, HeldBlock, MAX_UNFINALIZED_BLOCKS, execution_block};
 
 #[derive(Debug, Error)]
 pub enum ReplayError {
@@ -42,6 +46,10 @@ pub enum ReplayError {
     Execution { number: u64, reason: String },
     #[error("block {0} has a transaction whose sender cannot be recovered")]
     Sender(u64),
+    #[error("block {number} cannot be executed from its frame: {reason}")]
+    Frame { number: u64, reason: &'static str },
+    #[error("{MAX_UNFINALIZED_BLOCKS} blocks wait for finality")]
+    Unfinalized,
 }
 
 /// A flat state and the chain whose blocks it executes.
@@ -109,10 +117,14 @@ impl Replay {
     ///
     /// Returns an error when the state cannot be read.
     pub fn batch(&self) -> Result<Batch<'_>, ReplayError> {
-        let reader = self.state.reader()?;
+        Ok(self.batch_on(self.state.reader()?))
+    }
+
+    /// Start executing blocks after the head of `reader`.
+    fn batch_on(&self, reader: StateReader) -> Batch<'_> {
         let head = reader.head();
         let state = speculate::ReplayState::new(reader);
-        Ok(Batch {
+        Batch {
             replay: self,
             overlay: Arc::default(),
             announced: Announced {
@@ -123,7 +135,7 @@ impl Replay {
             head,
             state,
             ahead: Ahead::default(),
-        })
+        }
     }
 }
 
@@ -265,6 +277,12 @@ impl Batch<'_> {
         drop(self.state);
         self.replay.state.commit(&bundle, &self.head)?;
         Ok(self.head)
+    }
+
+    /// Every executed block's changes, for readers over the batch's.
+    fn into_layer(mut self) -> Result<(flat::Layer, Head), ReplayError> {
+        let bundle = std::mem::take(&mut self.state.bundle);
+        Ok((flat::Layer::of(&bundle)?, self.head))
     }
 
     /// Write every executed block's changes for the next batch to execute

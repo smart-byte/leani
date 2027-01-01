@@ -5,6 +5,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::RangeInclusive,
     path::Path,
     sync::{Arc, OnceLock},
 };
@@ -21,8 +22,9 @@ use leani_primitives::{
 use super::{
     BALANCE, CODE, EXISTENCE, FileKind, Key, Location, NONCE, STORAGE,
     group::{Group, GroupChange, cap_preimages},
+    index::Child,
     key, position,
-    read::File,
+    read::{File, units_of},
     write::{Header, KEY_UNIT, Span, Written, write_era},
 };
 use crate::{CorpusError, RangeRead, RecordCache, RetroBlock};
@@ -266,6 +268,12 @@ impl EraFile {
 
     pub(crate) const fn file(&self) -> &File {
         &self.file
+    }
+
+    /// The file's path or URL, as errors name it.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        self.file.path()
     }
 
     /// Whether the file is a base: the state after its last block, which a
@@ -1783,45 +1791,7 @@ pub struct BaseHead {
     pub header: Vec<u8>,
 }
 
-/// The head of the base `listed` names in `directory`, a base of chain
-/// `chain_id`, read from its tail.
-///
-/// # Errors
-///
-/// Returns an error when the file is no base or its head does not hash to
-/// its last block.
-pub fn base_head(
-    directory: &Path,
-    listed: &crate::ManifestFile,
-    chain_id: u64,
-) -> Result<BaseHead, CorpusError> {
-    head_of(&EraFile::open_local(
-        directory,
-        listed,
-        Listing::Periods,
-        chain_id,
-    )?)
-}
-
-fn head_of(base: &EraFile) -> Result<BaseHead, CorpusError> {
-    let file = &base.file;
-    if file.kind() != FileKind::Base {
-        return Err(file.invalid("it is not a base"));
-    }
-    let (header, newest_first) = file.base_head()?;
-    if newest_first.first() != Some(&file.footer().last_hash)
-        || alloy_primitives::keccak256(&header).0 != file.footer().last_hash
-    {
-        return Err(file.invalid("its head does not hash to its last block"));
-    }
-    Ok(BaseHead {
-        number: base.last_block(),
-        hashes: newest_first.into_iter().rev().map(B256::from).collect(),
-        header,
-    })
-}
-
-/// What a base holds, as [`read_base`] hands it on: its codes first.
+/// What a base holds, as [`BaseParts::read`] hands it on.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BaseItem {
     /// A code and its hash.
@@ -1829,59 +1799,196 @@ pub enum BaseItem {
     Record(BaseRecord),
 }
 
-/// Stream the base `listed` names in `directory`, of chain `chain_id`, to
-/// `each`: every code,
-/// then every record in address order, an account's storage over several
-/// records when it is large. A replay starts from what it holds.
-///
-/// # Errors
-///
-/// Returns an error when the file is no base, cannot be read, holds a
-/// malformed record or lacks a code it references, or when `each` fails.
-pub fn read_base<E: From<CorpusError>>(
-    directory: &Path,
-    listed: &crate::ManifestFile,
-    chain_id: u64,
-    mut each: impl FnMut(BaseItem) -> Result<(), E>,
-) -> Result<(), E> {
-    let base = EraFile::open_local(directory, listed, Listing::Periods, chain_id)?;
-    head_of(&base)?;
-    let file = &base.file;
-    let held = file.for_each_code(|hash, code| each(BaseItem::Code(B256::from(hash), code)))?;
-    file.for_each_record(|record| {
-        let account = &record.account;
-        let code_hash = account.code_hash.unwrap_or(KECCAK256_EMPTY.0);
-        if code_hash != KECCAK256_EMPTY.0 && !held.contains(&code_hash) {
-            return Err(file
-                .invalid("an account's code is not in its code section")
-                .into());
-        }
-        let nonce = match account.nonce.as_deref() {
-            Some(nonce) => u64::try_from(U256::from_be_slice(nonce))
-                .map_err(|_| file.invalid("a nonce does not fit 64 bits"))?,
-            None => 0,
+/// A base as [`EraFile::base_parts`] opened it.
+#[derive(Debug)]
+pub struct BaseParts<'a> {
+    file: &'a File,
+    records: Vec<Child>,
+    codes: Vec<Child>,
+}
+
+impl BaseParts<'_> {
+    /// Fields, slots and codes of the accounts and codes whose address or hash
+    /// starts with a byte in `first`, and a few around them.
+    #[must_use]
+    pub fn keys(&self, first: &RangeInclusive<u8>) -> u64 {
+        [&self.records, &self.codes]
+            .iter()
+            .flat_map(|units| units_of(units, first))
+            .fold(0_u64, |keys, unit| keys.saturating_add(unit.keys))
+            // What the index counts is not checked, and callers reserve
+            // memory for it: a key takes more than a byte.
+            .min(self.file.size())
+    }
+
+    /// Pass the accounts and then the codes whose address or hash starts with
+    /// a byte in `first` to `each`, as the file orders them: by address and
+    /// slot, which is not checked, and by hash. An account's storage comes over
+    /// several records when it is large. `threads` threads read and decode
+    /// ahead.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file cannot be read or holds a malformed
+    /// record, or when `each` fails.
+    pub fn read<E: From<CorpusError>>(
+        &self,
+        first: &RangeInclusive<u8>,
+        threads: usize,
+        mut each: impl FnMut(BaseItem) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let file = self.file;
+        let taken = |record: super::lean::LeanRecord| {
+            let account = &record.account;
+            let nonce = match account.nonce.as_deref() {
+                Some(nonce) => nonce_of(file, nonce)?,
+                None => 0,
+            };
+            Ok(BaseRecord {
+                address: Address::new(account.address),
+                account: (!record.continuation).then(|| {
+                    let balance = account
+                        .balance
+                        .as_deref()
+                        .map_or(U256::ZERO, U256::from_be_slice);
+                    let code_hash = account.code_hash.unwrap_or(KECCAK256_EMPTY.0);
+                    (balance, nonce, B256::from(code_hash))
+                }),
+                storage: slots_of(account),
+            })
         };
-        each(BaseItem::Record(BaseRecord {
-            address: Address::new(account.address),
-            account: (!record.continuation).then(|| {
-                let balance = account
-                    .balance
-                    .as_deref()
-                    .map_or(U256::ZERO, U256::from_be_slice);
-                (balance, nonce, B256::from(code_hash))
-            }),
-            storage: account
-                .storage
-                .iter()
-                .map(|slot| {
-                    (
-                        U256::from_be_bytes(slot.slot),
-                        U256::from_be_slice(&slot.value),
-                    )
+        file.for_each_record_of(&self.records, first, threads, taken, |record| {
+            each(BaseItem::Record(record))
+        })?;
+        file.for_each_code_of(units_of(&self.codes, first), threads, |hash, code| {
+            if !first.contains(&hash[0]) {
+                return Ok(());
+            }
+            each(BaseItem::Code(B256::from(hash), code))
+        })
+    }
+}
+
+/// What blocks left of an account: the fields and slots they changed, with
+/// the value the last change gave each.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AccountEnd {
+    pub address: Address,
+    pub balance: Option<U256>,
+    pub nonce: Option<u64>,
+    /// Empty when the account holds no code any more.
+    pub code: Option<Vec<u8>>,
+    /// Whether an account without balance, nonce and code still exists.
+    pub exists: Option<bool>,
+    pub storage: Vec<(U256, U256)>,
+}
+
+/// Runs `read` with an `each` whose own error ends it, and returns that.
+fn with_errors_of<T, E: From<CorpusError>>(
+    path: &Path,
+    mut each: impl FnMut(T) -> Result<(), E>,
+    read: impl FnOnce(&mut dyn FnMut(T) -> Result<(), CorpusError>) -> Result<(), CorpusError>,
+) -> Result<(), E> {
+    let mut failed = None;
+    let end = read(&mut |item| {
+        each(item).map_err(|error| {
+            failed = Some(error);
+            CorpusError::Invalid {
+                path: path.to_owned(),
+                reason: "what reads it stopped".to_owned(),
+            }
+        })
+    });
+    failed.map_or_else(|| end.map_err(E::from), Err)
+}
+
+fn nonce_of(file: &File, nonce: &[u8]) -> Result<u64, CorpusError> {
+    u64::try_from(U256::from_be_slice(nonce))
+        .map_err(|_| file.invalid("a nonce does not fit 64 bits"))
+}
+
+fn slots_of(account: &super::lean::LeanAccount) -> Vec<(U256, U256)> {
+    account
+        .storage
+        .iter()
+        .map(|slot| {
+            (
+                U256::from_be_bytes(slot.slot),
+                U256::from_be_slice(&slot.value),
+            )
+        })
+        .collect()
+}
+
+impl EraFile {
+    /// The head of a base, read from its tail.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file is no base or its head does not hash
+    /// to its last block.
+    pub fn base_head(&self) -> Result<BaseHead, CorpusError> {
+        let file = &self.file;
+        if file.kind() != FileKind::Base {
+            return Err(file.invalid("it is not a base"));
+        }
+        let (header, newest_first) = file.base_head()?;
+        if newest_first.first() != Some(&file.footer().last_hash)
+            || alloy_primitives::keccak256(&header).0 != file.footer().last_hash
+        {
+            return Err(file.invalid("its head does not hash to its last block"));
+        }
+        Ok(BaseHead {
+            number: self.last_block(),
+            hashes: newest_first.into_iter().rev().map(B256::from).collect(),
+            header,
+        })
+    }
+
+    /// The units of a base, to read it in parts on several threads.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file is no base or its index cannot be read.
+    pub fn base_parts(&self) -> Result<BaseParts<'_>, CorpusError> {
+        self.base_head()?;
+        Ok(BaseParts {
+            file: &self.file,
+            records: self.file.key_units()?,
+            codes: self.file.code_units()?,
+        })
+    }
+
+    /// Pass what the file's blocks left of each account they changed to
+    /// `each`, in address order, a large account's slots over several calls
+    /// of which the first carries its fields. `threads` threads read and
+    /// decode ahead.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file cannot be read or holds a malformed
+    /// record, or when `each` fails.
+    pub fn for_each_end<E: From<CorpusError>>(
+        &self,
+        threads: usize,
+        each: impl FnMut(AccountEnd) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let file = &self.file;
+        with_errors_of(file.path(), each, |each| {
+            super::compact::compact(&[file], FileKind::Period, threads, |account, code| {
+                each(AccountEnd {
+                    address: Address::new(account.address),
+                    balance: account.balance.as_deref().map(U256::from_be_slice),
+                    nonce: (account.nonce.as_deref())
+                        .map(|nonce| nonce_of(file, nonce))
+                        .transpose()?,
+                    code: account.code_hash.map(|_| code.unwrap_or_default()),
+                    exists: account.existence,
+                    storage: slots_of(&account),
                 })
-                .collect(),
-        }))
-    })
+            })
+        })
+    }
 }
 
 /// Write at `path`, with its sidecar at `sidecar`, the era file of the

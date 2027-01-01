@@ -39,7 +39,7 @@ pub use pack::{
 pub use range::RangeRead;
 pub use source::RetroBalSource;
 pub use v1::{
-    BaseHead, BaseItem, BaseRecord, BuiltBase, Change, ChangeValue, Compacted, Compaction, EraFile,
-    Field, Listing, ReadEntry, ReadsFile, Slots, StorageUnit, base_head, build_base, compact_eras,
-    read_base,
+    AccountEnd, BaseHead, BaseItem, BaseParts, BaseRecord, BuiltBase, Change, ChangeValue,
+    Compacted, Compaction, EraFile, Field, Listing, ReadEntry, ReadsFile, Slots, StorageUnit,
+    build_base, compact_eras,
 };
