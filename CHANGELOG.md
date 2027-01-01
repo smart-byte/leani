@@ -17,6 +17,12 @@ record, and documented RPC contracts.
   that limit starts its light client from the newest epoch the archive covers,
   where startup used to fail until `finality.checkpoint` was refreshed. The
   archive's signers then also vouch for the chain the node follows.
+- A node that reads recent state from peers proves what the calls of the last
+  minutes read at each new block before they ask again, and for longer what
+  calls to pinned contracts read. A repeated small call at a new block takes
+  under a millisecond, where it took 16 to 160. A node with an `account-state`
+  processor does not. The HTTP and WebSocket listeners and the reducers share
+  what is proven.
 
 ### Fixed
 

@@ -266,6 +266,18 @@ overrides are refused with `-32602`.
 
 “On-demand” cannot make every hash-only lookup cheap. Block-number/range queries map naturally to chunked archives. Transaction-hash queries need a locator service or a compact local `tx_hash -> block_number` index.
 
+### State at the newest block
+
+A node that reads recent state from peers, and has no `account-state`
+processor, follows what it was asked for. At each new block whose state can be
+proven, it proves again the accounts and slots that calls and state reads used
+in the last five minutes, so the next such call finds them in memory. A call
+that read a contract pinned in `[archive.local]` is followed for longer: for as
+long as it is among the last 4,096 the node was asked. At one block it asks for
+up to 512 proofs, the latest calls first. The first call for new state still
+waits on peers. Proofs are asked of peers alone ahead of a call, never of
+`rpc.proof_endpoints`.
+
 ### Requests, block tags, and missing blocks
 
 A call whose `id` is `null` gets a response with a `null` ID; only a call

@@ -68,6 +68,18 @@ pub struct StateReads {
     /// Live status of pinned contract warming and cache footprint, reported
     /// by `leani_archiveStatus` when contracts are pinned.
     pub pin_tracker: Option<Arc<leani_archive::PinTracker>>,
+    /// What reads past the archive keep in memory, one for all listeners and
+    /// reducers given a clone of this.
+    pub kept: KeptState,
+}
+
+/// Proven state, and which of it calls read. Values in it hold for good or
+/// at the block they are kept with, so everything that reads the state of one
+/// chain, and of one archive of it, may share one.
+#[derive(Clone, Debug, Default)]
+pub struct KeptState {
+    pub(crate) proven: Arc<ProvenCache>,
+    pub(crate) keys_read: Arc<crate::call::KeysRead>,
 }
 
 /// Accounts proven at recent blocks. A value proven at one block holds at a
@@ -509,6 +521,12 @@ impl ProvenCache {
         Ok(*value)
     }
 
+    /// The block `address` was proven at last.
+    #[cfg(test)]
+    pub(crate) fn last_proven(&self, address: AlloyAddress) -> Option<BlockNumber> {
+        self.get(address).map(|proven| proven.number)
+    }
+
     fn get(&self, address: AlloyAddress) -> Option<ProvenAt> {
         self.accounts
             .lock()
@@ -683,7 +701,7 @@ const PROVEN_READ_WAIT: Duration = Duration::from_secs(3);
 /// the block, or an archive release comes to hold it.
 #[derive(Clone, Debug)]
 pub struct ProvenState {
-    state: RpcState,
+    pub(crate) state: RpcState,
     /// How long a read waits for a proof.
     wait: Duration,
 }
@@ -940,6 +958,9 @@ pub(crate) async fn account_field(
     if let Some(hash) = expected {
         ensure_canonical(state, number, hash).await?;
     }
+    if crate::archive::covering(state, number).is_none() {
+        state.keys_read.answered_read(address.into(), None);
+    }
     let pending = params
         .as_ref()
         .and_then(|params| params.get(1))
@@ -1042,6 +1063,7 @@ pub(crate) async fn account_info(
         let balance = account_value(state, address, number, AccountField::Balance).await?;
         let nonce = account_value(state, address, number, AccountField::Nonce).await?;
         let code = account_value(state, address, number, AccountField::Code).await?;
+        state.keys_read.answered_read(address.into(), None);
         (balance, nonce, code)
     };
     if let Some(hash) = expected {
@@ -1078,6 +1100,7 @@ pub(crate) async fn storage_at(state: &RpcState, params: Option<Value>) -> Resul
         let block = verified_block(state, number).await?;
         let slot = B256::from(slot);
         let account = prove(state, address.into(), &[slot], &block).await?;
+        state.keys_read.answered_read(address.into(), Some(slot));
         let value = account.storage.get(&slot).copied().unwrap_or_default();
         format!("{value:#066x}")
     };
@@ -1704,9 +1727,9 @@ async fn proven_at(
     if let Some(account) = slots_alone(state, address, slots, block).await {
         return Some(account);
     }
-    proof(state, address, slots, block)
-        .await
-        .map(|(_, account)| account)
+    let (_, account) = proof(state, address, slots, block).await?;
+    state.proven.insert_slots(storage_root, &account.storage);
+    Some(account)
 }
 
 /// [`more_slots`], which peers have to themselves for their head start

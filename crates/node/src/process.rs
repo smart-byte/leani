@@ -8201,6 +8201,7 @@ async fn serve_config(
             archive,
             disk: kept.cache.clone(),
             pin_tracker,
+            kept: leani_rpc::KeptState::default(),
         },
         readiness: rpc_readiness.clone(),
         websocket_enabled: true,
@@ -8242,12 +8243,9 @@ async fn serve_config(
     };
     // Reducers' reads past the archive wait for this: nothing above waits
     // on the store once a reducer may run.
-    proven_state
-        .set(leani_rpc::ProvenState::new(
-            store.clone(),
-            rpc_config.clone(),
-        ))
-        .ok();
+    let proven = leani_rpc::ProvenState::new(store.clone(), rpc_config.clone());
+    tokio::spawn(proven.clone().follow(committed_events.subscribe()));
+    proven_state.set(proven).ok();
     let rpc_progress = processors
         .iter()
         .find(|processor| processor.descriptor().id.as_str() == "blobs-money")

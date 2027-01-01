@@ -77,7 +77,8 @@ the corpus comes from; see [archive mode](/docs/guides/archive-mode/).
 - With `rpc.state_from_peers`, which is on when `[archive]` is set unless it is
   set to `false`, recent state comes from execution P2P peers, with proofs
   checked against the verified state root. The peers learn the hashed addresses
-  and slots asked about.
+  and slots asked about, at each new block again while the node
+  [follows them](/docs/reference/ethereum-json-rpc/#state-at-the-newest-block).
 - `rpc.proof_endpoints` and `rpc.transaction_relays` are endpoints the operator
   chooses, and each sees the requests sent to it: a proof request reveals the
   addresses and slots it asks about, and a relay sees each signed transaction
