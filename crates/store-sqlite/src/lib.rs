@@ -7,10 +7,10 @@
 //! one `SQLite` transaction.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, Mutex as StdMutex, OnceLock,
+        Arc, Mutex as StdMutex, OnceLock, PoisonError, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -147,6 +147,10 @@ const UNDO_PRUNE_BATCH: i64 = 10_000;
 /// Minimum block distance between automatic recovery checkpoints. Each one
 /// copies the processor's whole working state.
 const AUTOMATIC_CHECKPOINT_INTERVAL_BLOCKS: u64 = 1_000;
+
+/// How long what a read found of a chain's newest block is answered again: a
+/// commit whose caller stopped waiting can land after its [`TipWrite`].
+const TIP_READ_AGAIN: Duration = Duration::from_millis(100);
 
 /// Retained public output of one collection joined to its block metadata,
 /// from one entity key on, in key order, as query snapshots copy and probe it
@@ -2138,6 +2142,32 @@ struct StoreInner {
     coverage_removals: AtomicU64,
     /// Recent scans reused by operational readers for [`STATS_CACHE_TTL`].
     statistics_cache: Mutex<StatisticsCache>,
+    /// Writes that may have moved a chain's newest canonical block, counted
+    /// by [`TipWrite`].
+    tip_writes: AtomicU64,
+    tips: RwLock<HashMap<ChainId, ReadTip>>,
+    /// Held while a tip is read: who asks meanwhile takes what that read finds.
+    tip_reading: tokio::sync::Mutex<()>,
+}
+
+/// A chain's newest canonical block as a read found it.
+#[derive(Clone, Copy, Debug)]
+struct ReadTip {
+    /// [`StoreInner::tip_writes`] before the read.
+    writes: u64,
+    read_at: Instant,
+    block: Option<BlockRef>,
+}
+
+/// Counts a write that may move a chain's newest canonical block once it is
+/// dropped: declared before the write's transaction, so after the commit and
+/// before the write returns.
+struct TipWrite<'a>(&'a StoreInner);
+
+impl Drop for TipWrite<'_> {
+    fn drop(&mut self) {
+        self.0.tip_writes.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 /// One statistics scan and when it ran.
@@ -2898,6 +2928,9 @@ impl SqliteStore {
                 statistics_scans: AtomicU64::new(0),
                 coverage_removals: AtomicU64::new(0),
                 statistics_cache: Mutex::new(StatisticsCache::default()),
+                tip_writes: AtomicU64::new(0),
+                tips: RwLock::default(),
+                tip_reading: tokio::sync::Mutex::default(),
             }),
         };
         store.recover_artifact_segment_catalog().await?;
@@ -7477,6 +7510,7 @@ impl SqliteStore {
             self.admit_recent_frame(frame, encoded.len(), hard_bytes)
                 .await?;
         }
+        let _tip = TipWrite(&self.inner);
         let mut transaction = self.inner.pool.begin().await?;
         // A row seeded from a finality anchor has no parent hash (zero) and
         // its seeding time as timestamp; the retained frame supplies both.
@@ -7590,6 +7624,7 @@ impl SqliteStore {
         finality: Finality,
     ) -> Result<(), StoreError> {
         let _guard = self.inner.writer.lock().await;
+        let _tip = TipWrite(&self.inner);
         let mut transaction = self.inner.pool.begin().await?;
         sqlx::query(
             "INSERT INTO canonical_blocks(
@@ -7798,6 +7833,7 @@ impl SqliteStore {
         if reverted.is_empty() && finalize_through.is_none() {
             return Ok(reverted);
         }
+        let _tip = TipWrite(&self.inner);
         let mut transaction = self.inner.pool.begin().await?;
         for block in &reverted {
             delete_recent_transaction_locators(&mut transaction, chain_id, *block).await?;
@@ -7901,6 +7937,7 @@ impl SqliteStore {
         }
 
         let _guard = self.inner.writer.lock().await;
+        let _tip = TipWrite(&self.inner);
         let mut transaction = self.inner.pool.begin().await?;
         let ancestor_hash: Option<Vec<u8>> = sqlx::query_scalar(
             "SELECT block_hash FROM canonical_blocks
@@ -8262,12 +8299,51 @@ impl SqliteStore {
     }
 
     /// Return the highest canonical block retained for a chain, including a
-    /// seeded anchor or a block whose recent frame was pruned.
+    /// seeded anchor or a block whose recent frame was pruned. What a read
+    /// found is answered again until a write may have moved it.
     ///
     /// # Errors
     ///
     /// Returns an error for corrupt canonical metadata or a failed read.
     pub async fn canonical_tip(&self, chain_id: ChainId) -> Result<Option<BlockRef>, StoreError> {
+        if let Some(tip) = self.kept_tip(chain_id) {
+            return Ok(tip.block);
+        }
+        let _reading = self.inner.tip_reading.lock().await;
+        if let Some(tip) = self.kept_tip(chain_id) {
+            return Ok(tip.block);
+        }
+        let writes = self.inner.tip_writes.load(Ordering::Acquire);
+        let read_at = Instant::now();
+        let block = self.read_canonical_tip(chain_id).await?;
+        self.inner
+            .tips
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                chain_id,
+                ReadTip {
+                    writes,
+                    read_at,
+                    block,
+                },
+            );
+        Ok(block)
+    }
+
+    /// The last read of the chain's tip, while nothing calls for another.
+    fn kept_tip(&self, chain_id: ChainId) -> Option<ReadTip> {
+        let writes = self.inner.tip_writes.load(Ordering::Acquire);
+        self.inner
+            .tips
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&chain_id)
+            .copied()
+            .filter(|tip| tip.writes == writes && tip.read_at.elapsed() < TIP_READ_AGAIN)
+    }
+
+    async fn read_canonical_tip(&self, chain_id: ChainId) -> Result<Option<BlockRef>, StoreError> {
         let row: Option<(i64, Vec<u8>, Vec<u8>, i64)> = sqlx::query_as(
             "SELECT block_number, block_hash, parent_hash, timestamp
              FROM canonical_blocks
@@ -29930,6 +30006,57 @@ mod tests {
                 .latest_block,
             Some(third.block.number)
         );
+    }
+
+    #[tokio::test]
+    async fn the_newest_block_is_read_once_until_a_write_moves_it() {
+        let (_directory, store) = store().await;
+        let first = frame(1, BlockHash::ZERO);
+        let second = frame(2, first.block.hash);
+        let tip = || async { store.canonical_tip(ChainId(1)).await.expect("tip") };
+        // What a read at `read_at` would have left, had it found `second`.
+        let remember = |read_at| {
+            let writes = store.inner.tip_writes.load(Ordering::Acquire);
+            let block = Some(second.block);
+            store.inner.tips.write().expect("tips").insert(
+                ChainId(1),
+                ReadTip {
+                    writes,
+                    read_at,
+                    block,
+                },
+            );
+        };
+        let (fresh, old) = (
+            Instant::now() + Duration::from_secs(3_600),
+            Instant::now().checked_sub(TIP_READ_AGAIN).expect("uptime"),
+        );
+        remember(fresh);
+        assert_eq!(tip().await, Some(second.block), "not read again");
+        store
+            .store_canonical_anchor(ChainId(1), first.block, Finality::Unattested)
+            .await
+            .expect("anchor");
+        assert_eq!(tip().await, Some(first.block));
+        remember(old);
+        assert_eq!(tip().await, Some(first.block), "read again");
+        remember(fresh);
+        store.store_recent_frame(&second).await.expect("frame");
+        remember(fresh);
+        store
+            .reorg_recent_frames(ChainId(1), &[second.block], &[])
+            .await
+            .expect("reorg");
+        assert_eq!(tip().await, Some(first.block));
+
+        remember(old);
+        let reading = store.inner.tip_reading.lock().await;
+        let waiting = tip();
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        remember(fresh);
+        drop(reading);
+        assert_eq!(waiting.await, Some(second.block), "what the read found");
     }
 
     #[tokio::test]
