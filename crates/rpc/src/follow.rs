@@ -33,12 +33,13 @@ impl ProvenState {
     /// one before.
     ///
     /// Peers alone are asked, never endpoints, whose requests may be paid
-    /// for. Without peers, or with an index that holds the newest state, this
+    /// for. Without peers, or on a node that holds the newest state, this
     /// returns at once. It also returns when the node shuts down or `events`
     /// ends. What fails is left to the read that needs it.
     pub async fn follow(self, mut events: Receiver<ChainEvent>) {
         let mut state = self.state;
-        if state.config.state.peers.is_none() || state.config.state.index.is_some() {
+        let reads = &state.config.state;
+        if reads.peers.is_none() || reads.index.is_some() || reads.head.is_some() {
             return;
         }
         state.config.state.proofs.clear();

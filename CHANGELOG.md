@@ -8,6 +8,13 @@ record, and documented RPC contracts.
 
 ### Added
 
+- `leani archive serve --head-state <DIR>`, and `head_state` under `[archive]`,
+  keep the chain's newest state on the node's own disk: the node executes each
+  new block on it, and answers reads, `eth_call`, gas estimates and access
+  lists at the blocks since the last finalized one from it, without peers. An
+  empty directory is filled from the newest base the archive lists, and what
+  changed since comes from the archive's era files. Mainnet's takes about
+  90 GB.
 - `leani archive generate corpus --base` goes on with an import that was
   interrupted, where it used to start over, and reads the base on several
   threads.

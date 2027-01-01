@@ -193,6 +193,11 @@
           "minLength": 1,
           "description": "A logs corpus leani archive generate logs wrote, which answers eth_getLogs for named contracts over the blocks it covers. With remote, a directory holding any of the files of the logs corpus the release names, which reads take from disk instead of the network."
         },
+        "head_state": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A directory for the chain's whole state: an empty one, which the node fills from the archive's newest base, or the --state of leani archive generate corpus. The node follows the chain on it, so reads and calls at the newest blocks take nothing from the archive or from peers. It executes every new block, and takes what changed in many it missed from the archive's era files."
+        },
         "local": {
           "type": "object",
           "additionalProperties": false,

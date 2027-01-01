@@ -1022,6 +1022,19 @@ impl Corpus {
             .map(|_| position)
     }
 
+    /// The newest base the corpus reads across, the whole state after its last
+    /// block: `None` when no base is listed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the base cannot be opened, or is not one of this
+    /// corpus with a checked state root.
+    pub fn whole_state(&self) -> Result<Option<Arc<EraFile>>, ArchiveError> {
+        self.newest_base(At::block(u64::MAX))
+            .map(|base| self.open_step(&Step::Period(base)))
+            .transpose()
+    }
+
     /// The hash of `block` from an already decoded era header. A miss or
     /// a block outside the immutable eras returns `None` without I/O.
     #[must_use]

@@ -98,6 +98,8 @@ pub(super) fn archive_node_config(
         .unwrap_or(budgets.memory_bytes)
         .saturating_mul(u64::try_from(SERVE_HISTORY_REQUESTS).unwrap_or(u64::MAX));
     budgets.source_concurrency = SERVE_HISTORY_REQUESTS;
+    // Followed from the checkpoint on, like the chain.
+    let head_state = checkpoint.as_ref().and(serve.head_state.clone());
     if let Some(checkpoint) = checkpoint {
         config.finality = crate::config_builder::finality(
             checkpoint.checkpoint,
@@ -137,6 +139,7 @@ pub(super) fn archive_node_config(
         index: None,
         locator: None,
         logs: None,
+        head_state,
         local: Some(ArchiveLocalConfig {
             max_disk: serve.max_disk,
             pin_window: serve.pin_window,

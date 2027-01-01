@@ -90,6 +90,14 @@ pub struct ArchiveConfig {
     /// with `remote` reads the one the server publishes in `logs/`, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logs: Option<PathBuf>,
+    /// A directory for the chain's whole state: an empty one, which the node
+    /// fills from the archive's newest base, or the `--state` of
+    /// `leani archive generate corpus`. The node follows the chain on it, so
+    /// reads and calls at the newest blocks take nothing from the archive or
+    /// from peers. It executes every new block, and takes what changed in
+    /// many it missed from the archive's era files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_state: Option<PathBuf>,
     /// What a node reading a remote archive keeps of it on disk, in
     /// `archive/` in its data directory. Without it, every read of a range
     /// the memory cache let go fetches it again.
@@ -2205,6 +2213,13 @@ impl Config {
         }
     }
 
+    /// The directory of the chain's newest state, which the node follows the
+    /// chain on: `None` without one.
+    #[must_use]
+    pub fn head_state(&self) -> Option<&Path> {
+        self.archive.as_ref()?.head_state.as_deref()
+    }
+
     /// Whether the node asks its execution peers for the state of recent
     /// blocks: as `rpc.state_from_peers` says, and without it when the node
     /// has an `[archive]`, whose last block is up to a day behind the chain.
@@ -2886,6 +2901,15 @@ impl Config {
                     "name a corpus, a remote corpus, or both",
                 ));
             }
+            if archive.head_state.is_some()
+                && (self.sources.live.kind.primary() != LiveSourceKind::P2p
+                    || matches!(self.finality.kind, FinalitySourceKind::Disabled))
+            {
+                errors.push(ValidationError::new(
+                    "archive.head_state",
+                    "follows the chain: it needs sources.live.kind = \"p2p\" and a finality source",
+                ));
+            }
             if archive.index.is_some() && archive.remote.is_none() {
                 errors.push(ValidationError::new(
                     "archive.index",
@@ -3112,6 +3136,7 @@ fn resolve_archive_paths(file: &Path, archive: &mut ArchiveConfig) {
         archive.index.as_mut(),
         archive.locator.as_mut(),
         archive.logs.as_mut(),
+        archive.head_state.as_mut(),
     ]
     .into_iter()
     .flatten()
@@ -4407,6 +4432,25 @@ verification_segment_blocks = 8192"#;
         toml::from_str(VALID_CONFIG_TOML).expect("valid fixture")
     }
 
+    #[test]
+    fn a_head_state_needs_a_chain_to_follow() {
+        let mut config = Config::ethereum_mainnet_defaults().expect("defaults");
+        let mut archive: ArchiveConfig =
+            serde_json::from_value(serde_json::json!({"corpus": "/srv/corpus"})).expect("archive");
+        archive.head_state = Some("/srv/state".into());
+        config.archive = Some(archive);
+        let named = |config: &Config| {
+            config
+                .clone()
+                .validate()
+                .err()
+                .is_some_and(|error| error.to_string().contains("archive.head_state"))
+        };
+        assert!(!named(&config), "the defaults follow Mainnet over P2P");
+        config.sources.live.kind = LiveSourceKind::Disabled.into();
+        assert!(named(&config));
+    }
+
     /// A node that serves an archive needs no processors; one without an
     /// archive does, and an index bundle is for a remote corpus.
     #[test]
@@ -4422,6 +4466,7 @@ verification_segment_blocks = 8192"#;
             index: Some(PathBuf::from("index.bundle")),
             locator: None,
             logs: None,
+            head_state: None,
             local: None,
         });
         let errors = config.clone().validate().expect_err("a local index").0;
@@ -4442,6 +4487,7 @@ verification_segment_blocks = 8192"#;
             index: None,
             locator: None,
             logs: None,
+            head_state: None,
             local: None,
         });
         let base = leani_chain::ChainRegistry::standard()

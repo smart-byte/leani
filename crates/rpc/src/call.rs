@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     convert::Infallible,
     hash::{DefaultHasher, Hash as _, Hasher as _},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, LazyLock, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -691,6 +691,11 @@ pub(crate) async fn run(
     overrides: StateOverride,
     answer: Answer,
 ) -> Result<Value, RpcError> {
+    if position.is_none()
+        && let Some((held, header)) = held_block(state, selector).await?
+    {
+        return run_held(state, held, &header, request, overrides, answer).await;
+    }
     let (number, expected) = state::state_block_number(state, selector).await?;
     if let Some(archive) = crate::archive::covering(state, number) {
         let result = Box::pin(crate::archive::answer(
@@ -793,6 +798,73 @@ pub(crate) async fn run(
         }
     }
     Err(RpcError::limit_exceeded("state_call_rounds", MAX_ROUNDS))
+}
+
+/// Runs the calls on state the node holds, which nothing but the processor
+/// bounds: a thread for each of its, and a queue, so a thread that is done
+/// takes the next call without sleeping. `None` when they did not start.
+static HELD_EXECUTIONS: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
+    rayon::ThreadPoolBuilder::new()
+        .thread_name(|index| format!("leani-call-{index}"))
+        .stack_size(leani_primitives::EVM_STACK_BYTES)
+        // The call is answered as failed; without a handler, rayon ends the
+        // process.
+        .panic_handler(|_| {})
+        .build()
+        .ok()
+});
+
+/// The block `selector` names when the node holds its state and has its
+/// header.
+async fn held_block(
+    state: &RpcState,
+    selector: crate::BlockSelector,
+) -> Result<Option<(leani_state_replay::HeldBlock, Arc<ConsensusHeader>)>, RpcError> {
+    let Some(held) = crate::local::block(state, selector).await? else {
+        return Ok(None);
+    };
+    if let Some(header) = held.header.clone() {
+        return Ok(Some((held, header)));
+    }
+    let number = BlockNumber(held.state.head().number);
+    let retained = state::retained_block(state, number).await.ok();
+    Ok(retained
+        .filter(|(block, _)| block.hash == held.hash)
+        .map(|(_, header)| (held, Arc::new(header))))
+}
+
+/// `answer` to `request` on the state the node holds of `held`, whose header
+/// is `header`.
+async fn run_held(
+    state: &RpcState,
+    held: leani_state_replay::HeldBlock,
+    header: &ConsensusHeader,
+    request: TransactionRequest,
+    overrides: StateOverride,
+    answer: Answer,
+) -> Result<Value, RpcError> {
+    let chain_spec = state
+        .config
+        .state
+        .chain_spec
+        .as_ref()
+        .ok_or_else(|| RpcError::data_unavailable_reason("execution_rules_unavailable"))?;
+    let rules = Rules::new(chain_spec, header);
+    check_precompiles(&overrides, &rules)?;
+    let threads = HELD_EXECUTIONS
+        .as_ref()
+        .ok_or_else(|| RpcError::call_failed("the EVM has no threads".to_owned()))?;
+    let (sender, answered) = tokio::sync::oneshot::channel();
+    threads.spawn(move || {
+        // Nobody waits any more for a call whose deadline passed in the queue.
+        if !sender.is_closed() {
+            let _ =
+                sender.send(answer.of(&Overridden::new(&held.state, &overrides), &rules, request));
+        }
+    });
+    answered
+        .await
+        .map_err(|_| RpcError::call_failed("the EVM failed".to_owned()))?
 }
 
 /// The least gas `request` succeeds with on `db`, searched for as other

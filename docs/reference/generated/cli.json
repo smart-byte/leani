@@ -3198,6 +3198,16 @@
                 ]
               },
               {
+                "id": "head_state",
+                "long": "head-state",
+                "short": null,
+                "help": "Directory for the chain's whole state: an empty one, which the node fills from the archive's newest base, or the `--state` of `leani archive generate corpus`. The node follows the chain on it, so reads and calls at the newest blocks take nothing from the archive or from peers",
+                "required": false,
+                "action": "Set",
+                "defaultValues": [],
+                "possibleValues": []
+              },
+              {
                 "id": "proof_endpoints",
                 "long": "proof-endpoint",
                 "short": null,

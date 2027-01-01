@@ -5016,6 +5016,28 @@ fn archive_serve_allows_the_origins_it_is_given() {
     );
 }
 
+/// The command line is checked once before the checkpoint is known.
+#[test]
+fn archive_serve_takes_a_head_state_with_the_chain_it_follows() {
+    let holding = serve(&["--head-state", "/srv/state"]).expect("flags");
+    archive_node_config(&holding, None)
+        .expect("config")
+        .validate()
+        .expect("valid before the checkpoint");
+    let checkpoint = StarterFinalityConfig {
+        checkpoint: format!("0x{}", "11".repeat(32)),
+        checkpoint_slot: 13_000_000,
+        endpoints: vec![Url::parse("https://beacon.example/").expect("url")],
+        kind: None,
+    };
+    let live = archive_node_config(&holding, Some(checkpoint))
+        .expect("config")
+        .validate()
+        .expect("valid");
+    assert_eq!(live.get().head_state(), Some(Path::new("/srv/state")));
+    assert!(serve(&["--no-live", "--head-state", "/srv/state"]).is_err());
+}
+
 /// `leani archive serve` follows the chain by default, with state past
 /// the archive's last block from execution peers first and only from the
 /// endpoints it names; `--no-live` follows none, and refuses what only
