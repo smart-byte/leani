@@ -6,11 +6,11 @@
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     convert::Infallible,
     hash::{DefaultHasher, Hash as _, Hasher as _},
     sync::{Arc, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use alloy_consensus::{
@@ -96,6 +96,30 @@ pub(crate) struct Keys {
 impl Keys {
     fn keys(&self) -> usize {
         self.accounts.len() + self.storage.values().map(BTreeSet::len).sum::<usize>()
+    }
+
+    /// About how many proofs they take: one for each account, which its slots
+    /// need as well, and one for each slot, or [`WHOLE_STORAGE_PROOFS`] for a
+    /// storage asked for whole.
+    fn proofs(&self) -> usize {
+        let slots = self.storage.iter().map(|(contract, slots)| {
+            let account = usize::from(!self.accounts.contains(contract));
+            account
+                + if self.whole(contract) {
+                    WHOLE_STORAGE_PROOFS
+                } else {
+                    slots.len()
+                }
+        });
+        self.accounts.len() + slots.sum::<usize>()
+    }
+
+    /// Whether `contract` is asked for its whole storage rather than for its
+    /// slots: one read whole before, unless its slots are few enough to be
+    /// proven at once. One range comes no sooner.
+    pub(crate) fn whole(&self, contract: &AlloyAddress) -> bool {
+        let slots = self.storage.get(contract).map_or(0, BTreeSet::len);
+        slots > state::FEW_SLOTS && self.storages.contains(contract)
     }
 
     /// What the keys take of the room a table of them has: their number,
@@ -197,6 +221,11 @@ impl<'a> RoundState<'a> {
 /// it: some 50 MiB when full. A wallet's scan of several hundred tokens
 /// takes a few thousand of it, a call that reads one balance a handful.
 const KEPT_KEYS: usize = 1_000_000;
+/// Calls looked through at each block for those to follow.
+const FOLLOWED_CALLS: usize = 4_096;
+/// Proofs of a slot, some 4 KiB each, that weigh as much as the largest
+/// storage a peer sends whole.
+const WHOLE_STORAGE_PROOFS: usize = 128;
 /// How long a round waits for code no run asked for yet.
 const CODE_AHEAD_WAIT: Duration = Duration::from_millis(500);
 /// Pieces of code, and contracts proxies hand their calls to, that a round
@@ -211,11 +240,22 @@ const CODE_AHEAD: usize = 1_024;
 #[derive(Debug, Default)]
 pub(crate) struct KeysRead(Mutex<Kept>);
 
+#[derive(Debug)]
+struct KeptCall {
+    /// When the call was last asked, as a count of uses.
+    asked: u64,
+    keys: Arc<Keys>,
+    /// Whether a whole run read them.
+    whole: bool,
+    /// When a block past the archive last answered it: never for a call
+    /// asked of old blocks alone, whose keys are not worth a proof at each
+    /// new block.
+    recent: Option<Instant>,
+}
+
 #[derive(Debug, Default)]
 struct Kept {
-    /// The keys of a call, when it was last asked, as a count of uses, and
-    /// whether a whole run read them.
-    calls: HashMap<u64, (u64, Arc<Keys>, bool)>,
+    calls: HashMap<u64, KeptCall>,
     /// The calls by when they were last asked.
     asked: BTreeMap<u64, u64>,
     uses: u64,
@@ -225,20 +265,20 @@ struct Kept {
 
 impl Kept {
     /// The keys kept for `call`, which counts as asked now.
-    fn asked_now(&mut self, call: u64) -> Option<(&mut Arc<Keys>, &mut bool)> {
+    fn asked_now(&mut self, call: u64) -> Option<&mut KeptCall> {
         self.uses += 1;
-        let (asked, keys, whole) = self.calls.get_mut(&call)?;
-        self.asked.remove(asked);
+        let kept = self.calls.get_mut(&call)?;
+        self.asked.remove(&kept.asked);
         self.asked.insert(self.uses, call);
-        *asked = self.uses;
-        Some((keys, whole))
+        kept.asked = self.uses;
+        Some(kept)
     }
 }
 
 impl KeysRead {
     fn of(&self, call: u64) -> Option<Arc<Keys>> {
         let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        kept.asked_now(call).map(|(keys, _)| keys.clone())
+        kept.asked_now(call).map(|kept| kept.keys.clone())
     }
 
     /// Keep what a run of `call` read, and say what is kept now when that
@@ -255,26 +295,95 @@ impl KeysRead {
         let kept = &mut *kept;
         let weight = read.weight();
         let read = Arc::new(read);
-        if let Some((keys, was_whole)) = kept.asked_now(call) {
-            let news = *keys != read || (whole && !*was_whole);
-            if !news || !(whole || read.keys() >= keys.keys()) {
+        if let Some(held) = kept.asked_now(call) {
+            let news = held.keys != read || (whole && !held.whole);
+            if !news || !(whole || read.keys() >= held.keys.keys()) {
                 return None;
             }
-            *was_whole = whole;
-            let before = std::mem::replace(keys, read.clone()).weight();
+            held.whole = whole;
+            // Whoever read these keys says so once a new block answered it.
+            held.recent = None;
+            let before = std::mem::replace(&mut held.keys, read.clone()).weight();
             kept.weight = kept.weight + weight - before;
         } else {
-            kept.calls.insert(call, (kept.uses, read.clone(), whole));
+            let held = KeptCall {
+                asked: kept.uses,
+                keys: read.clone(),
+                whole,
+                recent: None,
+            };
+            kept.calls.insert(call, held);
             kept.asked.insert(kept.uses, call);
             kept.weight += weight;
         }
         while kept.weight > KEPT_KEYS
             && let Some((_, oldest)) = kept.asked.pop_first()
-            && let Some((_, keys, _)) = kept.calls.remove(&oldest)
+            && let Some(oldest) = kept.calls.remove(&oldest)
         {
-            kept.weight -= keys.weight();
+            kept.weight -= oldest.keys.weight();
         }
         Some(read)
+    }
+
+    /// Count `call` as answered at a block past the archive just now.
+    pub(crate) fn answered(&self, call: u64) {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(kept) = kept.calls.get_mut(&call) {
+            kept.recent = Some(Instant::now());
+        }
+    }
+
+    /// Keep that a read of `address`, or of its `slot`, was answered at a
+    /// block past the archive.
+    pub(crate) fn answered_read(&self, address: AlloyAddress, slot: Option<B256>) {
+        let mut hasher = DefaultHasher::new();
+        ("state read", address, slot).hash(&mut hasher);
+        let call = hasher.finish();
+        let mut read = Keys::default();
+        match slot {
+            Some(slot) => {
+                read.storage.entry(address).or_default().insert(slot.into());
+            }
+            None => {
+                read.accounts.insert(address);
+            }
+        }
+        self.keep(call, read, true);
+        self.answered(call);
+    }
+
+    /// The keys of the calls a block past the archive answered within
+    /// `last`, and of those that read a contract of `always` whenever that
+    /// was: of the [`FOLLOWED_CALLS`] asked last, the latest first, as many as
+    /// `limit` proofs are enough for.
+    pub(crate) fn followed(
+        &self,
+        last: Duration,
+        always: &HashSet<AlloyAddress>,
+        limit: usize,
+    ) -> Vec<Arc<Keys>> {
+        // Looked through once the table is free for calls again.
+        let calls = {
+            let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let asked = kept.asked.values().rev().take(FOLLOWED_CALLS);
+            let calls = asked.filter_map(|call| {
+                let kept = kept.calls.get(call)?;
+                Some((kept.keys.clone(), kept.recent?))
+            });
+            calls.collect::<Vec<_>>()
+        };
+        let mut left = limit;
+        let followed = calls.into_iter().filter_map(|(keys, recent)| {
+            let mut contracts = keys.accounts.iter().chain(keys.storage.keys());
+            let follow = recent.elapsed() < last
+                || (!always.is_empty() && contracts.any(|contract| always.contains(contract)));
+            if !follow || keys.proofs() > left {
+                return None;
+            }
+            left -= keys.proofs();
+            Some(keys)
+        });
+        followed.collect()
     }
 }
 
@@ -668,6 +777,9 @@ pub(crate) async fn run(
         }
         // Whatever a round answered rests on defaults while it lacked a key.
         if misses.is_empty() {
+            if let Some(call) = call {
+                state.keys_read.answered(call);
+            }
             state::ensure_canonical(state, block.number, block.hash).await?;
             return result;
         }
@@ -1227,12 +1339,10 @@ async fn fetch_read(state: &RpcState, block: &VerifiedBlock, read: &Keys, known:
     };
     // A contract read from its whole storage is asked for whole again, once
     // its account is proven: only when that fails are its slots proven one
-    // by one. Slots few enough to be proven at once are: one range comes no
-    // sooner.
+    // by one.
     let mut slots = Keys::default();
     for contract in &read.storages {
-        let many = |slots: &BTreeSet<U256>| slots.len() > state::FEW_SLOTS;
-        if values.storage.get(contract).is_some_and(many)
+        if read.whole(contract)
             && let Some(read) = values.storage.remove(contract)
         {
             slots.storage.insert(*contract, read);
@@ -2286,8 +2396,10 @@ mod tests {
         /// Whether a storage proof is left unanswered, once `asked` told of it.
         silent: std::sync::atomic::AtomicBool,
         asked: tokio::sync::Notify,
-        /// An account whose proof is left unanswered.
+        /// An account whose proof is left unanswered, and whether a request
+        /// for it was given up.
         held_back: std::sync::Mutex<Option<AlloyAddress>>,
+        given_up: std::sync::atomic::AtomicBool,
         /// Whether no account is proven, and whether code is left unanswered.
         failing: std::sync::atomic::AtomicBool,
         silent_code: std::sync::atomic::AtomicBool,
@@ -2295,6 +2407,15 @@ mod tests {
         /// Accounts being proven, and whether a slot was asked for meanwhile.
         proving: std::sync::atomic::AtomicUsize,
         together: std::sync::atomic::AtomicBool,
+    }
+
+    /// Notes that the request holding it was given up.
+    struct GivenUp<'a>(&'a std::sync::atomic::AtomicBool);
+
+    impl Drop for GivenUp<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     impl FixturePeers {
@@ -2326,6 +2447,7 @@ mod tests {
                 }
                 self.proved.lock().expect("proved").push(address);
                 if *self.held_back.lock().expect("held back") == Some(address) {
+                    let _given_up = GivenUp(&self.given_up);
                     std::future::pending::<()>().await;
                 }
                 // In hand for a moment, so what is asked along with it shows.
@@ -2394,7 +2516,7 @@ mod tests {
         number: u64,
         result: Value,
         weth: AlloyAddress,
-        _store: (leani_store_sqlite::SqliteStore, tempfile::TempDir),
+        store: (leani_store_sqlite::SqliteStore, tempfile::TempDir),
     }
 
     impl ProvenCall {
@@ -2433,7 +2555,7 @@ mod tests {
                 number: header.number,
                 result: call["result"].clone(),
                 weth: serde_json::from_value(call["to"].clone()).expect("address"),
-                _store: (store, directory),
+                store: (store, directory),
             }
         }
 
@@ -2452,6 +2574,48 @@ mod tests {
             .await
         }
 
+        /// Follow the call as a node does, for as long as both are held.
+        fn follow(
+            &self,
+        ) -> (
+            tokio::sync::broadcast::Sender<leani_source_api::ChainEvent>,
+            tokio::task::JoinSet<()>,
+        ) {
+            let (events, received) = tokio::sync::broadcast::channel(8);
+            let mut task = tokio::task::JoinSet::new();
+            let state = crate::ProvenState::new(self.store.0.clone(), self.state.config.clone());
+            task.spawn(state.follow(received));
+            (events, task)
+        }
+
+        /// Wait until the contract and the caller are proven at block
+        /// `number`.
+        async fn proven_at(&self, number: u64) {
+            let number = Some(BlockNumber(number));
+            let proven = |address| self.state.proven.last_proven(address) == number;
+            until(|| proven(self.weth) && proven(AlloyAddress::ZERO)).await;
+        }
+
+        /// Retain a block after the two there are, the state as it was.
+        async fn next_block(&self) -> leani_primitives::BlockRef {
+            let store = &self.store.0;
+            let before = store
+                .recent_frame(self.state.config.chain_id, BlockNumber(self.number + 1))
+                .await
+                .expect("store")
+                .expect("retained");
+            let before = crate::decode_header(&before).expect("header");
+            let mut frame = crate::tests::rpc_frame_with_header(&ConsensusHeader {
+                number: before.number + 1,
+                parent_hash: before.hash_slow(),
+                timestamp: before.timestamp + 12,
+                ..before
+            });
+            frame.chain_id = self.state.config.chain_id;
+            store.store_recent_frame(&frame).await.expect("frame");
+            frame.block
+        }
+
         /// How often the contract was proven since this was last asked.
         fn contract_proofs(&self) -> usize {
             let proved = self.peers.proved();
@@ -2463,6 +2627,7 @@ mod tests {
         async fn without_its_proofs(&self) -> Self {
             let mut later = Self::new().await;
             later.state.keys_read = self.state.keys_read.clone();
+            later.state.config.state.kept.keys_read = self.state.keys_read.clone();
             later
         }
 
@@ -2473,6 +2638,27 @@ mod tests {
                 .together
                 .swap(false, std::sync::atomic::Ordering::SeqCst)
         }
+    }
+
+    /// `keys` accounts from the one with `first` as its last byte on.
+    fn accounts(first: u8, keys: u8) -> Keys {
+        Keys {
+            accounts: (first..first + keys)
+                .map(AlloyAddress::with_last_byte)
+                .collect(),
+            ..Keys::default()
+        }
+    }
+
+    /// Wait until `done`, which other tasks bring about.
+    async fn until(done: impl Fn() -> bool) {
+        let waited = async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(10), waited).await;
+        waited.expect("done within seconds");
     }
 
     /// The proof of an account names its storage root, so a slot the call
@@ -2614,6 +2800,110 @@ mod tests {
         assert!(kept.keep(7, read(), false).is_some());
         assert!(kept.keep(7, read(), true).is_some());
         assert!(kept.keep(7, read(), true).is_none());
+    }
+
+    /// Followed are the calls new blocks answered lately, those asked last
+    /// first, and those that read a pinned contract however long ago. A call
+    /// too large for the room left makes no way for itself, and does not keep
+    /// smaller ones out.
+    #[test]
+    fn calls_of_new_blocks_and_of_pinned_contracts_are_followed() {
+        let kept = KeysRead::default();
+        for (call, account, keys) in [(1, 10, 2), (2, 20, 2), (3, 30, 2), (4, 40, 9)] {
+            kept.keep(call, accounts(account, keys), true);
+        }
+        for call in [1, 2, 4] {
+            kept.answered(call);
+        }
+        let followed = |last, pinned: &[u8], limit| {
+            let pinned = pinned
+                .iter()
+                .copied()
+                .map(AlloyAddress::with_last_byte)
+                .collect();
+            let followed = kept.followed(last, &pinned, limit);
+            let first = |keys: &Arc<Keys>| keys.accounts.first().expect("account").0[19];
+            followed.iter().map(first).collect::<Vec<_>>()
+        };
+        let lately = Duration::from_mins(5);
+        assert_eq!(followed(lately, &[], 100), [40, 20, 10]);
+        assert_eq!(followed(lately, &[], 8), [20, 10]);
+        assert_eq!(followed(lately, &[], 3), [20]);
+        assert_eq!(followed(Duration::ZERO, &[11, 31], 100), [10]);
+    }
+
+    /// The same call asked of the archive reads other keys there: those are
+    /// not proven at new blocks.
+    #[test]
+    fn keys_an_old_block_was_read_with_are_not_followed() {
+        let kept = KeysRead::default();
+        let followed = || {
+            let followed = kept.followed(Duration::from_mins(5), &HashSet::new(), 100);
+            followed.len()
+        };
+        kept.keep(1, accounts(10, 1), true);
+        kept.answered(1);
+        assert_eq!(followed(), 1);
+        kept.keep(1, accounts(20, 1), true);
+        assert_eq!(followed(), 0);
+    }
+
+    /// A slot takes its account's proof as well as its own, and a storage
+    /// asked for whole as many as its bytes are worth.
+    #[test]
+    fn keys_count_the_proofs_they_take() {
+        let (one, other) = (
+            AlloyAddress::with_last_byte(1),
+            AlloyAddress::with_last_byte(2),
+        );
+        let mut keys = Keys {
+            accounts: [one].into(),
+            ..Keys::default()
+        };
+        keys.storage.insert(one, [U256::ZERO].into());
+        keys.storage
+            .insert(other, (0..17).map(U256::from).collect());
+        assert_eq!(keys.proofs(), 2 + 1 + 17);
+        keys.storages = [one, other].into();
+        assert_eq!(keys.proofs(), 2 + 1 + WHOLE_STORAGE_PROOFS);
+    }
+
+    /// What a call read, its slots included, is proven at the next block
+    /// before it is asked there: the call then waits on no proof.
+    #[tokio::test]
+    async fn what_a_call_read_is_proven_at_the_next_block_ahead_of_it() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let call = ProvenCall::new().await;
+        assert_eq!(call.at(call.number).await.expect("answer"), call.result);
+        let call = call.without_its_proofs().await;
+        let (_events, _follow) = call.follow();
+        call.proven_at(call.number + 1).await;
+        call.peers.failing.store(true, SeqCst);
+        call.peers.silent.store(true, SeqCst);
+        let answer = tokio::time::timeout(Duration::from_secs(10), call.at(call.number + 1));
+        let answer = answer.await.expect("no slot is asked for");
+        assert_eq!(answer.expect("answer"), call.result);
+    }
+
+    /// A peer that keeps a proof waiting holds up the block it was asked
+    /// for, not the ones after it: its request is given up.
+    #[tokio::test]
+    async fn a_newer_block_ends_the_work_on_the_one_before() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let call = ProvenCall::new().await;
+        assert_eq!(call.at(call.number).await.expect("answer"), call.result);
+        call.peers.proved();
+        *call.peers.held_back.lock().expect("held back") = Some(call.weth);
+        let (events, _follow) = call.follow();
+        until(|| call.contract_proofs() > 0).await;
+        *call.peers.held_back.lock().expect("held back") = None;
+        assert!(!call.peers.given_up.load(SeqCst));
+        let through = call.next_block().await;
+        events
+            .send(leani_source_api::ChainEvent::Attested { through })
+            .expect("followed");
+        call.proven_at(call.number + 2).await;
+        assert!(call.peers.given_up.load(SeqCst));
     }
 
     /// The table has room for a number of keys, not of calls: a call that

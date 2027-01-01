@@ -11,6 +11,7 @@ mod call;
 mod etherscan;
 mod fees;
 mod filters;
+mod follow;
 mod fork;
 mod kept;
 mod otterscan;
@@ -250,7 +251,9 @@ impl Default for RpcOutboundBudget {
     }
 }
 
-pub use state::{ProofCheck, ProvenFields, ProvenState, StatePeers, StateReads, StorageSlots};
+pub use state::{
+    KeptState, ProofCheck, ProvenFields, ProvenState, StatePeers, StateReads, StorageSlots,
+};
 
 /// RPC transport and readiness settings.
 #[derive(Clone, Debug)]
@@ -1401,11 +1404,11 @@ impl RpcState {
             store,
             progress,
             blob_schedule,
+            proven: config.state.kept.proven.clone(),
+            keys_read: config.state.kept.keys_read.clone(),
             config,
             committed_events,
             websocket_connections,
-            proven: Arc::default(),
-            keys_read: Arc::default(),
             suggested_tip: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
             filters: Arc::default(),
             rules: Arc::default(),
@@ -5331,6 +5334,8 @@ mod tests {
         configure: impl FnOnce(&mut RpcConfig),
     ) -> Router {
         let mut config = state.config;
+        // Each router is a node of its own.
+        config.state.kept = KeptState::default();
         configure(&mut config);
         rpc_router(
             state.store,
