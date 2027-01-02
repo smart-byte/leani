@@ -3159,10 +3159,7 @@ impl HistoricalRuntime {
             .then(|| self.store.chain_state())
             .flatten()
         else {
-            return admission::MappedStream {
-                items: mapped.boxed(),
-                admission,
-            };
+            return admission::MappedStream::new(mapped.boxed(), admission);
         };
         let processor = self.processor.clone();
         let shared = self.pipeline_budget.preloads.clone();
@@ -3196,7 +3193,7 @@ impl HistoricalRuntime {
             })
             .buffered(window)
             .boxed();
-        admission::MappedStream { items, admission }
+        admission::MappedStream::new(items, admission)
     }
 
     /// Map and commit one chunk's frames in block order.
@@ -3588,6 +3585,7 @@ impl HistoricalRuntime {
                     && mapped_batch
                         .last()
                         .is_some_and(|mapped| mapped.delta.block.number == range.end());
+                let blocks = mapped_batch.len();
                 self.commit_microbatch_with_backpressure(
                     mapped_batch,
                     job,
@@ -3604,6 +3602,7 @@ impl HistoricalRuntime {
                     },
                 )
                 .await?;
+                mapped.hold_ahead(blocks);
             }
             if let Some(failure) = failure {
                 return Err(failure);
@@ -13812,7 +13811,7 @@ mod tests {
                 .expect("occupy capacity")
         };
         let mut flushing = mapper("flushing");
-        assert!(futures::poll!(flushing.next()).is_pending());
+        flush_deadline_wins(&mut flushing).await;
         drop(held);
 
         let mut other = mapper("other");
@@ -13824,6 +13823,23 @@ mod tests {
         flushing.next().await.expect("first frame").expect("mapped");
         assert_eq!(budget.map_tasks.available_permits(), 1);
         assert_eq!(budget.mapped_bytes.available_permits(), 8192);
+    }
+
+    /// Let every other task run until it is stuck.
+    async fn all_stuck() {
+        for _ in 0..1_000 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Wait for the stream's next frame until all its tasks are stuck, then
+    /// stop waiting, as a batch does whose flush deadline passed.
+    async fn flush_deadline_wins(stream: &mut admission::MappedStream) {
+        tokio::select! {
+            biased;
+            _ = stream.next() => panic!("a frame came before the deadline"),
+            () = all_stuck() => {}
+        }
     }
 
     fn sized_mapper(
@@ -13852,6 +13868,69 @@ mod tests {
         (runtime, processor)
     }
 
+    /// A stream maps as far ahead as its last batch went, while that one
+    /// commits: a job that pauses drops what it holds and maps it again.
+    #[tokio::test]
+    async fn a_stream_maps_ahead_as_far_as_its_batches_went() {
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(64)).expect("range");
+        let budget = HistoricalPipelineBudget::new(8, 2, 1 << 20).expect("budget");
+        let (_directory, store) = store().await;
+        let (runtime, probe) = sized_mapper(&store, &budget, 64, range);
+        let mut stream = runtime.map_material(
+            HistoricalMaterialCoordinator::retained(frames(range)),
+            CancellationToken::new(),
+        );
+        let mapped = || probe.mapped.lock().expect("maps").len();
+        stream.next().await.expect("frame").expect("mapped");
+        all_stuck().await;
+        assert!(
+            mapped() < 8,
+            "mapped {} frames for a batch of one",
+            mapped()
+        );
+        stream.hold_ahead(32);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while mapped() < 33 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the next batch fills without being asked for");
+        all_stuck().await;
+        assert!(mapped() < 40, "mapped {} frames for one of 32", mapped());
+    }
+
+    /// A job ends at the first block that fails, so its stream maps none
+    /// after it, however far ahead it may go.
+    #[tokio::test]
+    async fn a_stream_maps_no_block_after_a_failed_one() {
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(16)).expect("range");
+        let (_directory, store) = store().await;
+        let probe = Arc::new(MapProbe::new("failing", Some(BlockNumber(2))));
+        let runtime = HistoricalRuntime::new(
+            store,
+            Arc::new(ScriptedHistorySource::from_frames(
+                fixture_source_descriptor("history", range),
+                frames(range),
+            )),
+            probe.clone(),
+            HistoricalRuntimeConfig {
+                mapper_concurrency: 1,
+                ..HistoricalRuntimeConfig::default()
+            },
+        )
+        .expect("runtime");
+        let mut stream = runtime.map_material(
+            HistoricalMaterialCoordinator::retained(frames(range)),
+            CancellationToken::new(),
+        );
+        stream.hold_ahead(16);
+        stream.next().await.expect("frame").expect("mapped");
+        assert!(stream.next().await.expect("frame").is_err());
+        assert!(stream.next().await.is_none());
+        assert!(!probe.mapped(BlockNumber(3)));
+    }
+
     #[tokio::test]
     async fn unadmitted_deltas_are_bounded_across_historical_jobs() {
         let range = BlockRange::new(BlockNumber(1), BlockNumber(3)).expect("range");
@@ -13872,7 +13951,7 @@ mod tests {
             })
             .collect();
         for job in &mut jobs {
-            assert!(futures::poll!(job.next()).is_pending());
+            flush_deadline_wins(job).await;
         }
         let uncharged = probe.mapped.lock().expect("maps").len();
         assert!(
@@ -13914,7 +13993,7 @@ mod tests {
             .expect("partial space");
         let mut flushing = mapper(3072);
         // The timer wins the select, leaving the stream alive during commit.
-        assert!(futures::poll!(flushing.next()).is_pending());
+        flush_deadline_wins(&mut flushing).await;
         let mut small = mapper(256);
         tokio::time::timeout(Duration::from_secs(2), small.next())
             .await
@@ -13958,7 +14037,7 @@ mod tests {
             HistoricalMaterialCoordinator::retained(input),
             CancellationToken::new(),
         );
-        assert!(futures::poll!(mapped.next()).is_pending());
+        flush_deadline_wins(&mut mapped).await;
         tokio::time::timeout(Duration::from_secs(2), processor.rendezvous.wait())
             .await
             .expect("first map started");
@@ -13968,7 +14047,7 @@ mod tests {
             .expect("first")
             .expect("mapped");
         assert_eq!(first.delta.block.number, BlockNumber(0));
-        assert!(futures::poll!(mapped.next()).is_pending());
+        flush_deadline_wins(&mut mapped).await;
         drop(first);
         let second = tokio::time::timeout(Duration::from_secs(2), mapped.next())
             .await
@@ -14026,7 +14105,7 @@ mod tests {
             HistoricalMaterialCoordinator::retained(frames(range)),
             CancellationToken::new(),
         );
-        assert!(futures::poll!(mapped.next()).is_pending());
+        flush_deadline_wins(&mut mapped).await;
         assert_eq!(budget.available_permits(), permits - 1);
         probe.preload_gate.as_ref().expect("gate").notify_one();
         // The flush deadline won the select. The writer may now need
@@ -14064,9 +14143,9 @@ mod tests {
         let mut first = job(1);
         let mut second = job(1);
         let mut next = job(3);
-        assert!(futures::poll!(first.next()).is_pending());
-        assert!(futures::poll!(second.next()).is_pending());
-        assert!(futures::poll!(next.next()).is_pending());
+        flush_deadline_wins(&mut first).await;
+        flush_deadline_wins(&mut second).await;
+        flush_deadline_wins(&mut next).await;
         probe.preload_gate.as_ref().expect("gate").notify_one();
         next.next().await.expect("third frame").expect("mapped");
         first.next().await.expect("first frame").expect("mapped");
@@ -14095,7 +14174,7 @@ mod tests {
             HistoricalMaterialCoordinator::retained(vec![fixture_frame(1, BlockHash::ZERO)]),
             cancel.clone(),
         );
-        assert!(futures::poll!(waiting.next()).is_pending());
+        flush_deadline_wins(&mut waiting).await;
         assert_eq!(
             budget.map_tasks.available_permits(),
             budget.maximum_map_tasks
