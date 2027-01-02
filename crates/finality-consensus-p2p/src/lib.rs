@@ -7,19 +7,22 @@
 //! Beacon API adapter.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fmt,
     hash::{BuildHasher as _, RandomState},
     io::{Read, Write},
     net::{IpAddr, Ipv4Addr},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
 use async_trait::async_trait;
 use discv5::{ConfigBuilder, Discv5, Enr, ListenConfig};
 use enr::{CombinedKey, CombinedPublicKey, EnrPublicKey, NodeId};
-use futures::{AsyncReadExt, AsyncWriteExt, StreamExt, future, stream};
+use futures::{AsyncReadExt, AsyncWriteExt, FutureExt as _, StreamExt, future, stream};
 use helios_consensus_core::{
     consensus_spec::MainnetConsensusSpec,
     types::{Bootstrap, FinalityUpdate, OptimisticUpdate, Update},
@@ -85,6 +88,8 @@ const MAX_CONTROL_WIRE_BYTES: usize = 1_024;
 const STATUS_BYTES: usize = 92;
 const STATUS_V1_BYTES: usize = 84;
 const DISCOVERY_QUERIES: usize = 3;
+/// Peers of the current fork that are enough to dial from.
+const ENOUGH_PEERS: usize = 2 * DEFAULT_MAXIMUM_PEERS;
 /// Discovery records one connect classifies at most.
 const MAX_DISCOVERED_RECORDS: usize = 4_096;
 const PEER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
@@ -102,12 +107,10 @@ const TARGET_PEERS: usize = 8;
 const MAX_FAILED_POLLS: u32 = 3;
 /// How long the node waits between looks at its peer count.
 const PEER_TOP_UP_INTERVAL: Duration = Duration::from_secs(20);
-/// Peers waiting to be dialed at once.
-const DIAL_QUEUE: usize = 64;
 const MAX_PEER_REDIALS: usize = 2;
 /// Dialed peers a connection remembers so as not to dial them again; past
-/// that it forgets them all, and a peer that failed long ago gets another
-/// dial.
+/// that, or when it finds no others, it forgets them all, and a peer that
+/// failed long ago gets another dial.
 const REMEMBERED_DIALS: usize = 4_096;
 /// Default and largest consensus peer set dialed at once.
 pub const DEFAULT_MAXIMUM_PEERS: usize = 24;
@@ -160,6 +163,11 @@ impl ConsensusP2pConfig {
             anchor: AnchorFile::Disabled,
             endpoints: Vec::new(),
         }
+    }
+
+    /// Connected peers that suffice: [`TARGET_PEERS`] within the bounds set.
+    fn target_peers(&self) -> usize {
+        TARGET_PEERS.max(self.minimum_peers).min(self.maximum_peers)
     }
 
     fn validate(&self) -> Result<(), ConsensusP2pError> {
@@ -338,7 +346,7 @@ impl VerifiedConsensusP2p {
                     updates_verified: client.verifier.updates_verified(),
                     discovered_peers: client.network.discovered_peers,
                     connected_peers: client.network.connected_count(),
-                    attempted_peers: client.network.attempted_peers,
+                    attempted_peers: client.network.attempted_peers.load(Ordering::Relaxed),
                     errors: client.network.peer_errors.clone(),
                 }
             }
@@ -1307,15 +1315,12 @@ impl PeerConnector for Libp2pConnector {
                 )],
             });
         }
-        let attempted_peers = discovered.len().min(config.maximum_peers);
         let status = encode_status(beacon, status_root, status_slot, current_slot);
-        let peers = discovered
-            .into_iter()
-            .take(config.maximum_peers)
-            .collect::<Vec<_>>();
+        let dialed = discovered.iter().map(|peer| peer.peer_id).collect();
         let swarm = spawn_swarm(
             beacon.clone(),
-            &peers,
+            config,
+            discovered,
             status.clone(),
             self.clock.clone(),
             cancellation.clone(),
@@ -1323,7 +1328,7 @@ impl PeerConnector for Libp2pConnector {
         .map_err(|error| ProbeFailure {
             discovered_peers,
             connected_peers: 0,
-            attempted_peers,
+            attempted_peers: 0,
             errors: vec![error.to_string()],
         })?;
         tokio::spawn(keep_peers(
@@ -1332,7 +1337,7 @@ impl PeerConnector for Libp2pConnector {
             self.clock.clone(),
             swarm.connected.clone(),
             swarm.dials,
-            peers.iter().map(|peer| peer.peer_id).collect(),
+            dialed,
             banned.clone(),
             cancellation.clone(),
         ));
@@ -1348,7 +1353,7 @@ impl PeerConnector for Libp2pConnector {
             config,
             cancellation,
             discovered_peers,
-            attempted_peers,
+            swarm.attempted,
         );
         network
             .wait_for_connections(config.minimum_peers, config.connection_timeout)
@@ -1358,27 +1363,26 @@ impl PeerConnector for Libp2pConnector {
     }
 }
 
-/// While fewer than [`TARGET_PEERS`] consensus peers are connected, discover
-/// more and have the swarm dial those neither in `dialed` nor `banned`:
-/// peers leave, and many a dial reaches a full or unreachable node.
+/// While too few consensus peers are connected, discover more and have the
+/// swarm dial those neither in `dialed` nor `banned`: peers leave, and many a
+/// dial reaches a full or unreachable node.
 #[allow(clippy::too_many_arguments)]
 async fn keep_peers(
     beacon: Arc<BeaconNetwork>,
     config: ConsensusP2pConfig,
     clock: Clock,
     connected: watch::Receiver<Vec<PeerId>>,
-    dials: mpsc::Sender<PeerAddress>,
+    dials: mpsc::Sender<Vec<PeerAddress>>,
     mut dialed: HashSet<PeerId>,
     banned: Arc<Mutex<HashSet<PeerId>>>,
     cancellation: CancellationToken,
 ) {
-    let target = TARGET_PEERS.min(config.maximum_peers);
     loop {
         tokio::select! {
             () = cancellation.cancelled() => return,
             () = tokio::time::sleep(PEER_TOP_UP_INTERVAL) => {}
         }
-        if connected.borrow().len() >= target {
+        if connected.borrow().len() >= config.target_peers() {
             continue;
         }
         let slot = current_slot(&beacon, clock.now());
@@ -1389,9 +1393,6 @@ async fn keep_peers(
                 continue;
             }
         };
-        if dialed.len() >= REMEMBERED_DIALS {
-            dialed.clear();
-        }
         let fresh = {
             let banned = banned.lock().unwrap_or_else(PoisonError::into_inner);
             discovered
@@ -1400,15 +1401,16 @@ async fn keep_peers(
                 .take(config.maximum_peers)
                 .collect::<Vec<_>>()
         };
+        if fresh.is_empty() || dialed.len() >= REMEMBERED_DIALS {
+            dialed.clear();
+        }
         debug!(
             connected = connected.borrow().len(),
             dialing = fresh.len(),
             "dialing more consensus peers"
         );
-        for peer in fresh {
-            if dials.send(peer).await.is_err() {
-                return;
-            }
+        if dials.send(fresh).await.is_err() {
+            return;
         }
     }
 }
@@ -1580,7 +1582,7 @@ struct P2pNetwork {
     request_timeout: Duration,
     poll_interval: Duration,
     discovered_peers: usize,
-    attempted_peers: usize,
+    attempted_peers: Arc<AtomicUsize>,
     peer_errors: Vec<String>,
     /// Peers that served invalid material, shared with the source.
     banned: Arc<Mutex<HashSet<PeerId>>>,
@@ -1615,7 +1617,7 @@ impl P2pNetwork {
         config: &ConsensusP2pConfig,
         cancellation: CancellationToken,
         discovered_peers: usize,
-        attempted_peers: usize,
+        attempted_peers: Arc<AtomicUsize>,
     ) -> Self {
         Self {
             peers,
@@ -1650,7 +1652,7 @@ impl P2pNetwork {
         ProbeFailure {
             discovered_peers: self.discovered_peers,
             connected_peers: self.connected_count(),
-            attempted_peers: self.attempted_peers,
+            attempted_peers: self.attempted_peers.load(Ordering::Relaxed),
             errors,
         }
     }
@@ -2053,20 +2055,47 @@ async fn discover_peers(
     let expected_digest = beacon.fork_digest(current_slot);
     // Every network shares discv5, and a testnet's records are rare in it:
     // concurrent lookups each go on until they find this network's.
-    let query = future::join_all((0..DISCOVERY_QUERIES).map(|_| {
+    let lookups = future::join_all((0..DISCOVERY_QUERIES).map(|_| {
         discovery.find_node_predicate(
             NodeId::random(),
             Box::new(move |enr: &Enr| enr_fork_digest(enr) == Some(expected_digest)),
             config.maximum_peers,
         )
-    }));
-    tokio::pin!(query);
-    let deadline = tokio::time::sleep(config.discovery_timeout);
-    tokio::pin!(deadline);
-    loop {
+    }))
+    .map(|lookups| lookups.into_iter().flatten().flatten().collect());
+    enrs.extend(
+        gather_records(
+            lookups,
+            &mut events,
+            expected_digest,
+            config.discovery_timeout,
+            &cancellation,
+        )
+        .await?,
+    );
+    enrs.extend(discovery.table_entries_enr());
+    Ok(rank_peers(enrs, &configured_nodes, expected_digest))
+}
+
+/// The records `lookups` end with and every one their responses carried,
+/// which `events` brings, until [`ENOUGH_PEERS`] dialable ones are of the
+/// fork of `expected_digest` or `timeout` passes. Lookups go on long after
+/// their first responses named enough peers.
+async fn gather_records(
+    lookups: impl Future<Output = Vec<Enr>>,
+    events: &mut mpsc::Receiver<discv5::Event>,
+    expected_digest: [u8; 4],
+    timeout: Duration,
+    cancellation: &CancellationToken,
+) -> Result<Vec<Enr>, ConsensusP2pError> {
+    let mut enrs = Vec::new();
+    let mut of_fork = HashSet::new();
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(lookups, deadline);
+    while of_fork.len() < ENOUGH_PEERS {
         tokio::select! {
-            lookups = &mut query => {
-                enrs.extend(lookups.into_iter().flatten().flatten());
+            found = &mut lookups => {
+                enrs.extend(found);
                 break;
             }
             () = &mut deadline => {
@@ -2080,12 +2109,27 @@ async fn discover_peers(
             // time bound cuts short still counts.
             Some(event) = events.recv(), if enrs.len() < MAX_DISCOVERED_RECORDS => {
                 if let discv5::Event::Discovered(enr) = event {
+                    if enr_fork_digest(&enr) == Some(expected_digest)
+                        && peer_address(&enr).is_some()
+                    {
+                        of_fork.insert(enr.node_id());
+                    }
                     enrs.push(enr);
                 }
             }
         }
     }
-    enrs.extend(discovery.table_entries_enr());
+    Ok(enrs)
+}
+
+/// The dialable peers of `enrs`, those of the current fork first and, within
+/// a fork, the configured ones. Otherwise their order is random: only the
+/// first are dialed, so in a fixed order every node would crowd the same few.
+fn rank_peers(
+    enrs: Vec<Enr>,
+    configured_nodes: &HashSet<NodeId>,
+    expected_digest: [u8; 4],
+) -> Vec<PeerAddress> {
     let mut digest_counts = BTreeMap::<[u8; 4], usize>::new();
     let mut configured_preferred = BTreeSet::new();
     let mut preferred = BTreeSet::new();
@@ -2121,11 +2165,20 @@ async fn discover_peers(
         fallback = fallback.len(),
         "classified consensus discovery records"
     );
-    let mut peers = configured_preferred.into_iter().collect::<Vec<_>>();
-    peers.extend(preferred);
-    peers.extend(configured_fallback);
-    peers.extend(fallback);
-    Ok(peers)
+    let order = RandomState::new();
+    [
+        configured_preferred,
+        preferred,
+        configured_fallback,
+        fallback,
+    ]
+    .into_iter()
+    .flat_map(|peers| {
+        let mut peers = Vec::from_iter(peers);
+        peers.sort_by_key(|peer| order.hash_one(peer.peer_id));
+        peers
+    })
+    .collect()
 }
 
 #[allow(deprecated)]
@@ -2189,10 +2242,12 @@ struct SwarmHandles {
     connected: watch::Receiver<Vec<PeerId>>,
     gossip: mpsc::Receiver<Gossiped>,
     verdicts: mpsc::UnboundedSender<(gossipsub::MessageId, PeerId, gossipsub::MessageAcceptance)>,
-    /// Peers for the swarm to dial.
-    dials: mpsc::Sender<PeerAddress>,
+    /// Peers for the swarm to dial next, in their order.
+    dials: mpsc::Sender<Vec<PeerAddress>>,
     /// Peers for the swarm to disconnect and not dial again.
     drops: mpsc::UnboundedSender<PeerId>,
+    /// How many peers the swarm dialed.
+    attempted: Arc<AtomicUsize>,
 }
 
 /// A gossip message's id, as the consensus specs derive it from the topic
@@ -2307,36 +2362,87 @@ fn gossip_behaviour(
     .map_err(str::to_owned)
 }
 
-/// Dial `peer` again while it has an address and redials left; a peer out
-/// of redials is forgotten.
-fn redial(
-    swarm: &mut libp2p::Swarm<ConsensusBehaviour>,
-    addresses: &mut HashMap<PeerId, Multiaddr>,
-    attempts: &mut HashMap<PeerId, usize>,
-    peer: PeerId,
-) {
-    let Some(address) = addresses.get(&peer) else {
-        return;
-    };
-    let attempt = attempts.entry(peer).or_default();
-    if *attempt >= MAX_PEER_REDIALS {
-        addresses.remove(&peer);
-        attempts.remove(&peer);
-        return;
+/// The peers a swarm dials.
+struct Dials {
+    /// Peers not dialed yet, in the order they will be.
+    waiting: VecDeque<PeerAddress>,
+    /// Peers being dialed or connected: where each is dialed again, and how
+    /// often.
+    dialed: HashMap<PeerId, (Multiaddr, usize)>,
+    /// How many may be dialed or connected at once.
+    maximum: usize,
+    /// Connected peers that suffice.
+    target: usize,
+    /// How many peers were dialed.
+    attempted: Arc<AtomicUsize>,
+}
+
+impl Dials {
+    /// Whether to dial another peer while `connected` ones are connected.
+    fn has_room(&self, connected: usize) -> bool {
+        connected < self.target && self.dialed.len() < self.maximum
     }
-    *attempt += 1;
-    let options = DialOpts::peer_id(peer)
-        .addresses(vec![address.clone()])
-        .build();
-    if let Err(error) = swarm.dial(options) {
-        debug!(peer_id = %peer, %error, "could not schedule consensus peer redial");
+
+    /// Dial waiting peers while there is room.
+    fn fill(&mut self, swarm: &mut libp2p::Swarm<ConsensusBehaviour>, connected: usize) {
+        while self.has_room(connected)
+            && let Some(peer) = self.waiting.pop_front()
+        {
+            self.attempted.fetch_add(1, Ordering::Relaxed);
+            self.dial(swarm, peer, MAX_PEER_REDIALS);
+        }
+    }
+
+    fn dial(
+        &mut self,
+        swarm: &mut libp2p::Swarm<ConsensusBehaviour>,
+        peer: PeerAddress,
+        redials: usize,
+    ) {
+        let options = DialOpts::peer_id(peer.peer_id)
+            .addresses(vec![peer.address.clone()])
+            .build();
+        if let Err(error) = swarm.dial(options) {
+            debug!(peer = %peer.peer_id, %error, "could not schedule consensus peer dial");
+            return;
+        }
+        self.dialed.insert(peer.peer_id, (peer.address, redials));
+    }
+
+    /// While too few peers are `connected`, dial in place of `peer`, whose
+    /// dial failed or whose connection closed: the next waiting one, as most
+    /// peers are full and refuse a second dial too, or, when none waits,
+    /// `peer` itself while it has redials left.
+    fn replace(
+        &mut self,
+        swarm: &mut libp2p::Swarm<ConsensusBehaviour>,
+        peer: PeerId,
+        connected: usize,
+    ) {
+        let again = self.dialed.remove(&peer);
+        self.fill(swarm, connected);
+        if self.has_room(connected)
+            && let Some((address, redials @ 1..)) = again
+        {
+            self.dial(
+                swarm,
+                PeerAddress {
+                    peer_id: peer,
+                    address,
+                },
+                redials - 1,
+            );
+        }
     }
 }
 
+/// Dial `peers`, at most `config.maximum_peers` at once and the others as
+/// those fail, until [`ConsensusP2pConfig::target_peers`] are connected.
 #[allow(clippy::too_many_lines)]
 fn spawn_swarm(
     beacon: Arc<BeaconNetwork>,
-    peers: &[PeerAddress],
+    config: &ConsensusP2pConfig,
+    peers: Vec<PeerAddress>,
     status: Vec<u8>,
     clock: Clock,
     cancellation: CancellationToken,
@@ -2377,7 +2483,7 @@ fn spawn_swarm(
     );
     let (gossip_tx, gossip_rx) = mpsc::channel(GOSSIP_QUEUE);
     let (verdicts_tx, mut verdicts_rx) = mpsc::unbounded_channel();
-    let (dials_tx, mut dials_rx) = mpsc::channel::<PeerAddress>(DIAL_QUEUE);
+    let (dials_tx, mut dials_rx) = mpsc::channel::<Vec<PeerAddress>>(1);
     let (drops_tx, mut drops_rx) = mpsc::unbounded_channel::<PeerId>();
     let mut control = swarm.behaviour().stream.new_control();
     let status_incoming = control
@@ -2395,18 +2501,15 @@ fn spawn_swarm(
     let goodbye_incoming = goodbye_control
         .accept(StreamProtocol::new(GOODBYE_PROTOCOL))
         .map_err(|error| ConsensusP2pError::Network(error.to_string()))?;
-    let mut peer_addresses = peers
-        .iter()
-        .map(|peer| (peer.peer_id, peer.address.clone()))
-        .collect::<HashMap<_, _>>();
-    for peer in peers {
-        let options = DialOpts::peer_id(peer.peer_id)
-            .addresses(vec![peer.address.clone()])
-            .build();
-        if let Err(error) = swarm.dial(options) {
-            debug!(peer = %peer.peer_id, %error, "could not schedule consensus peer dial");
-        }
-    }
+    let attempted = Arc::<AtomicUsize>::default();
+    let mut dials = Dials {
+        waiting: peers.into(),
+        dialed: HashMap::new(),
+        maximum: config.maximum_peers,
+        target: config.target_peers(),
+        attempted: attempted.clone(),
+    };
+    dials.fill(&mut swarm, 0);
     let (connected_tx, connected_rx) = watch::channel(Vec::new());
     let (status_tx, mut status_rx) = mpsc::unbounded_channel();
     let status_control = control.clone();
@@ -2432,7 +2535,6 @@ fn spawn_swarm(
     ));
     tokio::spawn(async move {
         let mut validated = BTreeSet::new();
-        let mut redial_attempts = HashMap::<PeerId, usize>::new();
         let mut slots = tokio::time::interval(Duration::from_secs(beacon.seconds_per_slot));
         slots.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -2462,19 +2564,15 @@ fn spawn_swarm(
                         .gossipsub
                         .report_message_validation_result(&id, &source, acceptance);
                 }
-                Some(peer) = dials_rx.recv() => {
-                    let options = DialOpts::peer_id(peer.peer_id)
-                        .addresses(vec![peer.address.clone()])
-                        .build();
-                    if let Err(error) = swarm.dial(options) {
-                        debug!(peer = %peer.peer_id, %error, "could not schedule consensus peer dial");
-                    }
-                    peer_addresses.insert(peer.peer_id, peer.address);
+                Some(found) = dials_rx.recv() => {
+                    // Before those left of an older list, which ends with
+                    // peers of other forks.
+                    dials.waiting = found.into_iter().chain(dials.waiting.drain(..)).collect();
+                    dials.fill(&mut swarm, validated.len());
                 }
                 Some(peer) = drops_rx.recv() => {
-                    // No address: a closed connection is not dialed again.
-                    peer_addresses.remove(&peer);
-                    redial_attempts.remove(&peer);
+                    dials.dialed.remove(&peer);
+                    dials.waiting.retain(|waiting| waiting.peer_id != peer);
                     let _ = swarm.disconnect_peer_id(peer);
                 }
                 Some((peer, result)) = status_rx.recv() => {
@@ -2565,12 +2663,12 @@ fn spawn_swarm(
                         } => {
                             validated.remove(&peer_id);
                             connected_tx.send_replace(validated.iter().copied().collect());
-                            redial(&mut swarm, &mut peer_addresses, &mut redial_attempts, peer_id);
+                            dials.replace(&mut swarm, peer_id, validated.len());
                         }
                         SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
                             debug!(?peer_id, %error, "consensus peer dial failed");
                             if let Some(peer_id) = peer_id {
-                                redial(&mut swarm, &mut peer_addresses, &mut redial_attempts, peer_id);
+                                dials.replace(&mut swarm, peer_id, validated.len());
                             }
                         }
                         _ => {}
@@ -2586,6 +2684,7 @@ fn spawn_swarm(
         verdicts: verdicts_tx,
         dials: dials_tx,
         drops: drops_tx,
+        attempted,
     })
 }
 
@@ -2719,7 +2818,6 @@ pub enum ConsensusP2pError {
 mod tests {
     use std::{
         path::Path,
-        sync::atomic::{AtomicUsize, Ordering},
         time::{SystemTime, UNIX_EPOCH},
     };
 
@@ -3101,7 +3199,7 @@ mod tests {
                 config,
                 cancellation,
                 peers,
-                peers,
+                Arc::new(peers.into()),
             ))
         }
     }
@@ -3898,6 +3996,220 @@ mod tests {
         assert!(decode_snappy_payload(&wrong, 64).is_err());
     }
 
+    /// A dialable record of a peer on the fork of `digest`.
+    fn fork_record(digest: [u8; 4]) -> Enr {
+        Enr::builder()
+            .ip4(Ipv4Addr::LOCALHOST)
+            .tcp4(9_000)
+            .add_value("eth2", &&digest[..])
+            .build(&CombinedKey::generate_secp256k1())
+            .expect("signed record")
+    }
+
+    /// Lookups go on long after the first responses named enough peers.
+    #[tokio::test(start_paused = true)]
+    async fn discovery_ends_with_enough_peers_of_the_fork() {
+        const FORK: [u8; 4] = [1; 4];
+        let timeout = Duration::from_secs(15);
+        let gather = async |records: Vec<Enr>| {
+            let (sender, mut events) = mpsc::channel(records.len() + 1);
+            for record in records {
+                sender
+                    .try_send(discv5::Event::Discovered(record))
+                    .expect("room for the record");
+            }
+            let begun = tokio::time::Instant::now();
+            gather_records(
+                future::pending(),
+                &mut events,
+                FORK,
+                timeout,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("records");
+            begun.elapsed()
+        };
+
+        let others = (0..ENOUGH_PEERS).map(|_| fork_record([2; 4]));
+        let peers = (0..ENOUGH_PEERS).map(|_| fork_record(FORK));
+        let found = others.clone().chain(peers.clone()).collect();
+        assert_eq!(gather(found).await, Duration::ZERO);
+        // One short of enough, the same peer again and peers of another fork
+        // do not end it.
+        let few = peers.skip(1).collect::<Vec<_>>();
+        let again = few[0].clone();
+        let found = few.into_iter().chain([again]).chain(others).collect();
+        assert_eq!(gather(found).await, timeout);
+    }
+
+    /// A consensus peer on 127.0.0.1 that answers Status with `status`.
+    async fn serving_peer(status: &[u8], stop: &CancellationToken) -> PeerAddress {
+        let mut server = SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_tcp(
+                tcp::Config::default(),
+                noise::Config::new,
+                yamux::Config::default,
+            )
+            .expect("TCP transport")
+            .with_behaviour(|_| libp2p_stream::Behaviour::new())
+            .expect("stream behaviour")
+            .build();
+        let statuses = server
+            .behaviour()
+            .new_control()
+            .accept(StreamProtocol::new(STATUS_PROTOCOL))
+            .expect("accept Status");
+        tokio::spawn(handle_status_requests(
+            statuses,
+            status.to_vec(),
+            stop.clone(),
+        ));
+        server
+            .listen_on("/ip4/127.0.0.1/tcp/0".parse().expect("address"))
+            .expect("listen");
+        let address = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = server.select_next_some().await {
+                break address;
+            }
+        };
+        let peer = PeerAddress {
+            peer_id: *server.local_peer_id(),
+            address,
+        };
+        tokio::spawn(async move {
+            loop {
+                server.select_next_some().await;
+            }
+        });
+        peer
+    }
+
+    /// A swarm that dials `peers`, at most `maximum` of them at once.
+    fn dialing(
+        peers: Vec<PeerAddress>,
+        maximum: usize,
+        status: &[u8],
+        stop: &CancellationToken,
+    ) -> SwarmHandles {
+        let config = ConsensusP2pConfig {
+            minimum_peers: 1,
+            maximum_peers: maximum,
+            ..ConsensusP2pConfig::new(leani_chain::ethereum_mainnet())
+        };
+        spawn_swarm(
+            Arc::new(MAINNET_BEACON.clone()),
+            &config,
+            peers,
+            status.to_vec(),
+            Clock::default(),
+            stop.clone(),
+        )
+        .expect("swarm")
+    }
+
+    fn mainnet_status() -> Vec<u8> {
+        let slot = current_slot(&MAINNET_BEACON, Clock::default().now());
+        encode_status(&MAINNET_BEACON, [7; 32], slot, slot)
+    }
+
+    /// Wait until `swarm` is connected to `peers` and no others.
+    async fn wait_connected(swarm: &SwarmHandles, peers: &[&PeerAddress]) {
+        let expected = peers
+            .iter()
+            .map(|peer| peer.peer_id)
+            .collect::<BTreeSet<_>>();
+        let mut connected = swarm.connected.clone();
+        let reached = connected.wait_for(|connected| connected.iter().eq(&expected));
+        tokio::time::timeout(Duration::from_secs(10), reached)
+            .await
+            .expect("the peers are connected in time")
+            .expect("the swarm runs");
+    }
+
+    /// Most dials fail, as most peers are full: each makes room for a peer
+    /// not dialed before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_dial_makes_room_for_the_next_peer() {
+        const DIALS: usize = 2;
+        let status = mainnet_status();
+        let stop = CancellationToken::new();
+        let _stop = stop.clone().drop_guard();
+        let serving = serving_peer(&status, &stop).await;
+
+        // Nothing listens on port 1.
+        let mut peers = (0..3 * DIALS)
+            .map(|_| PeerAddress {
+                peer_id: PeerId::random(),
+                address: "/ip4/127.0.0.1/tcp/1".parse().expect("address"),
+            })
+            .collect::<Vec<_>>();
+        peers.push(serving.clone());
+        let swarm = dialing(peers, DIALS, &status, &stop);
+        wait_connected(&swarm, &[&serving]).await;
+    }
+
+    /// Two records of one peer can name two addresses.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_named_twice_takes_the_place_of_no_other() {
+        let status = mainnet_status();
+        let stop = CancellationToken::new();
+        let _stop = stop.clone().drop_guard();
+        let twice = serving_peer(&status, &stop).await;
+        let other = serving_peer(&status, &stop).await;
+
+        let peers = vec![twice.clone(), twice.clone(), other.clone()];
+        let swarm = dialing(peers, 2, &status, &stop);
+        wait_connected(&swarm, &[&twice, &other]).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_peer_makes_room_for_the_newest_found() {
+        let status = mainnet_status();
+        let stop = CancellationToken::new();
+        let _stop = stop.clone().drop_guard();
+        let dropped = serving_peer(&status, &stop).await;
+        let older = serving_peer(&status, &stop).await;
+        let newest = serving_peer(&status, &stop).await;
+
+        let peers = vec![dropped.clone(), dropped.clone(), older.clone()];
+        let swarm = dialing(peers, 1, &status, &stop);
+        wait_connected(&swarm, &[&dropped]).await;
+        swarm
+            .dials
+            .send(vec![newest.clone()])
+            .await
+            .expect("the swarm runs");
+        // The channel holds one list: the swarm took the first one before it
+        // can take this, so it knows the newest peer once this is sent.
+        swarm.dials.send(Vec::new()).await.expect("the swarm runs");
+        swarm.drops.send(dropped.peer_id).expect("the swarm runs");
+        wait_connected(&swarm, &[&newest]).await;
+        swarm.drops.send(newest.peer_id).expect("the swarm runs");
+        wait_connected(&swarm, &[&older]).await;
+    }
+
+    /// Only so many peers are dialed: in one fixed order, every node would
+    /// ask the same few of the network's.
+    #[test]
+    fn peers_of_the_fork_are_dialed_first_and_in_no_fixed_order() {
+        const FORK: [u8; 4] = [1; 4];
+        let peers = (0..32).map(|_| fork_record(FORK)).collect::<Vec<_>>();
+        let others = (0..32).map(|_| fork_record([2; 4])).collect::<Vec<_>>();
+        let rank = || {
+            let enrs = others.iter().chain(&peers).cloned().collect();
+            rank_peers(enrs, &HashSet::new(), FORK)
+        };
+        let ranked = rank();
+        let of_fork =
+            |ranked: &[PeerAddress]| ranked[..32].iter().cloned().collect::<BTreeSet<_>>();
+        let expected = peers.iter().filter_map(peer_address).collect();
+        assert_eq!(of_fork(&ranked), expected);
+        assert_eq!(ranked.len(), 64);
+        assert_ne!(ranked, rank());
+    }
+
     #[test]
     fn embedded_bootnodes_are_signed_and_dialable() {
         let registry = leani_chain::ChainRegistry::standard();
@@ -4091,7 +4403,7 @@ mod tests {
                 config,
                 cancellation,
                 1,
-                1,
+                Arc::new(1.into()),
             ))
         }
     }
