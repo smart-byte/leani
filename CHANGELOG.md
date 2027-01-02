@@ -43,6 +43,12 @@ record, and documented RPC contracts.
 
 - AWS public history no longer downloads a byte range twice when a second
   reader asks for it just as the first one has kept it.
+- Adding, removing or changing a processor no longer stops live processing for
+  up to about half an hour. The node then reads the newest blocks again with
+  the data its processors need now, and refused each one it had stored with
+  other data: `recent frame … conflicts with retained material for the same
+  block hash`. The newer copy now replaces the stored one, unless the two
+  contradict each other.
 
 ## [0.2.0-rc.5] - 2027-01-01
 

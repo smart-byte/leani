@@ -99,7 +99,9 @@ pub(crate) struct ProvenCache {
     /// any block where an account has that root.
     slots: Mutex<HashMap<(B256, B256), U256>>,
     /// What state reads need of the retained blocks they read lately, by
-    /// block hash, which fixes it.
+    /// block hash. One retained again with its access list, which it came
+    /// without, is read as before until it makes way: reads past it ask for
+    /// proofs instead.
     blocks: Kept<B256, Retained, PROVEN_CACHE_BLOCKS, PROVEN_CACHE_BLOCK_BYTES>,
     /// Endpoints that failed lately, by host, until when they are asked last.
     failing: Mutex<HashMap<String, std::time::Instant>>,

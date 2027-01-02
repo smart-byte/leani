@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use futures::TryStreamExt;
 use leani_primitives::{
     BlockFrame, BlockHash, BlockNumber, BlockRange, BlockRef, ChainId, ChangeCursor, CursorKind,
-    DurableKind, Finality, Material, OpaqueCursor, ProcessorCursor, TransactionHash,
+    DurableKind, Finality, Log, Material, OpaqueCursor, ProcessorCursor, TransactionHash,
 };
 use leani_processor_api::{
     ArtifactPolicyMode, ChainState, ChangeOperation, CheckpointPolicyMode, DataRequirement,
@@ -7466,8 +7466,10 @@ impl SqliteStore {
     /// Persist one recent frame unless retaining it would take the chain's
     /// retained recent frames above `hard_bytes` encoded bytes.
     ///
-    /// Retaining an already retained frame again adds nothing and is always
-    /// accepted. The limit check and the insert share one writer turn.
+    /// Retaining the same material again adds nothing and is always accepted.
+    /// Other material for a retained block, as a source delivers it after the
+    /// processors changed, replaces the retained frame. The limit check and
+    /// the write share one writer turn.
     ///
     /// # Errors
     ///
@@ -7506,10 +7508,6 @@ impl SqliteStore {
                 });
             }
         }
-        if hard_bytes != u64::MAX {
-            self.admit_recent_frame(frame, encoded.len(), hard_bytes)
-                .await?;
-        }
         let _tip = TipWrite(&self.inner);
         let mut transaction = self.inner.pool.begin().await?;
         // A row seeded from a finality anchor has no parent hash (zero) and
@@ -7533,79 +7531,9 @@ impl SqliteStore {
         .bind(finality_i64(frame.finality))
         .execute(&mut *transaction)
         .await?;
-        sqlx::query(
-            "INSERT INTO recent_blocks(
-                chain_id, block_number, block_hash, encoded_frame, bytes
-             ) VALUES (?, ?, ?, ?, ?)
-             ON CONFLICT(chain_id, block_number, block_hash) DO NOTHING",
-        )
-        .bind(u64_i64(frame.chain_id.0, "chain_id")?)
-        .bind(u64_i64(frame.block.number.0, "block_number")?)
-        .bind(frame.block.hash.0.as_slice())
-        .bind(&encoded)
-        .bind(usize_i64(encoded.len(), "recent frame bytes")?)
-        .execute(&mut *transaction)
-        .await?;
-        let stored: Vec<u8> = sqlx::query_scalar(
-            "SELECT encoded_frame FROM recent_blocks
-             WHERE chain_id = ? AND block_number = ? AND block_hash = ?",
-        )
-        .bind(u64_i64(frame.chain_id.0, "chain_id")?)
-        .bind(u64_i64(frame.block.number.0, "block_number")?)
-        .bind(frame.block.hash.0.as_slice())
-        .fetch_one(&mut *transaction)
-        .await?;
-        if stored != encoded {
-            let stored_frame: BlockFrame = leani_primitives::durable::decode(
-                DurableKind::BlockFrame,
-                leani_primitives::BLOCK_FRAME_SCHEMA_VERSION,
-                &stored,
-            )
-            .map_err(|error| StoreError::Encoding(error.to_string()))?;
-            if !same_recent_material(&stored_frame, frame) {
-                return Err(StoreError::Invariant(format!(
-                    "recent frame {} conflicts with retained material for the same block hash",
-                    frame.block.number.0
-                )));
-            }
-        }
+        retain_recent_frame(&mut transaction, frame, &encoded, hard_bytes).await?;
         upsert_recent_transaction_locators(&mut transaction, frame).await?;
         transaction.commit().await?;
-        Ok(())
-    }
-
-    /// Refuse a new recent frame of `encoded_bytes` that would take the
-    /// chain's retained frames above `hard_bytes`. The caller holds the writer.
-    async fn admit_recent_frame(
-        &self,
-        frame: &BlockFrame,
-        encoded_bytes: usize,
-        hard_bytes: u64,
-    ) -> Result<(), StoreError> {
-        let retained_already: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM recent_blocks
-             WHERE chain_id = ? AND block_number = ? AND block_hash = ?",
-        )
-        .bind(u64_i64(frame.chain_id.0, "chain_id")?)
-        .bind(u64_i64(frame.block.number.0, "block_number")?)
-        .bind(frame.block.hash.0.as_slice())
-        .fetch_optional(&self.inner.pool)
-        .await?;
-        if retained_already.is_some() {
-            return Ok(());
-        }
-        let retained: i64 = sqlx::query_scalar(RECENT_FRAME_BYTES)
-            .bind(u64_i64(frame.chain_id.0, "chain_id")?)
-            .fetch_one(&self.inner.pool)
-            .await?;
-        let projected_bytes = i64_u64(retained, "retained recent bytes")?
-            .saturating_add(u64::try_from(encoded_bytes).unwrap_or(u64::MAX));
-        if projected_bytes > hard_bytes {
-            return Err(StoreError::RecentStorageLimit {
-                limit_bytes: hard_bytes,
-                projected_bytes,
-            });
-        }
         Ok(())
     }
 
@@ -7987,42 +7915,7 @@ impl SqliteStore {
             .await?;
         }
         for (frame, encoded) in applied.iter().zip(&encoded_applied) {
-            sqlx::query(
-                "INSERT INTO recent_blocks(
-                    chain_id, block_number, block_hash, encoded_frame, bytes
-                 ) VALUES (?, ?, ?, ?, ?)
-                 ON CONFLICT(chain_id, block_number, block_hash) DO NOTHING",
-            )
-            .bind(u64_i64(chain_id.0, "chain_id")?)
-            .bind(u64_i64(frame.block.number.0, "block_number")?)
-            .bind(frame.block.hash.0.as_slice())
-            .bind(encoded)
-            .bind(usize_i64(encoded.len(), "recent frame bytes")?)
-            .execute(&mut *transaction)
-            .await?;
-            let stored: Vec<u8> = sqlx::query_scalar(
-                "SELECT encoded_frame FROM recent_blocks
-                 WHERE chain_id = ? AND block_number = ? AND block_hash = ?",
-            )
-            .bind(u64_i64(chain_id.0, "chain_id")?)
-            .bind(u64_i64(frame.block.number.0, "block_number")?)
-            .bind(frame.block.hash.0.as_slice())
-            .fetch_one(&mut *transaction)
-            .await?;
-            if stored != *encoded {
-                let stored_frame: BlockFrame = leani_primitives::durable::decode(
-                    DurableKind::BlockFrame,
-                    leani_primitives::BLOCK_FRAME_SCHEMA_VERSION,
-                    &stored,
-                )
-                .map_err(|error| StoreError::Encoding(error.to_string()))?;
-                if !same_recent_material(&stored_frame, frame) {
-                    return Err(StoreError::Invariant(format!(
-                        "replacement frame {} conflicts with retained material",
-                        frame.block.number.0
-                    )));
-                }
-            }
+            retain_recent_frame(&mut transaction, frame, encoded, u64::MAX).await?;
             sqlx::query(
                 "INSERT INTO canonical_blocks(
                     chain_id, block_number, block_hash, parent_hash, timestamp, finality
@@ -19241,6 +19134,72 @@ fn same_recent_material(stored: &BlockFrame, incoming: &BlockFrame) -> bool {
         && stored.state_diffs == incoming.state_diffs
 }
 
+/// Whether two frames of one block hash cannot both be true.
+///
+/// Which components a frame carries, for which scope, and whether it fills
+/// some derived fields depend on its source and the request it answered.
+/// Everything else in a component both carry for the same scope must be equal.
+fn contradicts_recent_material(stored: &BlockFrame, incoming: &BlockFrame) -> bool {
+    fn differ<T: Clone + PartialEq>(
+        stored: &Material<T>,
+        incoming: &Material<T>,
+        clear_derived: impl Fn(&mut T),
+    ) -> bool {
+        let (mut stored, mut incoming) = match (stored, incoming) {
+            (Material::Complete(stored), Material::Complete(incoming)) => {
+                (stored.clone(), incoming.clone())
+            }
+            (
+                Material::Filtered {
+                    value: stored,
+                    scope: stored_scope,
+                    ..
+                },
+                Material::Filtered {
+                    value: incoming,
+                    scope,
+                    ..
+                },
+            ) if stored_scope == scope => (stored.clone(), incoming.clone()),
+            _ => return false,
+        };
+        clear_derived(&mut stored);
+        clear_derived(&mut incoming);
+        stored != incoming
+    }
+    fn clear_transaction_hashes(logs: &mut Vec<Log>) {
+        for log in logs {
+            log.transaction_hash = None;
+        }
+    }
+    stored.chain_id != incoming.chain_id
+        || stored.block != incoming.block
+        || differ(&stored.header, &incoming.header, |header| {
+            header.size_bytes = None;
+            header.transaction_count = None;
+        })
+        || differ(
+            &stored.transactions,
+            &incoming.transactions,
+            |transactions| {
+                for transaction in transactions {
+                    transaction.from = None;
+                }
+            },
+        )
+        || differ(&stored.receipts, &incoming.receipts, |receipts| {
+            for receipt in receipts {
+                receipt.blob_gas_price = None;
+                clear_transaction_hashes(&mut receipt.logs);
+            }
+        })
+        || differ(&stored.logs, &incoming.logs, clear_transaction_hashes)
+        || differ(&stored.withdrawals, &incoming.withdrawals, |_| {})
+        || differ(&stored.blob_sidecars, &incoming.blob_sidecars, |_| {})
+        || differ(&stored.traces, &incoming.traces, |_| {})
+        || differ(&stored.state_diffs, &incoming.state_diffs, |_| {})
+}
+
 fn build_inverse_changes(batch: &MutationBatch) -> Result<Vec<DomainChange>, StoreError> {
     let output_entities = batch
         .mutations
@@ -19347,6 +19306,84 @@ async fn rebuild_recent_transaction_locators(pool: &SqlitePool) -> Result<(), St
         upsert_recent_transaction_locators(&mut transaction, &frame).await?;
     }
     transaction.commit().await?;
+    Ok(())
+}
+
+/// Retain `frame`, encoded as `encoded`, among its chain's recent frames.
+///
+/// A source fills a frame with what the processors running then ask for, and
+/// may deliver a retained block again once they changed. Such a frame replaces
+/// the retained one, while the same material leaves it and its evidence as
+/// they are.
+///
+/// # Errors
+///
+/// Rejects material that contradicts the retained frame, and a frame that
+/// would take the chain's retained frames above `hard_bytes`.
+async fn retain_recent_frame(
+    transaction: &mut Transaction<'_, Sqlite>,
+    frame: &BlockFrame,
+    encoded: &[u8],
+    hard_bytes: u64,
+) -> Result<(), StoreError> {
+    let chain_id = u64_i64(frame.chain_id.0, "chain_id")?;
+    let block_number = u64_i64(frame.block.number.0, "block_number")?;
+    let stored: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT encoded_frame FROM recent_blocks
+         WHERE chain_id = ? AND block_number = ? AND block_hash = ?",
+    )
+    .bind(chain_id)
+    .bind(block_number)
+    .bind(frame.block.hash.0.as_slice())
+    .fetch_optional(&mut **transaction)
+    .await?;
+    if let Some(stored) = &stored {
+        if stored == encoded {
+            return Ok(());
+        }
+        let retained = decode_recent_frame(stored, None)?;
+        if same_recent_material(&retained, frame) {
+            return Ok(());
+        }
+        if contradicts_recent_material(&retained, frame) {
+            return Err(StoreError::Invariant(format!(
+                "recent frame {} conflicts with retained material for the same block hash",
+                frame.block.number.0
+            )));
+        }
+        delete_recent_transaction_locators(transaction, frame.chain_id, frame.block).await?;
+    }
+    let replaced = stored.map_or(0, |stored| stored.len());
+    if hard_bytes != u64::MAX && encoded.len() > replaced {
+        let retained: i64 = sqlx::query_scalar(RECENT_FRAME_BYTES)
+            .bind(chain_id)
+            .fetch_one(&mut **transaction)
+            .await?;
+        let projected_bytes = i64_u64(retained, "retained recent bytes")?
+            .saturating_sub(u64::try_from(replaced).unwrap_or(u64::MAX))
+            .saturating_add(u64::try_from(encoded.len()).unwrap_or(u64::MAX));
+        if projected_bytes > hard_bytes {
+            return Err(StoreError::RecentStorageLimit {
+                limit_bytes: hard_bytes,
+                projected_bytes,
+            });
+        }
+    }
+    sqlx::query(
+        "INSERT INTO recent_blocks(
+            chain_id, block_number, block_hash, encoded_frame, bytes
+         ) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(chain_id, block_number, block_hash) DO UPDATE SET
+            encoded_frame = excluded.encoded_frame,
+            bytes = excluded.bytes",
+    )
+    .bind(chain_id)
+    .bind(block_number)
+    .bind(frame.block.hash.0.as_slice())
+    .bind(encoded)
+    .bind(usize_i64(encoded.len(), "recent frame bytes")?)
+    .execute(&mut **transaction)
+    .await?;
     Ok(())
 }
 
@@ -29784,6 +29821,266 @@ mod tests {
             .store_recent_frame_within(&third, limit)
             .await
             .expect("pruning makes room again");
+    }
+
+    #[tokio::test]
+    async fn a_block_delivered_with_other_parts_replaces_its_retained_frame() {
+        let (_directory, store) = store().await;
+        let hash = TransactionHash::new([0x13; 32]);
+        let narrow = frame(1, BlockHash::ZERO);
+        let wide = with_transaction(narrow.clone(), hash);
+        let mut senders = wide.clone();
+        let Material::Complete(transactions) = &mut senders.transactions else {
+            panic!("fixture transactions must be complete");
+        };
+        transactions[0].from = Some(leani_primitives::Address::new([0x55; 20]));
+        let mut filtered = wide.clone();
+        filtered.transactions = Material::Filtered {
+            value: Vec::new(),
+            scope: leani_primitives::FilterScope {
+                senders: vec![leani_primitives::Address::new([0x77; 20])],
+                ..leani_primitives::FilterScope::default()
+            },
+            completeness: leani_primitives::Completeness::VerifiedPredicate,
+        };
+        let mut logs = narrow.clone();
+        logs.logs = Material::Complete(vec![leani_primitives::Log {
+            address: leani_primitives::Address::new([0x42; 20]),
+            topics: Vec::new(),
+            data: Vec::new(),
+            transaction_hash: None,
+            transaction_index: 0,
+            log_index: 0,
+        }]);
+        let mut logs_with_hashes = logs.clone();
+        let Material::Complete(values) = &mut logs_with_hashes.logs else {
+            panic!("fixture logs must be complete");
+        };
+        values[0].transaction_hash = Some(hash);
+        let mut sized = narrow.clone();
+        let Material::Complete(header) = &mut sized.header else {
+            panic!("fixture header must be complete");
+        };
+        header.size_bytes = Some(600);
+        header.transaction_count = Some(1);
+
+        for (delivery, located) in [
+            (&narrow, false),
+            (&wide, true),
+            (&senders, true),
+            (&filtered, false),
+            (&logs, false),
+            (&logs_with_hashes, false),
+            (&sized, false),
+            (&narrow, false),
+        ] {
+            store
+                .store_recent_frame(delivery)
+                .await
+                .expect("the block carries what the processors ask for now");
+            assert_eq!(
+                store
+                    .recent_frame(ChainId(1), BlockNumber(1))
+                    .await
+                    .expect("read")
+                    .as_ref(),
+                Some(delivery)
+            );
+            assert_eq!(
+                store
+                    .recent_transaction_location(ChainId(1), hash)
+                    .await
+                    .expect("transaction location")
+                    .is_some(),
+                located,
+                "a location names a transaction the retained frame carries"
+            );
+        }
+
+        // Parts the retained frame lacks do not excuse a change in one it has.
+        let mut conflicting = wide;
+        let Material::Complete(header) = &mut conflicting.header else {
+            panic!("fixture header must be complete");
+        };
+        header.gas_used = Some(1);
+        assert!(matches!(
+            store.store_recent_frame(&conflicting).await,
+            Err(StoreError::Invariant(_))
+        ));
+        assert_eq!(
+            store
+                .recent_frame(ChainId(1), BlockNumber(1))
+                .await
+                .expect("read"),
+            Some(narrow)
+        );
+    }
+
+    /// A part of a frame, and a change to that part alone.
+    type PartChange = (&'static str, fn(&mut BlockFrame));
+
+    #[tokio::test]
+    async fn a_block_delivered_with_another_value_in_a_part_it_has_is_refused() {
+        fn emptied<T: Default>(material: &mut Material<T>) {
+            match material {
+                Material::Complete(value) | Material::Filtered { value, .. } => {
+                    *value = T::default();
+                }
+                Material::Missing(_) => panic!("the retained frame has this part"),
+            }
+        }
+        let (_directory, store) = store().await;
+        let hash = TransactionHash::new([0x13; 32]);
+        let address = leani_primitives::Address::new([0x42; 20]);
+        let log = leani_primitives::Log {
+            address,
+            topics: Vec::new(),
+            data: Vec::new(),
+            transaction_hash: None,
+            transaction_index: 0,
+            log_index: 0,
+        };
+        let mut retained = with_transaction(frame(1, BlockHash::ZERO), hash);
+        retained.receipts = Material::Complete(vec![leani_primitives::ReceiptEnvelope {
+            transaction_hash: hash,
+            transaction_type: 3,
+            transaction_index: 0,
+            encoded: None,
+            success: Some(true),
+            gas_used: Some(21_000),
+            effective_gas_price: None,
+            blob_gas_used: Some(131_072),
+            blob_gas_price: Some(leani_primitives::Quantity::new([1; 32])),
+            logs: vec![log.clone()],
+        }]);
+        retained.logs = Material::Filtered {
+            value: vec![log],
+            scope: leani_primitives::FilterScope {
+                addresses: vec![address],
+                ..leani_primitives::FilterScope::default()
+            },
+            completeness: leani_primitives::Completeness::VerifiedPredicate,
+        };
+        retained.withdrawals = Material::Complete(vec![leani_primitives::Withdrawal {
+            index: 0,
+            validator_index: 0,
+            address,
+            amount_gwei: 1,
+        }]);
+        retained.blob_sidecars = Material::Complete(vec![leani_primitives::BlobSidecar {
+            transaction_hash: hash,
+            index: 0,
+            versioned_hash: BlockHash::ZERO,
+            blob: Vec::new(),
+            commitment: Vec::new(),
+            proof: Vec::new(),
+        }]);
+        retained.traces = Material::Complete(vec![leani_primitives::Trace {
+            transaction_hash: hash,
+            schema: "fixture".to_owned(),
+            encoded: Vec::new(),
+        }]);
+        retained.state_diffs = Material::Complete(vec![leani_primitives::StateDiff {
+            address,
+            schema: "fixture".to_owned(),
+            encoded: Vec::new(),
+        }]);
+        store.store_recent_frame(&retained).await.expect("retain");
+
+        let changes: [PartChange; 7] = [
+            ("transactions", |frame| emptied(&mut frame.transactions)),
+            ("receipts", |frame| emptied(&mut frame.receipts)),
+            ("logs", |frame| emptied(&mut frame.logs)),
+            ("withdrawals", |frame| emptied(&mut frame.withdrawals)),
+            ("blob sidecars", |frame| emptied(&mut frame.blob_sidecars)),
+            ("traces", |frame| emptied(&mut frame.traces)),
+            ("state diffs", |frame| emptied(&mut frame.state_diffs)),
+        ];
+        for (part, change) in changes {
+            let mut incoming = retained.clone();
+            change(&mut incoming);
+            assert!(
+                matches!(
+                    store.store_recent_frame(&incoming).await,
+                    Err(StoreError::Invariant(_))
+                ),
+                "{part}"
+            );
+        }
+
+        // Execution peers send no blob gas price; an endpoint's receipts name it.
+        let mut unpriced = retained;
+        let Material::Complete(receipts) = &mut unpriced.receipts else {
+            panic!("fixture receipts must be complete");
+        };
+        receipts[0].blob_gas_price = None;
+        store
+            .store_recent_frame(&unpriced)
+            .await
+            .expect("the block's header sets the blob gas price");
+    }
+
+    #[tokio::test]
+    async fn a_wider_frame_replaces_a_retained_one_only_within_the_hard_limit() {
+        let (_directory, store) = store().await;
+        let narrow = frame(1, BlockHash::ZERO);
+        let wide = with_transaction(narrow.clone(), TransactionHash::new([0x13; 32]));
+        let encoded_bytes = async || {
+            store
+                .recent_stats(ChainId(1))
+                .await
+                .expect("recent stats")
+                .encoded_bytes
+        };
+        store.store_recent_frame(&wide).await.expect("store wide");
+        let limit = encoded_bytes().await;
+        store.store_recent_frame(&narrow).await.expect("narrow");
+        let narrow_bytes = encoded_bytes().await;
+        assert!(narrow_bytes < limit);
+
+        assert!(matches!(
+            store.store_recent_frame_within(&wide, limit - 1).await,
+            Err(StoreError::RecentStorageLimit { projected_bytes, .. }) if projected_bytes == limit
+        ));
+        assert_eq!(encoded_bytes().await, narrow_bytes);
+        store
+            .store_recent_frame_within(&wide, limit)
+            .await
+            .expect("the replaced frame's bytes are free again");
+        assert_eq!(encoded_bytes().await, limit);
+        store
+            .store_recent_frame_within(&narrow, narrow_bytes - 1)
+            .await
+            .expect("a smaller frame makes room in a store over its limit");
+    }
+
+    #[tokio::test]
+    async fn a_reorg_back_to_a_retained_block_accepts_its_other_parts() {
+        let (_directory, store) = store().await;
+        let first = frame(1, BlockHash::ZERO);
+        let second = frame(2, first.block.hash);
+        for current in [&first, &second] {
+            store.store_recent_frame(current).await.expect("retain");
+        }
+        let mut fork = frame(2, first.block.hash);
+        fork.block.hash = BlockHash::new([0x33; 32]);
+        store
+            .reorg_recent_frames(ChainId(1), &[second.block], std::slice::from_ref(&fork))
+            .await
+            .expect("reorg");
+
+        let wide = with_transaction(second, TransactionHash::new([0x13; 32]));
+        store
+            .reorg_recent_frames(ChainId(1), &[fork.block], std::slice::from_ref(&wide))
+            .await
+            .expect("reorg back");
+        assert_eq!(
+            store
+                .recent_frame(ChainId(1), BlockNumber(2))
+                .await
+                .expect("read"),
+            Some(wide)
+        );
     }
 
     #[tokio::test]

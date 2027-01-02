@@ -23037,6 +23037,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_restarted_lane_takes_a_reverted_block_again_with_a_new_processors_material() {
+        let chain = live_chain(Finality::Unattested);
+        let added = Arc::new(Requiring::new(
+            BlockLocalCounter::named("added-to-a-running-node"),
+            vec![leani_processor_api::DataRequirement {
+                minimum_finality: Finality::Unattested,
+                ..sender_requirement(REPLAY_SENDER)
+            }],
+        ));
+        let lanes: Vec<Arc<dyn Processor>> = vec![added.clone()];
+        let (_directory, store) = store().await;
+        // The lanes that ran before the processor was added asked for less.
+        retain_for_other_sender(&store, &chain).await;
+
+        let runtime = scripted_live(&store, &lanes, block_events(&chain[1..]))
+            .with_finalized_gap_recovery(Arc::new(StaticLiveGapRecovery {
+                frames: live_chain(Finality::Finalized),
+            }));
+        let reverted = runtime
+            .seed_finalized_anchor(chain[0].block, &[])
+            .await
+            .expect("seed anchor");
+        assert_eq!(reverted, [chain[2].block, chain[1].block]);
+        runtime
+            .reconcile_startup()
+            .await
+            .expect("startup reconciliation");
+        run_live(&runtime)
+            .await
+            .expect("the source delivers the reverted blocks again, with what the processor needs");
+
+        assert_eq!(
+            store_cursor(&store, added.as_ref()).await,
+            Some(BlockNumber(2))
+        );
+    }
+
+    #[tokio::test]
     async fn startup_reconciliation_leaves_a_consistent_store_untouched() {
         let chain = live_blocks(4);
         let replacement = replacement_branch(&chain, 3, 2);
