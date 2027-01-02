@@ -11,8 +11,8 @@
 //! ```
 
 use leani_wasm_guest::{
-    Address, Block, BlockRef, Capability, Error, Manifest, Processor, Store, U256, Word,
-    export_processor, hex, parse_hex,
+    Address, Block, BlockRef, Capability, ChainAnswer, ChainAsk, Error, Manifest, Processor, Store,
+    U256, Word, export_processor, hex, parse_hex,
 };
 use serde::{Deserialize, Serialize};
 
@@ -81,14 +81,26 @@ impl Processor for ChainReads {
     fn reduce(params: &Params, block: &BlockRef, (): (), store: &mut Store) -> Result<(), Error> {
         let address = params.account()?;
         let account = store.chain_account(&address, block.number);
-        let slots = params
+        // The slots do not depend on each other: one request reads them
+        // side by side.
+        let asks: Vec<ChainAsk> = params
             .slots()?
             .iter()
-            .map(|slot| Slot {
-                slot: hex(slot),
-                value: hex(&store.chain_storage(&address, slot, block.number)),
+            .map(|slot| ChainAsk::Storage {
+                address,
+                slot: *slot,
+                block: block.number,
             })
             .collect();
+        let mut slots = Vec::new();
+        for (ask, answer) in asks.iter().zip(store.chain_asks(&asks)?) {
+            if let (ChainAsk::Storage { slot, .. }, ChainAnswer::Storage(value)) = (ask, answer) {
+                slots.push(Slot {
+                    slot: hex(slot),
+                    value: hex(&value),
+                });
+            }
+        }
         let parent = block
             .number
             .checked_sub(1)

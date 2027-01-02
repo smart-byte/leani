@@ -11781,6 +11781,7 @@ fn normalize_sparse_log_block(
             consensus_anchor: None,
         },
         skipped: Vec::new(),
+        unlisted: 0,
     })
 }
 
@@ -11856,6 +11857,7 @@ fn normalize_verified_headers(
                 consensus_anchor: None,
             },
             skipped: Vec::new(),
+            unlisted: 0,
         };
         push_normalized_frame(&mut output, frame, &mut total_bytes, budget)?;
     }
@@ -11942,6 +11944,7 @@ fn normalize_verified_bodies(
                 consensus_anchor: None,
             },
             skipped: Vec::new(),
+            unlisted: 0,
         };
         push_normalized_frame(&mut output, frame, &mut total_bytes, budget)?;
     }
@@ -12537,6 +12540,7 @@ fn normalize_block(
         }],
         verification,
         skipped: Vec::new(),
+        unlisted: 0,
     })
 }
 

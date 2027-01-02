@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use leani_primitives::{
     BlockHash, BlockNumber, BlockRange, BlockRef, Finality, LogFieldSet, ProcessorCursor,
     SourceKind, TrustModel, capability::CapabilitySet,
@@ -63,12 +63,15 @@ const UNAVAILABLE_INPUT_RETRY_GROWTH: u32 = 30;
 /// How many blocks a live lane that skips sets aside at most, about three
 /// hours of Mainnet: a lane whose input stays away that long waits.
 const MAXIMUM_DEFERRED_BLOCKS: u64 = 1_024;
+/// Chunks of a sparse request opened after the one being read.
+const SPARSE_CHUNKS_AHEAD: usize = 4;
 // Several logs may share a slow key, with many empty frames between
 // them. Keep more frames queued than there are outstanding archive reads.
-const PRELOAD_FRAMES: usize = 8;
-const PRELOAD_LOOKAHEAD: usize = 8;
+const PRELOAD_FRAMES: usize = 32;
+const PRELOAD_LOOKAHEAD: usize = 4;
+// A warming frame mostly waits for reads.
+const PRELOAD_FRAMES_PER_MAP_TASK: usize = 2;
 const PRELOAD_READS: usize = 32;
-const PRELOAD_WAIT: Duration = Duration::from_secs(5);
 /// How long a backfill tries a batch again whose reducers' input stays
 /// unavailable before the job fails.
 const UNAVAILABLE_INPUT_BACKFILL_WAIT: Duration = Duration::from_mins(2);
@@ -455,7 +458,7 @@ impl HistoricalPipelineBudget {
             map_tasks: Arc::new(Semaphore::new(maximum_map_tasks)),
             // One full mapper window must leave a slot for another job.
             unadmitted: Arc::new(Semaphore::new(maximum_map_tasks.saturating_add(1))),
-            preloads: Arc::new(preload::Budget::new(maximum_map_tasks.min(PRELOAD_FRAMES))),
+            preloads: Arc::new(preload::Budget::new(preload_frames(maximum_map_tasks))),
             mapped_bytes: Arc::new(Semaphore::new(
                 usize::try_from(maximum_mapped_bytes).map_err(|_| {
                     RuntimeError::InvalidConfig(
@@ -757,6 +760,9 @@ fn normalize_backfill_ranges(mut ranges: Vec<BlockRange>) -> Result<Vec<BlockRan
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 struct BackfillCheckpoint {
     frames_committed: u64,
+    /// Blocks a sparse source left out before the frames committed.
+    #[serde(default)]
+    blocks_left_out: u64,
     chunks_completed: u64,
     last_block: Option<BlockNumber>,
     last_hash: Option<BlockHash>,
@@ -768,7 +774,10 @@ struct BackfillCheckpoint {
 ///
 /// Returns an error when the checkpoint encoding is invalid.
 pub fn historical_checkpoint_committed_blocks(bytes: &[u8]) -> Result<u64, RuntimeError> {
-    Ok(decode_checkpoint(bytes)?.frames_committed)
+    let checkpoint = decode_checkpoint(bytes)?;
+    Ok(checkpoint
+        .frames_committed
+        .saturating_add(checkpoint.blocks_left_out))
 }
 
 /// Reproducible historical execution report.
@@ -1118,8 +1127,18 @@ struct MappedFrame {
     estimated_bytes: u64,
     /// The frame's skipped hashes, which outlive the material a pause drops.
     skipped: Vec<BlockHash>,
+    unlisted: u64,
     material: Option<HistoricalMaterialFrame>,
     _mapped_byte_permit: Option<OwnedSemaphorePermit>,
+}
+
+impl MappedFrame {
+    /// Blocks before this one that the source left out.
+    fn blocks_left_out(&self) -> u64 {
+        u64::try_from(self.skipped.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(self.unlisted)
+    }
 }
 
 /// How far one historical chunk got.
@@ -1195,6 +1214,116 @@ async fn other_finality_checksums(
         }
     }
     checksums
+}
+
+/// Whether the processor covers this block, and not another at its number.
+async fn covers_block(
+    store: &SqliteStore,
+    descriptor: &ProcessorDescriptor,
+    number: BlockNumber,
+    hash: BlockHash,
+) -> Result<bool, StoreError> {
+    match store.covers(descriptor, number, hash).await {
+        Err(StoreError::CanonicalConflict { .. }) => Ok(false),
+        covered => covered,
+    }
+}
+
+/// The frames of a sparse request's `chunks`, one chunk after another. They
+/// send few, so one that waited for the last to be reduced would leave the
+/// reads of both without company. The stream ends with the first that fails,
+/// whose block range is left in `failed`, and opens none after it.
+fn sparse_frames(
+    source: Arc<dyn HistorySource>,
+    chunks: VecDeque<(SourceChunk, BlockRange)>,
+    budget: SourceBudget,
+    cancellation: CancellationToken,
+    failed: Arc<StdMutex<Option<BlockRange>>>,
+) -> leani_source_api::BlockFrameStream {
+    let at_once = budget
+        .max_in_flight_requests
+        .clamp(1, SPARSE_CHUNKS_AHEAD + 1);
+    let opened = VecDeque::new();
+    let first_failed = failed.clone();
+    futures::stream::unfold((chunks, opened), move |(mut chunks, mut opened)| {
+        let source = source.clone();
+        let cancellation = cancellation.clone();
+        let ended = first_failed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        async move {
+            if ended {
+                return None;
+            }
+            while opened.len() < at_once
+                && let Some((chunk, range)) = chunks.pop_front()
+            {
+                let frames = source.open(&chunk, budget, cancellation.clone()).await;
+                if frames.is_err() {
+                    chunks.clear();
+                }
+                opened.push_back(
+                    frames
+                        .map(|frames| {
+                            whole_chunk(frames, range).map_err(move |error| (range, error))
+                        })
+                        .map_err(|error| (range, error)),
+                );
+            }
+            Some((opened.pop_front()?, (chunks, opened)))
+        }
+    })
+    .try_flatten()
+    .map_err(move |(range, error)| {
+        failed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert(range);
+        error
+    })
+    .boxed()
+}
+
+/// `frames`, failing unless they and the blocks they leave out are those of
+/// `range`. The runtime checks chunks it reads as one stream only together,
+/// where a chunk could count blocks the one before it never sent as left out.
+fn whole_chunk(
+    frames: leani_source_api::BlockFrameStream,
+    range: BlockRange,
+) -> leani_source_api::BlockFrameStream {
+    let (start, end) = (range.start().0, range.end().0);
+    futures::stream::try_unfold((frames, start), move |(mut frames, next)| async move {
+        let Some(frame) = frames.try_next().await? else {
+            if next > end {
+                return Ok(None);
+            }
+            return Err(SourceError::IncompleteRange {
+                range,
+                detail: format!("its frames end before block {next}"),
+            });
+        };
+        let number = frame.block.number;
+        let left_out = u64::try_from(frame.skipped.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(frame.unlisted);
+        if next.checked_add(left_out) != Some(number.0) {
+            return Err(SourceError::CorruptFrame(format!(
+                "chunk expected block {next}, received {}",
+                number.0
+            )));
+        }
+        verify_within(range, number)?;
+        Ok(Some((frame, (frames, number.0.saturating_add(1)))))
+    })
+    .boxed()
+}
+
+/// The frames that warm at once beside `map_tasks` mappers.
+fn preload_frames(map_tasks: usize) -> usize {
+    map_tasks
+        .saturating_mul(PRELOAD_FRAMES_PER_MAP_TASK)
+        .min(PRELOAD_FRAMES)
 }
 
 // A flush stops polling the stream. Queued mappers and shared reads
@@ -2752,12 +2881,18 @@ impl HistoricalRuntime {
             Some(sampled) => Arc::new(sampled) as Arc<dyn HistorySource>,
             None => source,
         };
+        let mut request = request.clone();
+        request.sparse &= source.leaves_blocks_out();
+        let request = &request;
         // A sparse request's frames stand for blocks the source left out,
         // which the coordinator's per-block sequences cannot share.
         let coordinator = self
             .material_coordinator
             .as_ref()
             .filter(|_| !request.sparse);
+        if coordinator.is_none() {
+            startup_registration.complete();
+        }
         let physical_request = match (coordinator, startup_permit) {
             (Some(coordinator), Some(startup_permit)) => {
                 coordinator
@@ -2917,7 +3052,23 @@ impl HistoricalRuntime {
             return Ok(());
         }
 
-        startup_registration.complete();
+        let failed_ahead = Arc::new(StdMutex::new(None));
+        let mut sparse = None;
+        if request.sparse
+            && let (Some((first, start)), Some((_, end))) =
+                (planned.front().cloned(), planned.back())
+        {
+            let range = BlockRange::new(start.start(), end.end())
+                .map_err(|error| RuntimeError::InvalidConfig(error.to_string()))?;
+            sparse = Some(sparse_frames(
+                source.clone(),
+                std::mem::take(&mut planned),
+                budget,
+                cancellation.clone(),
+                failed_ahead.clone(),
+            ));
+            planned.push_back((first, range));
+        }
         while let Some((chunk, logical_range)) = planned.pop_front() {
             let completes_subscription = completes_subscription && planned.is_empty();
             let mut active_chunk = Some(
@@ -2925,12 +3076,14 @@ impl HistoricalRuntime {
                     .acquire_active_chunk(&cancellation)
                     .await?,
             );
-            let stream = HistoricalMaterialCoordinator::standalone(
-                source
+            let stream = match sparse.take() {
+                Some(stream) => stream,
+                None => source
                     .open(&chunk, budget, cancellation.clone())
                     .await
                     .inspect_err(|_| *failed_chunk = Some(logical_range))?,
-            );
+            };
+            let stream = HistoricalMaterialCoordinator::standalone(stream);
             prior_chunk_last = match self
                 .run_material_chunk(
                     stream,
@@ -2962,8 +3115,13 @@ impl HistoricalRuntime {
                     &mut || active_chunk = None,
                 )
                 .await
-                .inspect_err(|_| *failed_chunk = Some(logical_range))?
-            {
+                .inspect_err(|_| {
+                    let failed = failed_ahead.lock();
+                    let failed = failed
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    *failed_chunk = failed.or(Some(logical_range));
+                })? {
                 ChunkOutcome::Committed(last) => last,
                 // The job replans the rest of the gap from its progress.
                 ChunkOutcome::Released => return Ok(()),
@@ -3031,6 +3189,7 @@ impl HistoricalRuntime {
                         finality: frame.finality,
                         estimated_bytes: frame.estimated_heap_bytes(),
                         skipped: frame.skipped.clone(),
+                        unlisted: frame.unlisted,
                         material: Some(material),
                         _mapped_byte_permit: Some(permit),
                     })
@@ -3048,35 +3207,43 @@ impl HistoricalRuntime {
             .then(|| self.store.chain_state())
             .flatten()
         else {
-            return admission::MappedStream {
-                items: mapped.boxed(),
-                admission,
-            };
+            return admission::MappedStream::new(mapped.boxed(), admission);
         };
         let processor = self.processor.clone();
         let shared = self.pipeline_budget.preloads.clone();
-        let parallel = width.min(PRELOAD_FRAMES);
         let warm_admission = admission.clone();
+        let window =
+            (preload_frames(width) * PRELOAD_LOOKAHEAD).min(self.config.commit_maximum_blocks);
+        // Frames warm side by side while earlier ones reduce and commit,
+        // and leave in block order.
         let items = mapped
-            .ready_chunks((parallel * PRELOAD_LOOKAHEAD).min(self.config.commit_maximum_blocks))
-            .then(move |batch| {
+            .map(move |item| {
+                // A full window stops polling the stream above.
                 warm_admission.pause();
                 let chain = chain.clone();
                 let processor = processor.clone();
                 let shared = shared.clone();
                 let cancel = cancellation.clone();
                 during_flush(async move {
-                    let warm = shared.warm(processor.as_ref(), &chain, &batch, parallel);
-                    tokio::select! {
-                        () = cancel.cancelled() => return Err(RuntimeError::Cancelled),
-                        _ = tokio::time::timeout(PRELOAD_WAIT, warm) => {}
+                    if let Ok(MappedFrame {
+                        delta,
+                        material: Some(material),
+                        ..
+                    }) = &item
+                    {
+                        let frame = material.frame();
+                        let warm = shared.warm(processor.as_ref(), &chain, frame, delta);
+                        tokio::select! {
+                            () = cancel.cancelled() => return Err(RuntimeError::Cancelled),
+                            () = warm => {}
+                        }
                     }
-                    Ok(batch)
+                    item
                 })
             })
-            .flat_map(|batch| futures::stream::iter(batch.unwrap_or_else(|error| vec![Err(error)])))
+            .buffered(window)
             .boxed();
-        admission::MappedStream { items, admission }
+        admission::MappedStream::new(items, admission)
     }
 
     /// Map and commit one chunk's frames in block order.
@@ -3397,13 +3564,19 @@ impl HistoricalRuntime {
             for result in results {
                 let mapped = match result.and_then(|mapped| {
                     let skipped = mapped.skipped.as_slice();
-                    if !skipped.is_empty() && !sparse {
+                    if !skipped.is_empty() && mapped.unlisted > 0 {
+                        return Err(RuntimeError::Source(SourceError::CorruptFrame(format!(
+                            "block {} lists only some of the blocks it skips",
+                            mapped.delta.block.number.0
+                        ))));
+                    }
+                    let skipped_blocks = mapped.blocks_left_out();
+                    if skipped_blocks > 0 && !sparse {
                         return Err(RuntimeError::Source(SourceError::CorruptFrame(format!(
                             "block {} skips blocks, but the request asked for every block",
                             mapped.delta.block.number.0
                         ))));
                     }
-                    let skipped_blocks = u64::try_from(skipped.len()).unwrap_or(u64::MAX);
                     if Some(mapped.delta.block.number.0) != next_number.checked_add(skipped_blocks)
                     {
                         return Err(RuntimeError::Source(SourceError::CorruptFrame(format!(
@@ -3413,7 +3586,8 @@ impl HistoricalRuntime {
                     }
                     // A skipped block's own parent is not listed, so only the
                     // frame's link to the last of them is checked.
-                    if let Some(parent) = skipped.last().copied().or(expected_parent)
+                    if let Some(parent) = (skipped.last().copied())
+                        .or(expected_parent.filter(|_| mapped.unlisted == 0))
                         && mapped.delta.block.parent_hash != parent
                     {
                         return Err(RuntimeError::Source(SourceError::CorruptFrame(format!(
@@ -3465,6 +3639,7 @@ impl HistoricalRuntime {
                     && mapped_batch
                         .last()
                         .is_some_and(|mapped| mapped.delta.block.number == range.end());
+                let blocks = mapped_batch.len();
                 self.commit_microbatch_with_backpressure(
                     mapped_batch,
                     job,
@@ -3481,6 +3656,7 @@ impl HistoricalRuntime {
                     },
                 )
                 .await?;
+                mapped.hold_ahead(blocks);
             }
             if let Some(failure) = failure {
                 return Err(failure);
@@ -3556,6 +3732,10 @@ impl HistoricalRuntime {
             proposed_checkpoint.frames_committed = proposed_checkpoint
                 .frames_committed
                 .saturating_add(batch_blocks);
+            proposed_checkpoint.blocks_left_out = batch
+                .iter()
+                .map(MappedFrame::blocks_left_out)
+                .fold(proposed_checkpoint.blocks_left_out, u64::saturating_add);
             proposed_checkpoint.last_block = Some(final_mapped.delta.block.number);
             proposed_checkpoint.last_hash = Some(final_mapped.delta.block.hash);
             let encoded_checkpoint = serde_json::to_vec(&proposed_checkpoint)?;
@@ -3569,6 +3749,7 @@ impl HistoricalRuntime {
                         PublicationPolicy::JobResult
                     ) || mapped.delta.block.number == job.request.range.end(),
                     skipped: mapped.skipped.clone(),
+                    unlisted: mapped.unlisted,
                 })
                 .collect::<Vec<_>>();
             let limits = HistoricalCommitLimits {
@@ -3687,6 +3868,15 @@ impl HistoricalRuntime {
                         "external artifact batch intersected concurrently committed processor coverage; retry after replanning coverage"
                             .to_owned(),
                     ));
+                }
+                // Since the request was planned, the store came to hold some
+                // of these blocks or to keep them exact, which the next plan
+                // of the gap takes into account.
+                Err(StoreError::HistoricalBatchRequiresFallback)
+                    if batch.iter().any(|mapped| mapped.blocks_left_out() > 0) =>
+                {
+                    release();
+                    return Ok(());
                 }
                 Err(StoreError::HistoricalBatchRequiresFallback) => {
                     drop(fair_turn);
@@ -3966,19 +4156,15 @@ impl HistoricalRuntime {
         delivery_stream_id: Option<&str>,
     ) -> Result<ApplyOutcome, RuntimeError> {
         if (mode == BackfillMode::Recompute || delivery_stream_id.is_some())
-            && let Some(covered_hash) = self
+            && self
                 .store
-                .coverage_hash(self.processor.descriptor(), mapped.delta.block.number)
+                .covers(
+                    self.processor.descriptor(),
+                    mapped.delta.block.number,
+                    mapped.delta.block.hash,
+                )
                 .await?
         {
-            if covered_hash != mapped.delta.block.hash {
-                return Err(StoreError::CanonicalConflict {
-                    block: mapped.delta.block.number,
-                    stored: covered_hash,
-                    incoming: mapped.delta.block.hash,
-                }
-                .into());
-            }
             // A fill-missing microbatch falls back here for any applied block,
             // including one applied live with the other finality. Replay it
             // only when the applied delta is one of this frame's finality
@@ -5454,6 +5640,7 @@ impl SharedLiveRuntime {
                     finality: frame.finality,
                     estimated_bytes: 0,
                     skipped: Vec::new(),
+                    unlisted: 0,
                     material: None,
                     _mapped_byte_permit: None,
                 })),
@@ -6674,12 +6861,11 @@ impl SharedLiveRuntime {
         processor: &dyn Processor,
         block: BlockRef,
     ) -> Result<bool, RuntimeError> {
-        Ok(self
-            .store
-            .coverage_hash(processor.descriptor(), block.number)
-            .await?
-            == Some(block.hash)
-            || block.number < processor_start(processor)?)
+        let descriptor = processor.descriptor();
+        Ok(
+            covers_block(&self.store, descriptor, block.number, block.hash).await?
+                || block.number < processor_start(processor)?,
+        )
     }
 
     /// Keep a failed lane's marker on the first block it has not applied.
@@ -7478,7 +7664,7 @@ impl SharedLiveRuntime {
         number: BlockNumber,
         hash: BlockHash,
     ) -> Result<Option<(BlockNumber, BlockHash)>, RuntimeError> {
-        if self.store.coverage_hash(descriptor, number).await? == Some(hash) {
+        if covers_block(&self.store, descriptor, number, hash).await? {
             return Ok(Some((number, hash)));
         }
         if let Some(cursor) = self.store.processor_cursor(descriptor).await?
@@ -8330,18 +8516,10 @@ impl LiveRuntime {
                     self.store
                         .mark_recent_attested(chain_id, through.number, through.hash)
                         .await?;
-                    if self
-                        .store
-                        .coverage_hash(self.processor.descriptor(), through.number)
-                        .await?
-                        == Some(through.hash)
-                    {
+                    let descriptor = self.processor.descriptor();
+                    if covers_block(&self.store, descriptor, through.number, through.hash).await? {
                         self.store
-                            .mark_attested(
-                                self.processor.descriptor(),
-                                through.number,
-                                through.hash,
-                            )
+                            .mark_attested(descriptor, through.number, through.hash)
                             .await?;
                     }
                 }
@@ -8569,9 +8747,16 @@ impl FinalityRuntime {
                             ),
                         });
                     }
-                    if self.store.coverage_hash(descriptor, block_number).await? != Some(block_hash)
+                    match self
+                        .store
+                        .covers(descriptor, block_number, block_hash)
+                        .await
                     {
-                        return Err(RuntimeError::UnknownFinalizedAnchor(block_hash));
+                        Ok(true) => {}
+                        Ok(false) | Err(StoreError::CanonicalConflict { .. }) => {
+                            return Err(RuntimeError::UnknownFinalizedAnchor(block_hash));
+                        }
+                        Err(error) => return Err(error.into()),
                     }
                     self.store
                         .mark_finalized(descriptor, block_number, block_hash)
@@ -9445,11 +9630,13 @@ impl SharedFinalityRuntime {
         }
         match self
             .store
-            .coverage_hash(processor.descriptor(), canonical)
-            .await?
+            .covers(processor.descriptor(), canonical, block_hash)
+            .await
         {
-            None => return Ok(ProcessorFinality::Deferred),
-            Some(covered) if covered != block_hash => {
+            Ok(false) => return Ok(ProcessorFinality::Deferred),
+            Err(StoreError::CanonicalConflict {
+                stored: covered, ..
+            }) => {
                 self.store
                     .fail_processor_live_lane(processor.descriptor(), "processor_finality_conflict")
                     .await?;
@@ -9459,7 +9646,9 @@ impl SharedFinalityRuntime {
                     canonical.0
                 )));
             }
-            Some(_) => {}
+            covered => {
+                covered?;
+            }
         }
         if self
             .store
@@ -9604,20 +9793,26 @@ fn verify_successor_anchor(
 }
 
 /// Refuse a block past `range`, which a commit would cover outside what its
-/// job claimed, and one ending `range` under another hash than the stored
-/// block after it expects.
+/// job claimed.
+fn verify_within(range: BlockRange, block: BlockNumber) -> Result<(), SourceError> {
+    if block > range.end() {
+        return Err(SourceError::CorruptFrame(format!(
+            "block {} lies past block {}, the last of its chunk",
+            block.0,
+            range.end().0,
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse a block past `range`, and one ending it under another hash than
+/// the stored block after it expects.
 fn verify_range_end_hash(
     range: BlockRange,
     delta: &EncodedDelta,
     expected_end_hash: Option<BlockHash>,
 ) -> Result<(), RuntimeError> {
-    if delta.block.number > range.end() {
-        return Err(RuntimeError::Source(SourceError::CorruptFrame(format!(
-            "block {} lies past block {}, the last of its chunk",
-            delta.block.number.0,
-            range.end().0,
-        ))));
-    }
+    verify_within(range, delta.block.number)?;
     if delta.block.number == range.end()
         && let Some(expected) = expected_end_hash
         && delta.block.hash != expected
@@ -10301,10 +10496,12 @@ mod tests {
         async fn preload_chain_state(
             &self,
             frame: &leani_primitives::BlockFrame,
+            delta: &EncodedDelta,
             state: &dyn leani_processor_api::ChainState,
         ) {
             let block = frame.block.number;
             assert!(self.mapped(block));
+            assert_eq!(*delta, self.inner.map(frame).await.expect("delta"));
             if let Some(gate) = &self.preload_gate {
                 match block.0 {
                     1 => gate.notified().await,
@@ -13681,7 +13878,7 @@ mod tests {
                 .expect("occupy capacity")
         };
         let mut flushing = mapper("flushing");
-        assert!(futures::poll!(flushing.next()).is_pending());
+        flush_deadline_wins(&mut flushing).await;
         drop(held);
 
         let mut other = mapper("other");
@@ -13693,6 +13890,23 @@ mod tests {
         flushing.next().await.expect("first frame").expect("mapped");
         assert_eq!(budget.map_tasks.available_permits(), 1);
         assert_eq!(budget.mapped_bytes.available_permits(), 8192);
+    }
+
+    /// Let every other task run until it is stuck.
+    async fn all_stuck() {
+        for _ in 0..1_000 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Wait for the stream's next frame until all its tasks are stuck, then
+    /// stop waiting, as a batch does whose flush deadline passed.
+    async fn flush_deadline_wins(stream: &mut admission::MappedStream) {
+        tokio::select! {
+            biased;
+            _ = stream.next() => panic!("a frame came before the deadline"),
+            () = all_stuck() => {}
+        }
     }
 
     fn sized_mapper(
@@ -13721,6 +13935,69 @@ mod tests {
         (runtime, processor)
     }
 
+    /// A stream maps as far ahead as its last batch went, while that one
+    /// commits: a job that pauses drops what it holds and maps it again.
+    #[tokio::test]
+    async fn a_stream_maps_ahead_as_far_as_its_batches_went() {
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(64)).expect("range");
+        let budget = HistoricalPipelineBudget::new(8, 2, 1 << 20).expect("budget");
+        let (_directory, store) = store().await;
+        let (runtime, probe) = sized_mapper(&store, &budget, 64, range);
+        let mut stream = runtime.map_material(
+            HistoricalMaterialCoordinator::retained(frames(range)),
+            CancellationToken::new(),
+        );
+        let mapped = || probe.mapped.lock().expect("maps").len();
+        stream.next().await.expect("frame").expect("mapped");
+        all_stuck().await;
+        assert!(
+            mapped() < 8,
+            "mapped {} frames for a batch of one",
+            mapped()
+        );
+        stream.hold_ahead(32);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while mapped() < 33 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the next batch fills without being asked for");
+        all_stuck().await;
+        assert!(mapped() < 40, "mapped {} frames for one of 32", mapped());
+    }
+
+    /// A job ends at the first block that fails, so its stream maps none
+    /// after it, however far ahead it may go.
+    #[tokio::test]
+    async fn a_stream_maps_no_block_after_a_failed_one() {
+        let range = BlockRange::new(BlockNumber(1), BlockNumber(16)).expect("range");
+        let (_directory, store) = store().await;
+        let probe = Arc::new(MapProbe::new("failing", Some(BlockNumber(2))));
+        let runtime = HistoricalRuntime::new(
+            store,
+            Arc::new(ScriptedHistorySource::from_frames(
+                fixture_source_descriptor("history", range),
+                frames(range),
+            )),
+            probe.clone(),
+            HistoricalRuntimeConfig {
+                mapper_concurrency: 1,
+                ..HistoricalRuntimeConfig::default()
+            },
+        )
+        .expect("runtime");
+        let mut stream = runtime.map_material(
+            HistoricalMaterialCoordinator::retained(frames(range)),
+            CancellationToken::new(),
+        );
+        stream.hold_ahead(16);
+        stream.next().await.expect("frame").expect("mapped");
+        assert!(stream.next().await.expect("frame").is_err());
+        assert!(stream.next().await.is_none());
+        assert!(!probe.mapped(BlockNumber(3)));
+    }
+
     #[tokio::test]
     async fn unadmitted_deltas_are_bounded_across_historical_jobs() {
         let range = BlockRange::new(BlockNumber(1), BlockNumber(3)).expect("range");
@@ -13741,7 +14018,7 @@ mod tests {
             })
             .collect();
         for job in &mut jobs {
-            assert!(futures::poll!(job.next()).is_pending());
+            flush_deadline_wins(job).await;
         }
         let uncharged = probe.mapped.lock().expect("maps").len();
         assert!(
@@ -13783,7 +14060,7 @@ mod tests {
             .expect("partial space");
         let mut flushing = mapper(3072);
         // The timer wins the select, leaving the stream alive during commit.
-        assert!(futures::poll!(flushing.next()).is_pending());
+        flush_deadline_wins(&mut flushing).await;
         let mut small = mapper(256);
         tokio::time::timeout(Duration::from_secs(2), small.next())
             .await
@@ -13827,7 +14104,7 @@ mod tests {
             HistoricalMaterialCoordinator::retained(input),
             CancellationToken::new(),
         );
-        assert!(futures::poll!(mapped.next()).is_pending());
+        flush_deadline_wins(&mut mapped).await;
         tokio::time::timeout(Duration::from_secs(2), processor.rendezvous.wait())
             .await
             .expect("first map started");
@@ -13837,7 +14114,7 @@ mod tests {
             .expect("first")
             .expect("mapped");
         assert_eq!(first.delta.block.number, BlockNumber(0));
-        assert!(futures::poll!(mapped.next()).is_pending());
+        flush_deadline_wins(&mut mapped).await;
         drop(first);
         let second = tokio::time::timeout(Duration::from_secs(2), mapped.next())
             .await
@@ -13895,7 +14172,7 @@ mod tests {
             HistoricalMaterialCoordinator::retained(frames(range)),
             CancellationToken::new(),
         );
-        assert!(futures::poll!(mapped.next()).is_pending());
+        flush_deadline_wins(&mut mapped).await;
         assert_eq!(budget.available_permits(), permits - 1);
         probe.preload_gate.as_ref().expect("gate").notify_one();
         // The flush deadline won the select. The writer may now need
@@ -13914,12 +14191,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_jobs_both_warm_their_frames_with_one_shared_slot() {
+    async fn concurrent_jobs_all_warm_their_frames_with_shared_slots() {
         let directory = tempfile::tempdir().expect("tempdir");
         let range = BlockRange::new(BlockNumber(1), BlockNumber(3)).expect("range");
         let (runtime, probe, state) = gated_preloads(&directory, range).await;
         let runtime = runtime
-            .with_pipeline_budget(HistoricalPipelineBudget::new(2, 1, 8192).expect("budget"));
+            .with_pipeline_budget(HistoricalPipelineBudget::new(3, 1, 8192).expect("budget"));
+        assert_eq!(runtime.pipeline_budget.preloads.available_permits(), 2);
         let job = |block| {
             runtime.map_material(
                 HistoricalMaterialCoordinator::retained(vec![fixture_frame(
@@ -13930,16 +14208,21 @@ mod tests {
             )
         };
         let mut first = job(1);
+        let mut second = job(1);
         let mut next = job(3);
-        assert!(futures::poll!(first.next()).is_pending());
-        assert!(futures::poll!(next.next()).is_pending());
+        flush_deadline_wins(&mut first).await;
+        flush_deadline_wins(&mut second).await;
+        flush_deadline_wins(&mut next).await;
         probe.preload_gate.as_ref().expect("gate").notify_one();
-        next.next().await.expect("second frame").expect("mapped");
+        next.next().await.expect("third frame").expect("mapped");
         first.next().await.expect("first frame").expect("mapped");
+        second.next().await.expect("second frame").expect("mapped");
+        let mut reads = state.blocks_read();
+        reads.sort_unstable();
         assert_eq!(
-            state.blocks_read(),
+            reads,
             [
-                vec![BlockNumber(1); PRELOAD_READS],
+                vec![BlockNumber(1); 2 * PRELOAD_READS],
                 vec![BlockNumber(3); PRELOAD_READS]
             ]
             .concat()
@@ -13958,7 +14241,7 @@ mod tests {
             HistoricalMaterialCoordinator::retained(vec![fixture_frame(1, BlockHash::ZERO)]),
             cancel.clone(),
         );
-        assert!(futures::poll!(waiting.next()).is_pending());
+        flush_deadline_wins(&mut waiting).await;
         assert_eq!(
             budget.map_tasks.available_permits(),
             budget.maximum_map_tasks
@@ -14035,7 +14318,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_wide_read_can_borrow_from_ready_frames_without_enlarging_the_group_budget() {
+    async fn a_frame_reads_no_more_than_its_own_allowance_without_a_hint() {
         let range = BlockRange::new(BlockNumber(1), BlockNumber(16)).expect("range");
         let reads = wide_preload_reads(frames(range), 0).await;
         assert_eq!(reads.len(), 16 * PRELOAD_READS);
@@ -14043,21 +14326,18 @@ mod tests {
         for read in reads {
             *counts.entry(read).or_insert(0) += 1;
         }
-        assert_eq!(
-            counts.into_values().max(),
-            Some(PRELOAD_FRAMES * PRELOAD_READS)
-        );
+        assert_eq!(counts.into_values().max(), Some(PRELOAD_READS));
     }
 
     #[tokio::test]
-    async fn each_wide_frame_can_contribute_reads_even_when_it_can_borrow() {
+    async fn each_wide_frame_reads_what_it_hinted() {
         let range = BlockRange::new(BlockNumber(1), BlockNumber(8)).expect("range");
         let reads = wide_preload_reads(frames(range), 160).await;
         assert_eq!(reads.len(), 8 * 160);
     }
 
     #[tokio::test]
-    async fn dense_frames_get_more_reads_up_to_the_frame_and_group_limits() {
+    async fn dense_frames_get_more_reads_up_to_the_frame_limit() {
         use leani_primitives::{Address, Completeness, FilterScope, Log, MissingReason};
         let logs = |count| {
             (0..count)
@@ -14090,7 +14370,7 @@ mod tests {
         for frame in &mut group {
             frame.logs = Material::Complete(logs(300));
         }
-        assert_eq!(wide_preload_reads(group, 0).await.len(), 4096);
+        assert_eq!(wide_preload_reads(group, 0).await.len(), 8 * 1024);
     }
 
     #[tokio::test]
@@ -18060,6 +18340,10 @@ mod tests {
             self.inner.descriptor()
         }
 
+        fn leaves_blocks_out(&self) -> bool {
+            true
+        }
+
         async fn plan(
             &self,
             request: &DataRequest,
@@ -18274,81 +18558,90 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_failed_chunk_moves_to_the_next_source() {
-        let range = BlockRange::new(BlockNumber(1), BlockNumber(9)).expect("range");
-        let all_frames = frames(range);
-        let mut primary_descriptor = fixture_source_descriptor("primary", range);
-        primary_descriptor.priority = 0;
-        let chunks = [(1_u64, 3_u64), (4, 6), (7, 9)]
-            .into_iter()
-            .map(|(start, end)| ScriptedChunk {
-                range: BlockRange::new(BlockNumber(start), BlockNumber(end)).expect("chunk"),
-                schema_version: primary_descriptor.schema_version.clone(),
-                estimated_bytes: None,
-                steps: all_frames
+        // A sparse request reads the chunks after the one it reduces, so
+        // the last one's outage can come first.
+        for (sparse, failing) in [(false, vec![4]), (true, vec![4]), (true, vec![4, 7])] {
+            let range = BlockRange::new(BlockNumber(1), BlockNumber(9)).expect("range");
+            let all_frames = frames(range);
+            let mut primary_descriptor = fixture_source_descriptor("primary", range);
+            primary_descriptor.priority = 0;
+            let chunks = [(1_u64, 3_u64), (4, 6), (7, 9)]
+                .into_iter()
+                .map(|(start, end)| ScriptedChunk {
+                    range: BlockRange::new(BlockNumber(start), BlockNumber(end)).expect("chunk"),
+                    schema_version: primary_descriptor.schema_version.clone(),
+                    estimated_bytes: None,
+                    steps: all_frames
+                        .iter()
+                        .filter(|frame| (start..=end).contains(&frame.block.number.0))
+                        .cloned()
+                        .map(|frame| HistoryStep::Frame(Box::new(frame)))
+                        .collect(),
+                })
+                .collect();
+            let primary: Arc<dyn HistorySource> = Arc::new(FlakyHistorySource::new(
+                ScriptedHistorySource::new(primary_descriptor, chunks),
+                failing.into_iter().map(BlockNumber),
+            ));
+            let mut fallback_descriptor = fixture_source_descriptor("fallback", range);
+            fallback_descriptor.priority = 1;
+            let fallback: Arc<dyn HistorySource> = Arc::new(ScriptedHistorySource::from_frames(
+                fallback_descriptor,
+                all_frames[3..6].to_vec(),
+            ));
+            let mut requirements = BlockLocalCounter::default()
+                .descriptor()
+                .requirements
+                .clone();
+            requirements[0].sparse = sparse;
+            let processor = Arc::new(FilteredCounter::new(requirements));
+            let (_directory, store) = store().await;
+            let runtime = HistoricalRuntime::new_with_sources(
+                store,
+                vec![fallback, primary],
+                processor.clone(),
+                HistoricalRuntimeConfig {
+                    mapper_concurrency: 1,
+                    max_attempts: 3,
+                    retry_base: Duration::from_millis(1),
+                    retry_max: Duration::from_millis(1),
+                    ..HistoricalRuntimeConfig::default()
+                },
+            )
+            .expect("runtime");
+            let job = BackfillJob::for_processor(
+                "chunk-failover",
+                processor.as_ref(),
+                ChainId(1),
+                range,
+                VerificationPolicy::CompleteCryptographic,
+            )
+            .expect("job");
+
+            let report = runtime
+                .run(job, default_source_budget(), CancellationToken::new())
+                .await
+                .expect("backfill");
+
+            let committed = |id: &str| {
+                report
+                    .sources
                     .iter()
-                    .filter(|frame| (start..=end).contains(&frame.block.number.0))
-                    .cloned()
-                    .map(|frame| HistoryStep::Frame(Box::new(frame)))
-                    .collect(),
-            })
-            .collect();
-        let primary: Arc<dyn HistorySource> = Arc::new(FlakyHistorySource::new(
-            ScriptedHistorySource::new(primary_descriptor, chunks),
-            [BlockNumber(4)],
-        ));
-        let mut fallback_descriptor = fixture_source_descriptor("fallback", range);
-        fallback_descriptor.priority = 1;
-        let fallback: Arc<dyn HistorySource> = Arc::new(ScriptedHistorySource::from_frames(
-            fallback_descriptor,
-            all_frames,
-        ));
-        let processor = Arc::new(BlockLocalCounter::default());
-        let (_directory, store) = store().await;
-        let runtime = HistoricalRuntime::new_with_sources(
-            store,
-            vec![fallback, primary],
-            processor.clone(),
-            HistoricalRuntimeConfig {
-                mapper_concurrency: 1,
-                max_attempts: 3,
-                retry_base: Duration::from_millis(1),
-                retry_max: Duration::from_millis(1),
-                ..HistoricalRuntimeConfig::default()
-            },
-        )
-        .expect("runtime");
-        let job = BackfillJob::for_processor(
-            "chunk-failover",
-            processor.as_ref(),
-            ChainId(1),
-            range,
-            VerificationPolicy::CompleteCryptographic,
-        )
-        .expect("job");
-
-        let report = runtime
-            .run(job, default_source_budget(), CancellationToken::new())
-            .await
-            .expect("backfill");
-
-        let committed = |id: &str| {
-            report
-                .sources
-                .iter()
-                .find(|source| source.source_id == id)
-                .map(|source| source.frames_committed)
-        };
-        assert_eq!(
-            committed("fallback"),
-            Some(3),
-            "only blocks 4..=6 fall over"
-        );
-        assert_eq!(
-            committed("primary"),
-            Some(6),
-            "the primary takes the gap back after them"
-        );
-        assert_eq!(report.final_coverage, vec![range]);
+                    .find(|source| source.source_id == id)
+                    .map(|source| source.frames_committed)
+            };
+            assert_eq!(
+                committed("fallback"),
+                Some(3),
+                "only blocks 4..=6 fall over"
+            );
+            assert_eq!(
+                committed("primary"),
+                Some(6),
+                "the primary takes the gap back after them"
+            );
+            assert_eq!(report.final_coverage, vec![range]);
+        }
     }
 
     #[tokio::test]
@@ -23795,6 +24088,158 @@ mod tests {
         assert_eq!(pending().await, 0);
     }
 
+    /// Commit `chain` as a sparse source delivers it whose blocks between the
+    /// first and the last hold nothing: without those blocks' hashes.
+    async fn commit_ends_of(
+        store: &SqliteStore,
+        processor: &dyn Processor,
+        chain: &[leani_primitives::BlockFrame],
+    ) {
+        let job = JobRecord {
+            id: "sparse".to_owned(),
+            kind: HistoricalJobOwner::Materialization.job_kind().to_owned(),
+            state: JobState::Running,
+            payload: Vec::new(),
+            checkpoint: None,
+            attempts: 1,
+            updated_at_unix_ms: 1,
+        };
+        store.save_job(&job).await.expect("job");
+        let mut items = Vec::new();
+        for (frame, unlisted) in [
+            (&chain[0], 0),
+            (&chain[chain.len() - 1], chain.len() as u64 - 2),
+        ] {
+            items.push(HistoricalBatchItem {
+                delta: processor.map(frame).await.expect("map"),
+                finality: Finality::Finalized,
+                publish_changes: true,
+                skipped: Vec::new(),
+                unlisted,
+            });
+        }
+        store
+            .commit_historical_materialization_microbatch(
+                processor,
+                &items,
+                &[],
+                &job.id,
+                &[],
+                1,
+                HistoricalArtifactTarget::Sqlite,
+                HistoricalCommitLimits {
+                    maximum_changes: 100,
+                    maximum_encoded_bytes: 1 << 20,
+                },
+            )
+            .await
+            .expect("sparse history");
+    }
+
+    /// The history that passes a parked lane's gap need not know the hash of
+    /// the block the lane parked at.
+    #[tokio::test]
+    async fn a_parked_lane_resumes_once_history_without_its_blocks_hash_passes_its_gap() {
+        let chain = live_blocks(7);
+        let range = BlockRange::new(BlockNumber(0), BlockNumber(7)).expect("range");
+        let counter = Arc::new(BlockLocalCounter::named("parked-behind-sparse"));
+        let (_directory, store) = store().await;
+        let live = SharedLiveRuntime::new(
+            store.clone(),
+            Arc::new(ScriptedLiveSource::new(
+                e2e_descriptor("parked-behind-sparse-live", range),
+                Vec::new(),
+            )),
+            vec![counter.clone()],
+            SharedLiveRuntimeConfig::default(),
+        )
+        .expect("runtime");
+        for frame in &chain[4..] {
+            store
+                .store_canonical_anchor(ChainId(1), frame.block, Finality::Finalized)
+                .await
+                .expect("canonical block");
+        }
+        park_at_first_block(&store, counter.as_ref(), &chain[4..]).await;
+        commit_ends_of(&store, counter.as_ref(), &chain).await;
+
+        live.reconcile_pending().await.expect("reconcile");
+        assert_gap_recovered(&store, counter.as_ref()).await;
+    }
+
+    /// A promotion through a block of a sparse backfill reaches the lane,
+    /// though the store holds no hash for the block.
+    #[tokio::test]
+    async fn a_promotion_inside_history_without_hashes_reaches_its_block() {
+        let chain = live_blocks(7);
+        let counter = Arc::new(BlockLocalCounter::named("sparse-promotion"));
+        let (_directory, store) = store().await;
+        let live = SharedLiveRuntime::new(
+            store.clone(),
+            Arc::new(ScriptedLiveSource::new(
+                e2e_descriptor("sparse-promotion-live", BlockRange::single(BlockNumber(0))),
+                Vec::new(),
+            )),
+            vec![counter.clone()],
+            SharedLiveRuntimeConfig::default(),
+        )
+        .expect("runtime");
+        commit_ends_of(&store, counter.as_ref(), &chain).await;
+        let within = chain[4].block;
+        let point = live
+            .promotion_point(counter.descriptor(), within.number, within.hash)
+            .await
+            .expect("promotion point");
+        assert_eq!(point, Some((within.number, within.hash)));
+        let last = chain[7].block;
+        let other = live
+            .promotion_point(counter.descriptor(), last.number, within.hash)
+            .await
+            .expect("promotion point");
+        assert_eq!(other, None, "another block at a covered number");
+    }
+
+    /// As above, for a processor that follows the chain on its own: the
+    /// blocks it applied below the history are promoted.
+    #[tokio::test]
+    async fn an_attestation_inside_history_without_hashes_promotes_the_blocks_below() {
+        let mut chain = live_blocks(7);
+        chain[0].finality = Finality::Unattested;
+        let counter = Arc::new(BlockLocalCounter::named("sparse-attestation"));
+        let (_directory, store) = store().await;
+        apply_live_frame(&store, counter.as_ref(), &chain[0], 1).await;
+        commit_ends_of(&store, counter.as_ref(), &chain[1..]).await;
+        LiveRuntime::new(
+            store.clone(),
+            Arc::new(ScriptedLiveSource::new(
+                e2e_descriptor(
+                    "sparse-attestation-live",
+                    BlockRange::single(BlockNumber(0)),
+                ),
+                vec![LiveStep::Event(ChainEvent::Attested {
+                    through: chain[4].block,
+                })],
+            )),
+            counter.clone(),
+            LiveRuntimeConfig::default(),
+        )
+        .expect("runtime")
+        .run(
+            LiveStart::Head,
+            default_source_budget(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("live run");
+        let changes = store
+            .changes(counter.descriptor(), ChainId(1), 0, 100)
+            .await
+            .expect("changes");
+        assert!(changes.iter().any(|change| {
+            change.change.kind == "system.finality" && change.finality == Finality::Attested
+        }));
+    }
+
     #[tokio::test]
     async fn a_lane_paused_at_subscribe_receives_material_it_requires_after_resuming() {
         let range = BlockRange::new(BlockNumber(0), BlockNumber(2)).expect("range");
@@ -24849,6 +25294,7 @@ mod tests {
                         finality: Finality::Attested,
                         estimated_bytes: 0,
                         skipped: Vec::new(),
+                        unlisted: 0,
                         material: None,
                         _mapped_byte_permit: None,
                     },
@@ -24878,6 +25324,7 @@ mod tests {
                         finality: Finality::Finalized,
                         estimated_bytes: 0,
                         skipped: Vec::new(),
+                        unlisted: 0,
                         material: None,
                         _mapped_byte_permit: None,
                     },
@@ -25159,6 +25606,7 @@ mod tests {
                     finality: Finality::Finalized,
                     estimated_bytes: 0,
                     skipped: Vec::new(),
+                    unlisted: 0,
                     material: None,
                     _mapped_byte_permit: None,
                 },
@@ -26512,6 +26960,54 @@ mod tests {
             finalized.is_ok(),
             "the late commit stayed included: {outcome:?}"
         );
+    }
+
+    /// Finality at a block history covers without knowing its hash is reached:
+    /// that history is finalized.
+    #[tokio::test]
+    async fn finality_inside_history_without_hashes_is_not_deferred() {
+        let chain = live_blocks(7);
+        let counter = Arc::new(BlockLocalCounter::named("sparse-finality"));
+        let (_directory, store) = store().await;
+        commit_ends_of(&store, counter.as_ref(), &chain).await;
+        let anchor = chain[4].block;
+        let checkpoint = ConsensusCheckpoint {
+            beacon_slot: 1,
+            beacon_block_root: [1; 32],
+            execution_block_hash: BlockHash::ZERO,
+            obtained_at_unix_seconds: 1,
+            source: "fixture".to_owned(),
+        };
+        let source = Arc::new(ScriptedFinalitySource::new(
+            fixture_source_descriptor("sparse-finality", BlockRange::single(anchor.number)),
+            checkpoint.clone(),
+            vec![FinalityStep::Event(FinalityEvent::Finalized {
+                block_number: anchor.number,
+                block_hash: anchor.hash,
+                beacon_slot: 2,
+                beacon_block_root: [2; 32],
+            })],
+        ));
+        let shared = SharedFinalityRuntime::new(
+            store.clone(),
+            source.clone(),
+            Vec::new(),
+            SharedFinalityRuntimeConfig::default(),
+        )
+        .expect("shared finality runtime");
+        let outcome = shared
+            .finalize_processor(counter.as_ref(), anchor.hash, anchor.number)
+            .await
+            .expect("finality");
+        assert!(
+            matches!(outcome, ProcessorFinality::Finalized(through) if through == anchor.number)
+        );
+
+        let report = FinalityRuntime::new(store, source, counter)
+            .run(checkpoint, CancellationToken::new())
+            .await
+            .expect("finality");
+        assert_eq!(report.finalized_through, Some(anchor.number));
     }
 
     /// A lane that set a block aside does not finalize through it: a finality

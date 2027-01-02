@@ -202,7 +202,7 @@ impl EvmEventsProcessor {
                     ..FilterScope::default()
                 },
                 minimum_finality: Finality::Unattested,
-                sparse: false,
+                sparse: true,
             }],
             mode,
             delivery_ordering,
@@ -248,6 +248,14 @@ impl Processor for EvmEventsProcessor {
 
     fn descriptor(&self) -> &ProcessorDescriptor {
         &self.descriptor
+    }
+
+    fn known_writes(&self, delta: &EncodedDelta) -> Vec<(String, Vec<u8>)> {
+        let Ok(delta) = postcard::from_bytes::<EventDelta>(&delta.payload) else {
+            return Vec::new();
+        };
+        let events = delta.events.into_iter();
+        events.map(|event| (event.collection, event.key)).collect()
     }
 
     async fn map(&self, block: &BlockFrame) -> Result<EncodedDelta, ProcessorError> {
@@ -574,7 +582,7 @@ fn input_error(detail: impl Into<String>) -> ProcessorError {
 mod tests {
     use leani_primitives::{BlockRef, ChainId, Log, Material, TransactionHash, VerificationReport};
     use leani_store_sqlite::{ChangeDirection, SqliteStore, StoreConfig, StoreError};
-    use leani_testkit::{MemoryReducer, fixture_frame};
+    use leani_testkit::{MemoryReducer, check_sparse_history, fixture_frame};
 
     use super::*;
 
@@ -672,6 +680,7 @@ mod tests {
             provenance: Vec::new(),
             verification: VerificationReport::default(),
             skipped: Vec::new(),
+            unlisted: 0,
         }
     }
 
@@ -697,10 +706,16 @@ mod tests {
             .await
             .expect("reduce");
         assert_eq!(changes.changes.len(), 1);
+        let written = (
+            "events.transfers".to_owned(),
+            changes.changes[0].key.clone(),
+        );
+        assert_eq!(processor.known_writes(&delta), [written]);
         let decoded: DecodedEvent =
             postcard::from_bytes(&changes.changes[0].payload).expect("event");
         assert_eq!(decoded.values["value"], "9");
         assert_eq!(decoded.bucket_start_timestamp, Some(120));
+        check_sparse_history(&processor, &frame).await;
     }
 
     #[tokio::test]
@@ -1225,7 +1240,10 @@ mod tests {
             ],
         })
         .expect("processor");
-        let descriptor = postcard::to_allocvec(processor.descriptor()).expect("descriptor");
+        // An instance keeps its data whether or not history is sparse.
+        let mut descriptor = processor.descriptor().clone();
+        descriptor.requirements[0].sparse = false;
+        let descriptor = postcard::to_allocvec(&descriptor).expect("descriptor");
         assert_eq!(
             blake3::hash(&descriptor).to_hex().as_str(),
             "078133c2d43def71756e207a2e0fa8f4589435b7ea54d5c2e0498bded819b6fb"

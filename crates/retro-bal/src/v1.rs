@@ -48,7 +48,7 @@ pub use self::{
     reads::{ReadEntry, ReadsFile},
 };
 pub(crate) use self::{
-    era::merge_runs,
+    era::{LogsFilters, merge_runs},
     group::{Group, GroupChange, cap_preimages, holds_bytes, owners_of, varint_len},
     index::{Child, IndexTypes},
     lean::{LeanRecord, LeanSlot},

@@ -816,6 +816,7 @@ fn generated_frame(kind: SyntheticCorpusKind, seed: u64, number: BlockNumber) ->
         provenance: Vec::new(),
         verification: VerificationReport::default(),
         skipped: Vec::new(),
+        unlisted: 0,
     }
 }
 

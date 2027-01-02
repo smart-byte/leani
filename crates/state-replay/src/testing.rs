@@ -237,5 +237,6 @@ pub fn frame(block: &RecoveredBlock<Block>) -> BlockFrame {
         provenance: Vec::new(),
         verification: VerificationReport::default(),
         skipped: Vec::new(),
+        unlisted: 0,
     }
 }

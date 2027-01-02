@@ -133,7 +133,7 @@ pub(super) fn archive_node_config(
             url: remote,
             signers: serve_signers(serve),
             threshold: serve.threshold,
-            index: !serve.no_index,
+            index: Some(!serve.no_index),
         }),
         periods: None,
         index: None,

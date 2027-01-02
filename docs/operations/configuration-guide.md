@@ -1555,9 +1555,11 @@ A node needs `corpus`, `remote`, or both. `[archive.remote]` has these keys:
   named once; their EIP-191 signatures of `release.json` are trusted.
 - `threshold`: integer, default `1`. How many distinct signers must have signed
   a release; at least one and at most the number of `signers`.
-- `index`: boolean, default `true`. Whether the node keeps the index bundles the
-  server lists in its data directory, fetching each release's once. `false`
-  fetches none.
+- `index`: boolean, default `true` on a node without processors and `false` on
+  one with some. Whether the node keeps the index bundles the server lists in
+  its data directory, fetching each release's once. They speed up the first
+  state reads and calls over JSON-RPC, so set `true` on a node that runs
+  processors and answers those too.
 
 `[archive.local]` keys:
 

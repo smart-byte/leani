@@ -60,9 +60,10 @@ export abstract class Processor {
 
   /**
    * The contract calls `reduce` is likely to run on the chain's state after
-   * `block`, most likely first, so the node reads their state before the
-   * reduce: it warms up to 256. The node asks only a module that exports
-   * `leani_preload`, with `export * from "./leani/preload";`. It is a hint:
+   * `block`, most likely first, so the node runs them before the reduce: it
+   * warms up to 256. The node asks only an ordered module that exports
+   * `leani_preload`, with `export * from "./leani/preload";`: it runs the
+   * whole reduce of one that is not ordered ahead. It is a hint:
    * the node may skip it, `reduce` runs its calls either way, and a thrown
    * error skips the block's warming and fails nothing.
    */
@@ -100,6 +101,47 @@ export class ChainAccount {
     public nonce: u64,
     public codeHash: Uint8Array,
   ) {}
+}
+
+/** One read of the chain's state among those `Store.chainAsks` makes side by side. */
+export class ChainAsk {
+  constructor(
+    /** 0 calls, 1 changes, 2 an account, 3 a storage slot. */
+    public kind: u8,
+    public request: Uint8Array,
+  ) {}
+
+  /** Calls after block `block`, as `Store.chainCallsUnder` runs them. */
+  static calls(calls: ChainCall[], block: u64, overrides: AccountOverride[] = []): ChainAsk {
+    return new ChainAsk(0, callRequest(calls, block, overrides));
+  }
+
+  /** Changes of an account, as `Store.chainChanges` lists them. */
+  static changes(address: Uint8Array, scope: ChangeScope, from: u64, to: u64, limit: u32): ChainAsk {
+    return new ChainAsk(1, changesRequest(address, scope, from, to, limit));
+  }
+
+  /** An account, as `Store.chainAccount` reads it. */
+  static account(address: Uint8Array, block: u64): ChainAsk {
+    if (address.length != 20) throw new Error(`an address is 20 bytes, not ${address.length}`);
+    return new ChainAsk(2, new Writer().raw(address).uint(block).finish());
+  }
+
+  /** A storage slot, as `Store.chainStorage` reads it. */
+  static storage(address: Uint8Array, slot: Uint8Array, block: u64): ChainAsk {
+    if (address.length != 20) throw new Error(`an address is 20 bytes, not ${address.length}`);
+    if (slot.length != 32) throw new Error(`a slot is 32 bytes, not ${slot.length}`);
+    return new ChainAsk(3, new Writer().raw(address).raw(slot).uint(block).finish());
+  }
+}
+
+/** What a `ChainAsk` is answered with: the field of the ask's kind is set. */
+export class ChainAnswer {
+  /** One outcome per call, in the calls' order. */
+  calls: CallOutcome[] | null = null;
+  changes: StateChanges | null = null;
+  account: ChainAccount | null = null;
+  storage: Uint8Array | null = null;
 }
 
 /**
@@ -198,10 +240,7 @@ export class Store {
    * may read chain state, which a block alone decides.
    */
   chainAccount(address: Uint8Array, block: u64): ChainAccount {
-    const account = ffi.chain(ffi.CHAIN_ACCOUNT, block, address, new Uint8Array(32))!;
-    let nonce: u64 = 0;
-    for (let index = 32; index < 40; index++) nonce = (nonce << 8) | account[index];
-    return new ChainAccount(new U256(account.slice(0, 32)), nonce, account.slice(40));
+    return readAccount(ffi.chain(ffi.CHAIN_ACCOUNT, block, address, new Uint8Array(32))!);
   }
 
   /** `address`'s storage `slot` after block `block`, as `chainAccount` reads an account. */
@@ -246,16 +285,7 @@ export class Store {
    * EVM refuses or an account named twice, is each call's failure.
    */
   chainCallsUnder(calls: ChainCall[], block: u64, overrides: AccountOverride[]): CallOutcome[] {
-    const request = new Writer();
-    request.uint(block);
-    writeCalls(request, calls);
-    request.uint(<u64>overrides.length);
-    for (let index = 0; index < overrides.length; index++) overrides[index].write(request);
-    const answer = new Reader(ffi.call(request.finish()));
-    const count = <i32>answer.uint();
-    const outcomes = new Array<CallOutcome>(count);
-    for (let index = 0; index < count; index++) outcomes[index] = CallOutcome.read(answer);
-    return outcomes;
+    return readOutcomes(ffi.call(callRequest(calls, block, overrides)));
   }
 
   /**
@@ -270,13 +300,67 @@ export class Store {
    * holds more than `limit` of the changes, fails the block.
    */
   chainChanges(address: Uint8Array, scope: ChangeScope, from: u64, to: u64, limit: u32): StateChanges {
-    if (address.length != 20) throw new Error(`an address is 20 bytes, not ${address.length}`);
-    const request = new Writer();
-    request.raw(address);
-    scope.write(request);
-    request.uint(from).uint(to).uint(limit);
-    return StateChanges.read(new Reader(ffi.changes(request.finish())));
+    return StateChanges.read(new Reader(ffi.changes(changesRequest(address, scope, from, to, limit))));
   }
+
+  /**
+   * Reads of the chain's state that do not depend on each other, such as
+   * the same calls after many blocks or the changes of several accounts:
+   * the node makes them side by side and answers in their order, each as
+   * its own method would. Each counts against the block's limits as its
+   * own method does, and one the node cannot answer fails the block.
+   */
+  chainAsks(asks: ChainAsk[]): ChainAnswer[] {
+    const request = new Writer();
+    request.uint(<u64>asks.length);
+    for (let index = 0; index < asks.length; index++) request.byte(asks[index].kind).raw(asks[index].request);
+    const input = new Reader(ffi.asks(request.finish()));
+    const count = <i32>input.uint();
+    const answers = new Array<ChainAnswer>(count);
+    for (let index = 0; index < count; index++) {
+      const bytes = input.bytes();
+      const answer = new ChainAnswer();
+      const kind = asks[index].kind;
+      if (kind == 0) answer.calls = readOutcomes(bytes);
+      else if (kind == 1) answer.changes = StateChanges.read(new Reader(bytes));
+      else if (kind == 2) answer.account = readAccount(bytes);
+      else answer.storage = bytes;
+      answers[index] = answer;
+    }
+    return answers;
+  }
+}
+
+function callRequest(calls: ChainCall[], block: u64, overrides: AccountOverride[]): Uint8Array {
+  const request = new Writer();
+  request.uint(block);
+  writeCalls(request, calls);
+  request.uint(<u64>overrides.length);
+  for (let index = 0; index < overrides.length; index++) overrides[index].write(request);
+  return request.finish();
+}
+
+function readOutcomes(encoded: Uint8Array): CallOutcome[] {
+  const answer = new Reader(encoded);
+  const count = <i32>answer.uint();
+  const outcomes = new Array<CallOutcome>(count);
+  for (let index = 0; index < count; index++) outcomes[index] = CallOutcome.read(answer);
+  return outcomes;
+}
+
+function changesRequest(address: Uint8Array, scope: ChangeScope, from: u64, to: u64, limit: u32): Uint8Array {
+  if (address.length != 20) throw new Error(`an address is 20 bytes, not ${address.length}`);
+  const request = new Writer();
+  request.raw(address);
+  scope.write(request);
+  request.uint(from).uint(to).uint(limit);
+  return request.finish();
+}
+
+function readAccount(account: Uint8Array): ChainAccount {
+  let nonce: u64 = 0;
+  for (let index = 32; index < 40; index++) nonce = (nonce << 8) | account[index];
+  return new ChainAccount(new U256(account.slice(0, 32)), nonce, account.slice(40));
 }
 
 /** Keccak-256, computed natively by the host. */

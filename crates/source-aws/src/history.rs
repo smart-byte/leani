@@ -778,6 +778,7 @@ fn frame(
             consensus_anchor: None,
         },
         skipped: Vec::new(),
+        unlisted: 0,
     }
 }
 

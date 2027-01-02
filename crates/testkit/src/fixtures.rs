@@ -42,6 +42,7 @@ pub fn fixture_frame(number: u64, parent_hash: BlockHash) -> BlockFrame {
         provenance: Vec::new(),
         verification: VerificationReport::default(),
         skipped: Vec::new(),
+        unlisted: 0,
     }
 }
 

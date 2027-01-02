@@ -73,7 +73,7 @@ export default defineConfig({
             '3. Otherwise write your own processor: `map` turns a block into a compact delta, `reduce` folds deltas into state, and Leani supplies sources, backfill, finality, reorgs, storage, and the HTTP API. Write one for aggregates (distinct counts, sums, top-N), transaction values rather than logs, state across contracts, or value filters. As Wasm, in Rust or TypeScript, it runs in the stock binary, and `leani processor create` writes one: https://leani.dev/docs/guides/wasm-processors/. As native Rust, it runs in a custom node: https://leani.dev/docs/guides/custom-processor/',
             '4. Backfill the block range, run `leani serve`, check coverage, then query the HTTP API.',
             '',
-            'To combine logs with end-of-block state, configure an archive and use `ChainCalls` in a native Rust processor. Wasm processors cannot call contracts. See https://leani.dev/docs/guides/contract-calls/.',
+            'To combine logs with end-of-block state, configure an archive and call contracts from the processor: `chain_calls` in a Wasm processor, `ChainCalls` in a native Rust one. See https://leani.dev/docs/guides/contract-calls/.',
             '',
             'Command-line rules:',
             '',

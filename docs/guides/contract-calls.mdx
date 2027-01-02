@@ -170,27 +170,27 @@ earlier files.
 Individual RPC requests can check several files in parallel.
 
 If different logs lead to different calls, a native processor can use
-`Processor::preload_chain_state` to warm a remote archive before reduction.
+`Processor::preload_chain_state` to run them ahead of the reduction.
 For example, build a `balanceOf` call from a swap recipient and pass it to
 `self.calls.preload(state, frame, &call).await` using the same `ChainCalls`
 instance as the reducer. For several independent calls, use
 `self.calls.preload_batch(state, frame, &calls).await`. Put the calls the
 reducer is most likely to make first. For example, filter for the swap
 event and take distinct recipients before collecting up to
-`ChainCalls::MAX_PRELOAD_CALLS` (256) inputs. Up to four calls can warm
-at once, or eight when the list spans multiple reduction batches.
+`ChainCalls::MAX_PRELOAD_CALLS` (256) inputs. The helper runs them side
+by side, while the reducer works on earlier blocks, and keeps each
+answer for the reducer's same call: the same input after the same block,
+on the block's header or without it as the frame carries it. The reducer's
+call first checks that its chain state holds that block, then takes the
+answer without running again. A call and its answer above 64 KiB are not
+kept, and each `ChainCalls` keeps at most 16 MiB of them.
 
 The mapper sizes its initial read allowance from the logs in each
 frame. A call such as Multicall3 can discover hundreds of slots even
-in a block without logs. The helper uses that key count to ask for
-more room within the same read limits. A processor that knows its
-keys directly can use `state.hint_preload_reads(total)` before reading
-them. The hint does not fetch any data.
-
-After discovering the keys, the helper can warm them again without running
-the EVM. It checks how many distinct blocks contained the call in the last
-16 heights. Frequent calls can refresh once per 16 blocks, less frequent
-ones once per 64 or 256. Large key sets skip this step.
+in a block without logs, so the helper asks for room for whole calls,
+up to 65,536 reads a frame. A processor that knows its keys directly
+can use `state.hint_preload_reads(total)` before reading them. The hint
+does not fetch any data.
 
 Preparation can be skipped or cancelled. Always run the call in the
 reducer to get its result. A balance read this way is the balance at the
@@ -214,11 +214,11 @@ cargo run --release -p leani-chain-call-example -- --config examples/chain-calls
   backfill --from-block 26400000 --to-block 26540000
 ```
 
-A node first downloads the index bundles its archive's server lists, 235 MB
-for Mainnet, and keeps them in its data directory: with them a cold read
-skips the round trips that open each file. `index = false` under
-`[archive.remote]` does without them, which suits a short run on a fresh
-data directory.
+A node with processors downloads no index bundles, 248 MB for Mainnet. With
+them a cold read skips the round trips that open each file, but a backfill
+saves less time that way than the download takes. When the node also answers
+state reads over JSON-RPC, `index = true` under `[archive.remote]` has it
+keep them.
 
 These measurements predate index bundles and reuse of post-block values.
 They used the published Mainnet archive from a 194 Mbit/s line on a fresh
@@ -247,8 +247,9 @@ When filling missing materialized history, the node can read just those
 headers if the processor requires only headers, samples every 256 blocks
 or more and keeps no output window. This requires a trusted dataset such
 as the eraE mirror, a gap eligible for compact coverage and an archive that
-holds the hashes for the whole gap. The archive supplies the intervening hashes,
-saving about 650 bytes of header data per skipped Mainnet block.
+holds the whole gap, whose hashes confirm the sampled headers. The blocks
+between them count as covered, but coverage answers no hash for them. This
+saves about 650 bytes of header data per skipped Mainnet block.
 
 An application subscription still maps every block for coverage and
 delivery progress. Sampling limits which blocks execute the calls.
@@ -261,9 +262,9 @@ gas limit, `prevrandao` and blob base fee, when the processor hands
 `ChainCalls::call_with_header` the block's header with its canonical bytes,
 which eraE files and peers send; the example does. Without them such a read
 fails the call as above. A
-call may take 1,024 rounds and load 65,536 accounts and slots, and Wasm
-processors [read chain state](/docs/guides/wasm-processors/#the-contract)
-key by key but run no calls.
+call may take 1,024 rounds and load 65,536 accounts and slots. Wasm
+processors [run calls](/docs/guides/wasm-processors/#the-contract) within
+the same limits.
 
 When comparing results with `eth_call`, check whether the contract reads
 `BASEFEE` or `GASPRICE`. With a canonical header, a processor call sees

@@ -221,6 +221,7 @@ pub(crate) fn sequenced_frame(
             ..VerificationReport::default()
         },
         skipped: Vec::new(),
+        unlisted: 0,
     })
 }
 

@@ -293,14 +293,10 @@ impl leani_processor_api::ChainState for ArchiveChainState {
 
     fn wants_preload(&self, block: BlockNumber) -> bool {
         let Some(handle) = self.archive.get() else {
-            return self
-                .unopened
-                .as_ref()
-                .is_some_and(|lazy| lazy.config.remote.is_some());
+            return self.unopened.is_some();
         };
         let archive = self.pinned.clone().unwrap_or_else(|| handle.current());
         archive.corpus().file_of(block.0).is_some()
-            && archive.waits_at(leani_archive::At::block(block.0))
     }
 
     async fn account(

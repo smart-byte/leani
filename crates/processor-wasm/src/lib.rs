@@ -22,12 +22,16 @@ mod host;
 pub mod scaffold;
 
 use std::{
+    collections::HashMap,
     fmt,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use async_trait::async_trait;
-use leani_evm::ChainCalls;
+use leani_evm::{Call, ChainCalls};
 use leani_primitives::{
     BlockFrame, BlockHash, BlockNumber, Capability, CapabilitySet, FilterScope, Finality,
     HeaderEnvelope, LogFieldSet, Material, ProcessorCursor, TopicFilter,
@@ -45,6 +49,10 @@ use serde::{Deserialize, Serialize};
 
 /// The processor kind every Wasm instance is configured as.
 pub const PROCESSOR_ID: &str = "wasm";
+
+/// Bytes of reduces run ahead that wait for the reducer, before dropping
+/// them all: those of a job that stopped would stay for good.
+const AHEAD_BYTES: usize = 64 << 20;
 
 /// An example module the node ships, for playgrounds, docs, and first runs.
 #[derive(Clone, Copy, Debug)]
@@ -154,7 +162,9 @@ impl Default for WasmLimits {
 /// instance.
 #[derive(Clone)]
 pub struct WasmModule {
-    module: wasmi::Module,
+    bytes: Arc<[u8]>,
+    /// The module on each engine it has started on.
+    compiled: Arc<[OnceLock<wasmi::Module>; host::ENGINES]>,
     hash: BlockHash,
     chain_state: bool,
     calls: bool,
@@ -185,14 +195,18 @@ impl WasmModule {
                 limits.module_bytes
             )));
         }
-        let module = wasmi::Module::new(&host::ENGINE, bytes)
+        let module = wasmi::Module::new(host::engine_at(0), bytes)
             .map_err(|error| module_error(format!("invalid Wasm module: {error}")))?;
         host::check_interface(&module).map_err(module_error)?;
         Ok(Self {
             chain_state: host::reads_chain_state(&module),
             calls: host::runs_calls(&module),
             preloads: host::preloads(&module),
-            module,
+            compiled: Arc::new(std::array::from_fn(|slot| {
+                let first = (slot == 0).then(|| module.clone());
+                first.map_or_else(OnceLock::new, OnceLock::from)
+            })),
+            bytes: bytes.into(),
             hash: BlockHash::new(*blake3::hash(bytes).as_bytes()),
         })
     }
@@ -202,6 +216,16 @@ impl WasmModule {
     #[must_use]
     pub const fn reads_chain_state(&self) -> bool {
         self.chain_state
+    }
+
+    /// The module on the engine `slot` names, compiled when it first starts
+    /// there.
+    fn on_engine(&self, slot: usize) -> Result<&wasmi::Module, wasmi::Error> {
+        if let Some(module) = self.compiled[slot].get() {
+            return Ok(module);
+        }
+        let module = wasmi::Module::new(host::engine_at(slot), &self.bytes)?;
+        Ok(self.compiled[slot].get_or_init(|| module))
     }
 
     /// The BLAKE3 hash of the module bytes.
@@ -239,6 +263,46 @@ struct Inner {
     /// What the module's calls read when they last ran, kept for the
     /// instance's life and made at its first block, which names the chain.
     calls: OnceLock<ChainCalls>,
+    ahead: Mutex<Ahead>,
+    /// Whether a reduce run with its map read the store: later maps leave
+    /// theirs to its turn.
+    reads_store: AtomicBool,
+}
+
+/// What reduces run ahead of the reducer did, by the checksum of the delta
+/// each ran on.
+#[derive(Debug, Default)]
+struct Ahead {
+    reduced: HashMap<BlockHash, host::Reduced>,
+    bytes: usize,
+}
+
+impl Ahead {
+    fn keep(&mut self, delta: &EncodedDelta, reduced: host::Reduced) {
+        let bytes = reduced.bytes();
+        if bytes > AHEAD_BYTES {
+            return;
+        }
+        if self.bytes + bytes > AHEAD_BYTES {
+            *self = Self::default();
+        }
+        self.bytes += bytes;
+        if let Some(replaced) = self.reduced.insert(delta.checksum, reduced) {
+            self.bytes -= replaced.bytes();
+        }
+    }
+
+    fn take(&mut self, delta: &EncodedDelta) -> Option<host::Reduced> {
+        let reduced = self.reduced.remove(&delta.checksum)?;
+        self.bytes -= reduced.bytes();
+        Some(reduced)
+    }
+
+    /// The entities the reduce of `delta` that ran ahead writes.
+    fn entities(&self, delta: &EncodedDelta) -> Vec<(String, Vec<u8>)> {
+        let kept = self.reduced.get(&delta.checksum);
+        kept.map_or_else(Vec::new, host::Reduced::entities)
+    }
 }
 
 impl WasmProcessor {
@@ -324,6 +388,8 @@ impl WasmProcessor {
                 projection,
                 limits,
                 calls: OnceLock::new(),
+                ahead: Mutex::default(),
+                reads_store: AtomicBool::new(false),
             }),
         })
     }
@@ -334,47 +400,18 @@ impl WasmProcessor {
         &self.inner.manifest
     }
 
-    /// The instance's call engine, made at its first block of `chain_id`.
-    fn engine(&self, chain_id: u64) -> Result<&ChainCalls, ProcessorError> {
-        if let Some(engine) = self.inner.calls.get() {
-            return Ok(engine);
-        }
-        let engine = ChainCalls::new(chain_id)?;
-        Ok(self.inner.calls.get_or_init(|| engine))
-    }
-}
-
-#[async_trait]
-impl Processor for WasmProcessor {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
-    fn descriptor(&self) -> &ProcessorDescriptor {
-        &self.inner.descriptor
-    }
-
-    fn reads_chain_state(&self) -> bool {
-        self.inner.module.reads_chain_state()
-    }
-
-    async fn preload_chain_state(&self, frame: &BlockFrame, state: &dyn ChainState) {
+    /// The calls the module's preload export names for `frame`: none when
+    /// it fails.
+    async fn named(&self, frame: &BlockFrame) -> Vec<Call> {
         let inner = &self.inner;
-        if !(inner.module.calls && inner.module.preloads) {
-            return;
-        }
-        // A hint: whatever fails here, the reduce reads on demand.
-        let Ok(engine) = self.engine(frame.chain_id.0) else {
-            return;
-        };
         let Ok(block) = inner.projection.project(frame) else {
-            return;
+            return Vec::new();
         };
         let Ok(input) = postcard::to_allocvec(&MapInput {
             params: inner.params.clone(),
             block,
         }) else {
-            return;
+            return Vec::new();
         };
         let task = Arc::clone(inner);
         let calls = tokio::task::spawn_blocking(move || {
@@ -386,71 +423,25 @@ impl Processor for WasmProcessor {
             )
         })
         .await;
-        if let Ok(Ok(calls)) = calls {
-            engine.preload_batch(state, frame, &calls).await;
+        match calls {
+            Ok(Ok(calls)) => calls,
+            _ => Vec::new(),
         }
     }
 
-    async fn map(&self, block: &BlockFrame) -> Result<EncodedDelta, ProcessorError> {
-        let inner = &self.inner;
-        inner.descriptor.requirements[0]
-            .validate_frame(block)
-            .map_err(|error| ProcessorError::Input(error.to_owned()))?;
-        let input = postcard::to_allocvec(&MapInput {
-            params: inner.params.clone(),
-            block: inner.projection.project(block)?,
-        })
-        .map_err(|error| ProcessorError::DeltaPayload(error.to_string()))?;
-        // The interpreter is CPU-bound: run it on the blocking pool so
-        // concurrent maps use several cores rather than one task's thread.
-        let task = Arc::clone(inner);
-        let payload = tokio::task::spawn_blocking(move || {
-            host::map(
-                &task.module,
-                &input,
-                &task.limits,
-                task.descriptor.instance.as_str(),
-            )
-        })
-        .await
-        .map_err(|error| guest_error("map", &error.to_string()))??;
-        let payload = if inner.module.calls {
-            // Some sources also send a header nobody asked for.
-            let header = match &block.header {
-                Material::Complete(header) if inner.projection.requires_header() => {
-                    header.rlp.as_deref()
-                }
-                _ => None,
-            };
-            postcard::to_allocvec(&(payload, header))
-                .map_err(|error| ProcessorError::DeltaPayload(error.to_string()))?
-        } else {
-            payload
-        };
-        Ok(EncodedDelta::new(
-            &inner.descriptor,
-            block.chain_id,
-            block.block,
-            payload,
-        ))
+    fn ahead(&self) -> std::sync::MutexGuard<'_, Ahead> {
+        self.inner
+            .ahead
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
-    async fn reduce(
+    async fn run(
         &self,
-        transaction: &mut dyn ReducerTransaction,
-        cursor: &ProcessorCursor,
         delta: &EncodedDelta,
-    ) -> Result<DomainChanges, ProcessorError> {
+        on: host::On<'_>,
+    ) -> Result<host::Reduced, ProcessorError> {
         let descriptor = &self.inner.descriptor;
-        delta.validate(descriptor)?;
-        if cursor.processor_id != descriptor.id.as_str()
-            || cursor.processor_version != descriptor.version.to_string()
-            || cursor.chain_id != delta.chain_id
-            || cursor.block_number != delta.block.number
-            || cursor.block_hash != delta.block.hash
-        {
-            return Err(ProcessorError::CursorMismatch);
-        }
         let (payload, calls) = if self.inner.module.calls {
             let (payload, rlp): (Vec<u8>, Option<Vec<u8>>) =
                 postcard::from_bytes(&delta.payload)
@@ -477,16 +468,164 @@ impl Processor for WasmProcessor {
             delta: payload,
         })
         .map_err(|error| ProcessorError::DeltaPayload(error.to_string()))?;
-        let changes = host::reduce(
+        host::reduce(
             &self.inner.module,
             &input,
             &self.inner.limits,
             descriptor.mode == ReductionMode::OrderedState,
             descriptor.instance.as_str(),
             calls,
-            transaction,
+            on,
         )
-        .await?;
+        .await
+    }
+
+    /// Run the reduce of `delta`, just mapped on this blocking thread, and
+    /// keep what it did for its turn. One that reads the chain's state waits
+    /// for [`Processor::preload_chain_state`], and what fails here the reducer
+    /// runs again.
+    fn reduce_ahead(&self, delta: &EncodedDelta) {
+        let inner = &self.inner;
+        if inner.module.reads_chain_state() || inner.reads_store.load(Ordering::Relaxed) {
+            return;
+        }
+        let run = self.run(delta, host::On::Nothing(&inner.reads_store));
+        if let Ok(reduced) = tokio::runtime::Handle::current().block_on(run) {
+            self.ahead().keep(delta, reduced);
+        }
+    }
+
+    /// The instance's call engine, made at its first block of `chain_id`.
+    fn engine(&self, chain_id: u64) -> Result<&ChainCalls, ProcessorError> {
+        if let Some(engine) = self.inner.calls.get() {
+            return Ok(engine);
+        }
+        let engine = ChainCalls::new(chain_id)?;
+        Ok(self.inner.calls.get_or_init(|| engine))
+    }
+}
+
+#[async_trait]
+impl Processor for WasmProcessor {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn descriptor(&self) -> &ProcessorDescriptor {
+        &self.inner.descriptor
+    }
+
+    fn reads_chain_state(&self) -> bool {
+        self.inner.module.reads_chain_state()
+    }
+
+    async fn preload_chain_state(
+        &self,
+        frame: &BlockFrame,
+        delta: &EncodedDelta,
+        state: &dyn ChainState,
+    ) {
+        let inner = &self.inner;
+        // Whatever fails here, the reducer's own run reads on demand.
+        if inner.module.preloads && inner.descriptor.mode == ReductionMode::OrderedState {
+            if let Ok(engine) = self.engine(frame.chain_id.0) {
+                let named = self.named(frame).await;
+                engine.preload_batch(state, frame, &named).await;
+            }
+            return;
+        }
+        // One reduce may read more than the calls of a frame.
+        state.hint_preload_reads(usize::MAX);
+        let on = host::On::Chain { state, read: false };
+        let Ok(reduced) = self.run(delta, on).await else {
+            return;
+        };
+        // It read by block number, and the store's own check may meet a
+        // newer release than the one this state answers from.
+        if reduced.read_ahead {
+            let held = state.block_hash(delta.block.number).await;
+            if held != Ok(Some(delta.block.hash)) {
+                return;
+            }
+        }
+        self.ahead().keep(delta, reduced);
+    }
+
+    fn known_writes(&self, delta: &EncodedDelta) -> Vec<(String, Vec<u8>)> {
+        self.ahead().entities(delta)
+    }
+
+    async fn map(&self, block: &BlockFrame) -> Result<EncodedDelta, ProcessorError> {
+        let inner = &self.inner;
+        inner.descriptor.requirements[0]
+            .validate_frame(block)
+            .map_err(|error| ProcessorError::Input(error.to_owned()))?;
+        let input = postcard::to_allocvec(&MapInput {
+            params: inner.params.clone(),
+            block: inner.projection.project(block)?,
+        })
+        .map_err(|error| ProcessorError::DeltaPayload(error.to_string()))?;
+        let header = match &block.header {
+            // Some sources also send a header nobody asked for.
+            Material::Complete(header)
+                if inner.module.calls && inner.projection.requires_header() =>
+            {
+                header.rlp.clone()
+            }
+            _ => None,
+        };
+        let (chain, at) = (block.chain_id, block.block);
+        // The interpreter is CPU-bound: run it on the blocking pool so
+        // concurrent maps use several cores rather than one task's thread.
+        let task = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let inner = &task.inner;
+            let label = inner.descriptor.instance.as_str();
+            let mut payload = host::map(&inner.module, &input, &inner.limits, label)?;
+            if inner.module.calls {
+                payload = postcard::to_allocvec(&(payload, header))
+                    .map_err(|error| ProcessorError::DeltaPayload(error.to_string()))?;
+            }
+            let delta = EncodedDelta::new(&inner.descriptor, chain, at, payload);
+            task.reduce_ahead(&delta);
+            Ok(delta)
+        })
+        .await
+        .map_err(|error| guest_error("map", &error.to_string()))?
+    }
+
+    async fn reduce(
+        &self,
+        transaction: &mut dyn ReducerTransaction,
+        cursor: &ProcessorCursor,
+        delta: &EncodedDelta,
+    ) -> Result<DomainChanges, ProcessorError> {
+        let descriptor = &self.inner.descriptor;
+        delta.validate(descriptor)?;
+        if cursor.processor_id != descriptor.id.as_str()
+            || cursor.processor_version != descriptor.version.to_string()
+            || cursor.chain_id != delta.chain_id
+            || cursor.block_number != delta.block.number
+            || cursor.block_hash != delta.block.hash
+        {
+            return Err(ProcessorError::CursorMismatch);
+        }
+        let ahead = self.ahead().take(delta);
+        let reduced = if let Some(reduced) = ahead {
+            // It read the chain by block number. The store checks that the
+            // chain holds this block when a reduce asked for its state, for
+            // which it may wait on a header of its own.
+            if reduced.read_ahead {
+                transaction.chain_state().ok_or_else(host::no_chain_state)?;
+            }
+            reduced
+        } else {
+            self.run(delta, host::On::Store(&mut *transaction)).await?
+        };
+        let host::Reduced {
+            writes, changes, ..
+        } = reduced;
+        host::apply(writes, transaction).await?;
         for change in &changes {
             transaction.emit(change.clone()).await?;
         }
@@ -548,6 +687,7 @@ fn requirement(
     capabilities: CapabilitySet,
     log_transaction_hash: bool,
     filter: FilterScope,
+    sparse: bool,
     attested: bool,
 ) -> DataRequirement {
     DataRequirement {
@@ -558,9 +698,7 @@ fn requirement(
             LogFieldSet::NONE
         },
         allow_filtered: true,
-        // A sampled module declares that the blocks between two samples
-        // change nothing.
-        sparse: filter.sampling.is_some(),
+        sparse,
         filter,
         minimum_finality: if attested {
             Finality::Attested

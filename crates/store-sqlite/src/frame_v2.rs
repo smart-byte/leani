@@ -44,6 +44,7 @@ impl BlockFrameV2 {
             provenance: self.provenance,
             verification: self.verification,
             skipped: Vec::new(),
+            unlisted: 0,
         }
     }
 }

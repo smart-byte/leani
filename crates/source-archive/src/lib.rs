@@ -698,6 +698,7 @@ mod tests {
             provenance: Vec::new(),
             verification: leani_primitives::VerificationReport::default(),
             skipped: Vec::new(),
+            unlisted: 0,
         }
     }
 

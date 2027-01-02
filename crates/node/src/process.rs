@@ -6598,6 +6598,7 @@ fn archive_local(config: &Config) -> Result<ArchiveLocal> {
         return Ok(ArchiveLocal::default());
     };
     let directory = config.data_dir.join("archive");
+    let keeps_index = remote.index.unwrap_or(config.processors.is_empty());
     let cache = archive
         .local
         .as_ref()
@@ -6612,7 +6613,7 @@ fn archive_local(config: &Config) -> Result<ArchiveLocal> {
         )?)),
         cache,
         release: Arc::default(),
-        managed_index: (remote.index && archive.index.is_none())
+        managed_index: (keeps_index && archive.index.is_none())
             .then(|| archive::managed_index(&config.data_dir)),
         tail_directory: Some(directory.join("tail")),
         tail: Arc::default(),
@@ -6712,6 +6713,10 @@ impl LiveLogs {
 impl leani_source_api::HistorySource for LiveLogs {
     fn descriptor(&self) -> &leani_source_api::SourceDescriptor {
         &self.descriptor
+    }
+
+    fn leaves_blocks_out(&self) -> bool {
+        self.current().leaves_blocks_out()
     }
 
     async fn plan(
@@ -16065,6 +16070,9 @@ markets = ["ETH/USDT"]
             )
         };
         let live = LiveLogs::from_logs_source(logs("matched", archive::tests::hash(9)));
+        assert!(leani_source_api::HistorySource::leaves_blocks_out(
+            live.as_ref()
+        ));
         let config: Config = toml::from_str(include_str!("../../../config/modes/full.toml"))
             .expect("uniswap config");
         let processor = ProcessorRegistry::standard()

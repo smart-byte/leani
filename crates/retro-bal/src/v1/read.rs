@@ -30,9 +30,13 @@ use crate::{
     format::RECORD_HEADER_BYTES,
 };
 
-/// Bytes of consecutive units, as stored, one read takes when a reader goes
-/// through all of a file's units.
+/// Bytes of consecutive records, as stored, one read takes.
 const WINDOW_BYTES: u64 = 4 << 20;
+
+/// Whether the record at `next` starts where the one at `at` ends.
+fn follows(at: Location, next: Location) -> bool {
+    at.offset.checked_add(u64::from(at.bytes)) == Some(next.offset)
+}
 
 /// The end of the window of `units` from `start` on that one read takes:
 /// as many consecutive units as `bytes` hold, at least one.
@@ -132,6 +136,9 @@ pub(crate) type OwnerRecord = ([u8; 20], Vec<u64>);
 
 /// A compacted file's first source era and its source eras' content roots.
 type Sources = (u64, Vec<[u8; 32]>);
+
+/// The groups of a key unit, as [`File::groups_cached`] keeps them.
+type KeptGroups = Arc<Vec<(Group, bool)>>;
 
 /// Bytes read from a file's end when it opens: its footer, mostly.
 const PROBE_BYTES: u64 = 1 << 10;
@@ -416,31 +423,39 @@ impl File {
             if unit.at.offset != end {
                 return Err(self.invalid("a run of its units has a gap"));
             }
-            end = end.saturating_add(u64::from(unit.at.bytes));
+            end = end
+                .checked_add(u64::from(unit.at.bytes))
+                .ok_or_else(|| self.invalid("a run of its units runs past the file"))?;
         }
         let length = self.readable(start, end - start)?;
         for unit in units {
             crate::counters::count(kind, u64::from(unit.at.bytes));
         }
+        let lengths: Vec<usize> = units.iter().map(|unit| unit.at.bytes as usize).collect();
         let mut bytes = vec![0; length];
         self.reader
-            .read_exact_at(&mut bytes, start)
+            .read_records(&mut bytes, start, &lengths)
             .map_err(|source| CorpusError::Io {
                 path: self.path.clone(),
                 source,
             })?;
-        let payloads = units
+        let mut left = &bytes[..];
+        // Each is checked before the first failure returns: the read made
+        // once more must find none of their spoiled copies.
+        let payloads: Vec<_> = units
             .iter()
-            .map(|unit| {
-                let from = usize::try_from(unit.at.offset - start).unwrap_or(usize::MAX);
-                let length = usize::try_from(unit.at.bytes).unwrap_or(usize::MAX);
-                self.checked(&bytes[from..from + length], unit.at, kind)
+            .zip(lengths)
+            .map(|(unit, length)| {
+                let record;
+                (record, left) = left.split_at(length);
+                let payload = self.checked(record, unit.at, kind);
+                if payload.is_err() {
+                    self.reader.forget(unit.at.offset, length);
+                }
+                payload
             })
-            .collect::<Result<Vec<_>, _>>();
-        if payloads.is_err() {
-            self.reader.forget(start, bytes.len());
-        }
-        payloads
+            .collect();
+        payloads.into_iter().collect()
     }
 
     /// The length of the `bytes` at `offset` a read may take, refused before
@@ -612,7 +627,76 @@ impl File {
         if let Some(groups) = cache.groups(&root, at.offset) {
             return Ok(groups);
         }
-        let mut groups = self.groups_of(&self.decoded(at, KEY_UNIT)?)?;
+        self.keep_groups(at, &self.decoded(at, KEY_UNIT)?, cache)
+    }
+
+    /// The groups of each of the key units `units` in turn, as
+    /// [`Self::groups_cached`] gives them, but taking neighbours `cache`
+    /// lacks with one read: over a mirror each read waits for a request.
+    pub(crate) fn groups_in_turn<'a>(
+        &'a self,
+        units: &'a [Child],
+        cache: &'a crate::RecordCache,
+    ) -> impl Iterator<Item = Result<KeptGroups, CorpusError>> + 'a {
+        let mut left = units;
+        let mut read = Vec::new().into_iter();
+        std::iter::from_fn(move || {
+            let (unit, after) = left.split_first()?;
+            let groups = self.groups_after(&mut read, unit, left, cache);
+            left = if groups.is_ok() { after } else { &[] };
+            Some(groups)
+        })
+    }
+
+    /// The groups of `unit`, the first of `units`: from its payload, the
+    /// next of `read`, or else from `cache`, or from a read that leaves the
+    /// payloads of the units after it in `read`. A payload is decoded only
+    /// when its turn comes, as it may be many times its size.
+    fn groups_after(
+        &self,
+        read: &mut std::vec::IntoIter<Vec<u8>>,
+        unit: &Child,
+        units: &[Child],
+        cache: &crate::RecordCache,
+    ) -> Result<KeptGroups, CorpusError> {
+        if read.len() == 0 {
+            let root = alloy_primitives::B256::from(self.root);
+            if let Some(groups) = cache.groups(&root, unit.at.offset) {
+                return Ok(groups);
+            }
+            *read = self.payloads_ahead(units, cache)?.into_iter();
+        }
+        let payload = read.next().unwrap_or_default();
+        self.keep_groups(unit.at, &self.decode(&payload)?, cache)
+    }
+
+    /// The payloads of the first of `units` and of those after it that one
+    /// read takes with it, up to one that `cache` holds.
+    fn payloads_ahead(
+        &self,
+        units: &[Child],
+        cache: &crate::RecordCache,
+    ) -> Result<Vec<Vec<u8>>, CorpusError> {
+        let root = alloy_primitives::B256::from(self.root);
+        let held = |unit: &Child| cache.groups(&root, unit.at.offset);
+        let run = units
+            .windows(2)
+            .take_while(|pair| follows(pair[0].at, pair[1].at) && held(&pair[1]).is_none())
+            .count()
+            + 1;
+        let units = &units[..run.min(units.len())];
+        self.records(&units[..window_end(units, 0, WINDOW_BYTES)], KEY_UNIT)
+    }
+
+    /// Parse the decoded key unit at `at` and keep its groups in `cache`.
+    fn keep_groups(
+        &self,
+        at: Location,
+        unit: &[u8],
+        cache: &crate::RecordCache,
+    ) -> Result<KeptGroups, CorpusError> {
+        let root = alloy_primitives::B256::from(self.root);
+        let mut groups = self.groups_of(unit)?;
         for (group, _) in &mut groups {
             group.preimages = Vec::new();
             group.changes.shrink_to_fit();
@@ -783,9 +867,7 @@ impl File {
         kind: [u8; 2],
         mut each: impl FnMut(&[u8]) -> Result<(), CorpusError>,
     ) -> Result<(), CorpusError> {
-        let adjacent =
-            |a: &Child, b: &Child| a.at.offset.checked_add(a.at.bytes.into()) == Some(b.at.offset);
-        for pages in pages.chunk_by(adjacent) {
+        for pages in pages.chunk_by(|page, next| follows(page.at, next.at)) {
             let mut start = 0;
             while start < pages.len() {
                 let end = window_end(pages, start, WINDOW_BYTES);
@@ -826,8 +908,35 @@ impl File {
 
     /// The headers of the chunk at `at`.
     pub(crate) fn header_chunk(&self, at: Location) -> Result<Vec<Header>, CorpusError> {
-        let chunk = self.record(at, HEADER_CHUNK)?;
-        if chunk.len() % HEADER_BYTES != 0 {
+        self.headers_of(&self.record(at, HEADER_CHUNK)?)
+    }
+
+    /// The headers of the first of the chunks at `at` and of each after it
+    /// that one read takes with it.
+    pub(crate) fn header_chunks(&self, at: &[Location]) -> Result<Vec<Vec<Header>>, CorpusError> {
+        let chunks = at
+            .iter()
+            .map(|at| Child {
+                separator: Vec::new(),
+                ordinal: 0,
+                keys: 0,
+                at: *at,
+            })
+            .collect::<Vec<_>>();
+        let run = chunks
+            .windows(2)
+            .take_while(|pair| follows(pair[0].at, pair[1].at))
+            .count()
+            + 1;
+        let chunks = &chunks[..run.min(chunks.len())];
+        self.records(&chunks[..window_end(chunks, 0, WINDOW_BYTES)], HEADER_CHUNK)?
+            .iter()
+            .map(|chunk| self.headers_of(chunk))
+            .collect()
+    }
+
+    fn headers_of(&self, chunk: &[u8]) -> Result<Vec<Header>, CorpusError> {
+        if !chunk.len().is_multiple_of(HEADER_BYTES) {
             return Err(self.invalid("a header chunk holds part of a header"));
         }
         Ok(chunk

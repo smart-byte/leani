@@ -46,10 +46,10 @@ use serde::{Serialize, de::DeserializeOwned};
 pub use crate::{
     abi::{
         ABI_VERSION, AccountOverride, Address, Block, BlockRef, CallOutcome, CallRequest,
-        Capability, ChainCall, ChainRead, ChangeScope, Changed, ChangesRequest, Entries, Filter,
-        Hash, Header, Log, Manifest, MapInput, MinimumFinality, Receipt, ReduceInput, Reduction,
-        Requirements, Sampling, StateChange, StateChanges, TopicFilter, Transaction, Withdrawal,
-        Word, WriteOperation, hex, parse_hex, parse_hex_bytes,
+        Capability, ChainAsk, ChainCall, ChainRead, ChangeScope, Changed, ChangesRequest, Entries,
+        Filter, Hash, Header, Log, Manifest, MapInput, MinimumFinality, Receipt, ReduceInput,
+        Reduction, Requirements, Sampling, StateChange, StateChanges, TopicFilter, Transaction,
+        Withdrawal, Word, WriteOperation, hex, parse_hex, parse_hex_bytes,
     },
     u256::U256,
 };
@@ -139,9 +139,10 @@ impl From<postcard::Error> for Error {
     }
 }
 
-/// A processor that names the contract calls its `reduce` is likely to run
-/// after a block, so the node reads their state before the reduce and
-/// while it maps other blocks. Export it with [`export_preload`].
+/// An ordered processor that names the contract calls its `reduce` is likely
+/// to run after a block, so the node runs them before the reduce and while
+/// it maps other blocks. A processor that is not ordered needs none: the
+/// node runs its whole reduce ahead. Export it with [`export_preload`].
 pub trait Preload: Processor {
     /// The calls `reduce` is likely to run on the chain's state after
     /// `block`, most likely first: the node warms up to 256. It is a hint:
@@ -160,6 +161,16 @@ pub struct ChainAccount {
     pub balance: U256,
     pub nonce: u64,
     pub code_hash: Hash,
+}
+
+/// What a [`ChainAsk`] of the same kind is answered with.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ChainAnswer {
+    /// One outcome per call, in the calls' order.
+    Calls(Vec<CallOutcome>),
+    Changes(StateChanges),
+    Account(ChainAccount),
+    Storage(Word),
 }
 
 /// The node's state for this processor during `reduce`.
@@ -315,12 +326,7 @@ impl Store {
     /// block-local processor may read chain state, which a block alone
     /// decides.
     pub fn chain_account(&mut self, address: &Address, block: u64) -> ChainAccount {
-        let account = host::chain(ChainRead::Account, block, address, &[0; 32]).unwrap_or_default();
-        ChainAccount {
-            balance: U256(array(&account[..32])),
-            nonce: u64::from_be_bytes(array(&account[32..40])),
-            code_hash: array(&account[40..]),
-        }
+        account(&host::chain(ChainRead::Account, block, address, &[0; 32]).unwrap_or_default())
     }
 
     /// `address`'s storage `slot` after block `block`, as
@@ -429,6 +435,41 @@ impl Store {
         })?;
         postcard::from_bytes(&host::changes(&request)).map_err(Error::from)
     }
+
+    /// Reads of the chain's state that do not depend on each other, such
+    /// as the same calls after many blocks or the changes of several
+    /// accounts: the node makes them side by side and answers in their
+    /// order, each as its own method would. Each counts against the
+    /// block's limits as its own method does, and one the node cannot
+    /// answer fails the block.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the host's answer does not decode.
+    pub fn chain_asks(&mut self, asks: &[ChainAsk]) -> Result<Vec<ChainAnswer>, Error> {
+        let request = postcard::to_allocvec(asks)?;
+        let answers: Vec<Vec<u8>> = postcard::from_bytes(&host::asks(&request))?;
+        asks.iter()
+            .zip(answers)
+            .map(|(ask, bytes)| {
+                Ok(match ask {
+                    ChainAsk::Calls(_) => ChainAnswer::Calls(postcard::from_bytes(&bytes)?),
+                    ChainAsk::Changes(_) => ChainAnswer::Changes(postcard::from_bytes(&bytes)?),
+                    ChainAsk::Account { .. } => ChainAnswer::Account(account(&bytes)),
+                    ChainAsk::Storage { .. } => ChainAnswer::Storage(array(&bytes)),
+                })
+            })
+            .collect()
+    }
+}
+
+/// The account in the bytes the host answers an account read with.
+fn account(bytes: &[u8]) -> ChainAccount {
+    ChainAccount {
+        balance: U256(array(&bytes[..32])),
+        nonce: u64::from_be_bytes(array(&bytes[32..40])),
+        code_hash: array(&bytes[40..]),
+    }
 }
 
 /// `bytes` as the `N` the host answered with.
@@ -513,7 +554,7 @@ mod host {
     use crate::{Entries, Error};
 
     #[cfg(target_arch = "wasm32")]
-    pub(crate) use crate::ffi::{call, chain, changes, emit, keccak256, log, read, write};
+    pub(crate) use crate::ffi::{asks, call, chain, changes, emit, keccak256, log, read, write};
 
     pub(crate) fn scan(
         state: bool,
@@ -559,6 +600,11 @@ mod host {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn changes(_: &[u8]) -> Vec<u8> {
+        outside_host()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn asks(_: &[u8]) -> Vec<u8> {
         outside_host()
     }
 

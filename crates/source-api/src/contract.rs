@@ -79,7 +79,8 @@ pub struct DataRequest {
     /// Whether the source may leave out blocks that carry no material in the
     /// request's scope. It still sends the range's first and last block, and
     /// each frame lists the blocks left out before it in
-    /// [`leani_primitives::BlockFrame::skipped`]. Defaulted for jobs stored
+    /// [`leani_primitives::BlockFrame::skipped`], or counts them in
+    /// [`leani_primitives::BlockFrame::unlisted`]. Defaulted for jobs stored
     /// before this field existed.
     #[serde(default)]
     pub sparse: bool,
@@ -616,6 +617,14 @@ pub trait HistorySource: Send + Sync {
             | Partitioning::DatasetObjects
             | Partitioning::SourceDefined(_) => None,
         }
+    }
+
+    /// Whether this source leaves blocks out for a [`DataRequest::sparse`]
+    /// request. The runtime asks one that does not for every block, and
+    /// refuses a frame that skips some; processors share such reads. A source
+    /// that only wraps another answers as that one does.
+    fn leaves_blocks_out(&self) -> bool {
+        false
     }
 
     /// Immutable identity of the concrete source instance used for exact

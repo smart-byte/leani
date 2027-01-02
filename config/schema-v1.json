@@ -168,8 +168,7 @@
             },
             "index": {
               "type": "boolean",
-              "default": true,
-              "description": "Whether the node keeps the index bundles the server lists in its data directory, downloading each release's once, so a cold read skips the round trips that open each file. A directory [archive] index names is read instead, and the node then fetches none."
+              "description": "Whether the node keeps the index bundles the server lists in its data directory, downloading each release's once, so a cold read skips the round trips that open each file. By default a node without processors does and one with processors does not. A directory [archive] index names is read instead, and the node then fetches none."
             }
           }
         },

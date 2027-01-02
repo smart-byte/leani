@@ -1,7 +1,6 @@
 //! History for a sparse request that samples headers every so many blocks,
-//! on a node whose chain state holds every block's hash: the source reads
-//! the sampled blocks alone, and the hashes of the blocks between, which
-//! coverage keeps, come from the chain state.
+//! on a node whose chain state holds the range: the source reads the sampled
+//! blocks alone, and the chain state confirms their hashes.
 
 use std::sync::Arc;
 
@@ -21,8 +20,6 @@ use tokio_util::sync::CancellationToken;
 /// that many headers in a request or two, and each sampled block is a
 /// request of its own.
 const FEWEST_BLOCKS_BETWEEN: u64 = 256;
-/// Block hashes read from the chain state at once.
-const HASHES_AT_ONCE: usize = 16;
 
 #[derive(Clone)]
 pub(crate) struct SampledHeaders {
@@ -74,8 +71,8 @@ impl SampledHeaders {
         }))
     }
 
-    /// Block `number` from the source, listing the hashes of the blocks
-    /// from `after` up to it, which no frame is sent for.
+    /// Block `number` from the source, for which the blocks from `after` up to
+    /// it were left out.
     async fn frame(
         &self,
         after: u64,
@@ -83,7 +80,6 @@ impl SampledHeaders {
         budget: SourceBudget,
         cancellation: CancellationToken,
     ) -> Result<BlockFrame, SourceError> {
-        skipped_fit(after, number, budget.max_frame_bytes)?;
         let single = DataRequest {
             range: BlockRange::single(BlockNumber(number)),
             sparse: false,
@@ -103,21 +99,15 @@ impl SampledHeaders {
                 .try_next()
                 .await
         };
-        let hashes = stream::iter(after..=number)
-            .map(|number| async move {
-                hash(self.chain.as_ref(), number).await?.ok_or_else(|| {
-                    SourceError::Unavailable(format!(
-                        "the node's chain state holds no hash of block {number}"
-                    ))
-                })
-            })
-            .buffered(HASHES_AT_ONCE)
-            .try_collect::<Vec<_>>();
-        let (frame, mut hashes) = tokio::try_join!(read, hashes)?;
+        let (frame, held) = tokio::try_join!(read, hash(self.chain.as_ref(), number))?;
         let mut frame = frame.ok_or_else(|| {
             SourceError::CorruptFrame(format!("the source sent no frame for block {number}"))
         })?;
-        let held = hashes.pop();
+        if held.is_none() {
+            return Err(SourceError::Unavailable(format!(
+                "the node's chain state holds no hash of block {number}"
+            )));
+        }
         if frame.block.number.0 != number || held != Some(frame.block.hash) {
             return Err(SourceError::CorruptFrame(format!(
                 "the source sent block {} with hash {:?} for block {number}, whose hash is \
@@ -125,7 +115,7 @@ impl SampledHeaders {
                 frame.block.number.0, frame.block.hash
             )));
         }
-        frame.skipped = hashes;
+        frame.unlisted = number - after;
         Ok(frame)
     }
 }
@@ -138,22 +128,6 @@ impl std::fmt::Debug for SampledHeaders {
             .field("every", &self.every)
             .finish_non_exhaustive()
     }
-}
-
-/// Checks that the hashes a frame lists for the blocks `after..number`, which
-/// it skips, fit `max_frame_bytes`, before any is read: a sampling interval
-/// wide enough to skip more blocks than a frame may hold is refused.
-fn skipped_fit(after: u64, number: u64, max_frame_bytes: u64) -> Result<(), SourceError> {
-    let hash_bytes = u64::try_from(std::mem::size_of::<BlockHash>()).unwrap_or(u64::MAX);
-    let observed = number.saturating_sub(after).saturating_mul(hash_bytes);
-    if observed > max_frame_bytes {
-        return Err(SourceError::BudgetExceeded {
-            resource: "frame_bytes",
-            limit: max_frame_bytes,
-            observed,
-        });
-    }
-    Ok(())
 }
 
 async fn hash(chain: &dyn ChainState, number: u64) -> Result<Option<BlockHash>, SourceError> {
@@ -189,6 +163,10 @@ impl HistorySource for SampledHeaders {
 
     fn acquisition_metrics(&self) -> Option<SourceAcquisitionMetrics> {
         self.inner.acquisition_metrics()
+    }
+
+    fn leaves_blocks_out(&self) -> bool {
+        true
     }
 
     /// The source's plan as one chunk: its frames are few, and each is a
@@ -235,21 +213,6 @@ mod tests {
 
     fn range(start: u64, end: u64) -> BlockRange {
         BlockRange::new(BlockNumber(start), BlockNumber(end)).expect("range")
-    }
-
-    #[test]
-    fn a_frame_whose_skipped_hashes_exceed_its_budget_is_refused() {
-        let hash = u64::try_from(std::mem::size_of::<BlockHash>()).expect("hash size");
-        assert!(skipped_fit(0, 3, 3 * hash).is_ok());
-        assert!(skipped_fit(5, 5, 0).is_ok());
-        assert!(matches!(
-            skipped_fit(0, 4, 3 * hash),
-            Err(SourceError::BudgetExceeded {
-                resource: "frame_bytes",
-                limit,
-                observed,
-            }) if limit == 3 * hash && observed == 4 * hash
-        ));
     }
 
     #[test]

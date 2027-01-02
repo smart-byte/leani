@@ -166,6 +166,7 @@ fn frame(number: u64, logs: Vec<Log>, inputs: Vec<(u32, Vec<u8>)>) -> BlockFrame
                 .collect(),
         ),
         skipped: Vec::new(),
+        unlisted: 0,
     }
 }
 

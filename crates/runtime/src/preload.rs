@@ -1,30 +1,36 @@
 //! Bounded speculative reads between mapping and ordered reduction.
 
-use std::sync::{Arc, Mutex, PoisonError};
-
-use futures::StreamExt;
-use leani_primitives::{Address, BlockHash, BlockNumber};
-use leani_processor_api::{
-    ChainAccount, ChainState, Processor, ProcessorError, ReducedBlockChainState,
+use std::{
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
-use tokio::sync::{Semaphore, SemaphorePermit};
 
-use super::{MappedFrame, PRELOAD_FRAMES, PRELOAD_READS, RuntimeError};
+use leani_primitives::{Address, BlockFrame, BlockHash, BlockNumber};
+use leani_processor_api::{
+    ChainAccount, ChainState, EncodedDelta, Processor, ProcessorError, ReducedBlockChainState,
+};
+use tokio::sync::Semaphore;
 
+use super::PRELOAD_READS;
+
+/// How long a frame may warm, once it has its slot. A processor may run
+/// its whole reduce here, and what a longer one read is held already when
+/// the reducer repeats it.
+const PRELOAD_WAIT: Duration = Duration::from_secs(60);
 const MAX_FRAME_READS: usize = 1024;
-const MAX_GROUP_READS: usize = 4096;
+// Most reads of calls run ahead are of state the chain already holds, and
+// a block that reads many pools takes thousands of them.
+const MAX_HINTED_READS: usize = 1 << 16;
 
 #[derive(Debug)]
 pub(super) struct Budget {
     frames: Semaphore,
-    reads: Semaphore,
 }
 
 impl Budget {
     pub(super) fn new(parallel: usize) -> Self {
         Self {
             frames: Semaphore::new(parallel),
-            reads: Semaphore::new(parallel * PRELOAD_READS),
         }
     }
 
@@ -32,125 +38,77 @@ impl Budget {
         self.frames.available_permits()
     }
 
+    /// Run `processor`'s preload of one mapped frame, once a frame slot is free.
     pub(super) async fn warm(
         self: &Arc<Self>,
         processor: &dyn Processor,
         chain: &Arc<dyn ChainState>,
-        batch: &[Result<MappedFrame, RuntimeError>],
-        parallel: usize,
+        frame: &BlockFrame,
+        delta: &EncodedDelta,
     ) {
-        let frames = batch
-            .iter()
-            .filter_map(|item| item.as_ref().ok()?.material.as_ref())
-            .map(super::HistoricalMaterialFrame::frame)
-            .filter(|frame| chain.wants_preload(frame.block.number))
-            .map(|frame| {
-                // A recipient lookup can need two block checks, an account and a slot.
-                let logs = frame.logs.as_present().map_or(0, Vec::len);
-                let reads = logs.saturating_mul(4).clamp(PRELOAD_READS, MAX_FRAME_READS);
-                (frame, reads)
-            })
-            .collect::<Vec<_>>();
-        if frames.is_empty() {
+        if !chain.wants_preload(frame.block.number) {
             return;
         }
-        let total = frames.iter().map(|(_, reads)| reads).sum::<usize>();
-        let group = Arc::new(Quota::new(total.min(MAX_GROUP_READS), 0));
-        // Wide calls can borrow unused reads from frames with coalesced getters.
-        let pooled = if frames.len() >= PRELOAD_FRAMES {
-            PRELOAD_FRAMES * PRELOAD_READS
-        } else {
-            PRELOAD_READS
+        // A recipient lookup can need two block checks, an account and a slot.
+        let logs = frame.logs.as_present().map_or(0, Vec::len);
+        let reads = logs.saturating_mul(4).clamp(PRELOAD_READS, MAX_FRAME_READS);
+        let Ok(_permit) = self.frames.acquire().await else {
+            return;
         };
-        futures::stream::iter(frames)
-            .for_each_concurrent(parallel, |(frame, reads)| {
-                let group = group.clone();
-                async move {
-                    let Ok(_permit) = self.frames.acquire().await else {
-                        return;
-                    };
-                    let state = Arc::new(Preload {
-                        chain: chain.clone(),
-                        shared: self.clone(),
-                        group,
-                        frame: Quota::new(reads, pooled),
-                    });
-                    let state = ReducedBlockChainState::new(state, frame.block.number);
-                    processor.preload_chain_state(frame, &state).await;
-                }
-            })
-            .await;
+        let state = Arc::new(Preload {
+            // One release for the frame: its calls must not mix two.
+            chain: chain.pin_release().unwrap_or_else(|| chain.clone()),
+            frame: Quota::new(reads),
+        });
+        let state = ReducedBlockChainState::new(state, frame.block.number);
+        let warm = processor.preload_chain_state(frame, delta, &state);
+        let _ = tokio::time::timeout(PRELOAD_WAIT, warm).await;
     }
 }
 
 #[derive(Debug)]
 struct Quota {
     granted: Mutex<usize>,
-    pooled: usize,
     remaining: Semaphore,
 }
 
 impl Quota {
-    fn new(limit: usize, pooled: usize) -> Self {
+    fn new(limit: usize) -> Self {
         Self {
             granted: Mutex::new(limit),
-            pooled,
-            remaining: Semaphore::new(limit.max(pooled)),
+            remaining: Semaphore::new(limit),
         }
     }
 
-    fn raise(&self, estimate: impl FnOnce(usize) -> usize) -> usize {
-        // A frame contributes its full estimate to the group even if it
-        // could already borrow some of those reads from other frames.
+    fn raise(&self, estimate: usize) {
         let mut granted = self.granted.lock().unwrap_or_else(PoisonError::into_inner);
         let previous = *granted;
-        *granted = previous.max(estimate(previous));
-        self.remaining
-            .add_permits(granted.saturating_sub(previous.max(self.pooled)));
-        *granted - previous
+        *granted = previous.max(estimate);
+        self.remaining.add_permits(*granted - previous);
     }
 }
 
 #[derive(Debug)]
 struct Preload {
     chain: Arc<dyn ChainState>,
-    shared: Arc<Budget>,
-    group: Arc<Quota>,
     frame: Quota,
 }
 
 impl Preload {
-    async fn admit(&self) -> Result<SemaphorePermit<'_>, ProcessorError> {
-        for quota in [&self.frame, &self.group] {
-            quota
-                .remaining
-                .try_acquire()
-                .map_err(|_| {
-                    ProcessorError::Unavailable("preload read budget exhausted".to_owned())
-                })?
-                .forget();
-        }
-        // Waiting for a read slot shares the group's cancellation and deadline.
-        Ok(self
-            .shared
-            .reads
-            .acquire()
-            .await
-            .expect("preload slots stay open"))
+    fn admit(&self) -> Result<(), ProcessorError> {
+        self.frame
+            .remaining
+            .try_acquire()
+            .map_err(|_| ProcessorError::Unavailable("preload read budget exhausted".to_owned()))?
+            .forget();
+        Ok(())
     }
 }
 
 #[async_trait::async_trait]
 impl ChainState for Preload {
     fn hint_preload_reads(&self, reads: usize) {
-        if reads <= PRELOAD_READS {
-            return;
-        }
-        let added = self.frame.raise(|_| reads.min(MAX_FRAME_READS));
-        if added != 0 {
-            self.group
-                .raise(|total| (total + added).min(MAX_GROUP_READS));
-        }
+        self.frame.raise(reads.min(MAX_HINTED_READS));
     }
 
     async fn account(
@@ -158,7 +116,7 @@ impl ChainState for Preload {
         address: Address,
         block: BlockNumber,
     ) -> Result<ChainAccount, ProcessorError> {
-        let _slot = self.admit().await?;
+        self.admit()?;
         self.chain.account(address, block).await
     }
 
@@ -168,22 +126,22 @@ impl ChainState for Preload {
         slot: [u8; 32],
         block: BlockNumber,
     ) -> Result<[u8; 32], ProcessorError> {
-        let _slot = self.admit().await?;
+        self.admit()?;
         self.chain.storage(address, slot, block).await
     }
 
     async fn code(&self, address: Address, block: BlockNumber) -> Result<Vec<u8>, ProcessorError> {
-        let _slot = self.admit().await?;
+        self.admit()?;
         self.chain.code(address, block).await
     }
 
     async fn block_hash(&self, block: BlockNumber) -> Result<Option<BlockHash>, ProcessorError> {
-        let _slot = self.admit().await?;
+        self.admit()?;
         self.chain.block_hash(block).await
     }
 
     async fn block_timestamp(&self, block: BlockNumber) -> Result<Option<u64>, ProcessorError> {
-        let _slot = self.admit().await?;
+        self.admit()?;
         self.chain.block_timestamp(block).await
     }
 
@@ -194,7 +152,7 @@ impl ChainState for Preload {
         blocks: leani_primitives::BlockRange,
         limit: usize,
     ) -> Result<leani_processor_api::StateChanges, ProcessorError> {
-        let _slot = self.admit().await?;
+        self.admit()?;
         self.chain.changes(address, scope, blocks, limit).await
     }
 }
@@ -202,6 +160,7 @@ impl ChainState for Preload {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::RuntimeError;
 
     #[tokio::test]
     async fn dropping_the_group_aborts_a_pending_preload() {
@@ -218,17 +177,32 @@ mod tests {
             .expect_err("guard dropped");
     }
 
+    /// No kind of read is free: a frame's allowance bounds them all.
     #[tokio::test]
-    async fn a_wide_read_can_request_room_without_logs_or_extra_concurrency() {
-        let shared = Arc::new(Budget::new(1));
+    async fn every_read_counts_against_its_frame() {
+        let state = Preload {
+            chain: Arc::new(leani_testkit::MemoryChainState::default()),
+            frame: Quota::new(6),
+        };
+        let (address, block) = (Address::ZERO, BlockNumber(1));
+        let blocks = leani_primitives::BlockRange::single(block);
+        let scope = leani_processor_api::ChangeScope::Account;
+        let _ = state.account(address, block).await;
+        let _ = state.storage(address, [0; 32], block).await;
+        let _ = state.code(address, block).await;
+        let _ = state.block_hash(block).await;
+        let _ = state.block_timestamp(block).await;
+        let _ = state.changes(address, scope, blocks, 1).await;
+        assert_eq!(state.frame.remaining.available_permits(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_wide_read_can_request_room_without_logs() {
         let chain = Arc::new(leani_testkit::MemoryChainState::default());
-        let group = Arc::new(Quota::new(PRELOAD_READS * 5, 0));
         let frame = || {
             let provider = Arc::new(Preload {
                 chain: chain.clone(),
-                shared: shared.clone(),
-                group: group.clone(),
-                frame: Quota::new(PRELOAD_READS, 0),
+                frame: Quota::new(PRELOAD_READS),
             });
             ReducedBlockChainState::new(provider, BlockNumber(1))
         };
@@ -248,51 +222,13 @@ mod tests {
                 if n == 32 {
                     state.hint_preload_reads(160);
                 }
-                assert!(n <= MAX_FRAME_READS);
+                assert!(n <= MAX_HINTED_READS);
             }
             n
         };
         assert_eq!(read(first).await, 160);
-        let mut total = 160;
-        for _ in 0..4 {
-            let other = frame();
-            other.hint_preload_reads(usize::MAX);
-            total += read(other).await;
-        }
-        assert_eq!(total, MAX_GROUP_READS);
-        assert_eq!(shared.reads.available_permits(), PRELOAD_READS);
-    }
-
-    #[tokio::test]
-    async fn concurrent_groups_share_slots_and_a_cancelled_wait_releases_its_place() {
-        let shared = Arc::new(Budget::new(1));
-        let provider = Arc::new(leani_testkit::MemoryChainState::default());
-        let group = || Preload {
-            chain: provider.clone(),
-            shared: shared.clone(),
-            group: Arc::new(Quota::new(PRELOAD_READS, 0)),
-            frame: Quota::new(PRELOAD_READS, 0),
-        };
-        let first = group();
-        let mut active = Vec::new();
-        for _ in 0..PRELOAD_READS {
-            active.push(first.admit().await.expect("read slot"));
-        }
-        let second = group();
-        let read = || second.account(Address::ZERO, BlockNumber(1));
-        let mut cancelled = read();
-        let mut waiting = read();
-        assert!(futures::poll!(&mut cancelled).is_pending());
-        assert!(futures::poll!(&mut waiting).is_pending());
-        assert!(provider.blocks_read().is_empty());
-        drop(cancelled);
-        active.pop();
-        assert!(matches!(
-            futures::poll!(waiting),
-            std::task::Poll::Ready(Ok(_))
-        ));
-        assert_eq!(provider.blocks_read(), [BlockNumber(1)]);
-        drop(active);
-        assert_eq!(shared.reads.available_permits(), PRELOAD_READS);
+        let widest = frame();
+        widest.hint_preload_reads(usize::MAX);
+        assert_eq!(read(widest).await, MAX_HINTED_READS);
     }
 }

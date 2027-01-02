@@ -939,6 +939,7 @@ mod tests {
             provenance: Vec::new(),
             verification: VerificationReport::default(),
             skipped: Vec::new(),
+            unlisted: 0,
         };
         let requirement = DataRequirement {
             capabilities: CapabilitySet::of(Capability::Logs),
@@ -994,6 +995,7 @@ mod tests {
             provenance: Vec::new(),
             verification: VerificationReport::default(),
             skipped: Vec::new(),
+            unlisted: 0,
         };
         let requirement = DataRequirement {
             capabilities: CapabilitySet::of(Capability::Receipts),
@@ -1074,6 +1076,7 @@ mod tests {
             provenance: Vec::new(),
             verification: VerificationReport::default(),
             skipped: Vec::new(),
+            unlisted: 0,
         }
     }
 

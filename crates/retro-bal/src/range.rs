@@ -19,6 +19,24 @@ pub trait RangeRead: Send + Sync + std::fmt::Debug {
     /// file ends before `buffer` is full.
     fn read_exact_at(&self, buffer: &mut [u8], offset: u64) -> std::io::Result<()>;
 
+    /// Fill `buffer` with the records of `lengths` bytes each that follow one
+    /// another from `offset` on, whose lengths add up to the buffer's. A
+    /// reader that keeps copies takes the records it holds from them, asks
+    /// for each run of others with one request, and keeps each record as a
+    /// read of it alone does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read_exact_at`].
+    fn read_records(
+        &self,
+        buffer: &mut [u8],
+        offset: u64,
+        _lengths: &[usize],
+    ) -> std::io::Result<()> {
+        self.read_exact_at(buffer, offset)
+    }
+
     /// Drop any copy kept of the `length` bytes at `offset`, which a reader
     /// found do not hash as their file says, so the next read fetches them
     /// again.

@@ -28,14 +28,14 @@ record, and documented RPC contracts.
   holds for it, which `ChainState::block_timestamp` also gives a native
   reducer. A manifest's `sample_every` takes the last block of every so
   many, so history skips the others, and `attested` follows the head at
-  attested blocks. A module that exports `leani_preload` (`Preload` and
-  `export_preload!` in Rust, `preload` and `./leani/preload` in TypeScript)
-  names the calls to read state for before the reduce. `Signature` encodes a
-  call's input with `encode_call` and `encode_arguments`. A block runs at
-  most 1,024 calls, the new `chain_calls` limit. Modules built before load
-  and run unchanged, and an instance added from a bundled template keeps its
-  module and its data. `examples/wasm-processors/chain-calls` shows it in
-  Rust and TypeScript.
+  attested blocks. An ordered module that exports `leani_preload` (`Preload`
+  and `export_preload!` in Rust, `preload` and `./leani/preload` in
+  TypeScript) names the calls to run ahead of its reduce. `Signature`
+  encodes a call's input with `encode_call` and `encode_arguments`. A block
+  runs at most 1,024 calls, the new `chain_calls` limit. Modules built
+  before load and run unchanged, and an instance added from a bundled
+  template keeps its module and its data.
+  `examples/wasm-processors/chain-calls` shows it in Rust and TypeScript.
 - A call a processor runs may send a value and run under a state override,
   as `eth_call` does: `leani_evm::Call` gains `value` and `overrides`, and
   a Wasm processor's `chain_calls_under` takes the overrides of its calls.
@@ -51,6 +51,27 @@ record, and documented RPC contracts.
   JSON-RPC. A range past the archive's last release is tried again once a
   release holds it. `examples/wasm-processors/chain-changes` shows it in
   Rust and TypeScript.
+- A Wasm processor makes many reads of the chain's state in one request:
+  `chain_asks` (`chainAsks` in TypeScript) takes calls after a block,
+  change lists, and account and storage reads that do not depend on each
+  other, and the node makes them sixteen at a time and answers in their
+  order. Each counts against `chain_reads` or `chain_calls` as its own
+  method does. A reduce that reads the state after many earlier blocks then
+  does not wait for each read in turn.
+- A Wasm processor whose blocks without a matching log change nothing
+  declares it with `sparse()` in its manifest, next to an address or topic
+  filter. History then leaves those blocks out where the manifest requires
+  logs alone and names their contracts: the archive's logs source
+  sends the blocks with a log the filter takes and the ends of each range
+  it reads, and the node opens the next four files while it reduces one.
+  It looks up which files hold such a log, up to 128 at a time, and sends a
+  run of files without one as the two blocks at its ends. In a file it reads
+  the logs of several contracts and events side by side, and no headers
+  between two blocks it sends that lie more than 512 blocks apart.
+- `Processor::known_writes` names the entities a processor's reduce will
+  write, where it knows them already, so that the store reads their
+  earlier values together. A Wasm processor whose reduce ran ahead names
+  them itself.
 
 ### Changed
 
@@ -74,6 +95,64 @@ record, and documented RPC contracts.
 - **Breaking for Rust integrations.** `leani_evm::Call` has two more fields,
   `value` and `overrides`. A native processor that builds one with a struct
   literal adds `..Call::default()`.
+- **Breaking for Rust integrations.** `BlockFrame` and `HistoricalBatchItem`
+  have one more field, `unlisted`: how many blocks before the frame a sparse
+  source left out without their hashes. A frame with any lists none in
+  `skipped`. Coverage counts them and answers no hash for them. A source
+  that leaves blocks out returns `true` from the new
+  `HistorySource::leaves_blocks_out`: without it the runtime refuses such
+  frames.
+- **Breaking for Rust integrations.** `Processor::preload_chain_state` also
+  takes the delta that `map` returned for the frame, so that a preload need
+  not map the frame again. A native processor that implements it adds the
+  parameter.
+- A walk over the archive's logs reads the headers of a file's blocks with
+  one request, where it made one for every 256 blocks, each waiting for the
+  one before it. Neighbouring units of changes come with one request of up to
+  4 MiB, where each took its own.
+- `evm-events`, `erc20-balances` and both Uniswap processors pass over the
+  blocks without an event of theirs when they read history from an archive's
+  logs: the 53 `Blacklisted` events of one token in 2 million blocks took 3 s
+  where they took 6 minutes. Existing data stays valid, and other sources
+  still send every block, in reads that processors share.
+- A backfill that reads only sampled blocks (every 256 blocks or more) no
+  longer reads the hashes of the blocks between them from the archive:
+  coverage counts those blocks and answers no hash for them. A wide sampling
+  interval no longer fails with a budget error.
+- A node that runs processors no longer downloads the archive's index bundles,
+  248 MB for Mainnet: a backfill with 179,225 contract calls was no faster with
+  them. `index = true` under `[archive.remote]` keeps them, for a node that
+  also answers state reads over JSON-RPC. `leani archive serve` and other nodes
+  without processors keep them as before. A node that stops keeping them leaves
+  `archive/index` in its data directory, which can be deleted.
+- Threads that run Wasm modules no longer wait for each other to start one.
+- The reduce of a Wasm module that reads neither the chain's state nor the
+  store runs with its block's map, on several threads, and the store reads the
+  earlier values of all rows of a batch at once, where it read each row's when
+  it was written.
+- History maps and preloads the next batch while the one before it commits.
+- A finalized batch writes each entity once, with its last value, unless
+  the processor's output has a window, and no longer looks through the
+  whole batch after each of its blocks. `evm-events` and
+  `uniswap-observations` implement `Processor::known_writes`. The store
+  keeps more pages in memory while history commits and checkpoints less
+  often. With the blocks they pass over, 110,067 transfers in 600,000
+  blocks took 27 s where they took 132 s, and wrote 2.5 GB to disk instead
+  of 5.7 GB.
+- A backfill whose processor runs contract calls runs them ahead of the
+  reducer, for up to 128 mapped blocks of a job and 32 at once, on a remote
+  archive and on a local one. `ChainCalls::preload` and `preload_batch`
+  run each call in full and keep its answer, which the reducer's same call
+  after the same block takes once its chain state holds that block; they no
+  longer refresh known keys every 16, 64 or 256 blocks. A Wasm module's whole
+  reduce runs ahead where it reads nothing from the store, and only its
+  writes and changes wait for their turn; an ordered module that names
+  calls to preload has those run ahead instead. A frame's preload has a
+  minute, and may make up to 65,536 reads after `hint_preload_reads`
+  (before: 1,024, and 4,096 for a group of frames), and the limit of 32
+  simultaneous preload reads per slot is gone: a processor that reads keys in
+  `preload_chain_state` without a hint keeps its allowance of four reads per
+  log, and no longer borrows from other frames.
 
 ### Fixed
 
@@ -82,6 +161,14 @@ record, and documented RPC contracts.
 - A contract call of a processor that reads the hash of a block the chain
   state does not hold is tried again, as its other reads are. It failed as if
   the chain had no such block.
+- A backfill whose source leaves blocks out counts them as processed. When
+  another job or a live handoff takes some of its blocks meanwhile, it plans
+  the rest again, where it failed.
+- The store refuses another block at a number inside a compact interval that
+  lists its hashes as a conflict, where it took the block as applied.
+- A store near `budgets.store.maximum_physical_bytes` empties its write-ahead
+  log before it refuses live delivery, and gives its free pages back before it
+  refuses a commit.
 
 ## [0.2.0-rc.5] - 2027-01-01
 

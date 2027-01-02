@@ -220,6 +220,15 @@ impl RangeRead for Overlay {
     }
 
     fn read_exact_at(&self, buffer: &mut [u8], offset: u64) -> std::io::Result<()> {
+        self.read_records(buffer, offset, &[buffer.len()])
+    }
+
+    fn read_records(
+        &self,
+        buffer: &mut [u8],
+        offset: u64,
+        lengths: &[usize],
+    ) -> std::io::Result<()> {
         // The bundle is read from disk.
         if !crate::waits() {
             return Err(crate::would_wait());
@@ -230,7 +239,7 @@ impl RangeRead for Overlay {
         {
             return Ok(());
         }
-        self.file.read_exact_at(buffer, offset)
+        self.file.read_records(buffer, offset, lengths)
     }
 
     fn read_ahead(&self, offset: u64, length: usize) -> bool {
