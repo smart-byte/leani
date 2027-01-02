@@ -5029,9 +5029,12 @@ dependencies = [
 name = "leani-processor-wasm"
 version = "0.2.0-rc.5"
 dependencies = [
+ "alloy-consensus",
  "alloy-primitives",
+ "alloy-rlp",
  "async-trait",
  "blake3",
+ "leani-evm",
  "leani-primitives",
  "leani-processor-api",
  "leani-processor-evm-events",

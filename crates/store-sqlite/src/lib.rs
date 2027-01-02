@@ -25155,6 +25155,20 @@ mod tests {
                 _ => None,
             })
         }
+
+        async fn block_timestamp(&self, _: BlockNumber) -> Result<Option<u64>, ProcessorError> {
+            Err(ProcessorError::Unavailable("no time yet".to_owned()))
+        }
+
+        async fn changes(
+            &self,
+            _: leani_primitives::Address,
+            _: leani_processor_api::ChangeScope,
+            _: BlockRange,
+            _: usize,
+        ) -> Result<leani_processor_api::StateChanges, ProcessorError> {
+            Err(ProcessorError::Unavailable("no changes yet".to_owned()))
+        }
     }
 
     /// Reads storage at each of `reads` while it reduces its block.
@@ -25270,6 +25284,47 @@ mod tests {
                 );
             } else {
                 assert_eq!(result.expect("no fork conflict"), parent);
+            }
+        }
+    }
+
+    /// A block's time and an account's changes are read on the reduced
+    /// block's fork alone, and one that is not there yet can be asked for
+    /// again without the reducer.
+    #[tokio::test]
+    async fn a_time_or_change_read_checks_the_fork_and_can_be_asked_again() {
+        let (parent, other) = (BlockHash::new([0xab; 32]), BlockHash::new([0xcd; 32]));
+        for (held, conflict) in [(parent, false), (other, true)] {
+            let chain = Arc::new(LiveHashes {
+                parent: Some(held),
+                ..LiveHashes::default()
+            });
+            let view = || {
+                ReducedBlockChainState::new(chain.clone(), BlockNumber(1))
+                    .with_live_hash(BlockHash::new([0x42; 32]), parent)
+            };
+            let (timed, listed) = (view(), view());
+            let time = timed.block_timestamp(BlockNumber(0)).await.map(drop);
+            let changes = listed
+                .changes(
+                    leani_primitives::Address::new([0x11; 20]),
+                    leani_processor_api::ChangeScope::Account,
+                    BlockRange::single(BlockNumber(0)),
+                    1,
+                )
+                .await
+                .map(drop);
+            for (view, result) in [(timed, time), (listed, changes)] {
+                let error = result.expect_err("nothing to read yet");
+                assert_eq!(
+                    error.to_string().contains("another fork"),
+                    conflict,
+                    "{error}"
+                );
+                match view.unavailable_read(&error) {
+                    Some(read) => assert!(read.still_unavailable(chain.as_ref()).await),
+                    None => assert!(conflict, "{error} names no read"),
+                }
             }
         }
     }

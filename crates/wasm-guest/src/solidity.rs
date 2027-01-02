@@ -258,6 +258,84 @@ impl Signature {
             .map(|(position, input)| argument(input.kind, data, position * 32))
             .collect()
     }
+
+    /// The input of a call to this function with `values` as its
+    /// arguments: the selector, then the arguments as
+    /// [`Self::encode_arguments`] encodes them. Decode what the call
+    /// returns with [`Self::decode_arguments`] of a signature that lists
+    /// the return types.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a Leani Wasm host, which computes the selector's hash.
+    #[must_use]
+    pub fn encode_call(&self, values: &[Value]) -> Option<Vec<u8>> {
+        let mut data = self.selector().to_vec();
+        data.extend(self.encode_arguments(values)?);
+        Some(data)
+    }
+
+    /// ABI-encode `values` as this signature's arguments, or `None` when
+    /// their number differs from the declared one or a value does not fit
+    /// its declared type.
+    #[must_use]
+    pub fn encode_arguments(&self, values: &[Value]) -> Option<Vec<u8>> {
+        if values.len() != self.inputs.len() {
+            return None;
+        }
+        let mut head = Vec::with_capacity(values.len() * 32);
+        let mut tail = Vec::new();
+        for (input, value) in self.inputs.iter().zip(values) {
+            let bytes = match (input.kind, value) {
+                (Kind::Bytes, Value::Bytes(bytes)) => bytes.as_slice(),
+                (Kind::String, Value::String(text)) => text.as_bytes(),
+                (kind, value) => {
+                    head.extend(encode_word(kind, value)?);
+                    continue;
+                }
+            };
+            head.extend(length_word(values.len() * 32 + tail.len()));
+            tail.extend(length_word(bytes.len()));
+            tail.extend(bytes);
+            tail.resize(tail.len().next_multiple_of(32), 0);
+        }
+        head.extend(tail);
+        Some(head)
+    }
+}
+
+/// A length or offset as a word.
+fn length_word(value: usize) -> [u8; 32] {
+    let mut word = [0; 32];
+    word[24..].copy_from_slice(&(value as u64).to_be_bytes());
+    word
+}
+
+/// A static value as its word, or `None` when it is not of `kind` or
+/// exceeds its width: the word must decode to the same value.
+fn encode_word(kind: Kind, value: &Value) -> Option<[u8; 32]> {
+    let mut encoded = [0; 32];
+    match value {
+        Value::Address(address) => encoded[12..].copy_from_slice(address),
+        Value::Bool(flag) => encoded[31] = u8::from(*flag),
+        Value::Uint(value) => encoded = value.0,
+        Value::Int {
+            negative: false,
+            magnitude,
+        } => encoded = magnitude.0,
+        Value::Int {
+            negative: true,
+            magnitude,
+        } => {
+            // Two's complement: invert and add one.
+            encoded = U256(magnitude.0.map(|byte| !byte))
+                .checked_add(U256::from_u128(1))?
+                .0;
+        }
+        Value::Bytes(bytes) => encoded.get_mut(..bytes.len())?.copy_from_slice(bytes),
+        Value::String(_) => return None,
+    }
+    (word(kind, &encoded)? == *value).then_some(encoded)
 }
 
 impl Kind {
@@ -434,6 +512,44 @@ mod tests {
         ] {
             assert!(Signature::parse(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn arguments_encode_to_what_they_decode_from_and_refuse_other_types() {
+        let function = Signature::parse(
+            "f(address a, uint64 b, int24 c, bytes4 d, bool e, bytes f, string g)",
+        )
+        .expect("signature");
+        let values = vec![
+            Value::Address([0x11; 20]),
+            Value::Uint(U256::from_u128(7)),
+            Value::Int {
+                negative: true,
+                magnitude: U256::from_u128(5),
+            },
+            Value::Bytes(vec![1, 2, 3, 4]),
+            Value::Bool(true),
+            Value::Bytes(vec![0xaa; 33]),
+            Value::String("leani".to_owned()),
+        ];
+        let data = function.encode_arguments(&values).expect("encodes");
+        // Seven head words, then 33 bytes and 5 bytes with their lengths.
+        assert_eq!(data.len(), 7 * 32 + (32 + 64) + (32 + 32));
+        assert_eq!(data[5 * 32..6 * 32], word_of(7 * 32));
+        assert_eq!(function.decode_arguments(&data), Some(values.clone()));
+
+        let balance = Signature::parse("balanceOf(address)").expect("signature");
+        assert_eq!(
+            balance.encode_arguments(&[Value::Address([0x22; 20])]),
+            Some(address_word(0x22).to_vec())
+        );
+        assert_eq!(balance.encode_arguments(&[]), None);
+        assert_eq!(balance.encode_arguments(&[Value::Bool(true)]), None);
+        let narrow = Signature::parse("g(uint8,bytes2)").expect("signature");
+        let wide = [Value::Uint(U256::from_u128(256)), Value::Bytes(vec![1, 2])];
+        assert_eq!(narrow.encode_arguments(&wide), None);
+        let long = [Value::Uint(U256::from_u128(255)), Value::Bytes(vec![1; 3])];
+        assert_eq!(narrow.encode_arguments(&long), None);
     }
 
     #[test]

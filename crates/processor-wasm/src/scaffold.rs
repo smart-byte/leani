@@ -30,7 +30,7 @@ const GUEST_FILES: [(&str, &str); 7] = [
 ];
 
 /// The TypeScript SDK's files, which a package carries as `assembly/leani/`.
-const TYPESCRIPT_FILES: [(&str, &str); 10] = [
+const TYPESCRIPT_FILES: [(&str, &str); 11] = [
     (
         "abi.ts",
         include_str!("../../../packages/wasm-guest/assembly/abi.ts"),
@@ -58,6 +58,10 @@ const TYPESCRIPT_FILES: [(&str, &str); 10] = [
     (
         "postcard.ts",
         include_str!("../../../packages/wasm-guest/assembly/postcard.ts"),
+    ),
+    (
+        "preload.ts",
+        include_str!("../../../packages/wasm-guest/assembly/preload.ts"),
     ),
     (
         "solidity.ts",

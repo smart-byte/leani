@@ -128,6 +128,174 @@ pub struct Call {
     pub from: Address,
     pub to: Address,
     pub data: Bytes,
+    /// Big-endian wei the call sends, which `from` need not hold.
+    pub value: [u8; 32],
+    /// What the call sees in place of the state of some accounts, as
+    /// `eth_call` under a state override does: code the chain does not
+    /// hold, such as a contract that reads many others in one call, or
+    /// another balance or slot value. One account is named once, and each
+    /// of its slots once.
+    pub overrides: Arc<[AccountOverride]>,
+}
+
+/// What a [`Call`] sees in place of one account's state. Each `None` and
+/// each slot not named leaves what the state holds.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AccountOverride {
+    pub address: Address,
+    /// Big-endian wei.
+    pub balance: Option<[u8; 32]>,
+    pub nonce: Option<u64>,
+    pub code: Option<Bytes>,
+    /// Slots with the values they read as, big-endian.
+    pub storage: Vec<([u8; 32], [u8; 32])>,
+    /// Whether every slot `storage` does not name reads zero, as
+    /// `eth_call`'s `state` has it, instead of the state's own value, as
+    /// its `stateDiff` has it.
+    pub clear_storage: bool,
+}
+
+impl Default for Call {
+    /// No data or value, from and to the zero address, under no overrides.
+    fn default() -> Self {
+        Self {
+            from: Address::ZERO,
+            to: Address::ZERO,
+            data: Bytes::new(),
+            value: [0; 32],
+            overrides: Arc::default(),
+        }
+    }
+}
+
+impl Default for AccountOverride {
+    /// The zero address as the state holds it.
+    fn default() -> Self {
+        Self {
+            address: Address::ZERO,
+            balance: None,
+            nonce: None,
+            code: None,
+            storage: Vec::new(),
+            clear_storage: false,
+        }
+    }
+}
+
+/// A call with its overrides by account, read once for all its rounds: a
+/// request may name as many as its size allows.
+struct Prepared<'a> {
+    call: &'a Call,
+    overrides: HashMap<AlloyAddress, PreparedOverride<'a>>,
+}
+
+struct PreparedOverride<'a> {
+    account: &'a AccountOverride,
+    /// The code the override sets, with its hash.
+    code: Option<(B256, Bytecode)>,
+    storage: HashMap<&'a [u8; 32], &'a [u8; 32]>,
+}
+
+impl<'a> Prepared<'a> {
+    fn new(call: &'a Call) -> Result<Self, CallError> {
+        let mut overrides = HashMap::with_capacity(call.overrides.len());
+        for account in call.overrides.iter() {
+            let address = account.address;
+            let code = account
+                .code
+                .as_ref()
+                .map(|code| Bytecode::new_raw_checked(code.clone()))
+                .transpose()
+                .map_err(|error| {
+                    CallError::Evm(format!(
+                        "the code {address} is overridden with is invalid: {error}"
+                    ))
+                })?
+                .map(|code| (code.hash_slow(), code));
+            let storage: HashMap<_, _> = account
+                .storage
+                .iter()
+                .map(|(slot, value)| (slot, value))
+                .collect();
+            if storage.len() != account.storage.len() {
+                return Err(CallError::Evm(format!(
+                    "the override of {address} names a slot again"
+                )));
+            }
+            let prepared = PreparedOverride {
+                account,
+                code,
+                storage,
+            };
+            if overrides.insert(address.into(), prepared).is_some() {
+                return Err(CallError::Evm(format!(
+                    "the overrides name {address} again"
+                )));
+            }
+        }
+        Ok(Self { call, overrides })
+    }
+}
+
+/// A state under a call's overrides.
+struct Overridden<'a, D> {
+    db: &'a D,
+    overrides: &'a HashMap<AlloyAddress, PreparedOverride<'a>>,
+}
+
+impl<D: DatabaseRef> DatabaseRef for Overridden<'_, D> {
+    type Error = D::Error;
+
+    fn get_account(&self, address: &AlloyAddress) -> Result<Option<AccountInfo>, D::Error> {
+        let Some(PreparedOverride { account, code, .. }) = self.overrides.get(address) else {
+            return self.db.get_account(address);
+        };
+        let held = match (account.balance, account.nonce, code) {
+            // The override leaves nothing to ask the state for.
+            (Some(_), Some(_), Some(_)) => None,
+            _ => self.db.get_account(address)?,
+        };
+        let mut info = held.unwrap_or_else(|| {
+            AccountInfo::new(U256::ZERO, 0, KECCAK256_EMPTY, Some(Bytecode::default()))
+        });
+        if let Some(balance) = account.balance {
+            info.balance = U256::from_be_bytes(balance);
+        }
+        if let Some(nonce) = account.nonce {
+            info.nonce = nonce;
+        }
+        if let Some((hash, code)) = code {
+            info.code_hash = *hash;
+            info.code = Some(code.clone());
+        }
+        // An account without balance, nonce and code does not exist
+        // (EIP-161).
+        Ok((!info.is_empty()).then_some(info))
+    }
+
+    fn get_storage(&self, address: &AlloyAddress, slot: &Word) -> Result<Word, D::Error> {
+        if let Some(PreparedOverride {
+            account, storage, ..
+        }) = self.overrides.get(address)
+        {
+            if let Some(value) = storage.get(&slot.to_be_bytes::<32>()) {
+                return Ok(U256::from_be_bytes(**value));
+            }
+            if account.clear_storage {
+                return Ok(U256::ZERO);
+            }
+        }
+        self.db.get_storage(address, slot)
+    }
+
+    fn get_code_by_hash(&self, hash: &B256) -> Result<Bytecode, D::Error> {
+        // An account under an override that sets code carries it.
+        self.db.get_code_by_hash(hash)
+    }
+
+    fn get_block_hash(&self, number: &Word) -> Result<B256, D::Error> {
+        self.db.get_block_hash(number)
+    }
 }
 
 /// Why a call returned no output. A [`CallError::State`] or
@@ -334,6 +502,7 @@ impl ContractState {
                 "state before the first block applied, which is not genesis".to_owned(),
             ));
         }
+        let prepared = Prepared::new(call)?;
         let spec = spec_id_by_timestamp_and_block_number(
             self.chain.as_ref(),
             block.timestamp,
@@ -351,7 +520,15 @@ impl ContractState {
                     misses: RefCell::default(),
                     unknown: &unknown,
                 };
-                let result = execute(&round, round.unknown, &self.chain, spec, block, None, call)?;
+                let result = execute(
+                    &round,
+                    round.unknown,
+                    &self.chain,
+                    spec,
+                    block,
+                    None,
+                    &prepared,
+                )?;
                 (result, round.misses.into_inner(), unknown.into_inner())
             };
             if accounts.is_empty() && storage.is_empty() {
@@ -918,6 +1095,7 @@ impl ChainCalls {
                 "an account before Spurious Dragon, which may be empty or absent".to_owned(),
             ));
         }
+        let prepared = Prepared::new(call)?;
         holds_block(state, block).await?;
         let name = call_name(call);
         let carried = self.kept().keys.get(&name).map(|hint| hint.keys.clone());
@@ -925,14 +1103,14 @@ impl ChainCalls {
         let (answer, read) = loop {
             let mut discovery = Discovery::new(FIRST_KEYS);
             let mut result = self
-                .rounds(state, block, header, call, seed, &mut discovery)
+                .rounds(state, block, header, &prepared, seed, &mut discovery)
                 .await;
             // A split can cost extra rounds. Keep the same starting keys
             // when checking whether the call fits without splitting.
             if discovery.split && matches!(result, Err(CallError::Limit(_))) {
                 let mut all = Discovery::new(MAX_KEYS);
                 result = self
-                    .rounds(state, block, header, call, seed, &mut all)
+                    .rounds(state, block, header, &prepared, seed, &mut all)
                     .await;
             }
             // A stale hint can cost extra keys. Give the cold call the same
@@ -953,14 +1131,14 @@ impl ChainCalls {
         self.kept.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `call`'s answer after `block` and the keys its last run read, with
+    /// The call's answer after `block` and the keys its last run read, with
     /// `carried` loaded before the first run.
     async fn rounds(
         &self,
         state: &dyn ChainState,
         block: &BlockRef,
         header: Option<&Header>,
-        call: &Call,
+        prepared: &Prepared<'_>,
         carried: Option<&ChainKeys>,
         discovery: &mut Discovery,
     ) -> Result<(Result<Bytes, CallError>, ChainKeys), CallError> {
@@ -987,11 +1165,11 @@ impl ChainCalls {
                 known: &known,
                 hashes: &hashes,
                 width,
-                from: AlloyAddress::from(call.from.0),
+                from: AlloyAddress::from(prepared.call.from.0),
                 misses: RefCell::default(),
                 read: RefCell::default(),
             };
-            let result = execute(&round, &unknown, &self.chain, spec, block, header, call);
+            let result = execute(&round, &unknown, &self.chain, spec, block, header, prepared);
             let misses = round.misses.into_inner();
             if misses.is_empty() {
                 let result = result?;
@@ -1095,10 +1273,16 @@ impl ChainCalls {
             .try_collect::<Vec<_>>();
         let block_hashes = futures::stream::iter(keys.hashes.iter().copied())
             .map(|number| async move {
+                // The EVM asks for the 256 blocks before the call's alone, so
+                // one the state lacks is a gap it may close, and no answer.
                 let hash = state
                     .block_hash(BlockNumber(number))
                     .await?
-                    .ok_or_else(|| CallError::Unknown(format!("the hash of block {number}")))?;
+                    .ok_or_else(|| {
+                        ProcessorError::Unavailable(format!(
+                            "the chain state does not hold the hash of block {number}"
+                        ))
+                    })?;
                 Ok::<_, CallError>((number, B256::from(*hash.as_array())))
             })
             .buffer_unordered(self.keys_at_once)
@@ -1112,9 +1296,49 @@ impl ChainCalls {
     }
 }
 
-/// What names a call among those whose keys are kept.
+/// What names a call among those whose keys are kept. A call under
+/// overrides or with a value reads other keys than the same call without.
 fn call_name(call: &Call) -> B256 {
-    keccak256([&call.from.0[..], &call.to.0[..], &call.data[..]].concat())
+    let mut named = [&call.from.0[..], &call.to.0[..], &call.data[..]].concat();
+    if call.value != [0; 32] || !call.overrides.is_empty() {
+        // The data's length keeps what follows apart from the data.
+        named.extend(
+            u64::try_from(call.data.len())
+                .unwrap_or(u64::MAX)
+                .to_be_bytes(),
+        );
+        named.extend(call.value);
+        for account in call.overrides.iter() {
+            named.extend(account.address.0);
+            named.extend(account.balance.map_or([0; 33], |balance| {
+                let mut some = [1; 33];
+                some[1..].copy_from_slice(&balance);
+                some
+            }));
+            named.extend(account.nonce.map_or([0; 9], |nonce| {
+                let mut some = [1; 9];
+                some[1..].copy_from_slice(&nonce.to_be_bytes());
+                some
+            }));
+            named.extend(
+                account
+                    .code
+                    .as_ref()
+                    .map_or(B256::ZERO, |code| keccak256([&[1][..], &code[..]].concat())),
+            );
+            named.push(u8::from(account.clear_storage));
+            named.extend(
+                u64::try_from(account.storage.len())
+                    .unwrap_or(u64::MAX)
+                    .to_be_bytes(),
+            );
+            for (slot, value) in &account.storage {
+                named.extend(slot);
+                named.extend(value);
+            }
+        }
+    }
+    keccak256(named)
 }
 
 /// Accounts, slots and block hashes of the chain's state: those one round
@@ -1250,7 +1474,7 @@ fn execute<D: DatabaseRef>(
     spec: SpecId,
     block: &BlockRef,
     header: Option<&Header>,
-    call: &Call,
+    Prepared { call, overrides }: &Prepared<'_>,
 ) -> Result<TxResult, CallError> {
     let mut env: EthEvmEnv = if let Some(header) = header {
         let Ok(env) = EthEvmConfig::new(chain.clone()).evm_env(header);
@@ -1280,14 +1504,16 @@ fn execute<D: DatabaseRef>(
             chain_id: Some(chain.chain_id()),
             gas_limit: GAS_CAP,
             to: TxKind::Call(AlloyAddress::from(call.to.0)),
+            value: U256::from_be_bytes(call.value),
             input: call.data.clone(),
             ..TxLegacy::default()
         }),
         AlloyAddress::from(call.from.0),
     );
+    let db = Overridden { db, overrides };
     let mut evm = EthEvmConfig::new(chain.clone())
         .block_executor_factory()
-        .evm_with_env(DbRef::new(db), env);
+        .evm_with_env(DbRef::new(&db), env);
     let mut fields = HeaderFields {
         unknown,
         held: header.is_some(),

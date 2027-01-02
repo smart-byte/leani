@@ -224,6 +224,24 @@ impl Manifest {
         self
     }
 
+    /// Take only the last block of every `blocks` blocks: history may
+    /// leave out the others, which must change nothing in this processor.
+    /// `reduce` still sees blocks that end no period and skips them with
+    /// [`Sampling::ends_period`].
+    #[must_use]
+    pub fn sample_every(mut self, blocks: u64) -> Self {
+        self.requires.sampling = Some(Sampling::Blocks(blocks));
+        self
+    }
+
+    /// Follow the head at attested blocks only, as reads of chain state
+    /// past the archive's last block need.
+    #[must_use]
+    pub fn attested(mut self) -> Self {
+        self.requires.minimum_finality = MinimumFinality::Attested;
+        self
+    }
+
     /// Keep only logs whose topic at `position` is one of `alternatives`;
     /// position 0 is the event signature.
     #[must_use]
@@ -255,6 +273,53 @@ pub struct Requirements {
     pub log_transaction_hash: bool,
     #[serde(default)]
     pub filter: Filter,
+    /// Take blocks at the ends of periods only: history may leave out the
+    /// others, which must change nothing in this processor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling: Option<Sampling>,
+    /// The least finality of the blocks the node hands the processor
+    /// while it follows the head.
+    #[serde(default, skip_serializing_if = "MinimumFinality::is_unattested")]
+    pub minimum_finality: MinimumFinality,
+}
+
+/// The periods a sampled processor takes blocks at: their last blocks.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sampling {
+    /// Every `n` blocks: the blocks whose number plus one is a multiple of `n`.
+    Blocks(u64),
+}
+
+impl Sampling {
+    /// Whether block `number` is the last of its period. History also
+    /// sends the ends of the ranges it reads, and the head every block, so
+    /// a sampled processor asks this of each block it reduces.
+    #[must_use]
+    pub fn ends_period(self, number: u64) -> bool {
+        let Self::Blocks(blocks) = self;
+        blocks != 0 && number.checked_add(1).is_some_and(|next| next % blocks == 0)
+    }
+}
+
+/// How settled a block must be before the node hands it to a processor.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MinimumFinality {
+    /// Any block of the canonical chain.
+    #[default]
+    Unattested,
+    /// A block consensus attested, whose state root backs a proof: what
+    /// reads of chain state past the archive's last block need.
+    Attested,
+}
+
+impl MinimumFinality {
+    // Serde passes the field by reference.
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    fn is_unattested(&self) -> bool {
+        *self == Self::Unattested
+    }
 }
 
 /// A material or field group of a block, as named in node configuration.
@@ -342,6 +407,122 @@ impl TryFrom<u32> for ChainRead {
     }
 }
 
+/// A contract call for the `leani.call` import: `data` sent to `to` by
+/// `from`, which the call sees as an account without balance or code
+/// unless the chain holds one there.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ChainCall {
+    pub from: Address,
+    pub to: Address,
+    pub data: Vec<u8>,
+    /// Big-endian wei the call sends, which `from` need not hold.
+    pub value: Word,
+}
+
+/// What a call sees in place of one account's state, as `eth_call` under
+/// a state override does. Each `None`, and each slot not named, leaves
+/// what the chain holds.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AccountOverride {
+    pub address: Address,
+    /// Big-endian wei.
+    pub balance: Option<Word>,
+    pub nonce: Option<u64>,
+    /// Code to run there, such as a contract the chain does not hold that
+    /// reads many others in one call.
+    pub code: Option<Vec<u8>>,
+    /// Slots with the values they read as, big-endian.
+    pub storage: Vec<(Hash, Word)>,
+    /// Whether every slot `storage` does not name reads zero instead of
+    /// the chain's value.
+    pub clear_storage: bool,
+}
+
+/// What the `leani.call` import takes, postcard encoded: calls to run on
+/// the chain's state after `block`, each on its own, under `overrides`,
+/// which name an account once.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CallRequest {
+    pub block: u64,
+    pub calls: Vec<ChainCall>,
+    pub overrides: Vec<AccountOverride>,
+}
+
+/// A call's answer. Each is the same on every run, so a processor may
+/// publish it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum CallOutcome {
+    /// The bytes the call returned.
+    Returned(Vec<u8>),
+    /// The call reverted with these bytes.
+    Reverted(Vec<u8>),
+    /// The call ended otherwise, such as out of gas or on a header field
+    /// of a block whose header the host does not hold.
+    Failed(String),
+}
+
+/// Which changes of an account the `leani.changes` import lists.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum ChangeScope {
+    /// The account's balance, nonce and code, and every slot of its
+    /// storage.
+    Account,
+    /// One slot of the account's storage.
+    Slot(Hash),
+    /// The account's balance, nonce and code, and the slots of other
+    /// contracts the archive attributes to it, such as its balance in a
+    /// token.
+    Owned,
+}
+
+/// What the `leani.changes` import takes, postcard encoded: the changes
+/// of `address` within `scope` in blocks `from..=to`, at most `limit`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ChangesRequest {
+    pub address: Address,
+    pub scope: ChangeScope,
+    pub from: u64,
+    pub to: u64,
+    pub limit: u32,
+}
+
+/// One change of an account's state.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct StateChange {
+    pub block: u64,
+    /// Where in the block, as EIP-7928 counts: 0 before the first
+    /// transaction, then each transaction's index plus one, and one more
+    /// for what follows the last.
+    pub index: u64,
+    pub changed: Changed,
+}
+
+/// What a [`StateChange`] changed, with the value it left.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum Changed {
+    /// Big-endian wei.
+    Balance(Word),
+    Nonce(u64),
+    Code(Vec<u8>),
+    /// A slot of `contract`'s storage, big-endian.
+    Storage {
+        contract: Address,
+        slot: Hash,
+        value: Word,
+    },
+}
+
+/// What the `leani.changes` import answers, postcard encoded.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct StateChanges {
+    /// In block order, and in a block by [`StateChange::index`]: whole
+    /// blocks only.
+    pub changes: Vec<StateChange>,
+    /// The first block whose changes the limit left out, to ask on from;
+    /// `None` when the answer holds every change of the range.
+    pub next: Option<u64>,
+}
+
 /// The material to keep. An empty list matches everything.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -386,21 +567,36 @@ pub fn hex(bytes: &[u8]) -> String {
 ///
 /// Returns a message for a wrong length or a non-hex digit.
 pub fn parse_hex<const N: usize>(text: &str) -> Result<[u8; N], String> {
-    let digits = text.strip_prefix("0x").unwrap_or(text).as_bytes();
-    if digits.len() != N * 2 {
-        return Err(format!("`{text}` is not {N} bytes of hex"));
+    parse_hex_bytes(text)?
+        .try_into()
+        .map_err(|_| format!("`{text}` is not {N} bytes of hex"))
+}
+
+/// Decode hex of any whole number of bytes, with or without `0x`, such as
+/// a contract's code or a call's input.
+///
+/// # Errors
+///
+/// Returns a message for half a byte or a non-hex digit.
+pub fn parse_hex_bytes(text: &str) -> Result<Vec<u8>, String> {
+    let (pairs, half) = text
+        .strip_prefix("0x")
+        .unwrap_or(text)
+        .as_bytes()
+        .as_chunks::<2>();
+    if !half.is_empty() {
+        return Err(format!("`{text}` ends in half a byte of hex"));
     }
-    let mut bytes = [0_u8; N];
-    for (byte, pair) in bytes.iter_mut().zip(digits.as_chunks::<2>().0) {
-        let nibble = |digit: u8| {
-            char::from(digit)
-                .to_digit(16)
-                .and_then(|value| u8::try_from(value).ok())
-                .ok_or_else(|| format!("`{text}` contains a non-hex digit"))
-        };
-        *byte = nibble(pair[0])? << 4 | nibble(pair[1])?;
-    }
-    Ok(bytes)
+    let nibble = |digit: u8| {
+        char::from(digit)
+            .to_digit(16)
+            .and_then(|value| u8::try_from(value).ok())
+            .ok_or_else(|| format!("`{text}` contains a non-hex digit"))
+    };
+    pairs
+        .iter()
+        .map(|pair| Ok(nibble(pair[0])? << 4 | nibble(pair[1])?))
+        .collect()
 }
 
 mod hex_list {
@@ -476,5 +672,8 @@ mod tests {
         assert_eq!(parse_hex::<2>("0x0aFf"), Ok([0x0a, 0xff]));
         assert!(parse_hex::<2>("0x0a").is_err());
         assert!(parse_hex::<2>("0x0g00").is_err());
+        assert_eq!(parse_hex_bytes("0x0aFf01"), Ok(vec![0x0a, 0xff, 0x01]));
+        assert_eq!(parse_hex_bytes(""), Ok(Vec::new()));
+        assert!(parse_hex_bytes("0x0af").is_err());
     }
 }

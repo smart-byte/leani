@@ -26,15 +26,15 @@
 // instantiates it afresh for every call, so `map` is a pure function of the
 // parameters and the block. A thrown error fails the call with its message.
 
-import { Block, BlockRef, Manifest } from "./abi";
+import { AccountOverride, Block, BlockRef, CallOutcome, ChainCall, ChangeScope, Manifest, StateChanges } from "./abi";
 import { text, utf8 } from "./bytes";
 import * as ffi from "./ffi";
 import { Json, Jsonable } from "./json";
 import { Reader, Writer } from "./postcard";
 import { U256 } from "./u256";
 
-export { ABI_VERSION, Block, BlockRef, Capability, Header, Log, Manifest, Receipt, Some, Transaction, Withdrawal } from "./abi";
-export { bigEndian32, bigEndian64, concat, equal, hex, indexOf, parseHex, text, utf8 } from "./bytes";
+export { ABI_VERSION, AccountOverride, Block, BlockRef, CallKind, CallOutcome, Capability, ChainCall, ChangeKind, ChangeScope, Header, Log, Manifest, Receipt, Some, StateChange, StateChanges, Transaction, Withdrawal, endsPeriod } from "./abi";
+export { bigEndian32, bigEndian64, concat, equal, hex, indexOf, parseHex, parseHexBytes, text, utf8 } from "./bytes";
 export { Json, JsonKind, Jsonable } from "./json";
 export { Reader, Writer } from "./postcard";
 export { U256 } from "./u256";
@@ -57,6 +57,18 @@ export abstract class Processor {
    * is `ordered()`. A thrown error fails the block's commit.
    */
   abstract reduce(params: Json, block: BlockRef, delta: Reader, store: Store): void;
+
+  /**
+   * The contract calls `reduce` is likely to run on the chain's state after
+   * `block`, most likely first, so the node reads their state before the
+   * reduce: it warms up to 256. The node asks only a module that exports
+   * `leani_preload`, with `export * from "./leani/preload";`. It is a hint:
+   * the node may skip it, `reduce` runs its calls either way, and a thrown
+   * error skips the block's warming and fails nothing.
+   */
+  preload(params: Json, block: Block): ChainCall[] {
+    return [];
+  }
 }
 
 let registered: Processor | null = null;
@@ -206,6 +218,65 @@ export class Store {
   chainBlockHash(number: u64): Uint8Array | null {
     return ffi.chain(ffi.CHAIN_BLOCK_HASH, number, new Uint8Array(20), new Uint8Array(32));
   }
+
+  /**
+   * Run `call` on the chain's state after block `block`, as `eth_call`
+   * would at that block, on a node with an archive. `block` is the block
+   * being reduced or an earlier one, which runs at the hash and timestamp
+   * the chain's state holds for it. A call at the block being reduced also
+   * reads that block's base fee and other header fields when the manifest
+   * requires `Capability.Header`. A revert is an answer; state the node
+   * cannot read fails the block, as `chainAccount` does, and so does an
+   * earlier block whose timestamp the node does not hold.
+   */
+  chainCall(call: ChainCall, block: u64): CallOutcome {
+    return this.chainCalls([call], block)[0];
+  }
+
+  /** `chainCall` for calls that do not depend on each other: the node runs them side by side and answers in their order. */
+  chainCalls(calls: ChainCall[], block: u64): CallOutcome[] {
+    return this.chainCallsUnder(calls, block, []);
+  }
+
+  /**
+   * `chainCalls` under `overrides`: the calls see what each sets in place
+   * of an account's state, as `eth_call` under a state override does. Code
+   * at an address the chain holds no contract at lets one call read what
+   * would take many. An override the node cannot apply, such as code the
+   * EVM refuses or an account named twice, is each call's failure.
+   */
+  chainCallsUnder(calls: ChainCall[], block: u64, overrides: AccountOverride[]): CallOutcome[] {
+    const request = new Writer();
+    request.uint(block);
+    writeCalls(request, calls);
+    request.uint(<u64>overrides.length);
+    for (let index = 0; index < overrides.length; index++) overrides[index].write(request);
+    const answer = new Reader(ffi.call(request.finish()));
+    const count = <i32>answer.uint();
+    const outcomes = new Array<CallOutcome>(count);
+    for (let index = 0; index < count; index++) outcomes[index] = CallOutcome.read(answer);
+    return outcomes;
+  }
+
+  /**
+   * The changes of `address` within `scope` in blocks `from..=to`, oldest
+   * first, on a node with an archive: the blocks an account or a slot
+   * changed in and what each change left, without reading the blocks
+   * between. `to` is the block being reduced or an earlier one. The answer
+   * holds whole blocks and at most `limit` changes, or fewer where the node
+   * bounds an answer: when its `next` names a block, ask on from it. A
+   * range past the archive's history of changes is tried again once a
+   * release holds it; one that starts before it, or a block that alone
+   * holds more than `limit` of the changes, fails the block.
+   */
+  chainChanges(address: Uint8Array, scope: ChangeScope, from: u64, to: u64, limit: u32): StateChanges {
+    if (address.length != 20) throw new Error(`an address is 20 bytes, not ${address.length}`);
+    const request = new Writer();
+    request.raw(address);
+    scope.write(request);
+    request.uint(from).uint(to).uint(limit);
+    return StateChanges.read(new Reader(ffi.changes(request.finish())));
+  }
 }
 
 /** Keccak-256, computed natively by the host. */
@@ -228,6 +299,17 @@ function entries(encoded: Uint8Array): Entry[] {
   const list = new Array<Entry>(count);
   for (let index = 0; index < count; index++) list[index] = new Entry(input.bytes(), input.bytes());
   return list;
+}
+
+/** `calls` as the host reads a list of them. */
+export function writeCalls(output: Writer, calls: ChainCall[]): void {
+  output.uint(<u64>calls.length);
+  for (let index = 0; index < calls.length; index++) {
+    const call = calls[index];
+    if (call.from.length != 20 || call.to.length != 20) throw new Error("an address is 20 bytes");
+    if (call.value.length != 32) throw new Error("a call's value is 32 bytes");
+    output.raw(call.from).raw(call.to).bytes(call.data).raw(call.value);
+  }
 }
 
 /** Parse the configured parameters. */

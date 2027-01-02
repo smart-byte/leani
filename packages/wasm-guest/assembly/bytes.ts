@@ -38,6 +38,13 @@ export function parseHex(text: string, length: i32): Uint8Array {
   return bytes;
 }
 
+/** Hex of any whole number of bytes, with or without `0x`, such as a contract's code or a call's input. Throws for half a byte or a non-hex digit. */
+export function parseHexBytes(text: string): Uint8Array {
+  const digits = text.length - (text.startsWith("0x") ? 2 : 0);
+  if (digits % 2 != 0) throw new Error(`\`${text}\` ends in half a byte of hex`);
+  return parseHex(text, digits / 2);
+}
+
 export function nibble(code: i32): i32 {
   if (code >= 48 && code <= 57) return code - 48;
   if (code >= 97 && code <= 102) return code - 87;

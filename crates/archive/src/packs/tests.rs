@@ -156,8 +156,13 @@ fn packs_answer_as_the_era_files_do() {
             );
         }
     };
-    for block in blocks.iter().filter(|block| **block <= packed_to) {
-        same(At::block(*block));
+    for &block in blocks.iter().filter(|block| **block <= packed_to) {
+        same(At::block(block));
+        assert_eq!(
+            packed.block_timestamp(block).expect("from the pack"),
+            plain.block_timestamp(block).expect("from the era"),
+            "block {block}"
+        );
     }
     offline.store(false, Ordering::Relaxed);
     for block in blocks {

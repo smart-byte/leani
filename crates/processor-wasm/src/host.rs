@@ -9,9 +9,13 @@
 
 use std::{collections::HashMap, fmt, sync::LazyLock};
 
-use leani_primitives::{Address, BlockNumber};
+use leani_evm::{Call, CallError, ChainCalls};
+use leani_primitives::{Address, BlockHash, BlockNumber, BlockRange, BlockRef, HeaderEnvelope};
 use leani_processor_api::{ChangeOperation, DomainChange, ProcessorError, ReducerTransaction};
-use leani_wasm_guest::{ChainRead, Manifest, WriteOperation};
+use leani_wasm_guest::{
+    self as abi, CallOutcome, CallRequest, ChainCall, ChainRead, ChangesRequest, Manifest,
+    WriteOperation,
+};
 use wasmi::{
     Caller, Config, EnforcedLimits, Engine, Extern, ExternType, Instance, Linker, Memory, Module,
     Store, StoreLimits, StoreLimitsBuilder, TrapCode, TypedResumableCall, Val, ValType,
@@ -31,7 +35,7 @@ pub(crate) static ENGINE: LazyLock<Engine> = LazyLock::new(|| {
 
 static LINKER: LazyLock<Linker<HostState>> = LazyLock::new(linker);
 
-const IMPORTS: [&str; 10] = [
+const IMPORTS: [&str; 12] = [
     "output",
     "fail",
     "log",
@@ -42,10 +46,21 @@ const IMPORTS: [&str; 10] = [
     "write",
     "emit",
     CHAIN,
+    CALL,
+    CHANGES,
 ];
 /// The import that reads the chain's state: a module that imports it
 /// declares that its `reduce` does.
 const CHAIN: &str = "chain";
+/// The import that runs contract calls on the chain's state, which
+/// declares the same.
+const CALL: &str = "call";
+/// The import that lists changes of the chain's state, which declares
+/// the same.
+const CHANGES: &str = "changes";
+/// The most changes one request is answered with: a code change holds a
+/// contract's whole code.
+const CHANGES_AT_ONCE: u32 = 1_024;
 /// Entry points and their number of `i32` parameters; each returns an `i32`.
 const ENTRY_POINTS: [(&str, usize); 4] = [
     ("leani_alloc", 1),
@@ -53,6 +68,9 @@ const ENTRY_POINTS: [(&str, usize); 4] = [
     ("leani_map", 2),
     ("leani_reduce", 2),
 ];
+/// The optional entry point that names the calls to warm after a block:
+/// called as `leani_map` is, it outputs a postcard `Vec<ChainCall>`.
+const PRELOAD: &str = "leani_preload";
 /// Longest collection, namespace, index, or change-kind name.
 const NAME_BYTES: u64 = 128;
 /// Longest state, entity, or index key.
@@ -98,13 +116,47 @@ pub(crate) fn check_interface(module: &Module) -> Result<(), String> {
             ));
         }
     }
-    Ok(())
+    let entry = |signature: &wasmi::FuncType| {
+        signature.params() == [ValType::I32; 2] && signature.results() == [ValType::I32]
+    };
+    match module.get_export(PRELOAD) {
+        None => Ok(()),
+        Some(ExternType::Func(signature)) if entry(&signature) => Ok(()),
+        Some(_) => Err(format!(
+            "it does not export `{PRELOAD}` as the Leani ABI defines it; a guest SDK exports it"
+        )),
+    }
+}
+
+/// Whether the module names the calls to warm before its reduce.
+pub(crate) fn preloads(module: &Module) -> bool {
+    module.get_export(PRELOAD).is_some()
 }
 
 pub(crate) fn reads_chain_state(module: &Module) -> bool {
     module
         .imports()
-        .any(|import| import.module() == "leani" && import.name() == CHAIN)
+        .any(|import| import.module() == "leani" && [CHAIN, CALL, CHANGES].contains(&import.name()))
+}
+
+pub(crate) fn runs_calls(module: &Module) -> bool {
+    module
+        .imports()
+        .any(|import| import.module() == "leani" && import.name() == CALL)
+}
+
+/// What a reduce needs to run the calls its module asks for.
+#[derive(Debug)]
+pub(crate) struct Calls {
+    pub(crate) engine: ChainCalls,
+    /// The block being reduced.
+    pub(crate) block: BlockRef,
+    /// That block's header with its canonical bytes, whose fields a call at
+    /// the block reads, where the manifest requires it and the source sent
+    /// them.
+    pub(crate) header: Option<HeaderEnvelope>,
+    /// Whether the manifest requires the header.
+    pub(crate) header_required: bool,
 }
 
 pub(crate) fn describe(
@@ -129,15 +181,43 @@ pub(crate) fn map(
     call(&mut store, instance, "map", input)
 }
 
+/// The calls the module expects its reduce to run after the block of
+/// `input`, a map input: as many as that may run.
+pub(crate) fn preload(
+    module: &WasmModule,
+    input: &[u8],
+    limits: &WasmLimits,
+    label: &str,
+) -> Result<Vec<Call>, ProcessorError> {
+    let (mut store, instance) = instantiate(module, limits, Phase::Map, label)?;
+    let output = call(&mut store, instance, "preload", input)?;
+    let calls: Vec<ChainCall> = postcard::from_bytes(&output)
+        .map_err(|error| guest_error("preload", &format!("the calls do not decode: {error}")))?;
+    let most = usize::try_from(limits.chain_calls).unwrap_or(usize::MAX);
+    Ok(calls.into_iter().take(most).map(evm_call).collect())
+}
+
+fn evm_call(call: ChainCall) -> Call {
+    Call {
+        from: Address::new(call.from),
+        to: Address::new(call.to),
+        data: call.data.into(),
+        value: call.value,
+        ..Call::default()
+    }
+}
+
 pub(crate) async fn reduce(
     module: &WasmModule,
     input: &[u8],
     limits: &WasmLimits,
     ordered: bool,
     label: &str,
+    calls: Option<Calls>,
     transaction: &mut dyn ReducerTransaction,
 ) -> Result<Vec<DomainChange>, ProcessorError> {
     let (mut store, instance) = instantiate(module, limits, Phase::Reduce { ordered }, label)?;
+    store.data_mut().calls = calls;
     let (pointer, len) = write_input(&mut store, instance, input, "reduce")?;
     let entry = instance
         .get_typed_func::<(u32, u32), u32>(&store, "leani_reduce")
@@ -197,11 +277,17 @@ struct HostState {
     change_bytes: usize,
     host_calls: u64,
     chain_reads: u64,
+    chain_calls: u64,
+    calls: Option<Calls>,
     log_bytes: usize,
 }
 
 #[derive(Debug)]
 enum Request {
+    /// Contract calls on the chain's state after the request's block.
+    Call(CallRequest),
+    /// The changes of an account over the request's blocks.
+    Changes(ChangesRequest),
     /// `read` of the chain's state after `block`: of `address`, and of its
     /// `slot` for a storage read.
     Chain {
@@ -272,6 +358,8 @@ fn instantiate(
             change_bytes: 0,
             host_calls: 0,
             chain_reads: 0,
+            chain_calls: 0,
+            calls: None,
             log_bytes: 0,
         },
     );
@@ -390,17 +478,15 @@ async fn serve(
     state: &mut HostState,
 ) -> Result<i32, ProcessorError> {
     let value = match request {
+        Request::Call(request) => Some(run_calls(request, transaction, state).await?),
+        Request::Changes(request) => Some(list_changes(request, transaction, state).await?),
         Request::Chain {
             read,
             block,
             address,
             slot,
         } => {
-            let chain = transaction.chain_state().ok_or_else(|| {
-                ProcessorError::Input(
-                    "the node has no chain state: it reads none without an [archive]".to_owned(),
-                )
-            })?;
+            let chain = transaction.chain_state().ok_or_else(no_chain_state)?;
             let (address, block) = (Address::new(address), BlockNumber(block));
             match read {
                 ChainRead::Account => {
@@ -484,6 +570,171 @@ async fn serve(
         }
         None => -1,
     })
+}
+
+fn no_chain_state() -> ProcessorError {
+    ProcessorError::Input(
+        "the node has no chain state: it reads none without an [archive]".to_owned(),
+    )
+}
+
+/// List a request's changes, encoded as the guest reads them.
+async fn list_changes(
+    request: ChangesRequest,
+    transaction: &mut dyn ReducerTransaction,
+    state: &HostState,
+) -> Result<Vec<u8>, ProcessorError> {
+    use leani_processor_api::{ChangeScope, Changed};
+
+    let chain = transaction.chain_state().ok_or_else(no_chain_state)?;
+    let blocks =
+        BlockRange::new(BlockNumber(request.from), BlockNumber(request.to)).map_err(|_| {
+            guest_error(
+                "reduce",
+                &format!("blocks {} to {} are no range", request.from, request.to),
+            )
+        })?;
+    let scope = match request.scope {
+        abi::ChangeScope::Account => ChangeScope::Account,
+        abi::ChangeScope::Slot(slot) => ChangeScope::Slot(slot),
+        abi::ChangeScope::Owned => ChangeScope::Owned,
+    };
+    let limit = usize::try_from(request.limit.min(CHANGES_AT_ONCE)).unwrap_or(usize::MAX);
+    let found = chain
+        .changes(Address::new(request.address), scope, blocks, limit)
+        .await?;
+    let answer = abi::StateChanges {
+        changes: found
+            .changes
+            .into_iter()
+            .map(|change| abi::StateChange {
+                block: change.block.0,
+                index: change.index,
+                changed: match change.changed {
+                    Changed::Balance(balance) => abi::Changed::Balance(balance),
+                    Changed::Nonce(nonce) => abi::Changed::Nonce(nonce),
+                    Changed::Code(code) => abi::Changed::Code(code),
+                    Changed::Storage {
+                        contract,
+                        slot,
+                        value,
+                    } => abi::Changed::Storage {
+                        contract: *contract.as_array(),
+                        slot,
+                        value,
+                    },
+                },
+            })
+            .collect(),
+        next: found.next.map(|block| block.0),
+    };
+    let encoded =
+        postcard::to_allocvec(&answer).map_err(|error| ProcessorError::State(error.to_string()))?;
+    let bound = state.limits.value_bytes;
+    if u64::try_from(encoded.len()).unwrap_or(u64::MAX) > bound {
+        return Err(guest_error(
+            "reduce",
+            &format!(
+                "the changes are {} bytes, more than the {bound}-byte limit: ask for fewer",
+                encoded.len()
+            ),
+        ));
+    }
+    Ok(encoded)
+}
+
+/// Run a request's calls, sixteen side by side, and encode their answers
+/// in the calls' order. A state read that fails, or a call that outgrows
+/// its discovery budget, fails the reduce: neither is the call's answer.
+async fn run_calls(
+    request: CallRequest,
+    transaction: &mut dyn ReducerTransaction,
+    state: &HostState,
+) -> Result<Vec<u8>, ProcessorError> {
+    let chain = transaction.chain_state().ok_or_else(no_chain_state)?;
+    let Some(calls) = &state.calls else {
+        return Err(guest_error("reduce", "the host holds no call engine"));
+    };
+    let number = BlockNumber(request.block);
+    let (block, header) = if number == calls.block.number {
+        (calls.block, calls.header.as_ref())
+    } else {
+        // An earlier block, as the chain's state holds it. The state
+        // refuses one above the block being reduced.
+        let missing = |what: &str| {
+            ProcessorError::Input(format!("the chain state holds no {what} of block {number}"))
+        };
+        // The time first: a state that may come to hold the block fails its
+        // read, where a hash it lacks is none.
+        let timestamp = chain
+            .block_timestamp(number)
+            .await?
+            .ok_or_else(|| missing("timestamp"))?;
+        let earlier = BlockRef {
+            number,
+            hash: chain
+                .block_hash(number)
+                .await?
+                .ok_or_else(|| missing("hash"))?,
+            // No call reads it.
+            parent_hash: BlockHash::ZERO,
+            timestamp,
+        };
+        (earlier, None)
+    };
+    let projected = number == calls.block.number && calls.header_required && header.is_none();
+    let overrides: std::sync::Arc<[leani_evm::AccountOverride]> = request
+        .overrides
+        .into_iter()
+        .map(|account| leani_evm::AccountOverride {
+            address: Address::new(account.address),
+            balance: account.balance,
+            nonce: account.nonce,
+            code: account.code.map(Into::into),
+            storage: account.storage,
+            clear_storage: account.clear_storage,
+        })
+        .collect();
+    let asked = request
+        .calls
+        .into_iter()
+        .map(|call| Call {
+            overrides: overrides.clone(),
+            ..evm_call(call)
+        })
+        .collect::<Vec<_>>();
+    let unencoded = |error: postcard::Error| ProcessorError::State(error.to_string());
+    let limit = state.limits.value_bytes;
+    // The guest decodes a `Vec<CallOutcome>`: a length, then each outcome.
+    let mut encoded = postcard::to_allocvec(&asked.len()).map_err(unencoded)?;
+    for group in asked.chunks(ChainCalls::MAX_BATCH_CALLS) {
+        let answers = calls
+            .engine
+            .call_batch(chain.as_ref(), &block, header, group)
+            .await?;
+        for answer in answers {
+            let outcome = match answer {
+                Ok(output) => CallOutcome::Returned(output.into()),
+                Err(CallError::Reverted(output)) => CallOutcome::Reverted(output.into()),
+                // A source that sends the whole header has another answer.
+                Err(error @ CallError::Unknown(_)) if projected => {
+                    return Err(ProcessorError::Input(format!(
+                        "the source sent block {number}'s header without its bytes: {error}"
+                    )));
+                }
+                Err(error) => CallOutcome::Failed(error.to_string()),
+            };
+            encoded = postcard::to_extend(&outcome, encoded).map_err(unencoded)?;
+        }
+        // Before the next calls: each may return megabytes.
+        if u64::try_from(encoded.len()).unwrap_or(u64::MAX) > limit {
+            return Err(guest_error(
+                "reduce",
+                &format!("the calls return more than the {limit}-byte limit"),
+            ));
+        }
+    }
+    Ok(encoded)
 }
 
 /// Keep the last change of each key, in emission order: a block publishes a
@@ -731,14 +982,7 @@ fn linker() -> Linker<HostState> {
                 let read = ChainRead::try_from(kind).map_err(|code| {
                     wasmi::Error::new(format!("unknown chain state read {code}"))
                 })?;
-                let state = caller.data_mut();
-                state.chain_reads += 1;
-                if state.chain_reads > state.limits.chain_reads {
-                    return Err(wasmi::Error::new(format!(
-                        "a block may make at most {} chain state reads",
-                        state.limits.chain_reads
-                    )));
-                }
+                count_chain_read(caller.data_mut())?;
                 let address = match read {
                     ChainRead::BlockHash => [0; 20],
                     _ => read_array(&mut caller, address, "an address")?,
@@ -760,6 +1004,64 @@ fn linker() -> Linker<HostState> {
         )
         .expect("define leani.chain");
     linker
+        .func_wrap(
+            "leani",
+            CALL,
+            |mut caller: Caller<'_, HostState>, request: u32, request_len: u32| {
+                reducing(&mut caller)?;
+                let limit = caller.data().limits.value_bytes;
+                let bytes = read(&mut caller, request, request_len, limit, "a call request")?;
+                let request: CallRequest = postcard::from_bytes(&bytes).map_err(|error| {
+                    wasmi::Error::new(format!("the call request does not decode: {error}"))
+                })?;
+                let state = caller.data_mut();
+                // A request without calls still reads the block it names.
+                let calls = u64::try_from(request.calls.len()).unwrap_or(u64::MAX);
+                state.chain_calls = state.chain_calls.saturating_add(calls.max(1));
+                if state.chain_calls > state.limits.chain_calls {
+                    return Err(wasmi::Error::new(format!(
+                        "a block may run at most {} contract calls",
+                        state.limits.chain_calls
+                    )));
+                }
+                suspend::<i32>(&mut caller, Request::Call(request))
+            },
+        )
+        .expect("define leani.call");
+    linker
+        .func_wrap(
+            "leani",
+            CHANGES,
+            |mut caller: Caller<'_, HostState>, request: u32, request_len: u32| {
+                reducing(&mut caller)?;
+                let limit = caller.data().limits.value_bytes;
+                let bytes = read(
+                    &mut caller,
+                    request,
+                    request_len,
+                    limit,
+                    "a changes request",
+                )?;
+                let request: ChangesRequest = postcard::from_bytes(&bytes).map_err(|error| {
+                    wasmi::Error::new(format!("the changes request does not decode: {error}"))
+                })?;
+                count_chain_read(caller.data_mut())?;
+                suspend::<i32>(&mut caller, Request::Changes(request))
+            },
+        )
+        .expect("define leani.changes");
+    linker
+}
+
+fn count_chain_read(state: &mut HostState) -> Result<(), wasmi::Error> {
+    state.chain_reads += 1;
+    if state.chain_reads > state.limits.chain_reads {
+        return Err(wasmi::Error::new(format!(
+            "a block may make at most {} chain state reads",
+            state.limits.chain_reads
+        )));
+    }
+    Ok(())
 }
 
 fn suspend<T>(caller: &mut Caller<'_, HostState>, request: Request) -> Result<T, wasmi::Error> {

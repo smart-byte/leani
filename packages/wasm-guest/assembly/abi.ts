@@ -5,7 +5,7 @@
 // big-endian bytes. The manifest is JSON.
 
 import { Json, Jsonable } from "./json";
-import { Reader } from "./postcard";
+import { Reader, Writer } from "./postcard";
 import { U256 } from "./u256";
 
 /** The ABI version a manifest declares. */
@@ -216,6 +216,195 @@ export class BlockRef {
   }
 }
 
+/** A contract call for the node to run on the chain's state after a block, as `eth_call` would. */
+export class ChainCall {
+  /** The caller the contract sees, 20 bytes: the zero address unless set. */
+  from: Uint8Array = new Uint8Array(20);
+  /** Big-endian wei the call sends, 32 bytes, which `from` need not hold. */
+  value: Uint8Array = new Uint8Array(32);
+
+  constructor(
+    /** The contract, 20 bytes. */
+    public to: Uint8Array,
+    /** The call's input: a function's selector and its arguments. */
+    public data: Uint8Array,
+  ) {}
+}
+
+/**
+ * What a call sees in place of one account's state, as `eth_call` under a
+ * state override does. Each `null`, and each slot not stored, leaves what
+ * the chain holds.
+ */
+export class AccountOverride {
+  /** Big-endian wei, 32 bytes. */
+  balance: Uint8Array | null = null;
+  nonce: Some<u64> | null = null;
+  /** Code to run there, such as a contract the chain does not hold that reads many others in one call. */
+  code: Uint8Array | null = null;
+  /** Whether every slot `store` did not name reads zero instead of the chain's value. */
+  clearStorage: bool = false;
+  private slots: Uint8Array[] = [];
+
+  constructor(
+    /** The account, 20 bytes. */
+    public address: Uint8Array,
+  ) {}
+
+  /** Make `slot` read as `value`, 32 bytes each, big-endian. */
+  store(slot: Uint8Array, value: Uint8Array): AccountOverride {
+    if (slot.length != 32 || value.length != 32) throw new Error("a slot and its value are 32 bytes each");
+    this.slots.push(slot);
+    this.slots.push(value);
+    return this;
+  }
+
+  write(output: Writer): void {
+    if (this.address.length != 20) throw new Error("an address is 20 bytes");
+    output.raw(this.address);
+    const balance = this.balance;
+    output.flag(balance != null);
+    if (balance != null) {
+      if (balance.length != 32) throw new Error("a balance is 32 bytes");
+      output.raw(balance);
+    }
+    const nonce = this.nonce;
+    output.flag(nonce != null);
+    if (nonce != null) output.uint(nonce.value);
+    const code = this.code;
+    output.flag(code != null);
+    if (code != null) output.bytes(code);
+    output.uint(<u64>(this.slots.length / 2));
+    for (let index = 0; index < this.slots.length; index++) output.raw(this.slots[index]);
+    output.flag(this.clearStorage);
+  }
+}
+
+export enum CallKind {
+  /** The call returned `output`. */
+  Returned,
+  /** The contract reverted with `output`. */
+  Reverted,
+  /**
+   * The call ended otherwise, for `reason`: such as out of gas or on a header
+   * field of a block whose header the host does not hold.
+   */
+  Failed,
+}
+
+/** What a contract call came to. */
+export class CallOutcome {
+  output: Uint8Array = new Uint8Array(0);
+  reason: string = "";
+
+  constructor(public kind: CallKind) {}
+
+  static read(input: Reader): CallOutcome {
+    const kind = <i32>input.uint();
+    if (kind > CallKind.Failed) throw new Error(`${kind} is not a call outcome`);
+    const outcome = new CallOutcome(kind);
+    if (kind == CallKind.Failed) outcome.reason = input.text();
+    else outcome.output = input.bytes();
+    return outcome;
+  }
+}
+
+/** Which changes of an account `Store.chainChanges` lists. */
+export class ChangeScope {
+  constructor(
+    public kind: u32,
+    public key: Uint8Array,
+  ) {}
+
+  /** The account's balance, nonce and code, and every slot of its storage. */
+  static account(): ChangeScope {
+    return new ChangeScope(0, new Uint8Array(0));
+  }
+
+  /** One slot of the account's storage, 32 bytes. */
+  static slot(slot: Uint8Array): ChangeScope {
+    if (slot.length != 32) throw new Error(`a slot is 32 bytes, not ${slot.length}`);
+    return new ChangeScope(1, slot);
+  }
+
+  /** The account's balance, nonce and code, and the slots of other contracts the archive attributes to it, such as its balance in a token. */
+  static owned(): ChangeScope {
+    return new ChangeScope(2, new Uint8Array(0));
+  }
+
+  write(output: Writer): void {
+    output.uint(this.kind).raw(this.key);
+  }
+}
+
+export enum ChangeKind {
+  /** `value` is the balance: 32 bytes of big-endian wei. */
+  Balance,
+  /** `nonce` is the nonce. */
+  Nonce,
+  /** `value` is the code. */
+  Code,
+  /** `value` is what `slot` of `contract`'s storage holds, 32 bytes each. */
+  Storage,
+}
+
+/** One change of an account's state, with the value it left. */
+export class StateChange {
+  block: u64 = 0;
+  /** Where in the block, as EIP-7928 counts: 0 before the first transaction, then each transaction's index plus one, and one more for what follows the last. */
+  index: u64 = 0;
+  nonce: u64 = 0;
+  value: Uint8Array = new Uint8Array(0);
+  contract: Uint8Array = new Uint8Array(0);
+  slot: Uint8Array = new Uint8Array(0);
+
+  constructor(public kind: ChangeKind) {}
+
+  static read(input: Reader): StateChange {
+    const block = input.uint();
+    const index = input.uint();
+    const kind = <i32>input.uint();
+    if (kind > ChangeKind.Storage) throw new Error(`${kind} is not a kind of change`);
+    const change = new StateChange(kind);
+    change.block = block;
+    change.index = index;
+    if (kind == ChangeKind.Balance) change.value = input.raw(32);
+    else if (kind == ChangeKind.Nonce) change.nonce = input.uint();
+    else if (kind == ChangeKind.Code) change.value = input.bytes();
+    else {
+      change.contract = input.raw(20);
+      change.slot = input.raw(32);
+      change.value = input.raw(32);
+    }
+    return change;
+  }
+}
+
+/** What `Store.chainChanges` answers. */
+export class StateChanges {
+  /** In block order, and in a block by `index`: whole blocks only. */
+  changes: StateChange[] = [];
+  /** The first block whose changes the limit left out, to ask on from; `null` when the answer holds every change of the range. */
+  next: Some<u64> | null = null;
+
+  static read(input: Reader): StateChanges {
+    const found = new StateChanges();
+    const count = <i32>input.uint();
+    for (let index = 0; index < count; index++) found.changes.push(StateChange.read(input));
+    if (input.flag()) found.next = new Some<u64>(input.uint());
+    return found;
+  }
+}
+
+/**
+ * Whether block `number` is the last of a period of `blocks` blocks.
+ * History also sends a sampled processor the ends of the ranges it reads,
+ * and the head every block, so its `reduce` asks this of each block.
+ */
+export function endsPeriod(blocks: u64, number: u64): bool {
+  return blocks != 0 && number != u64.MAX_VALUE && (number + 1) % blocks == 0;
+}
+
 /** A material or field group of a block, as named in node configuration. */
 export namespace Capability {
   export const Header = "header";
@@ -251,6 +440,8 @@ export class Manifest {
   private recipientFilter: Uint8Array[] = [];
   private topicPositions: u8[] = [];
   private topicAlternatives: Array<Uint8Array[]> = [];
+  private sampledBlocks: u64 = 0;
+  private attestedOnly: bool = false;
 
   /** A block-local processor with no requirements yet. `name` is short and portable, the default schema prefix. */
   constructor(public name: string) {}
@@ -298,6 +489,23 @@ export class Manifest {
     return this;
   }
 
+  /**
+   * Take only the last block of every `blocks` blocks: history may leave
+   * out the others, which must change nothing in this processor. `reduce`
+   * still sees blocks that end no period and skips them with `endsPeriod`.
+   */
+  sampleEvery(blocks: u64): Manifest {
+    if (blocks == 0) throw new Error("sampling needs at least 1 block");
+    this.sampledBlocks = blocks;
+    return this;
+  }
+
+  /** Follow the head at attested blocks only, as reads of chain state past the archive's last block need. */
+  attested(): Manifest {
+    this.attestedOnly = true;
+    return this;
+  }
+
   /** The manifest as the host reads it. */
   toJson(): Json {
     const filter = Json.object();
@@ -313,17 +521,17 @@ export class Manifest {
     }
     if (this.senderFilter.length) filter.set("senders", this.senderFilter);
     if (this.recipientFilter.length) filter.set("recipients", this.recipientFilter);
+    const requires = Json.object()
+      .set("capabilities", this.capabilities)
+      .set("log_transaction_hash", this.logTransactionHash)
+      .set("filter", filter);
+    if (this.sampledBlocks != 0) requires.set("sampling", Json.object().set("blocks", this.sampledBlocks));
+    if (this.attestedOnly) requires.set("minimum_finality", "attested");
     return Json.object()
       .set("abi", ABI_VERSION)
       .set("name", this.name)
       .set("reduction", this.reduction)
-      .set(
-        "requires",
-        Json.object()
-          .set("capabilities", this.capabilities)
-          .set("log_transaction_hash", this.logTransactionHash)
-          .set("filter", filter),
-      );
+      .set("requires", requires);
   }
 }
 

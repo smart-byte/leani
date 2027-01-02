@@ -434,6 +434,11 @@ fn reads_as(archive: &Archive, whole: &Archive, blocks: &[u64]) {
             whole.block_hash(number).expect("hash"),
             "block {number}'s hash"
         );
+        assert_eq!(
+            archive.block_timestamp(number).expect("timestamp"),
+            whole.block_timestamp(number).expect("timestamp"),
+            "block {number}'s timestamp"
+        );
         for at in [
             At::block(number),
             At::index(number, 0),

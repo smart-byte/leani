@@ -21,16 +21,20 @@ mod frame;
 mod host;
 pub mod scaffold;
 
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::{Arc, OnceLock},
+};
 
 use async_trait::async_trait;
+use leani_evm::ChainCalls;
 use leani_primitives::{
     BlockFrame, BlockHash, BlockNumber, Capability, CapabilitySet, FilterScope, Finality,
-    LogFieldSet, ProcessorCursor, TopicFilter,
+    HeaderEnvelope, LogFieldSet, Material, ProcessorCursor, TopicFilter,
 };
 use leani_processor_api::{
-    ChangeOperation, DataRequirement, DeliveryOrdering, DomainChange, DomainChanges, EncodedDelta,
-    LifecyclePolicies, Processor, ProcessorDescriptor, ProcessorError, ProcessorId,
+    ChainState, ChangeOperation, DataRequirement, DeliveryOrdering, DomainChange, DomainChanges,
+    EncodedDelta, LifecyclePolicies, Processor, ProcessorDescriptor, ProcessorError, ProcessorId,
     ProcessorInstanceId, ProcessorSchemas, PublicationPolicy, ReducerTransaction, ReductionMode,
     StartPoint,
 };
@@ -114,8 +118,9 @@ pub struct WasmLimits {
     /// executed Wasm instruction, and one per byte the host copies between
     /// itself and the module.
     pub fuel: u64,
-    /// Largest delta, entity, state value, change payload, or hash input, in
-    /// bytes.
+    /// Largest delta, entity, state value, change payload, hash input,
+    /// contract code, or request for contract calls or an account's changes
+    /// and its answer, in bytes.
     pub value_bytes: u64,
     /// Most changes one block may emit.
     pub changes: u64,
@@ -124,6 +129,9 @@ pub struct WasmLimits {
     /// Most reads of chain state one block's reduce may make: over a remote
     /// archive each waits on the network.
     pub chain_reads: u64,
+    /// Most contract calls one block's reduce may run: each may use 50
+    /// million gas and load 65,536 accounts and slots.
+    pub chain_calls: u64,
 }
 
 impl Default for WasmLimits {
@@ -136,6 +144,7 @@ impl Default for WasmLimits {
             changes: 100_000,
             host_calls: 1_000_000,
             chain_reads: 4_096,
+            chain_calls: 1_024,
         }
     }
 }
@@ -148,6 +157,8 @@ pub struct WasmModule {
     module: wasmi::Module,
     hash: BlockHash,
     chain_state: bool,
+    calls: bool,
+    preloads: bool,
 }
 
 impl fmt::Debug for WasmModule {
@@ -179,12 +190,14 @@ impl WasmModule {
         host::check_interface(&module).map_err(module_error)?;
         Ok(Self {
             chain_state: host::reads_chain_state(&module),
+            calls: host::runs_calls(&module),
+            preloads: host::preloads(&module),
             module,
             hash: BlockHash::new(*blake3::hash(bytes).as_bytes()),
         })
     }
 
-    /// Whether the module imports the chain state call, and so declares
+    /// Whether the module imports a chain state call, and so declares
     /// that its `reduce` reads the chain's state.
     #[must_use]
     pub const fn reads_chain_state(&self) -> bool {
@@ -223,6 +236,9 @@ struct Inner {
     params: Vec<u8>,
     projection: frame::Projection,
     limits: WasmLimits,
+    /// What the module's calls read when they last ran, kept for the
+    /// instance's life and made at its first block, which names the chain.
+    calls: OnceLock<ChainCalls>,
 }
 
 impl WasmProcessor {
@@ -307,6 +323,7 @@ impl WasmProcessor {
                 params,
                 projection,
                 limits,
+                calls: OnceLock::new(),
             }),
         })
     }
@@ -315,6 +332,15 @@ impl WasmProcessor {
     #[must_use]
     pub fn manifest(&self) -> &Manifest {
         &self.inner.manifest
+    }
+
+    /// The instance's call engine, made at its first block of `chain_id`.
+    fn engine(&self, chain_id: u64) -> Result<&ChainCalls, ProcessorError> {
+        if let Some(engine) = self.inner.calls.get() {
+            return Ok(engine);
+        }
+        let engine = ChainCalls::new(chain_id)?;
+        Ok(self.inner.calls.get_or_init(|| engine))
     }
 }
 
@@ -330,6 +356,39 @@ impl Processor for WasmProcessor {
 
     fn reads_chain_state(&self) -> bool {
         self.inner.module.reads_chain_state()
+    }
+
+    async fn preload_chain_state(&self, frame: &BlockFrame, state: &dyn ChainState) {
+        let inner = &self.inner;
+        if !(inner.module.calls && inner.module.preloads) {
+            return;
+        }
+        // A hint: whatever fails here, the reduce reads on demand.
+        let Ok(engine) = self.engine(frame.chain_id.0) else {
+            return;
+        };
+        let Ok(block) = inner.projection.project(frame) else {
+            return;
+        };
+        let Ok(input) = postcard::to_allocvec(&MapInput {
+            params: inner.params.clone(),
+            block,
+        }) else {
+            return;
+        };
+        let task = Arc::clone(inner);
+        let calls = tokio::task::spawn_blocking(move || {
+            host::preload(
+                &task.module,
+                &input,
+                &task.limits,
+                task.descriptor.instance.as_str(),
+            )
+        })
+        .await;
+        if let Ok(Ok(calls)) = calls {
+            engine.preload_batch(state, frame, &calls).await;
+        }
     }
 
     async fn map(&self, block: &BlockFrame) -> Result<EncodedDelta, ProcessorError> {
@@ -355,6 +414,19 @@ impl Processor for WasmProcessor {
         })
         .await
         .map_err(|error| guest_error("map", &error.to_string()))??;
+        let payload = if inner.module.calls {
+            // Some sources also send a header nobody asked for.
+            let header = match &block.header {
+                Material::Complete(header) if inner.projection.requires_header() => {
+                    header.rlp.as_deref()
+                }
+                _ => None,
+            };
+            postcard::to_allocvec(&(payload, header))
+                .map_err(|error| ProcessorError::DeltaPayload(error.to_string()))?
+        } else {
+            payload
+        };
         Ok(EncodedDelta::new(
             &inner.descriptor,
             block.chain_id,
@@ -379,6 +451,20 @@ impl Processor for WasmProcessor {
         {
             return Err(ProcessorError::CursorMismatch);
         }
+        let (payload, calls) = if self.inner.module.calls {
+            let (payload, rlp): (Vec<u8>, Option<Vec<u8>>) =
+                postcard::from_bytes(&delta.payload)
+                    .map_err(|error| ProcessorError::DeltaPayload(error.to_string()))?;
+            let calls = host::Calls {
+                engine: self.engine(delta.chain_id.0)?.clone(),
+                block: delta.block,
+                header: rlp.map(header_of),
+                header_required: self.inner.projection.requires_header(),
+            };
+            (payload, Some(calls))
+        } else {
+            (delta.payload.clone(), None)
+        };
         let input = postcard::to_allocvec(&ReduceInput {
             params: self.inner.params.clone(),
             block: BlockRef {
@@ -388,7 +474,7 @@ impl Processor for WasmProcessor {
                 parent_hash: delta.block.parent_hash.0,
                 timestamp: delta.block.timestamp,
             },
-            delta: delta.payload.clone(),
+            delta: payload,
         })
         .map_err(|error| ProcessorError::DeltaPayload(error.to_string()))?;
         let changes = host::reduce(
@@ -397,6 +483,7 @@ impl Processor for WasmProcessor {
             &self.inner.limits,
             descriptor.mode == ReductionMode::OrderedState,
             descriptor.instance.as_str(),
+            calls,
             transaction,
         )
         .await?;
@@ -434,6 +521,25 @@ fn module_error(message: impl Into<String>) -> ProcessorError {
     ProcessorError::Invariant(format!("wasm module: {}", message.into()))
 }
 
+/// A header of nothing but its canonical bytes, which is all a call reads.
+fn header_of(rlp: Vec<u8>) -> HeaderEnvelope {
+    HeaderEnvelope {
+        rlp: Some(rlp),
+        transactions_root: None,
+        receipts_root: None,
+        withdrawals_root: None,
+        fee_recipient: None,
+        gas_limit: None,
+        gas_used: None,
+        base_fee_per_gas: None,
+        blob_gas_used: None,
+        excess_blob_gas: None,
+        size_bytes: None,
+        transaction_count: None,
+        consensus_size_bytes: None,
+    }
+}
+
 fn guest_error(call: &str, message: &str) -> ProcessorError {
     ProcessorError::Invariant(format!("wasm {call}: {message}"))
 }
@@ -442,6 +548,7 @@ fn requirement(
     capabilities: CapabilitySet,
     log_transaction_hash: bool,
     filter: FilterScope,
+    attested: bool,
 ) -> DataRequirement {
     DataRequirement {
         capabilities,
@@ -451,9 +558,15 @@ fn requirement(
             LogFieldSet::NONE
         },
         allow_filtered: true,
+        // A sampled module declares that the blocks between two samples
+        // change nothing.
+        sparse: filter.sampling.is_some(),
         filter,
-        minimum_finality: Finality::Unattested,
-        sparse: false,
+        minimum_finality: if attested {
+            Finality::Attested
+        } else {
+            Finality::Unattested
+        },
     }
 }
 

@@ -536,13 +536,20 @@ impl Archive {
             .map(|(hash, _, _)| B256::from(hash.0)))
     }
 
-    /// The timestamp (Unix seconds) of block `number` from the corpus's era
-    /// headers, or `None` when the corpus has no era covering `number`.
+    /// The timestamp (Unix seconds) of block `number` from the pack that
+    /// spans it, the corpus's era headers or the tail past them, or `None`
+    /// when none covers `number`.
     ///
     /// # Errors
     ///
     /// Returns an error when the file holding the block cannot be read.
     pub fn block_timestamp(&self, number: u64) -> Result<Option<u64>, ArchiveError> {
+        if let Some(tail) = self.tail.as_ref().filter(|_| number > self.corpus.head()) {
+            return tail.block_timestamp(number, self.corpus.head());
+        }
+        if let Some(fields) = self.block_fields(number)? {
+            return Ok(Some(fields.timestamp));
+        }
         let Some(position) = self.corpus.file_of(number) else {
             return Ok(None);
         };
