@@ -380,6 +380,25 @@ impl leani_processor_api::ChainState for ArchiveChainState {
         }
         self.indexed_hash(number).await
     }
+
+    async fn block_timestamp(
+        &self,
+        number: BlockNumber,
+    ) -> Result<Option<u64>, leani_processor_api::ProcessorError> {
+        if let Some(proven) = self.past(number).await? {
+            let held = proven
+                .block_timestamp(number)
+                .await
+                .map_err(leani_processor_api::ProcessorError::State)?;
+            if held.is_none() {
+                return Err(not_proven(proven, number, "block_not_retained").await);
+            }
+            return Ok(held);
+        }
+        let archive = self.archive().await?;
+        self.read(archive, move |archive| archive.block_timestamp(number.0))
+            .await
+    }
 }
 
 #[cfg(test)]

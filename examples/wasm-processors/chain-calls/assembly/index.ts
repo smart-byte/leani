@@ -38,7 +38,7 @@ class ChainCalls extends Processor {
     // History also sends the ends of the ranges it reads, and the head
     // every block.
     if (!endsPeriod(every(params), block.number)) return;
-    const outcomes = store.chainCalls(block, calls(params));
+    const outcomes = store.chainCalls(calls(params), block.number);
     const owners = holders(params);
     const balances = Json.array();
     for (let index = 0; index < owners.length; index++) {

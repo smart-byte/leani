@@ -457,7 +457,7 @@ impl Processor for WasmProcessor {
                     .map_err(|error| ProcessorError::DeltaPayload(error.to_string()))?;
             let calls = host::Calls {
                 engine: self.engine(delta.chain_id.0)?.clone(),
-                block: delta.block.hash,
+                block: delta.block,
                 header: rlp.map(header_of),
                 header_required: self.inner.projection.requires_header(),
             };

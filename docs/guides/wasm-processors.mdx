@@ -451,7 +451,7 @@ and chosen slots after every block, in Rust and TypeScript.
 
 **Contract calls.** On the same node, `reduce` runs a contract's view
 functions on the state after a block, as `eth_call` would at that block:
-`chain_call(block, call)` for one call, `chain_calls(block, calls)` for calls
+`chain_call(call, block)` for one call, `chain_calls(calls, block)` for calls
 that do not depend on each other, which the node runs side by side and
 answers in their order. A call names the contract, the caller the contract
 sees, and its input, which `Signature::encode_call` builds from a Solidity
@@ -463,12 +463,15 @@ read does, as a chain state read's failure does. The node runs the same
 engine a [native processor's `ChainCalls`](/docs/guides/contract-calls/#call-any-contract-on-an-archive-node)
 does, with its limits and its memory of the keys a call read last time.
 
-`block` is the block being reduced, as `reduce` receives it, or an earlier
-one with its own number, hash, and timestamp. A call at the block being
-reduced also reads that block's base fee, fee recipient, and other header
-fields when the manifest requires `header`. A source that sends no complete
-header, such as Xatu, then fails the block if a call reads one of them.
-Without `header`, and at an earlier block, such a call fails.
+`block` is a block number: the block being reduced or an earlier one, such
+as `block.number - 1` for the state a block's transactions started from.
+An earlier block runs at the hash and timestamp the chain's state holds
+for it; a block whose timestamp the node does not hold fails the reduce.
+A call at the block being reduced also reads that block's base fee, fee
+recipient, and other header fields when the manifest requires `header`. A
+source that sends no complete header, such as Xatu, then fails the block
+if a call reads one of them. Without `header`, and at an earlier block,
+such a call fails.
 
 A processor that calls after some blocks only declares it, so history
 skips the rest: `sample_every(n)` in the manifest takes the last block of

@@ -5,7 +5,7 @@
 // big-endian bytes. The manifest is JSON.
 
 import { Json, Jsonable } from "./json";
-import { Reader, Writer } from "./postcard";
+import { Reader } from "./postcard";
 import { U256 } from "./u256";
 
 /** The ABI version a manifest declares. */
@@ -213,10 +213,6 @@ export class BlockRef {
     block.parentHash = input.raw(32);
     block.timestamp = input.uint();
     return block;
-  }
-
-  write(output: Writer): void {
-    output.uint(this.chainId).uint(this.number).raw(this.hash).raw(this.parentHash).uint(this.timestamp);
   }
 }
 

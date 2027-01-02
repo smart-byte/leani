@@ -150,6 +150,13 @@ async fn reducers_read_the_archive_as_chain_state() {
     );
     assert_eq!(
         chain
+            .block_timestamp(leani_primitives::BlockNumber(5))
+            .await
+            .expect("timestamp"),
+        Some(5)
+    );
+    assert_eq!(
+        chain
             .storage(account, [0; 32], leani_primitives::BlockNumber(5))
             .await
             .expect("slot"),
@@ -583,6 +590,19 @@ async fn a_block_past_the_archive_is_read_from_proven_state() {
     };
     let (hash, ()) = tokio::join!(chain.block_hash(past), build);
     assert_eq!(hash.expect("hash"), Some(retained.block.hash));
+    assert_eq!(
+        chain.block_timestamp(past).await.expect("timestamp"),
+        Some(retained.block.timestamp)
+    );
+    let untimed = chain
+        .block_timestamp(leani_primitives::BlockNumber(11))
+        .await
+        .expect_err("not retained");
+    assert!(
+        matches!(&untimed, leani_processor_api::ProcessorError::Unavailable(why)
+            if why.contains("block_not_retained")),
+        "{untimed}"
+    );
 
     // The node retains no block 11, so nothing proves its state.
     let unproven = chain

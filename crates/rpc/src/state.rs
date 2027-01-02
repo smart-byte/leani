@@ -810,6 +810,22 @@ impl ProvenState {
         Ok(block.map(|(block, _)| block.hash))
     }
 
+    /// The timestamp of retained block `number`, `None` for a block the
+    /// store does not hold.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error as text.
+    pub async fn block_timestamp(&self, number: BlockNumber) -> Result<Option<u64>, String> {
+        let block = self
+            .state
+            .store
+            .canonical_block(self.state.config.chain_id, number)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(block.map(|(block, _)| block.timestamp))
+    }
+
     async fn proven(
         &self,
         address: AlloyAddress,

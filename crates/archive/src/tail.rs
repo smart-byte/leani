@@ -46,9 +46,9 @@ struct Written {
     head: (u64, B256),
     /// The files written, oldest first.
     files: Vec<(ManifestFile, Arc<EraFile>)>,
-    /// The blocks since the last write and their hashes, oldest first,
-    /// without a gap up to the head.
-    recent: Vec<(u64, B256)>,
+    /// The blocks since the last write, their hashes and timestamps, oldest
+    /// first, without a gap up to the head.
+    recent: Vec<(u64, B256, u64)>,
     /// What those blocks change, by account and value, oldest first: one
     /// lookup a read, however many blocks there are.
     changes: HashMap<(Address, Field), Vec<Change>>,
@@ -62,6 +62,7 @@ struct Written {
 struct Recent {
     number: u64,
     hash: B256,
+    timestamp: u64,
     changes: HashMap<(Address, Field), Vec<(u64, ChangeValue)>>,
 }
 
@@ -198,7 +199,9 @@ impl Tail {
         let pushed = run.push(block).map_err(ArchiveError::from).and_then(|()| {
             let mut written = self.read.write().unwrap_or_else(PoisonError::into_inner);
             written.head = (block.number, recent.hash);
-            written.recent.push((recent.number, recent.hash));
+            written
+                .recent
+                .push((recent.number, recent.hash, recent.timestamp));
             for (key, changes) in recent.changes {
                 let changes = changes.into_iter().map(|(index, value)| Change {
                     block: recent.number,
@@ -491,7 +494,7 @@ impl Tail {
         let written = self.written();
         let covered = written.head.0.min(published.head());
         if covered > continued.last_block {
-            let ours = written.hash(covered, &self.cache)?;
+            let ours = written.header(covered, &self.cache)?.map(|(hash, _)| hash);
             if ours.is_none() || theirs(covered)? != ours {
                 return Err(ArchiveError::Invalid(format!(
                     "the release holds block {covered} under another hash than the tail"
@@ -612,11 +615,27 @@ impl Tail {
         number: u64,
         corpus_head: u64,
     ) -> Result<Option<B256>, ArchiveError> {
+        Ok(self.header(number, corpus_head)?.map(|(hash, _)| hash))
+    }
+
+    /// The timestamp of block `number`, as [`Self::block_hash`] answers
+    /// its hash.
+    pub(crate) fn block_timestamp(
+        &self,
+        number: u64,
+        corpus_head: u64,
+    ) -> Result<Option<u64>, ArchiveError> {
+        Ok(self
+            .header(number, corpus_head)?
+            .map(|(_, timestamp)| timestamp))
+    }
+
+    fn header(&self, number: u64, corpus_head: u64) -> Result<Option<(B256, u64)>, ArchiveError> {
         let written = self.written();
         if written.held_from() > corpus_head + 1 {
             return Ok(None);
         }
-        written.hash(number, &self.cache)
+        written.header(number, &self.cache)
     }
 
     fn written(&self) -> std::sync::RwLockReadGuard<'_, Written> {
@@ -663,7 +682,7 @@ impl Tail {
         }
         if let Some((last, _)) = files.last() {
             let last_block = last.last_block;
-            written.recent.retain(|(number, _)| *number > last_block);
+            written.recent.retain(|(number, ..)| *number > last_block);
             if written.recent.is_empty() {
                 written.changes = HashMap::new();
                 written.head = (last.last_block, last.last_hash);
@@ -687,7 +706,7 @@ impl Written {
         let mut next = self
             .recent
             .first()
-            .map_or(self.head.0 + 1, |(number, _)| *number);
+            .map_or(self.head.0 + 1, |(number, ..)| *number);
         for (listed, _) in self.files.iter().rev().chain(self.retired.iter().rev()) {
             if listed.last_block + 1 != next {
                 return next;
@@ -697,10 +716,17 @@ impl Written {
         next
     }
 
-    /// The hash of block `number`, `None` for one the tail does not hold.
-    fn hash(&self, number: u64, cache: &RecordCache) -> Result<Option<B256>, ArchiveError> {
-        if let Some((_, hash)) = self.recent.iter().find(|(recent, _)| *recent == number) {
-            return Ok(Some(*hash));
+    /// The hash and timestamp of block `number`, `None` for one the tail
+    /// does not hold.
+    fn header(
+        &self,
+        number: u64,
+        cache: &RecordCache,
+    ) -> Result<Option<(B256, u64)>, ArchiveError> {
+        if let Some((_, hash, timestamp)) =
+            self.recent.iter().find(|(recent, ..)| *recent == number)
+        {
+            return Ok(Some((*hash, *timestamp)));
         }
         let Some((_, era)) = self
             .files
@@ -712,7 +738,7 @@ impl Written {
         };
         Ok(era
             .header(number, cache)?
-            .map(|(hash, _, _)| B256::from(hash.0)))
+            .map(|(hash, timestamp, _)| (B256::from(hash.0), timestamp)))
     }
 }
 
@@ -790,6 +816,7 @@ impl Recent {
         Ok(Self {
             number: block.number,
             hash: B256::from(block.hash.0),
+            timestamp: block.timestamp,
             changes,
         })
     }

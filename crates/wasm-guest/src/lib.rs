@@ -340,19 +340,21 @@ impl Store {
         host::chain(ChainRead::BlockHash, number, &[0; 20], &[0; 32]).map(|hash| array(&hash))
     }
 
-    /// Run `call` on the chain's state after `block`, as `eth_call` would
-    /// at that block, on a node with an archive. `block` is the block
-    /// being reduced or an earlier one, with its own hash and timestamp. A
-    /// call at the block being reduced also reads that block's base fee
-    /// and other header fields when the manifest requires
-    /// [`Capability::Header`]. A revert is an answer; state the node
-    /// cannot read fails the block, as [`Self::chain_account`] does.
+    /// Run `call` on the chain's state after block `block`, as `eth_call`
+    /// would at that block, on a node with an archive. `block` is the
+    /// block being reduced or an earlier one, which runs at the hash and
+    /// timestamp the chain's state holds for it. A call at the block being
+    /// reduced also reads that block's base fee and other header fields
+    /// when the manifest requires [`Capability::Header`]. A revert is an
+    /// answer; state the node cannot read fails the block, as
+    /// [`Self::chain_account`] does, and so does an earlier block whose
+    /// timestamp the node does not hold.
     ///
     /// # Errors
     ///
     /// Returns an error when the host's answer does not decode.
-    pub fn chain_call(&mut self, block: &BlockRef, call: &ChainCall) -> Result<CallOutcome, Error> {
-        self.chain_calls(block, std::slice::from_ref(call))?
+    pub fn chain_call(&mut self, call: &ChainCall, block: u64) -> Result<CallOutcome, Error> {
+        self.chain_calls(std::slice::from_ref(call), block)?
             .pop()
             .ok_or_else(|| Error::new("the host answered no call"))
     }
@@ -365,11 +367,11 @@ impl Store {
     /// As [`Self::chain_call`].
     pub fn chain_calls(
         &mut self,
-        block: &BlockRef,
         calls: &[ChainCall],
+        block: u64,
     ) -> Result<Vec<CallOutcome>, Error> {
         let request = postcard::to_allocvec(&CallRequest {
-            block: *block,
+            block,
             calls: calls.to_vec(),
         })?;
         postcard::from_bytes(&host::call(&request)).map_err(Error::from)

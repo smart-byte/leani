@@ -140,7 +140,7 @@ pub(crate) fn runs_calls(module: &Module) -> bool {
 pub(crate) struct Calls {
     pub(crate) engine: ChainCalls,
     /// The block being reduced.
-    pub(crate) block: BlockHash,
+    pub(crate) block: BlockRef,
     /// That block's header with its canonical bytes, whose fields a call at
     /// the block reads, where the manifest requires it and the source sent
     /// them.
@@ -575,14 +575,34 @@ async fn run_calls(
     let Some(calls) = &state.calls else {
         return Err(guest_error("reduce", "the host holds no call engine"));
     };
-    let block = BlockRef {
-        number: BlockNumber(request.block.number),
-        hash: BlockHash::new(request.block.hash),
-        parent_hash: BlockHash::new(request.block.parent_hash),
-        timestamp: request.block.timestamp,
+    let number = BlockNumber(request.block);
+    let (block, header) = if number == calls.block.number {
+        (calls.block, calls.header.as_ref())
+    } else {
+        // An earlier block, as the chain's state holds it. The state
+        // refuses one above the block being reduced.
+        let missing = |what: &str| {
+            ProcessorError::Input(format!("the chain state holds no {what} of block {number}"))
+        };
+        // The time first: a state that may come to hold the block fails its
+        // read, where a hash it lacks is none.
+        let timestamp = chain
+            .block_timestamp(number)
+            .await?
+            .ok_or_else(|| missing("timestamp"))?;
+        let earlier = BlockRef {
+            number,
+            hash: chain
+                .block_hash(number)
+                .await?
+                .ok_or_else(|| missing("hash"))?,
+            // No call reads it.
+            parent_hash: BlockHash::ZERO,
+            timestamp,
+        };
+        (earlier, None)
     };
-    let header = calls.header.as_ref().filter(|_| block.hash == calls.block);
-    let projected = block.hash == calls.block && calls.header_required && header.is_none();
+    let projected = number == calls.block.number && calls.header_required && header.is_none();
     let asked = request.calls.into_iter().map(evm_call).collect::<Vec<_>>();
     let unencoded = |error: postcard::Error| ProcessorError::State(error.to_string());
     let limit = state.limits.value_bytes;
@@ -600,8 +620,7 @@ async fn run_calls(
                 // A source that sends the whole header has another answer.
                 Err(error @ CallError::Unknown(_)) if projected => {
                     return Err(ProcessorError::Input(format!(
-                        "the source sent block {}'s header without its bytes: {error}",
-                        block.number.0
+                        "the source sent block {number}'s header without its bytes: {error}"
                     )));
                 }
                 Err(error) => CallOutcome::Failed(error.to_string()),
@@ -904,9 +923,9 @@ fn linker() -> Linker<HostState> {
                     wasmi::Error::new(format!("the call request does not decode: {error}"))
                 })?;
                 let state = caller.data_mut();
-                state.chain_calls = state
-                    .chain_calls
-                    .saturating_add(u64::try_from(request.calls.len()).unwrap_or(u64::MAX));
+                // A request without calls still reads the block it names.
+                let calls = u64::try_from(request.calls.len()).unwrap_or(u64::MAX);
+                state.chain_calls = state.chain_calls.saturating_add(calls.max(1));
                 if state.chain_calls > state.limits.chain_calls {
                     return Err(wasmi::Error::new(format!(
                         "a block may run at most {} contract calls",

@@ -181,6 +181,11 @@ impl ChainState for Preload {
         let _slot = self.admit().await?;
         self.chain.block_hash(block).await
     }
+
+    async fn block_timestamp(&self, block: BlockNumber) -> Result<Option<u64>, ProcessorError> {
+        let _slot = self.admit().await?;
+        self.chain.block_timestamp(block).await
+    }
 }
 
 #[cfg(test)]

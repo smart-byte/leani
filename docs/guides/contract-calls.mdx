@@ -106,6 +106,10 @@ account, slot and block hash the call reads loads from the archive in
 rounds, a round's keys at once. A repeated call first loads the accounts
 and slots it read last time. It checks code against the account's code
 hash before caching it and looks up block hashes for this execution.
+To call at an earlier block, such as the one before a log's, build its
+`BlockRef` from the state's `block_hash(number)` and
+`block_timestamp(number)`; a provider that does not hold the block's time
+answers `None`.
 Implement `Processor::reads_chain_state` to return `true` so the node
 rejects a missing archive when it loads the processor. Before committing,
 the store checks the reduced block's hash against the chain state

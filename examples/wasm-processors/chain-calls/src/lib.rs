@@ -112,7 +112,7 @@ impl Processor for ChainCalls {
         }
         let uint = Signature::parse("returns(uint256)")?;
         let mut amounts = store
-            .chain_calls(block, &params.calls()?)?
+            .chain_calls(&params.calls()?, block.number)?
             .into_iter()
             .map(|outcome| match outcome {
                 CallOutcome::Returned(output) => uint.decode_arguments(&output)?[0].as_uint(),

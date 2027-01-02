@@ -421,7 +421,7 @@ pub struct ChainCall {
 /// the chain's state after `block`, each on its own.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CallRequest {
-    pub block: BlockRef,
+    pub block: u64,
     pub calls: Vec<ChainCall>,
 }
 

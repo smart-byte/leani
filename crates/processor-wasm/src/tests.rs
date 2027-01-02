@@ -815,12 +815,13 @@ async fn chain_state_reads_through_the_import_stop_at_the_reduced_block() {
 const CALL_BLOCK: u64 = 20_000_005;
 const CALL_TIMESTAMP: u64 = 1_717_000_000;
 /// Returns 42 as a word, reverts with it, returns the block's base fee,
-/// returns the first argument of the call, and returns 8 KiB; no state of
-/// the last can be read.
+/// returns the first argument of the call, returns the block's timestamp,
+/// and returns 8 KiB; no state of the last can be read.
 const RETURNS: [u8; 20] = [0xc1; 20];
 const REVERTS: [u8; 20] = [0xc2; 20];
 const BASE_FEE: [u8; 20] = [0xc3; 20];
 const ECHO: [u8; 20] = [0xc4; 20];
+const TIMESTAMP: [u8; 20] = [0xc5; 20];
 const LARGE: [u8; 20] = [0xc6; 20];
 const UNREADABLE: [u8; 20] = [0xc7; 20];
 
@@ -839,7 +840,8 @@ fn call_header() -> alloy_consensus::Header {
 }
 
 /// `MemoryChainState` with the contracts, whose block `CALL_BLOCK` is the
-/// one `call_header` hashes to.
+/// one `call_header` hashes to. It knows the time of the block before it,
+/// and comes to hold the one three before it later.
 #[derive(Debug, Default)]
 struct CallChain(leani_testkit::MemoryChainState);
 
@@ -873,7 +875,17 @@ impl leani_processor_api::ChainState for CallChain {
         if number.0 == CALL_BLOCK {
             return Ok(Some(BlockHash::new(call_header().hash_slow().0)));
         }
+        if number.0 == CALL_BLOCK - 3 {
+            return Ok(None);
+        }
         self.0.block_hash(number).await
+    }
+
+    async fn block_timestamp(&self, number: BlockNumber) -> Result<Option<u64>, ProcessorError> {
+        if number.0 == CALL_BLOCK - 3 {
+            return Err(ProcessorError::Unavailable("not held yet".to_owned()));
+        }
+        Ok((number.0 == CALL_BLOCK - 1).then_some(CALL_TIMESTAMP - 12))
     }
 }
 
@@ -887,6 +899,11 @@ async fn call_store(directory: &tempfile::TempDir) -> SqliteStore {
     chain.0.code.insert(
         Address::new(BASE_FEE),
         vec![0x48, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3],
+    );
+    // TIMESTAMP in place of PUSH1 42.
+    chain.0.code.insert(
+        Address::new(TIMESTAMP),
+        vec![0x42, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3],
     );
     // PUSH2 8192, PUSH1 0, RETURN.
     chain.0.code.insert(
@@ -924,15 +941,9 @@ fn call_frame() -> BlockFrame {
     block
 }
 
-fn calls_at(block: &BlockFrame, to: &[[u8; 20]]) -> leani_wasm_guest::CallRequest {
+fn calls_at(block: u64, to: &[[u8; 20]]) -> leani_wasm_guest::CallRequest {
     leani_wasm_guest::CallRequest {
-        block: leani_wasm_guest::BlockRef {
-            chain_id: block.chain_id.0,
-            number: block.block.number.0,
-            hash: block.block.hash.0,
-            parent_hash: block.block.parent_hash.0,
-            timestamp: block.block.timestamp,
-        },
+        block,
         calls: to
             .iter()
             .map(|to| leani_wasm_guest::ChainCall {
@@ -1028,7 +1039,7 @@ async fn a_module_runs_contract_calls_in_reduce() {
 
     let block = call_frame();
     let calls = call_processor(
-        &calls_at(&block, &[RETURNS, REVERTS, BASE_FEE, RETURNS]),
+        &calls_at(CALL_BLOCK, &[RETURNS, REVERTS, BASE_FEE, RETURNS]),
         1,
         WasmLimits::default(),
     );
@@ -1055,7 +1066,7 @@ async fn a_module_runs_contract_calls_in_reduce() {
                 data: [&[0; 4][..], &word(value)].concat(),
             })
             .collect(),
-        ..calls_at(&block, &[])
+        ..calls_at(CALL_BLOCK, &[])
     };
     let calls = call_processor(&echoes, 1, WasmLimits::default());
     let directory = tempfile::tempdir().expect("directory");
@@ -1082,7 +1093,7 @@ async fn a_call_reads_header_fields_by_the_manifest_not_the_source() {
     bare.header = Material::Missing(MissingReason::NotRequested);
     let logs_only = asking_processor(
         &BLOCK_LOCAL.replace("header", "logs"),
-        &calls_at(&whole, &[BASE_FEE]),
+        &calls_at(CALL_BLOCK, &[BASE_FEE]),
         1,
         WasmLimits::default(),
     );
@@ -1108,7 +1119,7 @@ async fn a_call_reads_header_fields_by_the_manifest_not_the_source() {
     let reads = message(
         apply(
             &call_store(&directory).await,
-            &call_processor(&calls_at(&projected, &[BASE_FEE]), 1, WasmLimits::default()),
+            &call_processor(&calls_at(CALL_BLOCK, &[BASE_FEE]), 1, WasmLimits::default()),
             &projected,
         )
         .await,
@@ -1117,7 +1128,7 @@ async fn a_call_reads_header_fields_by_the_manifest_not_the_source() {
         reads.contains("base fee") && reads.contains("without its bytes"),
         "{reads}"
     );
-    let none = call_processor(&calls_at(&projected, &[RETURNS]), 1, WasmLimits::default());
+    let none = call_processor(&calls_at(CALL_BLOCK, &[RETURNS]), 1, WasmLimits::default());
     let directory = tempfile::tempdir().expect("directory");
     let store = call_store(&directory).await;
     apply(&store, &none, &projected).await.expect("apply");
@@ -1127,26 +1138,66 @@ async fn a_call_reads_header_fields_by_the_manifest_not_the_source() {
     );
 }
 
-/// A call at an earlier block runs on that block's number and timestamp
-/// alone: the host holds no header for it, so reading a header field is
-/// the call's answer, a failure.
+/// A call at an earlier block runs at the hash and time the chain state
+/// holds for that block. The host holds no header for it, so reading a
+/// header field is the call's answer, a failure. A block whose time the
+/// state does not hold, or one above the block being reduced, fails the
+/// reduce, and one the state may come to hold fails it with the state's own
+/// error.
 #[tokio::test]
-async fn a_call_below_the_reduced_block_reads_no_header() {
+async fn a_call_below_the_reduced_block_runs_at_that_blocks_time() {
     use leani_wasm_guest::CallOutcome;
 
     let block = call_frame();
-    let mut earlier = calls_at(&block, &[RETURNS, BASE_FEE]);
-    earlier.block.number = CALL_BLOCK - 1;
-    earlier.block.hash = [(CALL_BLOCK - 1).to_le_bytes()[0]; 32];
-    let calls = call_processor(&earlier, 1, WasmLimits::default());
-    let directory = tempfile::tempdir().expect("directory");
-    let store = call_store(&directory).await;
-    apply(&store, &calls, &block).await.expect("apply");
-    let answers = outcomes(&store, &calls).await;
-    assert_eq!(answers[0], CallOutcome::Returned(word(42).to_vec()));
+    let at = |number: u64| {
+        let block = &block;
+        async move {
+            let calls = call_processor(
+                &calls_at(number, &[RETURNS, TIMESTAMP, BASE_FEE]),
+                1,
+                WasmLimits::default(),
+            );
+            let directory = tempfile::tempdir().expect("directory");
+            let store = call_store(&directory).await;
+            match apply(&store, &calls, block).await {
+                Ok(()) => Ok(outcomes(&store, &calls).await),
+                Err(error) => Err(error),
+            }
+        }
+    };
+    let answers = at(CALL_BLOCK - 1).await.expect("the block before");
+    assert_eq!(
+        answers[..2],
+        [
+            CallOutcome::Returned(word(42).to_vec()),
+            CallOutcome::Returned(word(CALL_TIMESTAMP - 12).to_vec()),
+        ]
+    );
     assert!(
-        matches!(&answers[1], CallOutcome::Failed(reason) if reason.contains("base fee")),
+        matches!(&answers[2], CallOutcome::Failed(reason) if reason.contains("base fee")),
         "{answers:?}"
+    );
+    let reduced = at(CALL_BLOCK).await.expect("the reduced block");
+    assert_eq!(
+        reduced[1],
+        CallOutcome::Returned(word(CALL_TIMESTAMP).to_vec())
+    );
+    let untimed = at(CALL_BLOCK - 2)
+        .await
+        .expect_err("a block without a time");
+    assert!(
+        untimed.contains(&format!(
+            "the chain state holds no timestamp of block {}",
+            CALL_BLOCK - 2
+        )),
+        "{untimed}"
+    );
+    let later = at(CALL_BLOCK - 3).await.expect_err("a block to wait for");
+    assert!(later.contains("not held yet"), "{later}");
+    let above = at(CALL_BLOCK + 1).await.expect_err("a block above");
+    assert!(
+        above.contains("is above the block being reduced"),
+        "{above}"
     );
 }
 
@@ -1160,7 +1211,7 @@ async fn calls_are_bounded_and_fail_as_a_native_reducers() {
         chain_calls: 3,
         ..WasmLimits::default()
     };
-    let two = calls_at(&block, &[RETURNS, REVERTS]);
+    let two = calls_at(CALL_BLOCK, &[RETURNS, REVERTS]);
     let directory = tempfile::tempdir().expect("directory");
     let many = message(
         apply(
@@ -1174,9 +1225,23 @@ async fn calls_are_bounded_and_fail_as_a_native_reducers() {
         many.contains("a block may run at most 3 contract calls"),
         "{many}"
     );
+    // Each request reads the earlier block's hash and time.
+    let directory = tempfile::tempdir().expect("directory");
+    let empty = message(
+        apply(
+            &call_store(&directory).await,
+            &call_processor(&calls_at(CALL_BLOCK - 1, &[]), 4, limits),
+            &block,
+        )
+        .await,
+    );
+    assert!(
+        empty.contains("a block may run at most 3 contract calls"),
+        "{empty}"
+    );
     // The first sixteen calls return 128 KiB, so the one after them, which
     // would fail the reduce in its own way, never runs.
-    let large = calls_at(&block, &[&[LARGE; 16][..], &[UNREADABLE]].concat());
+    let large = calls_at(CALL_BLOCK, &[&[LARGE; 16][..], &[UNREADABLE]].concat());
     let narrow = WasmLimits {
         value_bytes: 64 << 10,
         ..WasmLimits::default()
@@ -1192,14 +1257,16 @@ async fn calls_are_bounded_and_fail_as_a_native_reducers() {
     );
     assert!(bytes.contains("more than the 65536-byte limit"), "{bytes}");
 
-    let mut other = calls_at(&block, &[RETURNS]);
-    other.block.hash = [1; 32];
+    // Without the header's bytes, whose own check would refuse the block.
+    let mut forked = frame(CALL_BLOCK, BlockHash::ZERO, Vec::new());
+    forked.finality = Finality::Finalized;
+    forked.block.hash = BlockHash::new([1; 32]);
     let directory = tempfile::tempdir().expect("directory");
     let fork = message(
         apply(
             &call_store(&directory).await,
-            &call_processor(&other, 1, WasmLimits::default()),
-            &block,
+            &call_processor(&calls_at(CALL_BLOCK, &[RETURNS]), 1, WasmLimits::default()),
+            &forked,
         )
         .await,
     );
@@ -1232,7 +1299,7 @@ async fn calls_are_bounded_and_fail_as_a_native_reducers() {
 async fn a_module_names_the_calls_to_warm_before_its_reduce() {
     let block = call_frame();
     let limits = WasmLimits::default();
-    let request = calls_at(&block, &[RETURNS]);
+    let request = calls_at(CALL_BLOCK, &[RETURNS]);
     let hints = postcard::to_allocvec(&request.calls).expect("hints");
     let escaped = hints.iter().fold(String::new(), |mut escaped, byte| {
         use std::fmt::Write as _;

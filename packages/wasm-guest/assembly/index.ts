@@ -220,22 +220,23 @@ export class Store {
   }
 
   /**
-   * Run `call` on the chain's state after `block`, as `eth_call` would at
-   * that block, on a node with an archive. `block` is the block being
-   * reduced or an earlier one, with its own hash and timestamp. A call at
-   * the block being reduced also reads that block's base fee and other
-   * header fields when the manifest requires `Capability.Header`. A revert
-   * is an answer; state the node cannot read fails the block, as
-   * `chainAccount` does.
+   * Run `call` on the chain's state after block `block`, as `eth_call`
+   * would at that block, on a node with an archive. `block` is the block
+   * being reduced or an earlier one, which runs at the hash and timestamp
+   * the chain's state holds for it. A call at the block being reduced also
+   * reads that block's base fee and other header fields when the manifest
+   * requires `Capability.Header`. A revert is an answer; state the node
+   * cannot read fails the block, as `chainAccount` does, and so does an
+   * earlier block whose timestamp the node does not hold.
    */
-  chainCall(block: BlockRef, call: ChainCall): CallOutcome {
-    return this.chainCalls(block, [call])[0];
+  chainCall(call: ChainCall, block: u64): CallOutcome {
+    return this.chainCalls([call], block)[0];
   }
 
   /** `chainCall` for calls that do not depend on each other: the node runs them side by side and answers in their order. */
-  chainCalls(block: BlockRef, calls: ChainCall[]): CallOutcome[] {
+  chainCalls(calls: ChainCall[], block: u64): CallOutcome[] {
     const request = new Writer();
-    block.write(request);
+    request.uint(block);
     writeCalls(request, calls);
     const answer = new Reader(ffi.call(request.finish()));
     const count = <i32>answer.uint();

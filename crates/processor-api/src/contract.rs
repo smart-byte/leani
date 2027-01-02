@@ -228,6 +228,19 @@ pub trait ChainState: std::fmt::Debug + Send + Sync {
     /// The hash of block `number`, `None` for a block the node does not
     /// hold.
     async fn block_hash(&self, number: BlockNumber) -> Result<Option<BlockHash>, ProcessorError>;
+
+    /// The timestamp of block `number` in Unix seconds, which with its
+    /// hash lets a reducer call a contract at an earlier block. `None`
+    /// when the provider does not hold the block's time, which a provider
+    /// that holds the block's hash may still lack.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`ProcessorError::Unavailable`] for a block the provider
+    /// may come to hold, and when the read itself fails.
+    async fn block_timestamp(&self, _number: BlockNumber) -> Result<Option<u64>, ProcessorError> {
+        Ok(None)
+    }
 }
 
 /// One provider request that reported missing input during a reduction.
@@ -241,6 +254,7 @@ enum Read {
     Storage(Address, [u8; 32], BlockNumber),
     Code(Address, BlockNumber),
     Hash(BlockNumber),
+    Timestamp(BlockNumber),
 }
 
 impl UnavailableChainRead {
@@ -255,6 +269,7 @@ impl UnavailableChainRead {
             }
             Read::Code(address, block) => chain.code(address, block).await.map(drop),
             Read::Hash(block) => chain.block_hash(block).await.map(drop),
+            Read::Timestamp(block) => chain.block_timestamp(block).await.map(drop),
         };
         matches!(result, Err(ProcessorError::Unavailable(_)))
     }
@@ -445,6 +460,14 @@ impl ChainState for ReducedBlockChainState {
             }
         }
         self.provider_hash(number).await
+    }
+
+    async fn block_timestamp(&self, number: BlockNumber) -> Result<Option<u64>, ProcessorError> {
+        self.check_read(number).await?;
+        self.chain
+            .block_timestamp(number)
+            .await
+            .inspect_err(|error| self.record(error, Read::Timestamp(number)))
     }
 }
 
