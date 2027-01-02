@@ -120,6 +120,10 @@ record, and documented RPC contracts.
   coverage counts those blocks and answers no hash for them. A wide sampling
   interval no longer fails with a budget error.
 - Threads that run Wasm modules no longer wait for each other to start one.
+- The reduce of a Wasm module that reads neither the chain's state nor the
+  store runs with its block's map, on several threads, and the store reads the
+  earlier values of all rows of a batch at once, where it read each row's when
+  it was written.
 - History maps and preloads the next batch while the one before it commits.
 - A finalized batch writes each entity once, with its last value, unless
   the processor's output has a window, and no longer looks through the

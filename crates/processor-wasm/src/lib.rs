@@ -24,7 +24,10 @@ pub mod scaffold;
 use std::{
     collections::HashMap,
     fmt,
-    sync::{Arc, Mutex, OnceLock, PoisonError},
+    sync::{
+        Arc, Mutex, OnceLock, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use async_trait::async_trait;
@@ -261,6 +264,9 @@ struct Inner {
     /// instance's life and made at its first block, which names the chain.
     calls: OnceLock<ChainCalls>,
     ahead: Mutex<Ahead>,
+    /// Whether a reduce run with its map read the store: later maps leave
+    /// theirs to its turn.
+    reads_store: AtomicBool,
 }
 
 /// What reduces run ahead of the reducer did, by the checksum of the delta
@@ -383,6 +389,7 @@ impl WasmProcessor {
                 limits,
                 calls: OnceLock::new(),
                 ahead: Mutex::default(),
+                reads_store: AtomicBool::new(false),
             }),
         })
     }
@@ -473,6 +480,21 @@ impl WasmProcessor {
         .await
     }
 
+    /// Run the reduce of `delta`, just mapped on this blocking thread, and
+    /// keep what it did for its turn. One that reads the chain's state waits
+    /// for [`Processor::preload_chain_state`], and what fails here the reducer
+    /// runs again.
+    fn reduce_ahead(&self, delta: &EncodedDelta) {
+        let inner = &self.inner;
+        if inner.module.reads_chain_state() || inner.reads_store.load(Ordering::Relaxed) {
+            return;
+        }
+        let run = self.run(delta, host::On::Nothing(&inner.reads_store));
+        if let Ok(reduced) = tokio::runtime::Handle::current().block_on(run) {
+            self.ahead().keep(delta, reduced);
+        }
+    }
+
     /// The instance's call engine, made at its first block of `chain_id`.
     fn engine(&self, chain_id: u64) -> Result<&ChainCalls, ProcessorError> {
         if let Some(engine) = self.inner.calls.get() {
@@ -543,38 +565,33 @@ impl Processor for WasmProcessor {
             block: inner.projection.project(block)?,
         })
         .map_err(|error| ProcessorError::DeltaPayload(error.to_string()))?;
+        let header = match &block.header {
+            // Some sources also send a header nobody asked for.
+            Material::Complete(header)
+                if inner.module.calls && inner.projection.requires_header() =>
+            {
+                header.rlp.clone()
+            }
+            _ => None,
+        };
+        let (chain, at) = (block.chain_id, block.block);
         // The interpreter is CPU-bound: run it on the blocking pool so
         // concurrent maps use several cores rather than one task's thread.
-        let task = Arc::clone(inner);
-        let payload = tokio::task::spawn_blocking(move || {
-            host::map(
-                &task.module,
-                &input,
-                &task.limits,
-                task.descriptor.instance.as_str(),
-            )
+        let task = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let inner = &task.inner;
+            let label = inner.descriptor.instance.as_str();
+            let mut payload = host::map(&inner.module, &input, &inner.limits, label)?;
+            if inner.module.calls {
+                payload = postcard::to_allocvec(&(payload, header))
+                    .map_err(|error| ProcessorError::DeltaPayload(error.to_string()))?;
+            }
+            let delta = EncodedDelta::new(&inner.descriptor, chain, at, payload);
+            task.reduce_ahead(&delta);
+            Ok(delta)
         })
         .await
-        .map_err(|error| guest_error("map", &error.to_string()))??;
-        let payload = if inner.module.calls {
-            // Some sources also send a header nobody asked for.
-            let header = match &block.header {
-                Material::Complete(header) if inner.projection.requires_header() => {
-                    header.rlp.as_deref()
-                }
-                _ => None,
-            };
-            postcard::to_allocvec(&(payload, header))
-                .map_err(|error| ProcessorError::DeltaPayload(error.to_string()))?
-        } else {
-            payload
-        };
-        Ok(EncodedDelta::new(
-            &inner.descriptor,
-            block.chain_id,
-            block.block,
-            payload,
-        ))
+        .map_err(|error| guest_error("map", &error.to_string()))?
     }
 
     async fn reduce(

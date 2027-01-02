@@ -13,7 +13,7 @@ use std::{
     future::Future,
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::Poll,
 };
@@ -205,6 +205,9 @@ pub(crate) enum On<'a> {
         state: &'a dyn ChainState,
         read: bool,
     },
+    /// Ahead of the store as [`Self::Chain`], for a module that reads no
+    /// chain state. Set by a read of the store.
+    Nothing(&'a AtomicBool),
 }
 
 impl On<'_> {
@@ -222,14 +225,17 @@ impl On<'_> {
                 *held = transaction.chain_state();
                 held.as_deref().ok_or_else(no_chain_state)
             }
+            Self::Nothing(_) => Err(no_chain_state()),
         }
     }
 
     fn store(&mut self) -> Result<&mut dyn ReducerTransaction, ProcessorError> {
         match self {
-            Self::Store(transaction) => Ok(&mut **transaction),
-            Self::Chain { .. } => Err(guest_error("reduce", "the store is not read ahead")),
+            Self::Store(transaction) => return Ok(&mut **transaction),
+            Self::Chain { .. } => {}
+            Self::Nothing(read) => read.store(true, Ordering::Relaxed),
         }
+        Err(guest_error("reduce", "the store is not read ahead"))
     }
 }
 
@@ -717,8 +723,10 @@ async fn serve(
             )
         }
         Request::Flush => {
-            on.store()?;
-            return Ok(0);
+            return match on {
+                On::Store(_) => Ok(0),
+                _ => Err(guest_error("reduce", "the writes are too large to keep")),
+            };
         }
     };
     Ok(match value {

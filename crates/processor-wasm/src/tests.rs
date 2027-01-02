@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering;
+
 use leani_primitives::{
     Address, BlockFrame, BlockHash, BlockNumber, ChainId, Completeness, Finality, HeaderEnvelope,
     Log, Material, MissingReason, ProcessorCursor, ReceiptEnvelope, TransactionHash,
@@ -1890,28 +1892,36 @@ async fn a_reduce_run_ahead_is_applied_when_its_block_comes() {
     assert_eq!(read_at(processor, later).await, word(42));
 }
 
-/// The entities a reduce that ran ahead writes are known before its block
-/// comes, and those of one that reads the store are not: that one runs when
-/// its block comes, on what the blocks before it left.
+/// The reduce of a module that reads no chain state runs with its block's
+/// map, so the entities it writes are known before the block's turn comes.
+/// Those of one that reads the store are not: it runs at its turn, on what the
+/// blocks before it left, and the maps of later blocks do not try again. They
+/// do after one that failed for another reason, such as writes too large to
+/// keep.
 #[tokio::test]
-async fn the_writes_of_a_reduce_run_ahead_are_known_until_it_is_applied() {
+async fn a_mapped_blocks_writes_are_known_until_they_are_applied() {
     let block = frame(5, BlockHash::ZERO, Vec::new());
     let put = "(drop (call $write (i32.const 0) (i32.const 0) (i32.const 1)
          (i32.const 1) (i32.const 2) (i32.const 131072) (i32.const 1)))";
     let read = "(drop (call $read (i32.const 0) (i32.const 0) (i32.const 1)
          (i32.const 1) (i32.const 2)))";
+    let large = "(loop $next (drop (call $write (i32.const 2) (i32.const 0) (i32.const 1)
+         (i32.const 1) (i32.const 2) (i32.const 0) (i32.const 1048576)))
+         (local.set $i (i32.add (local.get $i) (i32.const 1)))
+         (br_if $next (i32.lt_u (local.get $i) (i32.const 17))))";
     let limits = WasmLimits::default();
     // The collection is the manifest's first byte, the key the next two.
     let written = ("{".to_owned(), b"\"a".to_vec());
-    for (reduce, known) in [
-        (format!("{put} (i32.const 0)"), vec![written.clone()]),
-        (format!("{read} {put} (i32.const 0)"), Vec::new()),
+    for (reduce, known, reads) in [
+        (format!("{put} (i32.const 0)"), vec![written.clone()], false),
+        (format!("{read} {put} (i32.const 0)"), Vec::new(), true),
+        (format!("{large} {put} (i32.const 0)"), Vec::new(), false),
     ] {
         let processor = host_processor(ORDERED, OUTPUT_NOTHING, &reduce, limits);
         let delta = processor.map(&block).await.expect("map");
-        assert_eq!(processor.known_writes(&delta), []);
-        warm(&processor, &block, &Chain::default()).await;
         assert_eq!(processor.known_writes(&delta), known);
+        let reads_store = &processor.inner.reads_store;
+        assert_eq!(reads_store.load(Ordering::Relaxed), reads, "{reduce}");
         let directory = tempfile::tempdir().expect("directory");
         let store = open_store(&directory).await;
         apply(&store, &processor, &block).await.expect("apply");
