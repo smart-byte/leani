@@ -57,7 +57,7 @@ module ReleaseWorkflowPolicy
 
   READ_ONLY_ACCESS = %w[read none].freeze
   # Actions that build, restore caches, or install toolchains for builds.
-  BUILD_ACTIONS = %w[actions/cache docker/build-push-action oven-sh/setup-bun].freeze
+  BUILD_ACTIONS = %w[actions/cache docker/build-push-action oven-sh/setup-bun Swatinem/rust-cache].freeze
   ALLOWED_INSTALLS = /\bnpm install --global npm@\d+(?:\.\d+)*(?=\s|\z)/
   BUILD_COMMANDS = {
     "bun" => /(?<![\w.\/-])bun(?![\w.-])/,

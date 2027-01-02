@@ -9,12 +9,9 @@ on:
 permissions:
   contents: read
 
-# Fresh hosted runners do not benefit from incremental caches. Full debug
-# symbols for the workspace and its dependencies exceed Linux runner storage.
+# Fresh hosted runners do not benefit from incremental caches.
 env:
   CARGO_INCREMENTAL: "0"
-  CARGO_PROFILE_DEV_DEBUG: "0"
-  CARGO_PROFILE_TEST_DEBUG: "0"
 
 # Each main commit keeps its own run, which a release of that commit requires.
 concurrency:
@@ -36,11 +33,29 @@ jobs:
       - name: Format
         if: runner.os == 'Linux'
         run: cargo fmt --all --check
+      # Pull requests restore main's dependency build; only main saves it.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install cargo-nextest
+        run: |
+          sh scripts/install-cargo-nextest.sh "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      # Nextest runs every test binary at once; cargo test runs them in turn.
+      # It skips doctests, which cargo test runs on their own.
       - name: Test
-        run: cargo test --workspace --locked
+        run: |
+          cargo nextest run --workspace --locked --cargo-profile ci
+          cargo test --workspace --doc --locked --profile ci
       - name: Clippy
         if: runner.os == 'Linux'
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked --profile ci -- -D warnings
+      # The workspace build above made this binary; cargo run would build the
+      # node again with its own dependency features.
+      - name: Validate historical-only deployment config
+        if: runner.os == 'Linux'
+        run: target/ci/leani doctor --json --config deploy/container.toml
 
   wasm:
     name: Wasm processors
@@ -49,6 +64,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test
+          save-if: false
       - name: Match the prebuilt modules to their sources
         run: sh scripts/build-wasm-processors.sh --check
       - name: Lint the guest SDK and the example processors as Wasm
@@ -66,9 +85,9 @@ jobs:
           # Generated crates build outside the checkout, so with the default
           # toolchain; the pinned one already has the wasm32 target.
           rustup default "$(rustup show active-toolchain | cut -d ' ' -f 1)"
-          cargo test --locked -p leani-processor-wasm -- --ignored --skip wasm_versus_native
-          cargo test --locked -p leani --lib wasm_build -- --ignored
-          cargo test --locked -p leani --lib process::wasm_project -- --ignored
+          cargo test --locked --profile ci -p leani-processor-wasm -- --ignored --skip wasm_versus_native
+          cargo test --locked --profile ci -p leani --lib wasm_build -- --ignored
+          cargo test --locked --profile ci -p leani --lib process::wasm_project -- --ignored
 
   sdk:
     name: TypeScript SDK
@@ -122,8 +141,7 @@ jobs:
         run: python3 scripts/test-crate-packages.py
       - name: Validate dependency notice collection
         run: python3 scripts/test-third-party-licenses.py
-      - name: Validate historical-only deployment config
-        run: cargo run --locked -- doctor --json --config deploy/container.toml
+      # The Rust job validates deploy/container.toml with the node it builds.
       # container.yml builds and scans the image on the same pushes and PRs.
 
   dependencies:

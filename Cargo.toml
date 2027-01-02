@@ -204,6 +204,17 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# CI tests with optimized dependencies, where the suite spends most of its time:
+# they compile once per Cargo.lock, into CI's dependency cache. Its key does not
+# cover this file: rename `shared-key` in ci.yml when this profile changes. Debug
+# symbols of the workspace and its dependencies exceed Linux runner storage.
+[profile.ci]
+inherits = "dev"
+debug = false
+
+[profile.ci.package."*"]
+opt-level = 2
+
 [profile.release]
 codegen-units = 1
 lto = "thin"
@@ -212,4 +223,7 @@ strip = "symbols"
 # Wasmi's optimized dispatch relies on tail calls. Splitting it across
 # codegen units without LTO can overflow the host stack on Apple Silicon.
 [profile.release.package.wasmi]
+codegen-units = 1
+
+[profile.ci.package.wasmi]
 codegen-units = 1

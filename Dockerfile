@@ -4,15 +4,20 @@
 FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
 
 ARG LEANI_GIT_COMMIT=unknown
+# Pull requests pass `dev`: their images are only checked, never published, and
+# optimizing the whole program takes most of the build.
+ARG CARGO_PROFILE=release
 WORKDIR /source
 COPY . .
 ENV CARGO_INCREMENTAL=0
 ENV CARGO_PROFILE_RELEASE_STRIP=symbols
+ENV CARGO_PROFILE_DEV_DEBUG=0
 ENV LEANI_GIT_COMMIT=${LEANI_GIT_COMMIT}
 ENV RUSTFLAGS="--remap-path-prefix=/usr/local/cargo=/cargo"
 ENV CFLAGS="-ffile-prefix-map=/usr/local/cargo=/cargo"
 ENV CXXFLAGS="-ffile-prefix-map=/usr/local/cargo=/cargo"
-RUN cargo build --locked --release -p leani
+RUN cargo build --locked --profile "$CARGO_PROFILE" -p leani \
+    && install target/*/leani /usr/local/bin/leani
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 
@@ -28,7 +33,7 @@ RUN apt-get update \
     && useradd --uid 10001 --gid leani --no-create-home --shell /usr/sbin/nologin leani \
     && install --directory --owner leani --group leani /var/lib/leani /tmp/leani
 
-COPY --from=builder /source/target/release/leani /usr/local/bin/leani
+COPY --from=builder /usr/local/bin/leani /usr/local/bin/leani
 # THIRD_PARTY_LICENSES.txt is committed and verified against Cargo.lock in CI.
 COPY LICENSE THIRD_PARTY_LICENSES.txt /usr/share/licenses/leani/
 COPY deploy/container.toml /etc/leani/node.toml
