@@ -202,6 +202,8 @@ fn evm_call(call: ChainCall) -> Call {
         from: Address::new(call.from),
         to: Address::new(call.to),
         data: call.data.into(),
+        value: call.value,
+        ..Call::default()
     }
 }
 
@@ -681,7 +683,26 @@ async fn run_calls(
         (earlier, None)
     };
     let projected = number == calls.block.number && calls.header_required && header.is_none();
-    let asked = request.calls.into_iter().map(evm_call).collect::<Vec<_>>();
+    let overrides: std::sync::Arc<[leani_evm::AccountOverride]> = request
+        .overrides
+        .into_iter()
+        .map(|account| leani_evm::AccountOverride {
+            address: Address::new(account.address),
+            balance: account.balance,
+            nonce: account.nonce,
+            code: account.code.map(Into::into),
+            storage: account.storage,
+            clear_storage: account.clear_storage,
+        })
+        .collect();
+    let asked = request
+        .calls
+        .into_iter()
+        .map(|call| Call {
+            overrides: overrides.clone(),
+            ..evm_call(call)
+        })
+        .collect::<Vec<_>>();
     let unencoded = |error: postcard::Error| ProcessorError::State(error.to_string());
     let limit = state.limits.value_bytes;
     // The guest decodes a `Vec<CallOutcome>`: a length, then each outcome.

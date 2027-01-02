@@ -106,10 +106,23 @@ account, slot and block hash the call reads loads from the archive in
 rounds, a round's keys at once. A repeated call first loads the accounts
 and slots it read last time. It checks code against the account's code
 hash before caching it and looks up block hashes for this execution.
+A `Call` may carry a `value` and `overrides`, which set what the call sees
+in place of an account's balance, nonce, code or storage, as `eth_call`
+under a state override does; `..Call::default()` leaves both out.
 To call at an earlier block, such as the one before a log's, build its
 `BlockRef` from the state's `block_hash(number)` and
 `block_timestamp(number)`; a provider that does not hold the block's time
 answers `None`.
+
+The state's `changes(address, scope, blocks, limit)` lists what changed in
+an account over a range of blocks, from the archive's history of changes:
+the whole account, one storage slot, or with `ChangeScope::Owned` the
+slots of other contracts the archive attributes to it. A reducer finds the
+blocks a contract changed in that way, without reading the blocks between,
+and calls at each. The answer holds whole blocks within `limit`, and its
+`next` names the block to ask on from. The history ends at the archive's
+last release: a range past it fails with `ProcessorError::Unavailable`,
+and the node tries the block again.
 Implement `Processor::reads_chain_state` to return `true` so the node
 rejects a missing archive when it loads the processor. Before committing,
 the store checks the reduced block's hash against the chain state

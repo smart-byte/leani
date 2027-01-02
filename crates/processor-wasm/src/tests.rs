@@ -948,6 +948,11 @@ async fn call_store(directory: &tempfile::TempDir) -> SqliteStore {
         Address::new(LARGE),
         vec![0x61, 0x20, 0x00, 0x60, 0x00, 0xf3],
     );
+    // Slot 1, which no call reads but under an override of the code.
+    chain
+        .0
+        .storage
+        .insert((Address::new(ECHO), word(1)), word(100));
     // PUSH1 4, CALLDATALOAD in place of PUSH1 42.
     chain.0.code.insert(
         Address::new(ECHO),
@@ -985,11 +990,11 @@ fn calls_at(block: u64, to: &[[u8; 20]]) -> leani_wasm_guest::CallRequest {
         calls: to
             .iter()
             .map(|to| leani_wasm_guest::ChainCall {
-                from: [0; 20],
                 to: *to,
-                data: Vec::new(),
+                ..leani_wasm_guest::ChainCall::default()
             })
             .collect(),
+        overrides: Vec::new(),
     }
 }
 
@@ -1100,9 +1105,9 @@ async fn a_module_runs_contract_calls_in_reduce() {
     let echoes = leani_wasm_guest::CallRequest {
         calls: (0..40)
             .map(|value| leani_wasm_guest::ChainCall {
-                from: [0; 20],
                 to: ECHO,
                 data: [&[0; 4][..], &word(value)].concat(),
+                ..leani_wasm_guest::ChainCall::default()
             })
             .collect(),
         ..calls_at(CALL_BLOCK, &[])
@@ -1238,6 +1243,84 @@ async fn a_call_below_the_reduced_block_runs_at_that_blocks_time() {
     assert!(
         above.contains("is above the block being reduced"),
         "{above}"
+    );
+}
+
+/// A call sends its value and sees what the request's overrides set in
+/// place of the chain's state, as a native reducer's `Call` does; an
+/// override the engine refuses is the call's failure.
+#[tokio::test]
+async fn a_module_calls_under_overrides_with_a_value() {
+    use leani_wasm_guest::{AccountOverride, CallOutcome, ChainCall};
+
+    let block = call_frame();
+    let lens = [0xd0; 20];
+    let answers = |overrides: Vec<AccountOverride>| {
+        let block = &block;
+        async move {
+            let request = leani_wasm_guest::CallRequest {
+                block: CALL_BLOCK,
+                calls: vec![
+                    ChainCall {
+                        to: lens,
+                        value: word(3),
+                        ..ChainCall::default()
+                    },
+                    ChainCall {
+                        to: ECHO,
+                        data: [&[0; 4][..], &word(8)].concat(),
+                        ..ChainCall::default()
+                    },
+                ],
+                overrides,
+            };
+            let calls = call_processor(&request, 1, WasmLimits::default());
+            let directory = tempfile::tempdir().expect("directory");
+            let store = call_store(&directory).await;
+            apply(&store, &calls, block).await.expect("apply");
+            outcomes(&store, &calls).await
+        }
+    };
+    // SELFBALANCE in place of PUSH1 42, which holds the value sent, and the
+    // sum of slots 0 and 1 at the echo, whose slot 1 the chain holds.
+    let overrides = vec![
+        AccountOverride {
+            address: lens,
+            balance: Some(word(5)),
+            code: Some(vec![0x47, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]),
+            ..AccountOverride::default()
+        },
+        AccountOverride {
+            address: ECHO,
+            code: Some(vec![
+                0x60, 0x00, 0x54, 0x60, 0x01, 0x54, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00,
+                0xf3,
+            ]),
+            storage: vec![([0; 32], word(9))],
+            clear_storage: true,
+            ..AccountOverride::default()
+        },
+    ];
+    assert_eq!(
+        answers(overrides.clone()).await,
+        [
+            CallOutcome::Returned(word(8).to_vec()),
+            CallOutcome::Returned(word(9).to_vec()),
+        ]
+    );
+    assert_eq!(
+        answers(Vec::new()).await,
+        [
+            CallOutcome::Returned(Vec::new()),
+            CallOutcome::Returned(word(8).to_vec()),
+        ]
+    );
+    let twice = answers(vec![overrides[0].clone(), overrides[0].clone()]).await;
+    assert!(
+        twice
+            .iter()
+            .all(|outcome| matches!(outcome, CallOutcome::Failed(why) if why.contains("again"))),
+        "{twice:?}"
     );
 }
 
@@ -2503,6 +2586,7 @@ async fn the_chain_calls_example_calls_a_token_in_both_languages() {
                 "timestamp": CALL_TIMESTAMP,
                 "totalSupply": supply,
                 "balances": [{ "holder": hex(&holder), "balance": balance }],
+                "lens": Value::Null,
             }),
         )]
     };
@@ -2537,6 +2621,15 @@ async fn the_chain_calls_example_calls_a_token_in_both_languages() {
         assert!(warmed > 0, "the sampled block's calls are warmed");
         let (published, _) = run(params(2, &REVERTS)).await;
         assert_eq!(published, snapshot(Value::Null, Value::Null));
+        // The lens adds its input's first word to the chain id.
+        let mut with_lens = params(2, &ECHO);
+        with_lens["lens"] = json!({
+            "code": "0x600035460160005260206000f3",
+            "data": hex(&word(41)),
+        });
+        let (published, _) = run(with_lens).await;
+        assert_eq!(published[0].2["lens"], json!(hex(&word(42))));
+        assert_eq!(published[0].2["totalSupply"], json!("0"));
         let (published, warmed) = run(params(4, &ECHO)).await;
         assert_eq!((published, warmed), (Vec::new(), 0));
         let sampled =
@@ -2568,6 +2661,113 @@ fn typescript_example(name: &str) -> Vec<u8> {
             .join("assembly/index.ts"),
         &root.join("packages/wasm-guest/assembly"),
     )
+}
+
+/// The TypeScript SDK encodes arguments of every kind, an override and a
+/// change scope as the Rust SDK does.
+#[tokio::test]
+#[ignore = "builds with Node.js and the compiler the SDK pins"]
+async fn the_typescript_sdk_encodes_what_the_rust_sdk_does() {
+    use leani_wasm_guest::{
+        AccountOverride, ChangeScope, U256,
+        solidity::{Signature, Value as Argument},
+    };
+
+    const SIGNATURE: &str = "f(address,uint64,int24,bytes4,bool,bytes,string)";
+    let source = r#"
+import { AccountOverride, Block, BlockRef, Capability, ChangeScope, Json, Manifest, Processor, Reader, Some, Store, U256, Writer, hex, register } from "./leani";
+import { Signature, Value } from "./leani/solidity";
+export * from "./leani/exports";
+
+function repeated(byte: u8, length: i32): Uint8Array {
+  return new Uint8Array(length).fill(byte);
+}
+
+class Encoder extends Processor {
+  manifest(params: Json): Manifest {
+    return new Manifest("encoder").require(Capability.Header);
+  }
+
+  map(params: Json, block: Block, delta: Writer): void {}
+
+  reduce(params: Json, block: BlockRef, delta: Reader, store: Store): void {
+    const call = Signature.parse("SIGNATURE").encodeCall([
+      Value.ofAddress(repeated(0x11, 20)),
+      Value.ofUint(U256.fromU64(7)),
+      Value.ofInt(true, U256.fromU64(5)),
+      Value.ofBytes(repeated(0x22, 4)),
+      Value.ofBool(true),
+      Value.ofBytes(repeated(0x33, 33)),
+      Value.ofString("leani"),
+    ]);
+    const account = new AccountOverride(repeated(0x44, 20));
+    account.balance = repeated(1, 32);
+    account.nonce = new Some<u64>(300);
+    account.code = repeated(0x5b, 3);
+    account.clearStorage = true;
+    account.store(repeated(2, 32), repeated(3, 32)).store(repeated(4, 32), repeated(5, 32));
+    const overridden = new Writer();
+    account.write(overridden);
+    const scope = new Writer();
+    ChangeScope.owned().write(scope);
+    const encoded = Json.object()
+      .set("call", hex(call!))
+      .set("override", hex(overridden.finish()))
+      .set("scope", hex(scope.finish()));
+    store.upsert("encoded", "encoded", repeated(0, 1), encoded);
+  }
+}
+
+register(new Encoder());
+"#
+    .replace("SIGNATURE", SIGNATURE);
+    let root = tempfile::tempdir().expect("directory");
+    let entry = root.path().join("index.ts");
+    std::fs::write(&entry, source).expect("write");
+    let module = build_typescript(&entry, &repository().join("packages/wasm-guest/assembly"));
+    let processor = processor_with(&module, &json!({}), WasmLimits::default()).expect("processor");
+    let directory = tempfile::tempdir().expect("directory");
+    let store = open_store(&directory).await;
+    apply(&store, &processor, &frame(1, BlockHash::ZERO, Vec::new()))
+        .await
+        .expect("apply");
+
+    // The SDK's own hash exists only inside the host.
+    let mut call = alloy_primitives::keccak256(SIGNATURE)[..4].to_vec();
+    let arguments = Signature::parse(SIGNATURE)
+        .expect("signature")
+        .encode_arguments(&[
+            Argument::Address([0x11; 20]),
+            Argument::Uint(U256::from_u128(7)),
+            Argument::Int {
+                negative: true,
+                magnitude: U256::from_u128(5),
+            },
+            Argument::Bytes(vec![0x22; 4]),
+            Argument::Bool(true),
+            Argument::Bytes(vec![0x33; 33]),
+            Argument::String("leani".to_owned()),
+        ])
+        .expect("encodes");
+    call.extend(arguments);
+    let account = AccountOverride {
+        address: [0x44; 20],
+        balance: Some([1; 32]),
+        nonce: Some(300),
+        code: Some(vec![0x5b; 3]),
+        storage: vec![([2; 32], [3; 32]), ([4; 32], [5; 32])],
+        clear_storage: true,
+    };
+    let hex = |bytes: &[u8]| format!("0x{}", alloy_primitives::hex::encode(bytes));
+    let encoded = json!({
+        "call": hex(&call),
+        "override": hex(&postcard::to_allocvec(&account).expect("encodes")),
+        "scope": hex(&postcard::to_allocvec(&ChangeScope::Owned).expect("encodes")),
+    });
+    assert_eq!(
+        changes(&store, &processor).await,
+        [(1, "encoded".to_owned(), encoded)]
+    );
 }
 
 /// Apply `frames` with a Rust module and its TypeScript twin: both describe

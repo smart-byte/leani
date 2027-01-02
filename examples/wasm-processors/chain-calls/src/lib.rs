@@ -11,10 +11,16 @@
 //! ```json
 //! { "every": 7200, "token": "0x…", "holders": ["0x…"] }
 //! ```
+//!
+//! An optional `"lens": { "code": "0x…", "data": "0x…" }` also runs code
+//! of your own on each sampled block's state, at an address the chain
+//! holds no contract at, and publishes what it returns: one call that
+//! reads what would take many.
 
 use leani_wasm_guest::{
-    Address, Block, BlockRef, CallOutcome, Capability, ChainCall, Error, Manifest, Preload,
-    Processor, Sampling, Store, U256, export_preload, export_processor, hex, parse_hex,
+    AccountOverride, Address, Block, BlockRef, CallOutcome, Capability, ChainCall, Error, Manifest,
+    Preload, Processor, Sampling, Store, U256, export_preload, export_processor, hex, parse_hex,
+    parse_hex_bytes,
     solidity::{Signature, Value},
 };
 use serde::{Deserialize, Serialize};
@@ -27,6 +33,21 @@ pub struct Params {
     token: String,
     #[serde(default)]
     holders: Vec<String>,
+    lens: Option<Lens>,
+}
+
+/// Where the lens runs: the ASCII of `lens`, no contract's address.
+const LENS: Address = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x6c, 0x65, 0x6e, 0x73,
+];
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Lens {
+    /// The contract's runtime code, as hex.
+    code: String,
+    /// The call's input, as hex.
+    data: String,
 }
 
 impl Params {
@@ -49,9 +70,9 @@ impl Params {
     fn calls(&self) -> Result<Vec<ChainCall>, Error> {
         let to: Address = parse_hex(&self.token)?;
         let call = |data| ChainCall {
-            from: [0; 20],
             to,
             data,
+            ..ChainCall::default()
         };
         let balance_of = Signature::parse("balanceOf(address)")?;
         let mut calls = vec![call(Signature::parse("totalSupply()")?.selector().to_vec())];
@@ -63,6 +84,25 @@ impl Params {
         }
         Ok(calls)
     }
+
+    /// The call to the lens and the code it runs, when one is configured.
+    fn lens(&self) -> Result<Option<(ChainCall, AccountOverride)>, Error> {
+        let Some(lens) = &self.lens else {
+            return Ok(None);
+        };
+        Ok(Some((
+            ChainCall {
+                to: LENS,
+                data: parse_hex_bytes(&lens.data)?,
+                ..ChainCall::default()
+            },
+            AccountOverride {
+                address: LENS,
+                code: Some(parse_hex_bytes(&lens.code)?),
+                ..AccountOverride::default()
+            },
+        )))
+    }
 }
 
 #[derive(Serialize)]
@@ -73,6 +113,9 @@ struct Snapshot {
     /// `null` when the call reverted, failed, or returned no `uint256`.
     total_supply: Option<U256>,
     balances: Vec<Balance>,
+    /// What the lens returned, `null` without one or when it did not
+    /// return.
+    lens: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -91,6 +134,7 @@ impl Processor for ChainCalls {
         // An address that does not parse fails here, as the module loads,
         // not in every block.
         params.calls()?;
+        params.lens()?;
         let Sampling::Blocks(every) = params.sampling()?;
         Ok(Manifest::new("chain-calls")
             // A call reads the block's base fee and other header fields.
@@ -111,13 +155,23 @@ impl Processor for ChainCalls {
             return Ok(());
         }
         let uint = Signature::parse("returns(uint256)")?;
-        let mut amounts = store
-            .chain_calls(&params.calls()?, block.number)?
-            .into_iter()
-            .map(|outcome| match outcome {
-                CallOutcome::Returned(output) => uint.decode_arguments(&output)?[0].as_uint(),
-                CallOutcome::Reverted(_) | CallOutcome::Failed(_) => None,
-            });
+        let mut calls = params.calls()?;
+        let mut overrides = Vec::new();
+        let mut outcomes = if let Some((call, code)) = params.lens()? {
+            calls.push(call);
+            overrides.push(code);
+            store.chain_calls_under(&calls, block.number, &overrides)?
+        } else {
+            store.chain_calls(&calls, block.number)?
+        };
+        let lens = match (!overrides.is_empty()).then(|| outcomes.pop()).flatten() {
+            Some(CallOutcome::Returned(output)) => Some(hex(&output)),
+            _ => None,
+        };
+        let mut amounts = outcomes.into_iter().map(|outcome| match outcome {
+            CallOutcome::Returned(output) => uint.decode_arguments(&output)?[0].as_uint(),
+            CallOutcome::Reverted(_) | CallOutcome::Failed(_) => None,
+        });
         let total_supply = amounts.next().flatten();
         let balances = params
             .holders()?
@@ -137,6 +191,7 @@ impl Processor for ChainCalls {
                 timestamp: block.timestamp,
                 total_supply,
                 balances,
+                lens,
             },
         )
     }

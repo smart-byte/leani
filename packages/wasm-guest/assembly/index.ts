@@ -26,15 +26,15 @@
 // instantiates it afresh for every call, so `map` is a pure function of the
 // parameters and the block. A thrown error fails the call with its message.
 
-import { Block, BlockRef, CallOutcome, ChainCall, ChangeScope, Manifest, StateChanges } from "./abi";
+import { AccountOverride, Block, BlockRef, CallOutcome, ChainCall, ChangeScope, Manifest, StateChanges } from "./abi";
 import { text, utf8 } from "./bytes";
 import * as ffi from "./ffi";
 import { Json, Jsonable } from "./json";
 import { Reader, Writer } from "./postcard";
 import { U256 } from "./u256";
 
-export { ABI_VERSION, Block, BlockRef, CallKind, CallOutcome, Capability, ChainCall, ChangeKind, ChangeScope, Header, Log, Manifest, Receipt, Some, StateChange, StateChanges, Transaction, Withdrawal, endsPeriod } from "./abi";
-export { bigEndian32, bigEndian64, concat, equal, hex, indexOf, parseHex, text, utf8 } from "./bytes";
+export { ABI_VERSION, AccountOverride, Block, BlockRef, CallKind, CallOutcome, Capability, ChainCall, ChangeKind, ChangeScope, Header, Log, Manifest, Receipt, Some, StateChange, StateChanges, Transaction, Withdrawal, endsPeriod } from "./abi";
+export { bigEndian32, bigEndian64, concat, equal, hex, indexOf, parseHex, parseHexBytes, text, utf8 } from "./bytes";
 export { Json, JsonKind, Jsonable } from "./json";
 export { Reader, Writer } from "./postcard";
 export { U256 } from "./u256";
@@ -235,9 +235,22 @@ export class Store {
 
   /** `chainCall` for calls that do not depend on each other: the node runs them side by side and answers in their order. */
   chainCalls(calls: ChainCall[], block: u64): CallOutcome[] {
+    return this.chainCallsUnder(calls, block, []);
+  }
+
+  /**
+   * `chainCalls` under `overrides`: the calls see what each sets in place
+   * of an account's state, as `eth_call` under a state override does. Code
+   * at an address the chain holds no contract at lets one call read what
+   * would take many. An override the node cannot apply, such as code the
+   * EVM refuses or an account named twice, is each call's failure.
+   */
+  chainCallsUnder(calls: ChainCall[], block: u64, overrides: AccountOverride[]): CallOutcome[] {
     const request = new Writer();
     request.uint(block);
     writeCalls(request, calls);
+    request.uint(<u64>overrides.length);
+    for (let index = 0; index < overrides.length; index++) overrides[index].write(request);
     const answer = new Reader(ffi.call(request.finish()));
     const count = <i32>answer.uint();
     const outcomes = new Array<CallOutcome>(count);
@@ -294,7 +307,8 @@ export function writeCalls(output: Writer, calls: ChainCall[]): void {
   for (let index = 0; index < calls.length; index++) {
     const call = calls[index];
     if (call.from.length != 20 || call.to.length != 20) throw new Error("an address is 20 bytes");
-    output.raw(call.from).raw(call.to).bytes(call.data);
+    if (call.value.length != 32) throw new Error("a call's value is 32 bytes");
+    output.raw(call.from).raw(call.to).bytes(call.data).raw(call.value);
   }
 }
 

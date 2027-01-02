@@ -45,11 +45,11 @@ use serde::{Serialize, de::DeserializeOwned};
 
 pub use crate::{
     abi::{
-        ABI_VERSION, Address, Block, BlockRef, CallOutcome, CallRequest, Capability, ChainCall,
-        ChainRead, ChangeScope, Changed, ChangesRequest, Entries, Filter, Hash, Header, Log,
-        Manifest, MapInput, MinimumFinality, Receipt, ReduceInput, Reduction, Requirements,
-        Sampling, StateChange, StateChanges, TopicFilter, Transaction, Withdrawal, Word,
-        WriteOperation, hex, parse_hex,
+        ABI_VERSION, AccountOverride, Address, Block, BlockRef, CallOutcome, CallRequest,
+        Capability, ChainCall, ChainRead, ChangeScope, Changed, ChangesRequest, Entries, Filter,
+        Hash, Header, Log, Manifest, MapInput, MinimumFinality, Receipt, ReduceInput, Reduction,
+        Requirements, Sampling, StateChange, StateChanges, TopicFilter, Transaction, Withdrawal,
+        Word, WriteOperation, hex, parse_hex, parse_hex_bytes,
     },
     u256::U256,
 };
@@ -371,9 +371,29 @@ impl Store {
         calls: &[ChainCall],
         block: u64,
     ) -> Result<Vec<CallOutcome>, Error> {
+        self.chain_calls_under(calls, block, &[])
+    }
+
+    /// [`Self::chain_calls`] under `overrides`: the calls see what each
+    /// sets in place of an account's state, as `eth_call` under a state
+    /// override does. Code at an address the chain holds no contract at
+    /// lets one call read what would take many. An override the node
+    /// cannot apply, such as code the EVM refuses or an account named
+    /// twice, is each call's failure.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::chain_call`].
+    pub fn chain_calls_under(
+        &mut self,
+        calls: &[ChainCall],
+        block: u64,
+        overrides: &[AccountOverride],
+    ) -> Result<Vec<CallOutcome>, Error> {
         let request = postcard::to_allocvec(&CallRequest {
             block,
             calls: calls.to_vec(),
+            overrides: overrides.to_vec(),
         })?;
         postcard::from_bytes(&host::call(&request)).map_err(Error::from)
     }

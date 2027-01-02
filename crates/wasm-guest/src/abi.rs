@@ -415,14 +415,37 @@ pub struct ChainCall {
     pub from: Address,
     pub to: Address,
     pub data: Vec<u8>,
+    /// Big-endian wei the call sends, which `from` need not hold.
+    pub value: Word,
+}
+
+/// What a call sees in place of one account's state, as `eth_call` under
+/// a state override does. Each `None`, and each slot not named, leaves
+/// what the chain holds.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AccountOverride {
+    pub address: Address,
+    /// Big-endian wei.
+    pub balance: Option<Word>,
+    pub nonce: Option<u64>,
+    /// Code to run there, such as a contract the chain does not hold that
+    /// reads many others in one call.
+    pub code: Option<Vec<u8>>,
+    /// Slots with the values they read as, big-endian.
+    pub storage: Vec<(Hash, Word)>,
+    /// Whether every slot `storage` does not name reads zero instead of
+    /// the chain's value.
+    pub clear_storage: bool,
 }
 
 /// What the `leani.call` import takes, postcard encoded: calls to run on
-/// the chain's state after `block`, each on its own.
+/// the chain's state after `block`, each on its own, under `overrides`,
+/// which name an account once.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CallRequest {
     pub block: u64,
     pub calls: Vec<ChainCall>,
+    pub overrides: Vec<AccountOverride>,
 }
 
 /// A call's answer. Each is the same on every run, so a processor may
@@ -544,21 +567,36 @@ pub fn hex(bytes: &[u8]) -> String {
 ///
 /// Returns a message for a wrong length or a non-hex digit.
 pub fn parse_hex<const N: usize>(text: &str) -> Result<[u8; N], String> {
-    let digits = text.strip_prefix("0x").unwrap_or(text).as_bytes();
-    if digits.len() != N * 2 {
-        return Err(format!("`{text}` is not {N} bytes of hex"));
+    parse_hex_bytes(text)?
+        .try_into()
+        .map_err(|_| format!("`{text}` is not {N} bytes of hex"))
+}
+
+/// Decode hex of any whole number of bytes, with or without `0x`, such as
+/// a contract's code or a call's input.
+///
+/// # Errors
+///
+/// Returns a message for half a byte or a non-hex digit.
+pub fn parse_hex_bytes(text: &str) -> Result<Vec<u8>, String> {
+    let (pairs, half) = text
+        .strip_prefix("0x")
+        .unwrap_or(text)
+        .as_bytes()
+        .as_chunks::<2>();
+    if !half.is_empty() {
+        return Err(format!("`{text}` ends in half a byte of hex"));
     }
-    let mut bytes = [0_u8; N];
-    for (byte, pair) in bytes.iter_mut().zip(digits.as_chunks::<2>().0) {
-        let nibble = |digit: u8| {
-            char::from(digit)
-                .to_digit(16)
-                .and_then(|value| u8::try_from(value).ok())
-                .ok_or_else(|| format!("`{text}` contains a non-hex digit"))
-        };
-        *byte = nibble(pair[0])? << 4 | nibble(pair[1])?;
-    }
-    Ok(bytes)
+    let nibble = |digit: u8| {
+        char::from(digit)
+            .to_digit(16)
+            .and_then(|value| u8::try_from(value).ok())
+            .ok_or_else(|| format!("`{text}` contains a non-hex digit"))
+    };
+    pairs
+        .iter()
+        .map(|pair| Ok(nibble(pair[0])? << 4 | nibble(pair[1])?))
+        .collect()
 }
 
 mod hex_list {
@@ -634,5 +672,8 @@ mod tests {
         assert_eq!(parse_hex::<2>("0x0aFf"), Ok([0x0a, 0xff]));
         assert!(parse_hex::<2>("0x0a").is_err());
         assert!(parse_hex::<2>("0x0g00").is_err());
+        assert_eq!(parse_hex_bytes("0x0aFf01"), Ok(vec![0x0a, 0xff, 0x01]));
+        assert_eq!(parse_hex_bytes(""), Ok(Vec::new()));
+        assert!(parse_hex_bytes("0x0af").is_err());
     }
 }

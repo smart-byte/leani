@@ -72,6 +72,7 @@ impl ContractCallProcessor {
             data: settings.data.parse::<Bytes>().map_err(|error| {
                 ProcessorFactoryError::configuration(format!("settings.data: {error}"))
             })?,
+            ..Call::default()
         };
         let encoded_settings = serde_json::to_vec(settings)
             .map_err(|error| ProcessorFactoryError::configuration(error.to_string()))?;

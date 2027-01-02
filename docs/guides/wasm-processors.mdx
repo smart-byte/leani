@@ -463,6 +463,17 @@ read does, as a chain state read's failure does. The node runs the same
 engine a [native processor's `ChainCalls`](/docs/guides/contract-calls/#call-any-contract-on-an-archive-node)
 does, with its limits and its memory of the keys a call read last time.
 
+A call may send a `value`, which its caller need not hold, and
+`chain_calls_under(calls, block, overrides)` runs calls under a state
+override, as `eth_call` takes one: per account another balance, nonce or
+code, slots that read other values, or `clear_storage` for every other
+slot to read zero. Code at an address the chain holds no contract at turns
+many reads into one call: a contract of your own that reads a protocol's
+pools and returns their sum runs on every sampled block's state without
+ever being deployed. An override the node cannot apply, such as code the
+EVM refuses or an account named twice, is each call's failure. The
+`chain-calls` example takes such a contract as its optional `lens`.
+
 `block` is a block number: the block being reduced or an earlier one, such
 as `block.number - 1` for the state a block's transactions started from.
 An earlier block runs at the hash and timestamp the chain's state holds
@@ -485,8 +496,9 @@ To have the node read a block's state before its reduce, while it maps
 other blocks, name the calls `reduce` is likely to run: implement `Preload`
 and add `export_preload!` in Rust, or override `preload` and add
 `export * from "./leani/preload";` in TypeScript. It is a hint that changes
-no result. `examples/wasm-processors/chain-calls` publishes a token's total
-supply and holders' balances after every sampled block, in both languages.
+no result, and it warms calls as they run without overrides.
+`examples/wasm-processors/chain-calls` publishes a token's total supply and
+holders' balances after every sampled block, in both languages.
 
 **What changed.** On the same node, `chain_changes(address, scope, from, to,
 limit)` lists the changes of an account over a range of blocks from the

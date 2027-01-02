@@ -36,6 +36,12 @@ record, and documented RPC contracts.
   and run unchanged, and an instance added from a bundled template keeps its
   module and its data. `examples/wasm-processors/chain-calls` shows it in
   Rust and TypeScript.
+- A call a processor runs may send a value and run under a state override,
+  as `eth_call` does: `leani_evm::Call` gains `value` and `overrides`, and
+  a Wasm processor's `chain_calls_under` takes the overrides of its calls.
+  Code overridden at an address the chain holds no contract at runs a
+  contract of your own on historical state. The Wasm guest SDKs gain
+  `parse_hex_bytes` (`parseHexBytes`) for hex of any length.
 - A reducer lists what changed in an account over a range of blocks, from
   the archive's history of changes: `ChainState::changes` for a native
   processor, `chain_changes` for a Wasm one. It answers the blocks an
@@ -65,6 +71,9 @@ record, and documented RPC contracts.
   what is proven.
 - `state_proof_unavailable` errors say `"retryable": true` where peers or proof
   endpoints may prove the state a moment later.
+- **Breaking for Rust integrations.** `leani_evm::Call` has two more fields,
+  `value` and `overrides`. A native processor that builds one with a struct
+  literal adds `..Call::default()`.
 
 ### Fixed
 

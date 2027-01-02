@@ -97,6 +97,7 @@ impl ChainCallProcessor {
                             .data
                             .parse::<Bytes>()
                             .map_err(|error| failed(format!("{}: {error}", call.name)))?,
+                        ..Call::default()
                     },
                 ))
             })

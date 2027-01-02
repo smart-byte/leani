@@ -220,6 +220,8 @@ export class BlockRef {
 export class ChainCall {
   /** The caller the contract sees, 20 bytes: the zero address unless set. */
   from: Uint8Array = new Uint8Array(20);
+  /** Big-endian wei the call sends, 32 bytes, which `from` need not hold. */
+  value: Uint8Array = new Uint8Array(32);
 
   constructor(
     /** The contract, 20 bytes. */
@@ -227,6 +229,55 @@ export class ChainCall {
     /** The call's input: a function's selector and its arguments. */
     public data: Uint8Array,
   ) {}
+}
+
+/**
+ * What a call sees in place of one account's state, as `eth_call` under a
+ * state override does. Each `null`, and each slot not stored, leaves what
+ * the chain holds.
+ */
+export class AccountOverride {
+  /** Big-endian wei, 32 bytes. */
+  balance: Uint8Array | null = null;
+  nonce: Some<u64> | null = null;
+  /** Code to run there, such as a contract the chain does not hold that reads many others in one call. */
+  code: Uint8Array | null = null;
+  /** Whether every slot `store` did not name reads zero instead of the chain's value. */
+  clearStorage: bool = false;
+  private slots: Uint8Array[] = [];
+
+  constructor(
+    /** The account, 20 bytes. */
+    public address: Uint8Array,
+  ) {}
+
+  /** Make `slot` read as `value`, 32 bytes each, big-endian. */
+  store(slot: Uint8Array, value: Uint8Array): AccountOverride {
+    if (slot.length != 32 || value.length != 32) throw new Error("a slot and its value are 32 bytes each");
+    this.slots.push(slot);
+    this.slots.push(value);
+    return this;
+  }
+
+  write(output: Writer): void {
+    if (this.address.length != 20) throw new Error("an address is 20 bytes");
+    output.raw(this.address);
+    const balance = this.balance;
+    output.flag(balance != null);
+    if (balance != null) {
+      if (balance.length != 32) throw new Error("a balance is 32 bytes");
+      output.raw(balance);
+    }
+    const nonce = this.nonce;
+    output.flag(nonce != null);
+    if (nonce != null) output.uint(nonce.value);
+    const code = this.code;
+    output.flag(code != null);
+    if (code != null) output.bytes(code);
+    output.uint(<u64>(this.slots.length / 2));
+    for (let index = 0; index < this.slots.length; index++) output.raw(this.slots[index]);
+    output.flag(this.clearStorage);
+  }
 }
 
 export enum CallKind {

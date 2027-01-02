@@ -90,7 +90,193 @@ fn call(to: Address) -> Call {
         from: address(0xee),
         to,
         data: Bytes::new(),
+        ..Call::default()
     }
+}
+
+/// A call sees what its overrides set in place of the chain's state, as
+/// `eth_call` under a state override does, and carries its value; the
+/// same call without them still reads the chain's.
+#[tokio::test]
+async fn a_call_runs_under_its_overrides_and_carries_its_value() {
+    /// Returns `opcode`'s word.
+    fn returns(opcode: u8) -> Bytes {
+        Bytes::from(vec![opcode, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3])
+    }
+    let (reader, lens) = (address(0x11), address(0x77));
+    let mut chain = MemoryChainState::default();
+    chain.code.insert(reader, SLOT_READER.to_vec());
+    chain.storage.insert((reader, [0; 32]), word(7));
+    let block = BlockRef {
+        number: BlockNumber(20_000_000),
+        hash: BlockHash::new([0x00; 32]),
+        parent_hash: BlockHash::new([0xff; 32]),
+        timestamp: 1_700_000_000,
+    };
+    let calls = ChainCalls::new(1).expect("mainnet");
+    let under = |to: Address, account: AccountOverride| Call {
+        overrides: [account].into(),
+        ..call(to)
+    };
+    let answer = |call: Call| {
+        let (calls, chain) = (&calls, &chain);
+        async move {
+            let returned = calls.call(chain, &block, &call).await.expect("an answer");
+            U256::from_be_slice(&returned)
+        }
+    };
+
+    let slot = under(
+        reader,
+        AccountOverride {
+            address: reader,
+            storage: vec![([0; 32], word(9))],
+            ..AccountOverride::default()
+        },
+    );
+    assert_eq!(answer(slot.clone()).await, U256::from(9));
+    assert_eq!(answer(call(reader)).await, U256::from(7));
+    let cleared = under(
+        reader,
+        AccountOverride {
+            address: reader,
+            clear_storage: true,
+            ..AccountOverride::default()
+        },
+    );
+    assert_eq!(answer(cleared).await, U256::ZERO);
+    // SELFBALANCE, of code and a balance the chain does not hold.
+    let balance = under(
+        lens,
+        AccountOverride {
+            address: lens,
+            balance: Some(word(5)),
+            code: Some(returns(0x47)),
+            ..AccountOverride::default()
+        },
+    );
+    assert_eq!(answer(balance).await, U256::from(5));
+    // CALLVALUE.
+    let paid = Call {
+        value: word(3),
+        ..under(
+            lens,
+            AccountOverride {
+                address: lens,
+                code: Some(returns(0x34)),
+                ..AccountOverride::default()
+            },
+        )
+    };
+    assert_eq!(answer(paid).await, U256::from(3));
+
+    let both = calls
+        .call_batch(&chain, &block, None, &[slot, call(reader)])
+        .await
+        .expect("a batch");
+    assert_eq!(
+        both.into_iter()
+            .map(|returned| U256::from_be_slice(&returned.expect("an answer")))
+            .collect::<Vec<_>>(),
+        [U256::from(9), U256::from(7)]
+    );
+}
+
+/// Overrides the EVM cannot take fail the call: code that is no code, and an
+/// account or a slot named twice, of which one would win.
+#[tokio::test]
+async fn overrides_that_cannot_hold_fail_the_call() {
+    let calls = ChainCalls::new(1).expect("mainnet");
+    let chain = MemoryChainState::default();
+    for overrides in [
+        // An EIP-7702 delegation cut short.
+        vec![AccountOverride {
+            code: Some(Bytes::from_static(&[0xef, 0x01])),
+            ..AccountOverride::default()
+        }],
+        vec![AccountOverride::default(); 2],
+        vec![AccountOverride {
+            storage: vec![([0; 32], word(9)), ([0; 32], word(8))],
+            ..AccountOverride::default()
+        }],
+    ] {
+        let call = Call {
+            overrides: overrides.into(),
+            ..call(address(0x11))
+        };
+        let answer = calls.call(&chain, &HELD, &call).await;
+        assert!(matches!(answer, Err(CallError::Evm(_))), "{answer:?}");
+    }
+}
+
+/// An override that leaves an account without balance, nonce and code
+/// leaves it absent (EIP-161), and one that sets all three needs nothing of
+/// the state, which then may be unable to answer for the account.
+#[tokio::test]
+async fn an_override_decides_whether_an_account_exists() {
+    let (lens, other) = (address(0x77), address(0x88));
+    // EXTCODEHASH of `other`, as a word.
+    let code = [
+        &[0x73][..],
+        &other.0,
+        &[0x3f, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3],
+    ]
+    .concat();
+    let set = |address: Address, code: &[u8]| AccountOverride {
+        address,
+        balance: Some([0; 32]),
+        nonce: Some(0),
+        code: Some(Bytes::copy_from_slice(code)),
+        ..AccountOverride::default()
+    };
+    let calls = ChainCalls::new(1).expect("mainnet");
+    let watched = Watched {
+        unavailable: Some(other),
+        ..Watched::default()
+    };
+    let state = ContractState::new("evm", [address(0x11)], 1).expect("state");
+    let mut reducer = MemoryReducer::default();
+    apply(&state, &mut reducer, &frame(0, Vec::new())).await;
+    for (codeless, hash) in [(&[][..], B256::ZERO), (&[0x00][..], keccak256([0x00]))] {
+        let call = Call {
+            overrides: [set(lens, &code), set(other, codeless)].into(),
+            ..call(lens)
+        };
+        let chain = calls.call(&watched, &HELD, &call).await;
+        assert_eq!(chain, Ok(Bytes::copy_from_slice(hash.as_slice())));
+        let kept = state.call(&mut reducer, &HELD, &call).await;
+        assert_eq!(kept, Ok(Bytes::copy_from_slice(hash.as_slice())));
+    }
+}
+
+/// A call reads its overrides once, however many accounts they name: in
+/// time that grew with their square this would not end.
+#[tokio::test]
+async fn a_call_runs_under_very_many_overrides() {
+    let reader = address(0x11);
+    let mut chain = MemoryChainState::default();
+    chain.code.insert(reader, SLOT_READER.to_vec());
+    chain.storage.insert((reader, [0; 32]), word(7));
+    let call = Call {
+        overrides: (0..200_000_u32)
+            .map(|index| {
+                let mut named = [0xa0; 20];
+                named[16..].copy_from_slice(&index.to_be_bytes());
+                AccountOverride {
+                    address: Address::new(named),
+                    nonce: Some(1),
+                    ..AccountOverride::default()
+                }
+            })
+            .collect(),
+        ..call(reader)
+    };
+    let returned = ChainCalls::new(1)
+        .expect("mainnet")
+        .call(&chain, &HELD, &call)
+        .await
+        .expect("an answer");
+    assert_eq!(U256::from_be_slice(&returned), U256::from(7));
 }
 
 #[tokio::test]
