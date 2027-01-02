@@ -253,8 +253,8 @@ pub trait ChainState: std::fmt::Debug + Send + Sync {
 
     /// Estimate the total reads needed to warm a wide batch in this frame.
     /// This hint starts no reads and guarantees no capacity. A preloader
-    /// can raise its allowance up to its frame and group limits. Repeating
-    /// the same estimate does not add more capacity. Other views ignore it.
+    /// can raise its allowance up to its frame's limit. Repeating the same
+    /// estimate does not add more capacity. Other views ignore it.
     fn hint_preload_reads(&self, _reads: usize) {}
 
     /// `address`'s balance, nonce and code hash after block `block`.
@@ -677,14 +677,23 @@ pub trait Processor: Send + Sync {
     }
 
     /// Optionally warm the archive from a mapped historical frame before
-    /// reduction. The runtime can skip, cancel, repeat or run these calls
-    /// concurrently and out of order. Only processors declaring
-    /// [`Self::reads_chain_state`] are eligible.
+    /// reduction. `delta` is what [`Self::map`] returned for `frame`. The
+    /// runtime can skip, cancel, repeat or run these calls concurrently and
+    /// out of order. Only processors declaring [`Self::reads_chain_state`]
+    /// are eligible.
     ///
-    /// The view is bounded by the frame's height and a small read budget.
-    /// Treat every read as a hint. Never publish output or depend on a
-    /// result here. `reduce` must perform its usual reads and validation.
-    async fn preload_chain_state(&self, _frame: &BlockFrame, _state: &dyn ChainState) {}
+    /// The view is bounded by the frame's height and a read budget, which
+    /// [`ChainState::hint_preload_reads`] can raise. Treat every read as a
+    /// hint and never publish output here. `reduce` may use a result kept
+    /// from here once its own chain state holds the frame's block by hash:
+    /// without one it performs its usual reads.
+    async fn preload_chain_state(
+        &self,
+        _frame: &BlockFrame,
+        _delta: &EncodedDelta,
+        _state: &dyn ChainState,
+    ) {
+    }
 
     /// The entities `reduce` will write for `delta`, by collection and key,
     /// where the processor knows them already. A store may ask before it

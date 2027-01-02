@@ -263,36 +263,39 @@ struct Inner {
     ahead: Mutex<Ahead>,
 }
 
-/// What reduces run ahead of the reducer did, by block, each with the
-/// delta it ran on.
+/// What reduces run ahead of the reducer did, by the checksum of the delta
+/// each ran on.
 #[derive(Debug, Default)]
 struct Ahead {
-    reduced: HashMap<BlockHash, (EncodedDelta, host::Reduced)>,
+    reduced: HashMap<BlockHash, host::Reduced>,
     bytes: usize,
 }
 
 impl Ahead {
-    fn keep(&mut self, delta: EncodedDelta, reduced: host::Reduced) {
-        let bytes = delta.payload.len() + reduced.bytes();
+    fn keep(&mut self, delta: &EncodedDelta, reduced: host::Reduced) {
+        let bytes = reduced.bytes();
+        if bytes > AHEAD_BYTES {
+            return;
+        }
         if self.bytes + bytes > AHEAD_BYTES {
             *self = Self::default();
         }
         self.bytes += bytes;
-        if let Some((delta, reduced)) = self.reduced.insert(delta.block.hash, (delta, reduced)) {
-            self.bytes -= delta.payload.len() + reduced.bytes();
+        if let Some(replaced) = self.reduced.insert(delta.checksum, reduced) {
+            self.bytes -= replaced.bytes();
         }
     }
 
     fn take(&mut self, delta: &EncodedDelta) -> Option<host::Reduced> {
-        let (ran_on, reduced) = self.reduced.remove(&delta.block.hash)?;
-        self.bytes -= ran_on.payload.len() + reduced.bytes();
-        (ran_on == *delta).then_some(reduced)
+        let reduced = self.reduced.remove(&delta.checksum)?;
+        self.bytes -= reduced.bytes();
+        Some(reduced)
     }
 
     /// The entities the reduce of `delta` that ran ahead writes.
     fn entities(&self, delta: &EncodedDelta) -> Vec<(String, Vec<u8>)> {
-        let kept = self.reduced.get(&delta.block.hash);
-        kept.map_or_else(Vec::new, |(_, reduced)| reduced.entities())
+        let kept = self.reduced.get(&delta.checksum);
+        kept.map_or_else(Vec::new, host::Reduced::entities)
     }
 }
 
@@ -426,7 +429,6 @@ impl WasmProcessor {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Run the module's reduce of `delta`.
     async fn run(
         &self,
         delta: &EncodedDelta,
@@ -495,7 +497,12 @@ impl Processor for WasmProcessor {
         self.inner.module.reads_chain_state()
     }
 
-    async fn preload_chain_state(&self, frame: &BlockFrame, state: &dyn ChainState) {
+    async fn preload_chain_state(
+        &self,
+        frame: &BlockFrame,
+        delta: &EncodedDelta,
+        state: &dyn ChainState,
+    ) {
         let inner = &self.inner;
         // Whatever fails here, the reducer's own run reads on demand.
         if inner.module.preloads && inner.descriptor.mode == ReductionMode::OrderedState {
@@ -507,13 +514,19 @@ impl Processor for WasmProcessor {
         }
         // One reduce may read more than the calls of a frame.
         state.hint_preload_reads(usize::MAX);
-        let Ok(delta) = self.map(frame).await else {
+        let on = host::On::Chain { state, read: false };
+        let Ok(reduced) = self.run(delta, on).await else {
             return;
         };
-        let on = host::On::Chain { state, read: false };
-        if let Ok(reduced) = self.run(&delta, on).await {
-            self.ahead().keep(delta, reduced);
+        // It read by block number, and the store's own check may meet a
+        // newer release than the one this state answers from.
+        if reduced.read_ahead {
+            let held = state.block_hash(delta.block.number).await;
+            if held != Ok(Some(delta.block.hash)) {
+                return;
+            }
         }
+        self.ahead().keep(delta, reduced);
     }
 
     fn known_writes(&self, delta: &EncodedDelta) -> Vec<(String, Vec<u8>)> {
@@ -586,7 +599,7 @@ impl Processor for WasmProcessor {
             // chain holds this block when a reduce asked for its state, for
             // which it may wait on a header of its own.
             if reduced.read_ahead {
-                let _ = transaction.chain_state();
+                transaction.chain_state().ok_or_else(host::no_chain_state)?;
             }
             reduced
         } else {

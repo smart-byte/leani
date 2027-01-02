@@ -19,8 +19,7 @@
 
 use leani_wasm_guest::{
     AccountOverride, Address, Block, BlockRef, CallOutcome, Capability, ChainCall, Error, Manifest,
-    Preload, Processor, Sampling, Store, U256, export_preload, export_processor, hex, parse_hex,
-    parse_hex_bytes,
+    Processor, Sampling, Store, U256, export_processor, hex, parse_hex, parse_hex_bytes,
     solidity::{Signature, Value},
 };
 use serde::{Deserialize, Serialize};
@@ -197,15 +196,4 @@ impl Processor for ChainCalls {
     }
 }
 
-impl Preload for ChainCalls {
-    fn preload(params: &Params, block: &Block) -> Result<Vec<ChainCall>, Error> {
-        if params.sampling()?.ends_period(block.number) {
-            params.calls()
-        } else {
-            Ok(Vec::new())
-        }
-    }
-}
-
 export_processor!(ChainCalls);
-export_preload!(ChainCalls);

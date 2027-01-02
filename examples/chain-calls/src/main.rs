@@ -171,7 +171,12 @@ impl Processor for ChainCallProcessor {
         true
     }
 
-    async fn preload_chain_state(&self, frame: &BlockFrame, state: &dyn ChainState) {
+    async fn preload_chain_state(
+        &self,
+        frame: &BlockFrame,
+        _delta: &EncodedDelta,
+        state: &dyn ChainState,
+    ) {
         if self
             .sampling
             .ends_period(frame.block.number.0, frame.block.timestamp, None)

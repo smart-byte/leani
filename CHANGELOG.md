@@ -102,6 +102,10 @@ record, and documented RPC contracts.
   that leaves blocks out returns `true` from the new
   `HistorySource::leaves_blocks_out`: without it the runtime refuses such
   frames.
+- **Breaking for Rust integrations.** `Processor::preload_chain_state` also
+  takes the delta that `map` returned for the frame, so that a preload need
+  not map the frame again. A native processor that implements it adds the
+  parameter.
 - A walk over the archive's logs reads the headers of a file's blocks with
   one request, where it made one for every 256 blocks, each waiting for the
   one before it. Neighbouring units of changes come with one request of up to

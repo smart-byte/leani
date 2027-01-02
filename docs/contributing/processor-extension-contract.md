@@ -41,7 +41,9 @@ before opening existing data.
   For sparse history carry the omitted hashes through to the store in
   ascending block order, or count in `unlisted` the omitted blocks whose
   hashes the source does not know: coverage then answers no hash inside
-  them.
+  them. A source that leaves blocks out returns `true` from
+  `HistorySource::leaves_blocks_out`: the runtime asks any other for every
+  block.
 - Start with `StoreConfig::new(path)`. It defaults `chain_state` and
   `history_event_size` to `None`. Use `with_chain_state` to supply a state
   provider. For HTTP backfills set `history_event_size` to
@@ -189,16 +191,18 @@ pub trait Processor: Send + Sync {
 source material into a compact, versioned delta.
 
 Native processors that declare `reads_chain_state()` can implement
-`preload_chain_state(frame, state)` for reads they can predict from the
-frame. For example, a swap processor can take the recipient from the log
-and call `ChainCalls::preload` for its token balance. The historical mapper
-can run this step in parallel on a remote archive after mapping and before
+`preload_chain_state(frame, delta, state)` for reads they can predict from
+the frame, or from the delta `map` returned for it. For example, a swap
+processor can take the recipient from the log and call
+`ChainCalls::preload` for its token balance. The historical mapper can run
+this step in parallel on a remote archive after mapping and before
 acquiring the store writer. Local archives and live reductions skip it.
 
 Preloads may be skipped, repeated, cancelled or completed out of order.
-The supplied view refuses reads above the frame's height. The mapper keeps a window of mapped frames ahead of the
-reducer, up to 128 of a job: a frame's preload starts when it enters the
-window, and the frame leaves in block order once its preload ended. Each
+The supplied view refuses reads above the frame's height. The mapper keeps
+a window of mapped frames ahead of the reducer, up to 128 of a job: a
+frame's preload starts when it enters the window, and the frame leaves in
+block order once its preload ended. Each
 eligible frame may make four reads per log present in the frame, with a
 minimum of 32 and a maximum of 1,024. Unused allowances cause no archive
 requests.

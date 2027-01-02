@@ -623,9 +623,10 @@ async fn a_scan_fails_past_the_guest_memory_in_bytes() {
 }
 
 /// Chain state whose reads are of `MemoryChainState` up to block 9, and
-/// fail past it as an archive's do past its last block.
+/// fail past it as an archive's do past its last block. With the flag set
+/// it holds other blocks at the same numbers.
 #[derive(Debug, Default)]
-struct Chain(leani_testkit::MemoryChainState);
+struct Chain(leani_testkit::MemoryChainState, bool);
 
 const CHAIN_HEAD: u64 = 9;
 
@@ -673,6 +674,9 @@ impl leani_processor_api::ChainState for Chain {
     async fn block_hash(&self, number: BlockNumber) -> Result<Option<BlockHash>, ProcessorError> {
         if number.0 > CHAIN_HEAD {
             return Ok(None);
+        }
+        if self.1 {
+            return Ok(Some(BlockHash::new([0xf0; 32])));
         }
         self.0.block_hash(number).await
     }
@@ -1756,7 +1760,7 @@ async fn a_module_names_the_calls_to_warm_before_its_reduce() {
         let block = block.clone();
         async move {
             let chain = CallChain::default();
-            processor.preload_chain_state(&block, &chain).await;
+            warm(&processor, &block, &chain).await;
             chain.0.blocks_read()
         }
     };
@@ -1798,6 +1802,16 @@ async fn a_module_names_the_calls_to_warm_before_its_reduce() {
     );
 }
 
+/// Preload `block` on `state` with the delta it maps to, as history does.
+async fn warm(
+    processor: &WasmProcessor,
+    block: &BlockFrame,
+    state: &dyn leani_processor_api::ChainState,
+) {
+    let delta = processor.map(block).await.expect("map");
+    processor.preload_chain_state(block, &delta, state).await;
+}
+
 /// A mapped frame's whole reduce runs ahead of the reducer, on the chain's
 /// state alone, and the reducer applies what it did once, on the delta it
 /// ran on. What it did for a block the chain does not hold is refused, as
@@ -1833,36 +1847,119 @@ async fn a_reduce_run_ahead_is_applied_when_its_block_comes() {
         .expect("hash")
         .expect("held");
     let processor = chain_processor(read, WasmLimits::default());
+    let mut other = held.clone();
+    other.block.hash = BlockHash::new([9; 32]);
+    // The delta runs, and the frame is not mapped again: this one maps to
+    // the delta of another block.
+    let mapped = processor.map(&held).await.expect("map");
     processor
-        .preload_chain_state(&held, &ahead_of(word(43)))
+        .preload_chain_state(&other, &mapped, &ahead_of(word(43)))
         .await;
     assert_eq!(read_at(processor.clone(), held.clone()).await, word(43));
     assert_eq!(read_at(processor.clone(), held.clone()).await, word(42));
-    let mut other = held.clone();
-    other.block.hash = BlockHash::new([9; 32]);
-    processor
-        .preload_chain_state(&other, &ahead_of(word(43)))
-        .await;
+    // A run on another fork's state is not kept for this block, whose state
+    // it did not read.
+    let mut fork = ahead_of(word(43));
+    fork.1 = true;
+    warm(&processor, &held, &fork).await;
+    assert_eq!(read_at(processor.clone(), held.clone()).await, word(42));
+    // It is kept for the fork's own block, which the store's chain refuses.
+    let mut forked = held.clone();
+    forked.block.hash = BlockHash::new([0xf0; 32]);
+    warm(&processor, &forked, &fork).await;
     let directory = tempfile::tempdir().expect("directory");
-    let fork = apply(&chain_store(&directory).await, &processor, &other).await;
-    let fork = fork.expect_err("the chain holds another block");
-    assert!(fork.contains("canonical overlap conflict"), "{fork}");
+    let refused = apply(&chain_store(&directory).await, &processor, &forked).await;
+    let refused = refused.expect_err("the chain holds another block");
+    assert!(refused.contains("canonical overlap conflict"), "{refused}");
+    warm(&processor, &held, &ahead_of(word(43))).await;
+    let directory = tempfile::tempdir().expect("directory");
+    let missing = apply(&open_store(&directory).await, &processor, &held).await;
+    let missing = missing.expect_err("the store has no chain state");
+    assert!(missing.contains("the node has no chain state"), "{missing}");
     // A reduce that read nothing of the chain is not checked against it: the
     // check reads a header, which history without most blocks has not read.
     let unread = chain_processor("(i32.const 0)", WasmLimits::default());
-    unread
-        .preload_chain_state(&other, &ahead_of(word(43)))
-        .await;
+    warm(&unread, &other, &ahead_of(word(43))).await;
     let directory = tempfile::tempdir().expect("directory");
     apply(&chain_store(&directory).await, &unread, &other)
         .await
         .expect("apply");
     let mut later = held.clone();
-    processor
-        .preload_chain_state(&held, &ahead_of(word(43)))
-        .await;
+    warm(&processor, &held, &ahead_of(word(43))).await;
     later.block.timestamp += 1;
     assert_eq!(read_at(processor, later).await, word(42));
+}
+
+/// The entities a reduce that ran ahead writes are known before its block
+/// comes, and those of one that reads the store are not: that one runs when
+/// its block comes, on what the blocks before it left.
+#[tokio::test]
+async fn the_writes_of_a_reduce_run_ahead_are_known_until_it_is_applied() {
+    let block = frame(5, BlockHash::ZERO, Vec::new());
+    let put = "(drop (call $write (i32.const 0) (i32.const 0) (i32.const 1)
+         (i32.const 1) (i32.const 2) (i32.const 131072) (i32.const 1)))";
+    let read = "(drop (call $read (i32.const 0) (i32.const 0) (i32.const 1)
+         (i32.const 1) (i32.const 2)))";
+    let limits = WasmLimits::default();
+    // The collection is the manifest's first byte, the key the next two.
+    let written = ("{".to_owned(), b"\"a".to_vec());
+    for (reduce, known) in [
+        (format!("{put} (i32.const 0)"), vec![written.clone()]),
+        (format!("{read} {put} (i32.const 0)"), Vec::new()),
+    ] {
+        let processor = host_processor(ORDERED, OUTPUT_NOTHING, &reduce, limits);
+        let delta = processor.map(&block).await.expect("map");
+        assert_eq!(processor.known_writes(&delta), []);
+        warm(&processor, &block, &Chain::default()).await;
+        assert_eq!(processor.known_writes(&delta), known);
+        let directory = tempfile::tempdir().expect("directory");
+        let store = open_store(&directory).await;
+        apply(&store, &processor, &block).await.expect("apply");
+        let (collection, key) = &written;
+        let held = entity(&store, &processor, collection, key).await;
+        assert_eq!(held, Some(json!(0)), "{reduce}");
+        assert_eq!(processor.known_writes(&delta), []);
+    }
+}
+
+/// Reduces that ran ahead and wait for their block take a bounded amount of
+/// memory, so those of a job that stopped do not stay for good.
+#[tokio::test]
+async fn reduces_run_ahead_are_dropped_past_their_bound() {
+    let processor = chain_processor("(i32.const 0)", WasmLimits::default());
+    let reduced = |bytes| super::host::Reduced {
+        writes: Vec::new(),
+        changes: vec![leani_processor_api::DomainChange {
+            kind: String::new(),
+            key: Vec::new(),
+            operation: leani_processor_api::ChangeOperation::Upsert,
+            payload: vec![0; bytes],
+        }],
+        read_ahead: false,
+    };
+    let mut deltas = Vec::new();
+    for number in 1..=3 {
+        let block = frame(number, BlockHash::ZERO, Vec::new());
+        deltas.push(processor.map(&block).await.expect("map"));
+    }
+    let mut ahead = super::Ahead::default();
+    let half = super::AHEAD_BYTES / 2;
+    ahead.keep(&deltas[0], reduced(half - 1_024));
+    ahead.keep(&deltas[0], reduced(half - 1_024));
+    ahead.keep(&deltas[1], reduced(half - 1_024));
+    assert_eq!(ahead.reduced.len(), 2, "one is replaced, not added");
+    ahead.keep(&deltas[2], reduced(0));
+    assert!(ahead.take(&deltas[0]).is_some());
+    assert!(ahead.take(&deltas[1]).is_some());
+    assert!(ahead.take(&deltas[2]).is_some());
+    assert_eq!(ahead.bytes, 0);
+    ahead.keep(&deltas[0], reduced(half));
+    ahead.keep(&deltas[1], reduced(super::AHEAD_BYTES));
+    assert!(ahead.take(&deltas[1]).is_none(), "past the bound by itself");
+    assert_eq!(ahead.reduced.len(), 1);
+    ahead.keep(&deltas[1], reduced(half));
+    assert!(ahead.take(&deltas[0]).is_none());
+    assert!(ahead.take(&deltas[1]).is_some());
 }
 
 /// A chain state read fails its block's reduce where a native reducer's
@@ -2850,10 +2947,10 @@ async fn the_chain_calls_example_calls_a_token_in_both_languages() {
                 assert!(processor.reads_chain_state());
                 let directory = tempfile::tempdir().expect("directory");
                 let store = call_store(&directory).await;
-                // The state the store reads: the reduce takes the answers
-                // the preload's calls got.
+                // The state the store reads: apply takes what the reduce
+                // that ran ahead on it wrote.
                 let chain = call_chain();
-                processor.preload_chain_state(block, &chain).await;
+                warm(&processor, block, &chain).await;
                 apply(&store, &processor, block).await.expect("apply");
                 (
                     changes(&store, &processor).await,

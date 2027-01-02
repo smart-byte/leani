@@ -3226,11 +3226,13 @@ impl HistoricalRuntime {
                 let cancel = cancellation.clone();
                 during_flush(async move {
                     if let Ok(MappedFrame {
+                        delta,
                         material: Some(material),
                         ..
                     }) = &item
                     {
-                        let warm = shared.warm(processor.as_ref(), &chain, material.frame());
+                        let frame = material.frame();
+                        let warm = shared.warm(processor.as_ref(), &chain, frame, delta);
                         tokio::select! {
                             () = cancel.cancelled() => return Err(RuntimeError::Cancelled),
                             () = warm => {}
@@ -10494,10 +10496,12 @@ mod tests {
         async fn preload_chain_state(
             &self,
             frame: &leani_primitives::BlockFrame,
+            delta: &EncodedDelta,
             state: &dyn leani_processor_api::ChainState,
         ) {
             let block = frame.block.number;
             assert!(self.mapped(block));
+            assert_eq!(*delta, self.inner.map(frame).await.expect("delta"));
             if let Some(gate) = &self.preload_gate {
                 match block.0 {
                     1 => gate.notified().await,

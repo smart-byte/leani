@@ -18,7 +18,6 @@
 import { AccountOverride, Block, BlockRef, CallKind, CallOutcome, Capability, ChainCall, Json, Manifest, Processor, Reader, Store, U256, Writer, bigEndian64, endsPeriod, parseHex, parseHexBytes, register } from "./leani";
 import { Signature, Value } from "./leani/solidity";
 export * from "./leani/exports";
-export * from "./leani/preload";
 
 class ChainCalls extends Processor {
   manifest(params: Json): Manifest {
@@ -67,10 +66,6 @@ class ChainCalls extends Processor {
       .set("balances", balances)
       .set("lens", returned);
     store.upsert("supply", "supply.snapshot", bigEndian64(block.number), entity);
-  }
-
-  preload(params: Json, block: Block): ChainCall[] {
-    return endsPeriod(every(params), block.number) ? calls(params) : [];
   }
 }
 

@@ -876,8 +876,9 @@ impl ChainCalls {
     /// Run a call ahead of its reduce, from
     /// [`leani_processor_api::Processor::preload_chain_state`], and keep
     /// its answer for the reducer's same call after the same block, on the
-    /// block's header or without as the frame carries it. A failure, or an
-    /// answer too large to keep, leaves the reducer to run the call.
+    /// block's header or without as the frame carries it. A failed read, an
+    /// exhausted limit, or an answer too large to keep leaves the reducer to
+    /// run the call.
     ///
     /// The reducer must still call [`Self::call`],
     /// [`Self::call_with_header`] or [`Self::call_batch`] at its own block:

@@ -182,8 +182,8 @@ by side, while the reducer works on earlier blocks, and keeps each
 answer for the reducer's same call: the same input after the same block,
 on the block's header or without it as the frame carries it. The reducer's
 call first checks that its chain state holds that block, then takes the
-answer without running again. An answer above 64 KiB is not kept, and
-the node keeps at most 16 MiB of them.
+answer without running again. A call and its answer above 64 KiB are not
+kept, and each `ChainCalls` keeps at most 16 MiB of them.
 
 The mapper sizes its initial read allowance from the logs in each
 frame. A call such as Multicall3 can discover hundreds of slots even
@@ -247,8 +247,9 @@ When filling missing materialized history, the node can read just those
 headers if the processor requires only headers, samples every 256 blocks
 or more and keeps no output window. This requires a trusted dataset such
 as the eraE mirror, a gap eligible for compact coverage and an archive that
-holds the hashes for the whole gap. The archive supplies the intervening hashes,
-saving about 650 bytes of header data per skipped Mainnet block.
+holds the whole gap, whose hashes confirm the sampled headers. The blocks
+between them count as covered, but coverage answers no hash for them. This
+saves about 650 bytes of header data per skipped Mainnet block.
 
 An application subscription still maps every block for coverage and
 delivery progress. Sampling limits which blocks execute the calls.
@@ -261,9 +262,9 @@ gas limit, `prevrandao` and blob base fee, when the processor hands
 `ChainCalls::call_with_header` the block's header with its canonical bytes,
 which eraE files and peers send; the example does. Without them such a read
 fails the call as above. A
-call may take 1,024 rounds and load 65,536 accounts and slots, and Wasm
-processors [read chain state](/docs/guides/wasm-processors/#the-contract)
-key by key but run no calls.
+call may take 1,024 rounds and load 65,536 accounts and slots. Wasm
+processors [run calls](/docs/guides/wasm-processors/#the-contract) within
+the same limits.
 
 When comparing results with `eth_call`, check whether the contract reads
 `BASEFEE` or `GASPRICE`. With a canonical header, a processor call sees

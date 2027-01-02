@@ -1405,6 +1405,12 @@ async fn a_call_reads_the_fields_of_its_blocks_complete_header() {
         consensus_size_bytes: None,
     };
     let calls = ChainCalls::new(1).expect("mainnet");
+    // What a preload kept with the header is no answer without it.
+    let mut frame = fixture_frame(block.number.0, block.parent_hash);
+    frame.block = block;
+    frame.header = Material::Complete(complete(&header));
+    calls.preload(&state, &frame, &call(reader)).await;
+    assert_eq!(calls.kept().answers.len(), 1);
     assert_eq!(
         calls.call(&state, &block, &call(reader)).await,
         Err(CallError::Unknown("the block's base fee".to_owned()))

@@ -502,7 +502,10 @@ node can prove past the archive's last block.
 In history the node runs many blocks' reduces at once, ahead of their turn,
 and applies what each wrote in block order: a reduce that waits for the
 archive does not hold up the blocks after it. The module does nothing for
-it. A reduce that reads the store, as only an `ordered()` module's may,
+it. Backfill a sampled range as one job: one job per period leaves the node
+nothing to run ahead.
+
+A reduce that reads the store, as only an `ordered()` module's may,
 waits for its turn instead, because it depends on the blocks before it. To
 run such a module's calls ahead, name the ones `reduce` is likely to make:
 implement `Preload` and add `export_preload!` in Rust, or override

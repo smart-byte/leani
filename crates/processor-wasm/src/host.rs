@@ -94,7 +94,6 @@ const CHANGES: &str = "changes";
 /// The import that makes several reads of the chain's state side by side,
 /// which declares the same.
 const ASKS: &str = "asks";
-/// The asks of one request the host answers at once.
 const ASKS_AT_ONCE: usize = 16;
 /// The most changes one request is answered with: a code change holds a
 /// contract's whole code.
@@ -197,7 +196,6 @@ pub(crate) struct Calls {
     pub(crate) header_required: bool,
 }
 
-/// What a reduce runs on.
 pub(crate) enum On<'a> {
     Store(&'a mut dyn ReducerTransaction),
     /// The chain's state alone, ahead of the store: the run keeps its
@@ -259,15 +257,20 @@ impl Reduced {
             .collect()
     }
 
+    /// What keeping it takes: never zero, as a reduce may do nothing.
     pub(crate) fn bytes(&self) -> usize {
         let writes = self.writes.iter();
         let changes = self.changes.iter();
-        writes
+        let held: usize = writes
             .map(|write| write.name.len() + write.key.len() + write.value.len())
             .chain(
                 changes.map(|change| change.kind.len() + change.key.len() + change.payload.len()),
             )
-            .sum()
+            .sum();
+        size_of::<Self>()
+            + size_of_val(self.writes.as_slice())
+            + size_of_val(self.changes.as_slice())
+            + held
     }
 }
 
@@ -729,7 +732,7 @@ async fn serve(
     })
 }
 
-fn no_chain_state() -> ProcessorError {
+pub(crate) fn no_chain_state() -> ProcessorError {
     ProcessorError::Input(
         "the node has no chain state: it reads none without an [archive]".to_owned(),
     )

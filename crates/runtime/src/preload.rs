@@ -7,7 +7,7 @@ use std::{
 
 use leani_primitives::{Address, BlockFrame, BlockHash, BlockNumber};
 use leani_processor_api::{
-    ChainAccount, ChainState, Processor, ProcessorError, ReducedBlockChainState,
+    ChainAccount, ChainState, EncodedDelta, Processor, ProcessorError, ReducedBlockChainState,
 };
 use tokio::sync::Semaphore;
 
@@ -44,6 +44,7 @@ impl Budget {
         processor: &dyn Processor,
         chain: &Arc<dyn ChainState>,
         frame: &BlockFrame,
+        delta: &EncodedDelta,
     ) {
         if !chain.wants_preload(frame.block.number) {
             return;
@@ -60,8 +61,8 @@ impl Budget {
             frame: Quota::new(reads),
         });
         let state = ReducedBlockChainState::new(state, frame.block.number);
-        let _ =
-            tokio::time::timeout(PRELOAD_WAIT, processor.preload_chain_state(frame, &state)).await;
+        let warm = processor.preload_chain_state(frame, delta, &state);
+        let _ = tokio::time::timeout(PRELOAD_WAIT, warm).await;
     }
 }
 

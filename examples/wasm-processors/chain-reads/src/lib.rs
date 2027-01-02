@@ -11,8 +11,8 @@
 //! ```
 
 use leani_wasm_guest::{
-    Address, Block, BlockRef, Capability, ChainAnswer, ChainAsk, Error, Manifest, Processor,
-    Store, U256, Word, export_processor, hex, parse_hex,
+    Address, Block, BlockRef, Capability, ChainAnswer, ChainAsk, Error, Manifest, Processor, Store,
+    U256, Word, export_processor, hex, parse_hex,
 };
 use serde::{Deserialize, Serialize};
 
