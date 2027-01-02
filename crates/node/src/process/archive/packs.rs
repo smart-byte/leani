@@ -1140,15 +1140,12 @@ pub(super) mod tests {
         fs::write(&key, "42".repeat(32)).expect("key");
         fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).expect("mode");
         let out = directory.path().join("out");
-        let listing = fs::File::open(corpus.join(LISTING_LOCK)).expect("lock");
+        let held = hold_listing(&corpus).expect("held");
         std::thread::scope(|scope| {
             let published =
                 scope.spawn(|| publish(&corpus, None, None, None, &key, &out, NonZeroUsize::MIN));
-            while listing.try_lock().is_ok() {
-                listing.unlock().expect("unlock");
-                assert!(!published.is_finished(), "never held it");
-                std::thread::yield_now();
-            }
+            never(|| published.is_finished());
+            drop(held);
             let published = published.join().expect("join");
             assert!(matches!(published, Ok(Exit::Success)), "{published:?}");
         });
