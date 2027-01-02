@@ -881,10 +881,14 @@ the round trips that open each file. `leani archive generate index` writes the b
 next to the corpus's manifest, named by their hashes, and lists them there by
 name, size and hash; a server publishes them under those names. The bundle
 needs no signature of its own, since a read checks its bytes against each
-file's root. Without `index`, a node keeps the bundles its server lists
-itself, in `archive/index` in its data directory: it downloads them when it
-first starts and again once a release lists others, as `leani archive serve`
-does. `index = false` in `remote` does without them.
+file's root. Without `index`, a node that runs no processors keeps the
+bundles its server lists itself, in `archive/index` in its data directory: it
+downloads them when it first starts and again once a release lists others, as
+`leani archive serve` does. `index = false` in `remote` does without them.
+
+A node with processors downloads no bundles, as a backfill saves less time by
+them than their download takes. When such a node also answers state reads
+over JSON-RPC, `index = true` in `remote` has it keep them.
 
 `[archive.local]` keeps what reads fetched from the server on disk, in
 `archive/` in the node's data directory, so a restart or a later query reads

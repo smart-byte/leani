@@ -4388,7 +4388,11 @@ fn archive_serve_configures_an_archive_only_node() {
         Some(20 << 30)
     );
     assert_eq!(archive.index, None);
-    assert!(remote.index, "the node keeps the server's index bundles");
+    assert_eq!(
+        remote.index,
+        Some(true),
+        "the node keeps the server's index bundles"
+    );
     assert_eq!(config.rpc.max_response_bytes.bytes(), 64 << 20);
     assert_eq!(config.data_dir, Path::new("./data"));
     assert_eq!(config.rpc.http_bind.to_string(), "127.0.0.1:8545");
@@ -4921,6 +4925,52 @@ async fn archive_serve_keeps_the_servers_index_bundle() {
         "--no-index keeps no bundle, so the node asks for none"
     );
     server.abort();
+}
+
+/// A node that runs processors keeps the server's index bundles only when
+/// its configuration asks for them; one that runs none keeps them unless it
+/// declines.
+#[test]
+fn a_node_with_processors_keeps_index_bundles_only_when_asked() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let chain = leani_chain::ChainRegistry::standard()
+        .get("mainnet")
+        .expect("mainnet");
+    let mut config = crate::config::Config::chain_defaults(&chain).expect("defaults");
+    config.data_dir = directory.path().to_owned();
+    let full: crate::config::Config =
+        toml::from_str(include_str!("../../../../../config/modes/full.toml")).expect("full");
+    assert!(!full.processors.is_empty());
+    let mut remote = serde_json::json!({
+        "url": "https://data.example.org/archive/",
+        "signers": ["0xa4C6920ec1f3Cc45fFb69F00c87a00AF5DBC4Ecb"],
+    });
+    for (index, alone, with_processors) in [
+        (None, true, false),
+        (Some(true), true, true),
+        (Some(false), false, false),
+    ] {
+        if let Some(index) = index {
+            remote["index"] = index.into();
+        }
+        config.archive =
+            Some(serde_json::from_value(serde_json::json!({"remote": remote})).expect("archive"));
+        for (processors, keeps) in [
+            (Vec::new(), alone),
+            (full.processors.clone(), with_processors),
+        ] {
+            config.processors = processors;
+            let kept = crate::process::archive_local(&config)
+                .expect("local")
+                .managed_index;
+            assert_eq!(
+                kept.is_some(),
+                keeps,
+                "{index:?} with {} processors",
+                config.processors.len()
+            );
+        }
+    }
 }
 
 /// `leani archive serve` refuses a configuration it cannot run, and a

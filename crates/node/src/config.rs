@@ -167,10 +167,13 @@ pub struct RemoteCorpusConfig {
     pub threshold: usize,
     /// Whether the node keeps the index bundles the server lists in its
     /// data directory, fetching each release's once: with them a cold read
-    /// skips the round trips that open each file. `[archive] index` names a
-    /// directory of bundles to read instead, and the node then fetches none.
-    #[serde(default = "default_true")]
-    pub index: bool,
+    /// skips the round trips that open each file. Left out, a node without
+    /// processors keeps them and one with processors does not, as a backfill
+    /// saves less time by them than their download takes. `[archive] index`
+    /// names a directory of bundles to read instead, and the node then
+    /// fetches none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<bool>,
 }
 
 const fn default_release_threshold() -> usize {

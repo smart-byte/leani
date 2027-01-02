@@ -119,6 +119,12 @@ record, and documented RPC contracts.
   longer reads the hashes of the blocks between them from the archive:
   coverage counts those blocks and answers no hash for them. A wide sampling
   interval no longer fails with a budget error.
+- A node that runs processors no longer downloads the archive's index bundles,
+  248 MB for Mainnet: a backfill with 179,225 contract calls was no faster with
+  them. `index = true` under `[archive.remote]` keeps them, for a node that
+  also answers state reads over JSON-RPC. `leani archive serve` and other nodes
+  without processors keep them as before. A node that stops keeping them leaves
+  `archive/index` in its data directory, which can be deleted.
 - Threads that run Wasm modules no longer wait for each other to start one.
 - The reduce of a Wasm module that reads neither the chain's state nor the
   store runs with its block's map, on several threads, and the store reads the

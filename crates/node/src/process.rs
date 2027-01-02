@@ -6598,6 +6598,7 @@ fn archive_local(config: &Config) -> Result<ArchiveLocal> {
         return Ok(ArchiveLocal::default());
     };
     let directory = config.data_dir.join("archive");
+    let keeps_index = remote.index.unwrap_or(config.processors.is_empty());
     let cache = archive
         .local
         .as_ref()
@@ -6612,7 +6613,7 @@ fn archive_local(config: &Config) -> Result<ArchiveLocal> {
         )?)),
         cache,
         release: Arc::default(),
-        managed_index: (remote.index && archive.index.is_none())
+        managed_index: (keeps_index && archive.index.is_none())
             .then(|| archive::managed_index(&config.data_dir)),
         tail_directory: Some(directory.join("tail")),
         tail: Arc::default(),

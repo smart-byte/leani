@@ -214,11 +214,11 @@ cargo run --release -p leani-chain-call-example -- --config examples/chain-calls
   backfill --from-block 26400000 --to-block 26540000
 ```
 
-A node first downloads the index bundles its archive's server lists, 235 MB
-for Mainnet, and keeps them in its data directory: with them a cold read
-skips the round trips that open each file. `index = false` under
-`[archive.remote]` does without them, which suits a short run on a fresh
-data directory.
+A node with processors downloads no index bundles, 248 MB for Mainnet. With
+them a cold read skips the round trips that open each file, but a backfill
+saves less time that way than the download takes. When the node also answers
+state reads over JSON-RPC, `index = true` under `[archive.remote]` has it
+keep them.
 
 These measurements predate index bundles and reuse of post-block values.
 They used the published Mainnet archive from a 194 Mbit/s line on a fresh
