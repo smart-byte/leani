@@ -686,6 +686,16 @@ pub trait Processor: Send + Sync {
     /// result here. `reduce` must perform its usual reads and validation.
     async fn preload_chain_state(&self, _frame: &BlockFrame, _state: &dyn ChainState) {}
 
+    /// The entities `reduce` will write for `delta`, by collection and key,
+    /// where the processor knows them already. A store may ask before it
+    /// reduces a finalized batch, to read the values they have at once,
+    /// where it otherwise waits for each as it is written.
+    ///
+    /// It is a hint: one left out or never written changes no output.
+    fn known_writes(&self, _delta: &EncodedDelta) -> Vec<(String, Vec<u8>)> {
+        Vec::new()
+    }
+
     async fn map(&self, block: &BlockFrame) -> Result<EncodedDelta, ProcessorError>;
 
     /// Return checksums that differ from this durable delta only by processor-

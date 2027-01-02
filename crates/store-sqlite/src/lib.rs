@@ -3798,7 +3798,7 @@ impl SqliteStore {
         apply_mutations(
             &mut transaction,
             &instance,
-            &batch.mutations,
+            batch.mutations.iter(),
             false,
             retains_processor_output(processor.descriptor()),
             delta.block,
@@ -4283,18 +4283,8 @@ impl SqliteStore {
             begin_bulk_artifact_accounting(&mut transaction, &instance).await?;
         }
         if mode == HistoricalBatchMode::Apply {
-            for (block, writes) in &mutations {
-                apply_mutations(
-                    &mut transaction,
-                    &instance,
-                    writes,
-                    false,
-                    retained,
-                    *block,
-                    Finality::Finalized,
-                )
-                .await?;
-            }
+            let blocks = mutations.iter().map(|(block, writes)| (*block, writes));
+            apply_finalized_mutations(&mut transaction, &instance, blocks, retained).await?;
             insert_finalized_batch_rows(&mut transaction, &instance, items).await?;
             for block in &held_blocks {
                 forget_held_block(&mut transaction, &instance, *block).await?;
@@ -4625,6 +4615,9 @@ impl SqliteStore {
             instance.clone(),
             self.inner.chain_state.clone(),
         );
+        if retains_processor_output(descriptor) {
+            overlay.load_known_entities(processor, items).await?;
+        }
         let mut block_batches = Vec::with_capacity(items.len());
         let mut size = CommitSize::new(limits, items.len())?;
         let admission = if delivery_enabled {
@@ -4751,23 +4744,39 @@ impl SqliteStore {
             forget_held_block(&mut transaction, &instance, *block).await?;
         }
         let mut committed_cursor = prior_cursor.clone();
+        // A window prunes output between blocks, so each block's is written
+        // before the next.
+        let windowed = descriptor.lifecycle.output.mode == OutputPolicyMode::Window;
+        if !windowed {
+            let blocks = items.iter().zip(&block_batches);
+            apply_finalized_mutations(
+                &mut transaction,
+                &instance,
+                blocks.map(|(item, batch)| (item.delta.block, &batch.mutations)),
+                retains_processor_output(descriptor),
+            )
+            .await?;
+        }
         for (index, (item, batch)) in items.iter().zip(&block_batches).enumerate() {
             let cursor = historical_batch_cursor(
                 descriptor,
                 item,
                 first_sequence.saturating_add(u64::try_from(index).unwrap_or(u64::MAX)),
             );
-            apply_mutations(
-                &mut transaction,
-                &instance,
-                &batch.mutations,
-                false,
-                retains_processor_output(descriptor),
-                item.delta.block,
-                Finality::Finalized,
-            )
-            .await?;
-            prune_output_window(&mut transaction, descriptor, &instance, item.delta.block).await?;
+            if windowed {
+                apply_mutations(
+                    &mut transaction,
+                    &instance,
+                    batch.mutations.iter(),
+                    false,
+                    true,
+                    item.delta.block,
+                    Finality::Finalized,
+                )
+                .await?;
+                prune_output_window(&mut transaction, descriptor, &instance, item.delta.block)
+                    .await?;
+            }
             if let Some(encoded) = artifact_encodings.get(index) {
                 if insert_processor_artifact(
                     &mut transaction,
@@ -5220,7 +5229,7 @@ impl SqliteStore {
         apply_mutations(
             &mut transaction,
             &instance,
-            &undo.mutations,
+            undo.mutations.iter(),
             true,
             retain_output,
             undo.block,
@@ -15887,6 +15896,9 @@ pub struct ReducerOverlay {
     state: BTreeMap<StateKey, OverlayValue<Option<Vec<u8>>>>,
     entities: BTreeMap<EntityKey, OverlayValue<Option<Vec<u8>>>>,
     indexes: BTreeMap<IndexKey, OverlayValue<bool>>,
+    /// What was written since [`Self::take_batch`] last ran, which alone it
+    /// looks at: the maps above grow with every block of a batch.
+    written: Written,
     changes: Vec<DomainChange>,
     /// Finalized, unretained output has no before image or undo. Its
     /// entity writes remain readable until this reduce returns.
@@ -15894,6 +15906,13 @@ pub struct ReducerOverlay {
     /// Whether a reducer read output or rewrote an entity or index entry
     /// unchanged, which output pruned between blocks would change.
     window_dependent: bool,
+}
+
+#[derive(Debug, Default)]
+struct Written {
+    state: BTreeSet<StateKey>,
+    entities: BTreeSet<EntityKey>,
+    indexes: BTreeSet<IndexKey>,
 }
 
 impl ReducerOverlay {
@@ -15907,6 +15926,7 @@ impl ReducerOverlay {
             state: BTreeMap::new(),
             entities: BTreeMap::new(),
             indexes: BTreeMap::new(),
+            written: Written::default(),
             changes: Vec::new(),
             transient_output: false,
             window_dependent: false,
@@ -15983,6 +16003,19 @@ impl ReducerOverlay {
         Ok(())
     }
 
+    /// Set the state at `key`, which is loaded.
+    fn write_state(&mut self, namespace: &str, key: Vec<u8>, value: Option<Vec<u8>>) {
+        let key = StateKey {
+            namespace: namespace.to_owned(),
+            key,
+        };
+        self.state
+            .get_mut(&key)
+            .expect("loaded processor state exists")
+            .after = value;
+        self.written.state.insert(key);
+    }
+
     async fn load_entity(&mut self, collection: &str, key: &[u8]) -> Result<(), ProcessorError> {
         let entity_key = EntityKey {
             collection: collection.to_owned(),
@@ -16011,6 +16044,57 @@ impl ReducerOverlay {
         Ok(())
     }
 
+    /// Load the entities `processor` knows it will write for `items`, as
+    /// [`Self::load_entity`] loads one, with a query for every
+    /// [`ENTITIES_PER_READ`] of a collection.
+    async fn load_known_entities<P: Processor + ?Sized>(
+        &mut self,
+        processor: &P,
+        items: &[HistoricalBatchItem],
+    ) -> Result<(), StoreError> {
+        let mut known = BTreeMap::<String, BTreeSet<Vec<u8>>>::new();
+        for (collection, key) in items
+            .iter()
+            .flat_map(|item| processor.known_writes(&item.delta))
+        {
+            known.entry(collection).or_default().insert(key);
+        }
+        for (collection, keys) in known {
+            let keys = keys.into_iter().collect::<Vec<_>>();
+            for keys in keys.chunks(ENTITIES_PER_READ) {
+                let mut query = QueryBuilder::<Sqlite>::new(
+                    "SELECT entity_key, value FROM entities WHERE instance = ",
+                );
+                query.push_bind(&self.instance);
+                query.push(" AND collection = ").push_bind(&collection);
+                query.push(" AND entity_key IN (");
+                let mut listed = query.separated(", ");
+                for key in keys {
+                    listed.push_bind(key);
+                }
+                query.push(")");
+                let rows: Vec<(Vec<u8>, Vec<u8>)> =
+                    query.build_query_as().fetch_all(&self.pool).await?;
+                let mut held = rows.into_iter().collect::<BTreeMap<_, _>>();
+                for key in keys {
+                    let value = held.remove(key);
+                    let entity = EntityKey {
+                        collection: collection.clone(),
+                        key: key.clone(),
+                    };
+                    self.entities.insert(
+                        entity,
+                        OverlayValue {
+                            before: value.clone(),
+                            after: value,
+                        },
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn write_entity(
         &mut self,
         collection: &str,
@@ -16034,6 +16118,7 @@ impl ReducerOverlay {
             let entity = self.entities.get_mut(&key).expect("loaded entity exists");
             self.window_dependent |= value.is_some() && entity.after == value;
             entity.after = value;
+            self.written.entities.insert(key);
         }
         Ok(())
     }
@@ -16115,41 +16200,46 @@ impl ReducerOverlay {
         }
     }
 
+    /// The changes since it last ran, leaving their values as the ones the
+    /// next changes start from.
     fn take_batch(&mut self) -> MutationBatch {
-        let mut mutations =
-            Vec::with_capacity(self.state.len() + self.entities.len() + self.indexes.len());
-        for (key, value) in &mut self.entities {
+        let written = std::mem::take(&mut self.written);
+        let mut mutations = Vec::with_capacity(
+            written.state.len() + written.entities.len() + written.indexes.len(),
+        );
+        for key in written.entities {
+            let value = self.entities.get_mut(&key).expect("written entity exists");
             if value.before != value.after {
                 mutations.push(Mutation::Entity {
-                    collection: key.collection.clone(),
-                    key: key.key.clone(),
-                    before: value.before.clone(),
+                    collection: key.collection,
+                    key: key.key,
+                    before: std::mem::replace(&mut value.before, value.after.clone()),
                     after: value.after.clone(),
                 });
-                value.before.clone_from(&value.after);
             }
         }
-        for (key, value) in &mut self.indexes {
+        for key in written.indexes {
+            let value = self.indexes.get_mut(&key).expect("written index exists");
             if value.before != value.after {
                 mutations.push(Mutation::Index {
-                    index: key.index.clone(),
-                    index_key: key.index_key.clone(),
-                    entity_key: key.entity_key.clone(),
+                    index: key.index,
+                    index_key: key.index_key,
+                    entity_key: key.entity_key,
                     before: value.before,
                     after: value.after,
                 });
                 value.before = value.after;
             }
         }
-        for (key, value) in &mut self.state {
+        for key in written.state {
+            let value = self.state.get_mut(&key).expect("written state exists");
             if value.before != value.after {
                 mutations.push(Mutation::State {
-                    namespace: key.namespace.clone(),
-                    key: key.key.clone(),
-                    before: value.before.clone(),
+                    namespace: key.namespace,
+                    key: key.key,
+                    before: std::mem::replace(&mut value.before, value.after.clone()),
                     after: value.after.clone(),
                 });
-                value.before.clone_from(&value.after);
             }
         }
         MutationBatch {
@@ -16272,25 +16362,13 @@ impl ReducerTransaction for ReducerOverlay {
         value: Vec<u8>,
     ) -> Result<(), ProcessorError> {
         self.load_state(namespace, &key).await?;
-        self.state
-            .get_mut(&StateKey {
-                namespace: namespace.to_owned(),
-                key,
-            })
-            .expect("loaded processor state exists")
-            .after = Some(value);
+        self.write_state(namespace, key, Some(value));
         Ok(())
     }
 
     async fn state_delete(&mut self, namespace: &str, key: &[u8]) -> Result<(), ProcessorError> {
         self.load_state(namespace, key).await?;
-        self.state
-            .get_mut(&StateKey {
-                namespace: namespace.to_owned(),
-                key: key.to_vec(),
-            })
-            .expect("loaded processor state exists")
-            .after = None;
+        self.write_state(namespace, key.to_vec(), None);
         Ok(())
     }
 
@@ -16368,16 +16446,15 @@ impl ReducerTransaction for ReducerOverlay {
             return Ok(());
         }
         self.load_index(index, &index_key, &entity_key).await?;
-        let entry = self
-            .indexes
-            .get_mut(&IndexKey {
-                index: index.to_owned(),
-                index_key,
-                entity_key,
-            })
-            .expect("loaded index exists");
+        let key = IndexKey {
+            index: index.to_owned(),
+            index_key,
+            entity_key,
+        };
+        let entry = self.indexes.get_mut(&key).expect("loaded index exists");
         self.window_dependent |= entry.after;
         entry.after = true;
+        self.written.indexes.insert(key);
         Ok(())
     }
 
@@ -16391,14 +16468,14 @@ impl ReducerTransaction for ReducerOverlay {
             return Ok(());
         }
         self.load_index(index, index_key, entity_key).await?;
-        self.indexes
-            .get_mut(&IndexKey {
-                index: index.to_owned(),
-                index_key: index_key.to_vec(),
-                entity_key: entity_key.to_vec(),
-            })
-            .expect("loaded index exists")
-            .after = false;
+        let key = IndexKey {
+            index: index.to_owned(),
+            index_key: index_key.to_vec(),
+            entity_key: entity_key.to_vec(),
+        };
+        let entry = self.indexes.get_mut(&key).expect("loaded index exists");
+        entry.after = false;
+        self.written.indexes.insert(key);
         Ok(())
     }
 
@@ -16858,20 +16935,142 @@ fn validate_processor_artifact_row(
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
-async fn apply_mutations(
+/// An entity's collection and key.
+type EntityName<'a> = (&'a String, &'a Vec<u8>);
+
+/// Write `entities`, each once, with the value and the block that wrote it.
+async fn put_entities(
     transaction: &mut Transaction<'_, Sqlite>,
     instance: &str,
-    mutations: &[Mutation],
+    entities: &[(EntityName<'_>, (BlockRef, &Vec<u8>))],
+    finality: Finality,
+) -> Result<(), StoreError> {
+    let now = now_i64()?;
+    for chunk in entities.chunks(FINALIZED_BATCH_ROWS_PER_INSERT) {
+        let mut values = QueryBuilder::<Sqlite>::new(
+            "INSERT INTO entities(instance, collection, entity_key, value) ",
+        );
+        values.push_values(chunk, |mut row, ((collection, key), (_, value))| {
+            row.push_bind(instance)
+                .push_bind(*collection)
+                .push_bind(*key)
+                .push_bind(*value);
+        });
+        values.push(
+            " ON CONFLICT(instance, collection, entity_key)
+              DO UPDATE SET value = excluded.value",
+        );
+        values.build().execute(&mut **transaction).await?;
+        let stamps = chunk
+            .iter()
+            .map(|(name, (block, value))| {
+                Ok((
+                    name,
+                    u64_i64(block.number.0, "output block number")?,
+                    u64_i64(block.timestamp, "output block timestamp")?,
+                    usize_i64(value.len(), "output value bytes")?,
+                ))
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        let mut meta = QueryBuilder::<Sqlite>::new(
+            "INSERT INTO output_entity_meta(
+                instance, collection, entity_key, block_number,
+                block_timestamp, finality, written_at_unix_ms, value_bytes
+             ) ",
+        );
+        meta.push_values(
+            stamps,
+            |mut row, ((collection, key), number, timestamp, bytes)| {
+                row.push_bind(instance)
+                    .push_bind(*collection)
+                    .push_bind(*key)
+                    .push_bind(number)
+                    .push_bind(timestamp)
+                    .push_bind(finality_i64(finality))
+                    .push_bind(now)
+                    .push_bind(bytes);
+            },
+        );
+        meta.push(
+            " ON CONFLICT(instance, collection, entity_key)
+              DO UPDATE SET
+                block_number = excluded.block_number,
+                block_timestamp = excluded.block_timestamp,
+                finality = excluded.finality,
+                written_at_unix_ms = excluded.written_at_unix_ms,
+                value_bytes = excluded.value_bytes",
+        );
+        meta.build().execute(&mut **transaction).await?;
+    }
+    Ok(())
+}
+
+/// Apply the mutations of a finalized batch's blocks, given in block order.
+/// An entity is written once, as the last block that changed it left it.
+async fn apply_finalized_mutations<'a>(
+    transaction: &mut Transaction<'_, Sqlite>,
+    instance: &str,
+    blocks: impl Iterator<Item = (BlockRef, &'a Vec<Mutation>)> + Send,
+    retain_output: bool,
+) -> Result<(), StoreError> {
+    let mut entities = BTreeMap::<EntityName<'a>, (&'a Mutation, BlockRef)>::new();
+    for (block, mutations) in blocks {
+        for mutation in mutations {
+            if let Mutation::Entity {
+                collection, key, ..
+            } = mutation
+            {
+                entities.insert((collection, key), (mutation, block));
+            }
+        }
+        let others = mutations
+            .iter()
+            .filter(|mutation| !matches!(mutation, Mutation::Entity { .. }));
+        let finality = Finality::Finalized;
+        apply_mutations(
+            transaction,
+            instance,
+            others,
+            false,
+            retain_output,
+            block,
+            finality,
+        )
+        .await?;
+    }
+    if !retain_output {
+        return Ok(());
+    }
+    let mut puts = Vec::with_capacity(entities.len());
+    for (name, (mutation, block)) in entities {
+        if let Mutation::Entity {
+            after: Some(value), ..
+        } = mutation
+        {
+            puts.push((name, (block, value)));
+        } else {
+            let deleted = std::iter::once(mutation);
+            let finality = Finality::Finalized;
+            apply_mutations(transaction, instance, deleted, false, true, block, finality).await?;
+        }
+    }
+    put_entities(transaction, instance, &puts, Finality::Finalized).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn apply_mutations<'a>(
+    transaction: &mut Transaction<'_, Sqlite>,
+    instance: &str,
+    mutations: impl DoubleEndedIterator<Item = &'a Mutation> + Send + 'a,
     inverse: bool,
     retain_output: bool,
     block: BlockRef,
     finality: Finality,
 ) -> Result<(), StoreError> {
-    let iterable: Box<dyn Iterator<Item = &Mutation> + Send + '_> = if inverse {
-        Box::new(mutations.iter().rev())
+    let iterable: Box<dyn Iterator<Item = &'a Mutation> + Send + 'a> = if inverse {
+        Box::new(mutations.rev())
     } else {
-        Box::new(mutations.iter())
+        Box::new(mutations)
     };
     for mutation in iterable {
         match mutation {
@@ -16887,40 +17086,12 @@ async fn apply_mutations(
                 let value = if inverse { before } else { after };
                 match value {
                     Some(value) => {
-                        sqlx::query(
-                            "INSERT INTO entities(instance, collection, entity_key, value)
-                             VALUES (?, ?, ?, ?)
-                             ON CONFLICT(instance, collection, entity_key)
-                             DO UPDATE SET value = excluded.value",
+                        put_entities(
+                            transaction,
+                            instance,
+                            &[((collection, key), (block, value))],
+                            finality,
                         )
-                        .bind(instance)
-                        .bind(collection)
-                        .bind(key)
-                        .bind(value)
-                        .execute(&mut **transaction)
-                        .await?;
-                        sqlx::query(
-                            "INSERT INTO output_entity_meta(
-                                instance, collection, entity_key, block_number,
-                                block_timestamp, finality, written_at_unix_ms, value_bytes
-                             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                             ON CONFLICT(instance, collection, entity_key)
-                             DO UPDATE SET
-                               block_number = excluded.block_number,
-                               block_timestamp = excluded.block_timestamp,
-                               finality = excluded.finality,
-                               written_at_unix_ms = excluded.written_at_unix_ms,
-                               value_bytes = excluded.value_bytes",
-                        )
-                        .bind(instance)
-                        .bind(collection)
-                        .bind(key)
-                        .bind(u64_i64(block.number.0, "output block number")?)
-                        .bind(u64_i64(block.timestamp, "output block timestamp")?)
-                        .bind(finality_i64(finality))
-                        .bind(now_i64()?)
-                        .bind(usize_i64(value.len(), "output value bytes")?)
-                        .execute(&mut **transaction)
                         .await?;
                     }
                     None => {
@@ -19092,9 +19263,11 @@ impl HistoricalBatchPresence {
     }
 }
 
-/// Rows of a multi-row insert: five values each, far below `SQLite`'s
-/// variable limit.
+/// Rows of a multi-row insert: eight values each at most, far below
+/// `SQLite`'s variable limit.
 const FINALIZED_BATCH_ROWS_PER_INSERT: usize = 1_000;
+/// Entities one query reads the values of.
+const ENTITIES_PER_READ: usize = 1_000;
 
 /// The applied and coverage rows of a finalized batch's blocks, a thousand
 /// blocks per statement.
@@ -30527,6 +30700,108 @@ mod tests {
                 Err(StoreError::HistoricalBatchRequiresFallback)
             ));
         }
+    }
+
+    /// Writes, changes, rewrites, deletes and writes again two entities, one
+    /// of them named to the store before it reduces, a step a block.
+    #[derive(Debug)]
+    struct Rewriter(FixtureProcessor);
+
+    impl Rewriter {
+        /// What block `number` writes to each entity: `None` deletes it.
+        fn steps(number: u64) -> Vec<(&'static [u8], Option<Vec<u8>>)> {
+            match number {
+                1 => vec![(b"named", Some(vec![1])), (b"other", Some(vec![1]))],
+                2 => vec![(b"named", Some(vec![2]))],
+                // Unchanged, so the entity stays block 2's.
+                3 => vec![(b"named", Some(vec![2])), (b"other", None)],
+                5 => vec![(b"named", None), (b"other", Some(vec![5, 5]))],
+                7 => vec![(b"named", Some(vec![7])), (b"gone", Some(vec![7]))],
+                8 => vec![(b"gone", None)],
+                _ => Vec::new(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Processor for Rewriter {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn descriptor(&self) -> &ProcessorDescriptor {
+            &self.0.descriptor
+        }
+
+        fn known_writes(&self, _: &EncodedDelta) -> Vec<(String, Vec<u8>)> {
+            let never_written = ("state".to_owned(), b"never".to_vec());
+            vec![("state".to_owned(), b"named".to_vec()), never_written]
+        }
+
+        async fn map(&self, block: &BlockFrame) -> Result<EncodedDelta, ProcessorError> {
+            self.0.map(block).await
+        }
+
+        async fn reduce(
+            &self,
+            transaction: &mut dyn ReducerTransaction,
+            cursor: &ProcessorCursor,
+            _: &EncodedDelta,
+        ) -> Result<DomainChanges, ProcessorError> {
+            for (key, value) in Self::steps(cursor.block_number.0) {
+                match value {
+                    Some(value) => transaction.put("state", key.to_vec(), value).await?,
+                    None => transaction.delete("state", key).await?,
+                }
+            }
+            Ok(DomainChanges::default())
+        }
+    }
+
+    /// A finalized batch writes each entity once, as its last change left
+    /// it. The rows and their metadata equal those of a commit a block,
+    /// however the blocks fall into batches.
+    #[tokio::test]
+    async fn a_finalized_batch_leaves_the_entities_single_commits_leave() {
+        type Row = (Vec<u8>, Vec<u8>, i64, i64, i64);
+        let mut rows = Vec::new();
+        for batch in [1, 3, 8] {
+            let (_directory, store) = store().await;
+            let mut processor = Rewriter(FixtureProcessor::block_output());
+            processor.0.descriptor.lifecycle.delivery.mode = DeliveryPolicyMode::None;
+            let job = queued_job("rewrite-job", "materialization_job");
+            store.save_job(&job).await.expect("save job");
+            for items in finalized_items(&processor.0, 8).await.chunks(batch) {
+                store
+                    .commit_historical_materialization_microbatch(
+                        &processor,
+                        items,
+                        &[],
+                        &job.id,
+                        b"checkpoint",
+                        0,
+                        HistoricalArtifactTarget::Sqlite,
+                        TEST_COMMIT_LIMITS,
+                    )
+                    .await
+                    .expect("commit finalized blocks");
+            }
+            let entities: Vec<Row> = sqlx::query_as(
+                "SELECT entity_key, value, block_number, finality, value_bytes
+                 FROM entities JOIN output_entity_meta USING (instance, collection, entity_key)
+                 ORDER BY entity_key",
+            )
+            .fetch_all(&store.inner.pool)
+            .await
+            .expect("entities");
+            rows.push(entities);
+        }
+        let finalized = finality_i64(Finality::Finalized);
+        let left = vec![
+            (b"named".to_vec(), vec![7], 7, finalized, 1),
+            (b"other".to_vec(), vec![5, 5], 5, finalized, 2),
+        ];
+        assert_eq!(rows, vec![left; 3]);
     }
 
     /// Blocks a finalized batch records as one interval keep their hashes:

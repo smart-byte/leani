@@ -222,6 +222,12 @@ archive reuses verified data, and the reducer checks the block it commits.
 after the same block returned, once the transaction's chain state holds
 the block: the state after a block is that of its hash.
 
+A processor that knows from a delta which entities its `reduce` will write
+can name them in `known_writes(delta)`, by collection and key. The store
+may ask before it reduces a finalized batch, to read their earlier values
+together, where it otherwise waits for each as it is written. It is a hint:
+an entity left out, or named and never written, changes no output.
+
 `finality_variant_checksums` defaults to the exact delta checksum. A processor
 whose mapped payload embeds included/finalized state must override it by
 decoding the validated delta and returning only the checksums produced by

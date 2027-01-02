@@ -288,6 +288,12 @@ impl Ahead {
         self.bytes -= ran_on.payload.len() + reduced.bytes();
         (ran_on == *delta).then_some(reduced)
     }
+
+    /// The entities the reduce of `delta` that ran ahead writes.
+    fn entities(&self, delta: &EncodedDelta) -> Vec<(String, Vec<u8>)> {
+        let kept = self.reduced.get(&delta.block.hash);
+        kept.map_or_else(Vec::new, |(_, reduced)| reduced.entities())
+    }
 }
 
 impl WasmProcessor {
@@ -508,6 +514,10 @@ impl Processor for WasmProcessor {
         if let Ok(reduced) = self.run(&delta, on).await {
             self.ahead().keep(delta, reduced);
         }
+    }
+
+    fn known_writes(&self, delta: &EncodedDelta) -> Vec<(String, Vec<u8>)> {
+        self.ahead().entities(delta)
     }
 
     async fn map(&self, block: &BlockFrame) -> Result<EncodedDelta, ProcessorError> {

@@ -68,6 +68,10 @@ record, and documented RPC contracts.
   run of files without one as the two blocks at its ends. In a file it reads
   the logs of several contracts and events side by side, and no headers
   between two blocks it sends that lie more than 512 blocks apart.
+- `Processor::known_writes` names the entities a processor's reduce will
+  write, where it knows them already, so that the store reads their
+  earlier values together. A Wasm processor whose reduce ran ahead names
+  them itself.
 
 ### Changed
 
@@ -104,6 +108,14 @@ record, and documented RPC contracts.
   4 MiB, where each took its own.
 - Threads that run Wasm modules no longer wait for each other to start one.
 - History maps and preloads the next batch while the one before it commits.
+- A finalized batch writes each entity once, with its last value, unless
+  the processor's output has a window, and no longer looks through the
+  whole batch after each of its blocks. `evm-events` and
+  `uniswap-observations` implement `Processor::known_writes`. The store
+  keeps more pages in memory while history commits and checkpoints less
+  often. With the blocks they pass over, 110,067 transfers in 600,000
+  blocks took 27 s where they took 132 s, and wrote 2.5 GB to disk instead
+  of 5.7 GB.
 - A backfill whose processor runs contract calls runs them ahead of the
   reducer, for up to 128 mapped blocks of a job and 32 at once, on a remote
   archive and on a local one. `ChainCalls::preload` and `preload_batch`

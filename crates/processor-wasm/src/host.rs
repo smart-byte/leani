@@ -246,6 +246,19 @@ pub(crate) struct Reduced {
 }
 
 impl Reduced {
+    /// The entities it writes, by collection and key.
+    pub(crate) fn entities(&self) -> Vec<(String, Vec<u8>)> {
+        let writes = self.writes.iter().filter(|write| {
+            matches!(
+                write.operation,
+                WriteOperation::Put | WriteOperation::Delete
+            )
+        });
+        writes
+            .map(|write| (write.name.clone(), write.key.clone()))
+            .collect()
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         let writes = self.writes.iter();
         let changes = self.changes.iter();
