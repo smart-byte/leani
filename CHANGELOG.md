@@ -158,6 +158,8 @@ record, and documented RPC contracts.
 - A backfill whose source leaves blocks out counts them as processed. When
   another job or a live handoff takes some of its blocks meanwhile, it plans
   the rest again, where it failed.
+- The store refuses another block at a number inside a compact interval that
+  lists its hashes as a conflict, where it took the block as applied.
 - A store near `budgets.store.maximum_physical_bytes` empties its write-ahead
   log before it refuses live delivery, and gives its free pages back before it
   refuses a commit.

@@ -3610,6 +3610,16 @@ impl SqliteStore {
                 block: cursor.block_number,
             });
         }
+        if applied.is_none()
+            && let Some(stored) = self.coverage_hash(descriptor, cursor.block_number).await?
+            && stored != cursor.block_hash
+        {
+            return Err(StoreError::CanonicalConflict {
+                block: cursor.block_number,
+                stored,
+                incoming: cursor.block_hash,
+            });
+        }
         // Coverage compaction drops the exact rows of blocks it folds into a
         // compact interval, so those count as applied too.
         if applied.is_some()
@@ -3641,24 +3651,6 @@ impl SqliteStore {
             }
             transaction.commit().await?;
             return Ok(ApplyOutcome::AlreadyApplied);
-        }
-        let covered_hash: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT block_hash FROM processor_coverage
-             WHERE instance = ? AND block_number = ?",
-        )
-        .bind(&instance)
-        .bind(u64_i64(cursor.block_number.0, "block_number")?)
-        .fetch_optional(&self.inner.pool)
-        .await?;
-        if let Some(covered_hash) = covered_hash {
-            let covered_hash = decode_hash(covered_hash)?;
-            if covered_hash != cursor.block_hash {
-                return Err(StoreError::CanonicalConflict {
-                    block: cursor.block_number,
-                    stored: covered_hash,
-                    incoming: cursor.block_hash,
-                });
-            }
         }
 
         let admission = if delivery_enabled {
@@ -32103,6 +32095,45 @@ mod tests {
             .await
             .expect_err("one hash for two blocks");
         assert!(refused.to_string().contains("lists only some"), "{refused}");
+    }
+
+    /// Another block at a number inside an interval that lists its hashes
+    /// conflicts with the covered one, as it does with an exact row.
+    #[tokio::test]
+    async fn another_block_inside_a_compact_interval_conflicts() {
+        let (_directory, store) = store().await;
+        let mut processor = FixtureProcessor::block_output();
+        processor.descriptor.lifecycle.output.mode = OutputPolicyMode::None;
+        let items = finalized_items(&processor, 4).await;
+        commit_materialization_batch(&store, &processor, &items)
+            .await
+            .expect("history");
+        let covered = items[1].delta.block;
+        let mut block = frame(covered.number.0, covered.parent_hash);
+        block.finality = Finality::Finalized;
+        let delta = processor.map(&block).await.expect("map");
+        assert_eq!(
+            store
+                .apply(&processor, cursor(&processor, &block, 2), &delta, &[])
+                .await
+                .expect("the covered block"),
+            ApplyOutcome::AlreadyApplied
+        );
+
+        block.block.hash = BlockHash::new([8; 32]);
+        let delta = processor.map(&block).await.expect("map");
+        let refused = store
+            .apply(&processor, cursor(&processor, &block, 2), &delta, &[])
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(StoreError::CanonicalConflict { block: number, stored, incoming })
+                    if (number, stored) == (covered.number, covered.hash)
+                        && incoming == block.block.hash
+            ),
+            "{refused:?}"
+        );
     }
 
     #[tokio::test]
