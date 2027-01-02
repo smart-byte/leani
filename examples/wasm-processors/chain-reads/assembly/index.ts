@@ -8,7 +8,7 @@
 //
 //   { "account": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "slots": ["0x000000000000000000000000000000000000000000000000000000000000000b"] }
 
-import { Block, BlockRef, Capability, Json, Manifest, Processor, Reader, Store, Writer, bigEndian64, equal, hex, parseHex, register } from "./leani";
+import { Block, BlockRef, Capability, ChainAsk, Json, Manifest, Processor, Reader, Store, Writer, bigEndian64, equal, hex, parseHex, register } from "./leani";
 export * from "./leani/exports";
 
 class ChainReads extends Processor {
@@ -28,9 +28,13 @@ class ChainReads extends Processor {
     const state = store.chainAccount(address, block.number);
     const read = Json.array();
     const keys = slots(params);
+    // The slots do not depend on each other: one request reads them side
+    // by side.
+    const asks = new Array<ChainAsk>(keys.length);
+    for (let index = 0; index < keys.length; index++) asks[index] = ChainAsk.storage(address, keys[index], block.number);
+    const answers = store.chainAsks(asks);
     for (let index = 0; index < keys.length; index++) {
-      const value = store.chainStorage(address, keys[index], block.number);
-      read.push(Json.object().set("slot", keys[index]).set("value", value));
+      read.push(Json.object().set("slot", keys[index]).set("value", answers[index].storage!));
     }
     // Whether the chain's state holds the block's parent under the hash the
     // block names.

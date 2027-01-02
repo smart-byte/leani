@@ -63,6 +63,11 @@ const KEYS_AT_ONCE: usize = 64;
 const KEPT_CALLS: usize = 256;
 /// Verified codes kept by hash before dropping the code cache.
 const KEPT_CODES: usize = 1_024;
+/// Bytes of calls and their answers kept from preloads before dropping
+/// them all: the answers of the blocks a reducer has yet to reach.
+const KEPT_ANSWER_BYTES: usize = 16 << 20;
+/// A call and its answer above this size are not kept.
+const MAX_KEPT_ANSWER: usize = 64 << 10;
 /// Accounts and slots one call may load or all call hints together may retain.
 const MAX_KEYS: usize = 1 << 16;
 
@@ -747,85 +752,81 @@ fn chain_spec(chain_id: u64) -> Result<Arc<ChainSpec>, ProcessorError> {
 pub struct ChainCalls {
     chain: Arc<ChainSpec>,
     kept: Arc<Mutex<Kept>>,
-    keys_at_once: usize,
     max_rounds: usize,
 }
 
-/// What calls read when they last ran, by [`call_name`], and code by its
-/// hash, which no block changes.
+/// What calls read when they last ran, by [`call_name`], code by its
+/// hash, which no block changes, and the answers of preloaded calls.
 #[derive(Debug, Default)]
 struct Kept {
     keys: HashMap<B256, Hint>,
     last_use: u64,
     retained: usize,
     codes: HashMap<B256, Bytecode>,
-    warming: BTreeSet<B256>,
+    answers: HashMap<Asked, (Call, Result<Bytes, CallError>)>,
+    answer_bytes: usize,
+}
+
+/// A call by its [`call_name`], the block it ran after and whether it ran
+/// on the block's header. The name can be another call's, so an answer is
+/// kept with its call.
+type Asked = (B256, BlockRef, bool);
+
+fn answer_bytes(call: &Call, answer: &Result<Bytes, CallError>) -> usize {
+    let answer = match answer {
+        Ok(output) | Err(CallError::Reverted(output)) => output.len(),
+        Err(error) => error.to_string().len(),
+    };
+    let overrides = call.overrides.iter().map(|account| {
+        128 + account.code.as_ref().map_or(0, |code| code.len()) + 64 * account.storage.len()
+    });
+    // A map entry besides, with the call's addresses and value.
+    256 + call.data.len() + overrides.sum::<usize>() + answer
 }
 
 #[derive(Debug)]
 struct Hint {
     used: u64,
     keys: Arc<ChainKeys>,
-    accesses: Accesses,
-}
-
-/// A preloader, a lagging reducer and other jobs may all call one getter
-/// in distant ranges. Keep their sampling rates separate, most recent first.
-#[derive(Debug)]
-struct Accesses([Samples; 4]);
-
-/// One bit per height, so several events on the same block cannot make
-/// an infrequent getter look like a dense scan.
-#[derive(Clone, Copy, Debug, Default)]
-struct Samples {
-    latest: u64,
-    recent: u16,
-}
-
-impl Accesses {
-    fn new(block: u64) -> Self {
-        let mut samples = Self([Samples::default(); 4]);
-        samples.visit(block);
-        samples
-    }
-
-    fn visit(&mut self, block: u64) -> bool {
-        const SPARSE: u64 = 256;
-        let mut distance = SPARSE;
-        let mut index = self.0.len() - 1;
-        for (i, samples) in self.0.iter().enumerate() {
-            let gap = samples.latest.abs_diff(block);
-            if samples.recent != 0 && gap < distance {
-                index = i;
-                distance = gap;
-            }
-        }
-        self.0[..=index].rotate_right(1);
-        let samples = &mut self.0[0];
-        if distance == SPARSE {
-            *samples = Samples {
-                latest: block,
-                recent: 1,
-            };
-            return true;
-        }
-        if block <= samples.latest {
-            return false;
-        }
-        let previous = std::mem::replace(&mut samples.latest, block);
-        let gap = u32::try_from(distance).expect("a nearby height");
-        samples.recent = samples.recent.checked_shl(gap).unwrap_or(0) | 1;
-        let interval = match samples.recent.count_ones() {
-            12.. => 16,
-            3.. => 64,
-            _ => SPARSE,
-        };
-        previous / interval != block / interval
-    }
 }
 
 impl Kept {
-    fn remember(&mut self, name: B256, block: u64, mut read: ChainKeys) {
+    /// The answer a preload kept for `call`, which a reducer takes.
+    fn answer(
+        &mut self,
+        asked: &Asked,
+        call: &Call,
+        take: bool,
+    ) -> Option<Result<Bytes, CallError>> {
+        let (kept, answer) = self.answers.get(asked)?;
+        if kept != call {
+            return None;
+        }
+        if !take {
+            return Some(answer.clone());
+        }
+        let (call, answer) = self.answers.remove(asked)?;
+        self.answer_bytes -= answer_bytes(&call, &answer);
+        Some(answer)
+    }
+
+    fn keep_answer(&mut self, asked: Asked, call: &Call, answer: &Result<Bytes, CallError>) {
+        let bytes = answer_bytes(call, answer);
+        if bytes > MAX_KEPT_ANSWER {
+            return;
+        }
+        // Answers of blocks that are never reduced would stay for good.
+        if self.answer_bytes + bytes > KEPT_ANSWER_BYTES {
+            self.answers.clear();
+            self.answer_bytes = 0;
+        }
+        if let Some((call, answer)) = self.answers.insert(asked, (call.clone(), answer.clone())) {
+            self.answer_bytes -= answer_bytes(&call, &answer);
+        }
+        self.answer_bytes += bytes;
+    }
+
+    fn remember(&mut self, name: B256, mut read: ChainKeys) {
         // BLOCKHASH takes absolute heights. A later call can reduce an
         // earlier block, where those heights are outside its chain state.
         read.hashes.clear();
@@ -836,14 +837,12 @@ impl Kept {
             self.retained -= hint.keys.state_keys();
             hint.keys = keys;
             hint.used = self.last_use;
-            hint.accesses.visit(block);
         } else {
             self.keys.insert(
                 name,
                 Hint {
                     used: self.last_use,
                     keys,
-                    accesses: Accesses::new(block),
                 },
             );
         }
@@ -860,17 +859,6 @@ impl Kept {
     }
 }
 
-struct Warming<'a> {
-    calls: &'a ChainCalls,
-    name: B256,
-}
-
-impl Drop for Warming<'_> {
-    fn drop(&mut self) {
-        self.calls.kept().warming.remove(&self.name);
-    }
-}
-
 impl ChainCalls {
     /// Calls on chain `chain_id`.
     ///
@@ -881,56 +869,22 @@ impl ChainCalls {
         Ok(Self {
             chain: chain_spec(chain_id)?,
             kept: Arc::default(),
-            keys_at_once: KEYS_AT_ONCE,
             max_rounds: MAX_CHAIN_ROUNDS,
         })
     }
 
-    /// Warm a call from [`leani_processor_api::Processor::preload_chain_state`].
-    /// Discover unknown keys once. At later blocks, refresh known keys
-    /// without running the EVM, more often for frequently sampled calls.
-    /// Concurrent attempts for the same call coalesce. A skipped or failed
-    /// attempt leaves the reducer to read the keys on demand.
+    /// Run a call ahead of its reduce, from
+    /// [`leani_processor_api::Processor::preload_chain_state`], and keep
+    /// its answer for the reducer's same call after the same block, on the
+    /// block's header or without as the frame carries it. A failure, or an
+    /// answer too large to keep, leaves the reducer to run the call.
     ///
-    /// Only key hints and verified code survive. The reducer must still
-    /// call [`Self::call`] or [`Self::call_with_header`] at its own block.
+    /// The reducer must still call [`Self::call`],
+    /// [`Self::call_with_header`] or [`Self::call_batch`] at its own block:
+    /// each checks that the state holds the block before it answers.
     pub async fn preload(&self, state: &dyn ChainState, frame: &BlockFrame, call: &Call) {
-        let name = call_name(call);
-        let carried = {
-            let mut kept = self.kept();
-            if kept.warming.len() >= KEYS_AT_ONCE || kept.warming.contains(&name) {
-                return;
-            }
-            let keys = if let Some(hint) = kept.keys.get_mut(&name) {
-                if !hint.accesses.visit(frame.block.number.0)
-                    || hint.keys.state_keys() > KEYS_AT_ONCE
-                {
-                    return;
-                }
-                Some(hint.keys.clone())
-            } else {
-                None
-            };
-            kept.warming.insert(name);
-            keys
-        };
-        let _warming = Warming { calls: self, name };
-        if let Some(keys) = carried {
-            let mut known = Known::default();
-            let mut hashes = HashMap::new();
-            let _ = futures::join!(
-                holds_block(state, &frame.block),
-                self.load(state, &frame.block, &keys, &mut known, &mut hashes),
-            );
-            return;
-        }
-        let _ = match &frame.header {
-            Material::Complete(header) => {
-                self.call_with_header(state, &frame.block, header, call)
-                    .await
-            }
-            _ => self.call(state, &frame.block, call).await,
-        };
+        self.preload_batch(state, frame, std::slice::from_ref(call))
+            .await;
     }
 
     /// Run `call` on `state` after `block`.
@@ -948,7 +902,7 @@ impl ChainCalls {
         block: &BlockRef,
         call: &Call,
     ) -> Result<Bytes, CallError> {
-        self.call_on(state, block, None, call).await
+        self.call_on(state, block, None, call, false).await
     }
 
     /// [`Self::call`] on a block whose header a source supplied: with the
@@ -969,7 +923,8 @@ impl ChainCalls {
         call: &Call,
     ) -> Result<Bytes, CallError> {
         let header = Self::decode_header(block, Some(header))?;
-        self.call_on(state, block, header.as_ref(), call).await
+        self.call_on(state, block, header.as_ref(), call, false)
+            .await
     }
 
     fn decode_header(
@@ -991,30 +946,32 @@ impl ChainCalls {
     /// Maximum number of inputs considered by [`Self::preload_batch`].
     pub const MAX_PRELOAD_CALLS: usize = KEPT_CALLS;
 
-    /// Warm up to the first [`Self::MAX_PRELOAD_CALLS`] independent calls
-    /// after a mapped block. Earlier inputs have priority. Up to four calls
-    /// discover keys concurrently, or eight for more than one reduction
-    /// batch. They split one call's concurrency for loading keys.
-    /// Excess calls and failed or skipped reads are left to the reducer.
+    /// [`Self::preload`] of up to the first [`Self::MAX_PRELOAD_CALLS`]
+    /// independent calls after a mapped block, side by side. Earlier inputs
+    /// have priority: excess calls are left to the reducer.
     pub async fn preload_batch(&self, state: &dyn ChainState, frame: &BlockFrame, calls: &[Call]) {
-        let calls = &calls[..calls.len().min(Self::MAX_PRELOAD_CALLS)];
-        state.hint_preload_reads(4 * calls.len());
-        let parallel = if calls.len() > Self::MAX_BATCH_CALLS {
-            8
-        } else {
-            calls.len().clamp(1, 4)
-        };
-        let batch = self.share_reads(parallel);
-        futures::stream::iter(calls)
-            .for_each_concurrent(parallel, |call| batch.preload(state, frame, call))
-            .await;
-    }
-
-    fn share_reads(&self, calls: usize) -> Self {
-        Self {
-            keys_at_once: KEYS_AT_ONCE / calls.max(1),
-            ..self.clone()
+        let mut distinct = Vec::new();
+        for call in calls.iter().take(Self::MAX_PRELOAD_CALLS) {
+            if !distinct.contains(&call) {
+                distinct.push(call);
+            }
         }
+        let header = match &frame.header {
+            Material::Complete(header) => Some(header),
+            _ => None,
+        };
+        let Ok(header) = Self::decode_header(&frame.block, header) else {
+            return;
+        };
+        // Whole calls run here: room for what they may read at most.
+        state.hint_preload_reads(distinct.len().saturating_mul(MAX_KEYS));
+        let header = header.as_ref();
+        futures::future::join_all(
+            distinct
+                .into_iter()
+                .map(|call| self.call_on(state, &frame.block, header, call, true)),
+        )
+        .await;
     }
 
     /// Maximum number of independent calls in [`Self::call_batch`].
@@ -1057,11 +1014,9 @@ impl ChainCalls {
                     distinct.len() - 1
                 });
         }
-        // A group of wide getters shares one call's read concurrency.
-        let batch = &self.share_reads(distinct.len());
         let header = header.as_ref();
         let answers = futures::future::try_join_all(distinct.into_iter().map(|call| async move {
-            match batch.call_on(state, block, header, call).await {
+            match self.call_on(state, block, header, call, false).await {
                 Err(CallError::State(error)) => Err(error),
                 Err(error @ CallError::Limit(_)) => Err(ProcessorError::Input(format!(
                     "call to {} at block {}: {error}",
@@ -1086,6 +1041,7 @@ impl ChainCalls {
         block: &BlockRef,
         header: Option<&Header>,
         call: &Call,
+        ahead: bool,
     ) -> Result<Bytes, CallError> {
         if !self
             .chain
@@ -1098,6 +1054,12 @@ impl ChainCalls {
         let prepared = Prepared::new(call)?;
         holds_block(state, block).await?;
         let name = call_name(call);
+        let asked = (name, *block, header.is_some());
+        // The state after a block is that of its hash, which the state
+        // holds: the answer is the one this run would compute.
+        if let Some(answer) = self.kept().answer(&asked, call, !ahead) {
+            return answer;
+        }
         let carried = self.kept().keys.get(&name).map(|hint| hint.keys.clone());
         let mut seed = carried.as_deref();
         let (answer, read) = loop {
@@ -1123,7 +1085,11 @@ impl ChainCalls {
         // The reads above name the block by number, so a reorg during them
         // can mix two forks; the block must still be the chain's.
         holds_block(state, block).await?;
-        self.kept().remember(name, block.number.0, read);
+        let mut kept = self.kept();
+        kept.remember(name, read);
+        if ahead {
+            kept.keep_answer(asked, call, &answer);
+        }
         answer
     }
 
@@ -1208,7 +1174,7 @@ impl ChainCalls {
     }
 
     /// Reads `keys` after `block` into `known` and `hashes`,
-    /// up to the call's share of [`KEYS_AT_ONCE`] per kind at once.
+    /// up to [`KEYS_AT_ONCE`] per kind at once.
     async fn load(
         &self,
         state: &dyn ChainState,
@@ -1260,7 +1226,7 @@ impl ChainCalls {
                 // exist (EIP-161).
                 Ok::<_, CallError>((address, (!info.is_empty()).then_some(info)))
             })
-            .buffer_unordered(self.keys_at_once)
+            .buffer_unordered(KEYS_AT_ONCE)
             .try_collect::<Vec<_>>();
         let storage = futures::stream::iter(keys.storage.iter().copied())
             .map(|(address, slot)| async move {
@@ -1269,7 +1235,7 @@ impl ChainCalls {
                     .await?;
                 Ok::<_, CallError>(((address, slot), U256::from_be_bytes(value)))
             })
-            .buffer_unordered(self.keys_at_once)
+            .buffer_unordered(KEYS_AT_ONCE)
             .try_collect::<Vec<_>>();
         let block_hashes = futures::stream::iter(keys.hashes.iter().copied())
             .map(|number| async move {
@@ -1285,7 +1251,7 @@ impl ChainCalls {
                     })?;
                 Ok::<_, CallError>((number, B256::from(*hash.as_array())))
             })
-            .buffer_unordered(self.keys_at_once)
+            .buffer_unordered(KEYS_AT_ONCE)
             .try_collect::<Vec<_>>();
         let (accounts, storage, block_hashes) =
             futures::try_join!(accounts, storage, block_hashes)?;

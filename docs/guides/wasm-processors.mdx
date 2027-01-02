@@ -503,7 +503,12 @@ To have the node read a block's state before its reduce, while it maps
 other blocks, name the calls `reduce` is likely to run: implement `Preload`
 and add `export_preload!` in Rust, or override `preload` and add
 `export * from "./leani/preload";` in TypeScript. It is a hint that changes
-no result, and it warms calls as they run without overrides.
+no result, and it warms calls as they run without overrides. At a block
+the module names no calls for, the node runs the calls the last reduce
+made at its own block, unless the reduce before it made others: a module
+that asks the same contracts after every block needs no `preload`.
+The node keeps each answer for the reduce's same call after the same
+block, as `ChainCalls::preload` does for a native processor.
 `examples/wasm-processors/chain-calls` publishes a token's total supply and
 holders' balances after every sampled block, in both languages.
 
@@ -524,6 +529,16 @@ until a release holds it. To act on each change, call the contract at the
 change's block, which is at or below the one being reduced.
 `examples/wasm-processors/chain-changes` publishes every change of an
 account or one slot, a period at a time, in both languages.
+
+**Many reads at once.** Each of these methods waits for its answer before
+the reduce goes on, so a reduce that samples many earlier blocks, or lists
+the changes of several accounts, waits for each in turn. `chain_asks(asks)`
+(`chainAsks` in TypeScript) takes reads that do not depend on each other:
+calls after a block, change lists, and account and storage reads. The node
+makes them sixteen at a time and answers in their order, each as its own
+method would. Each ask counts against `chain_reads` or `chain_calls` as its
+own method does, and the answers of one request together fit the module's
+memory.
 
 **Changes.** Publish with `emit_upsert`/`emit_delete`, or `upsert`/`remove` to
 write and publish together. A block publishes at most one change per key; the

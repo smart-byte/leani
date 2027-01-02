@@ -853,6 +853,12 @@ const ECHO: [u8; 20] = [0xc4; 20];
 const TIMESTAMP: [u8; 20] = [0xc5; 20];
 const LARGE: [u8; 20] = [0xc6; 20];
 const UNREADABLE: [u8; 20] = [0xc7; 20];
+/// Returns 64 KiB of zeros.
+const LONG: [u8; 20] = [0xc8; 20];
+/// Two reads of its storage wait for each other: one alone never ends.
+const PAIRED: [u8; 20] = [0xc9; 20];
+static PAIR: std::sync::LazyLock<tokio::sync::Barrier> =
+    std::sync::LazyLock::new(|| tokio::sync::Barrier::new(2));
 
 fn call_header() -> alloy_consensus::Header {
     alloy_consensus::Header {
@@ -893,6 +899,9 @@ impl leani_processor_api::ChainState for CallChain {
         slot: [u8; 32],
         block: BlockNumber,
     ) -> Result<[u8; 32], ProcessorError> {
+        if address == Address::new(PAIRED) {
+            PAIR.wait().await;
+        }
         self.0.storage(address, slot, block).await
     }
 
@@ -956,7 +965,8 @@ impl leani_processor_api::ChainState for CallChain {
     }
 }
 
-async fn call_store(directory: &tempfile::TempDir) -> SqliteStore {
+/// The chain state [`call_store`] reads: the contracts the tests call.
+fn call_chain() -> CallChain {
     let mut chain = CallChain::default();
     // PUSH1 42, PUSH1 0, MSTORE, PUSH1 32, PUSH1 0, then RETURN or REVERT.
     let answer = |end: u8| vec![0x60, 0x2a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, end];
@@ -982,6 +992,11 @@ async fn call_store(directory: &tempfile::TempDir) -> SqliteStore {
         .0
         .storage
         .insert((Address::new(ECHO), word(1)), word(100));
+    // PUSH3 65536, PUSH1 0, RETURN.
+    chain.0.code.insert(
+        Address::new(LONG),
+        vec![0x62, 0x01, 0x00, 0x00, 0x60, 0x00, 0xf3],
+    );
     // PUSH1 4, CALLDATALOAD in place of PUSH1 42.
     chain.0.code.insert(
         Address::new(ECHO),
@@ -989,9 +1004,13 @@ async fn call_store(directory: &tempfile::TempDir) -> SqliteStore {
             0x60, 0x04, 0x35, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
         ],
     );
+    chain
+}
+
+async fn call_store(directory: &tempfile::TempDir) -> SqliteStore {
     SqliteStore::open(
         StoreConfig::new(directory.path().join("wasm.sqlite"))
-            .with_chain_state(std::sync::Arc::new(chain)),
+            .with_chain_state(std::sync::Arc::new(call_chain())),
     )
     .await
     .expect("store")
@@ -1487,6 +1506,126 @@ async fn a_change_read_is_bounded_to_the_reduced_block_and_the_read_limit() {
     );
 }
 
+/// A module that imports the asks has several reads of the chain's state
+/// answered by one request: each as its own import answers it, in the
+/// asks' order, side by side, and counted against the block's limits as
+/// its own import counts it.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn asks_are_answered_side_by_side_as_their_own_imports_answer() {
+    use leani_wasm_guest::{ChainAsk, ChangeScope, ChangesRequest};
+
+    let block = call_frame();
+    let published = |processor: WasmProcessor| {
+        let block = block.clone();
+        async move {
+            let directory = tempfile::tempdir().expect("directory");
+            let store = call_store(&directory).await;
+            apply(&store, &processor, &block).await?;
+            let changes = store
+                .changes(processor.descriptor(), ChainId(1), 0, 1_000)
+                .await
+                .expect("changes");
+            Ok::<_, String>(changes[0].change.key.clone())
+        }
+    };
+    let calls = calls_at(CALL_BLOCK, &[RETURNS, REVERTS]);
+    let changes = ChangesRequest {
+        address: RETURNS,
+        scope: ChangeScope::Account,
+        from: CALL_BLOCK - 1,
+        to: CALL_BLOCK,
+        limit: 2,
+    };
+    let storage = |address, slot| ChainAsk::Storage {
+        address,
+        slot: [slot; 32],
+        block: CALL_BLOCK,
+    };
+    let asks = vec![
+        ChainAsk::Calls(calls.clone()),
+        ChainAsk::Changes(changes.clone()),
+        ChainAsk::Account {
+            address: RETURNS,
+            block: CALL_BLOCK,
+        },
+        storage(PAIRED, 0),
+        storage(PAIRED, 1),
+    ];
+    let limits = WasmLimits::default();
+    let processor = asking_processor(BLOCK_LOCAL, "asks", &asks, 1, limits);
+    assert!(processor.reads_chain_state());
+    let answered = tokio::time::timeout(std::time::Duration::from_secs(30), published(processor))
+        .await
+        .expect("the paired reads were made one after the other")
+        .expect("apply");
+    let answers: Vec<Vec<u8>> = postcard::from_bytes(&answered).expect("answers");
+    assert_eq!(
+        answers[0],
+        published(asking_processor(BLOCK_LOCAL, "call", &calls, 1, limits))
+            .await
+            .expect("call")
+    );
+    assert_eq!(
+        answers[1],
+        published(asking_processor(
+            BLOCK_LOCAL,
+            "changes",
+            &changes,
+            1,
+            limits
+        ))
+        .await
+        .expect("changes")
+    );
+    let code_hash =
+        alloy_primitives::keccak256([0x60, 0x2a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]);
+    assert_eq!(answers[2].len(), 72);
+    assert_eq!(&answers[2][40..], code_hash.as_slice());
+    assert_eq!(answers[3..], [vec![0; 32], vec![0; 32]]);
+
+    let bounded = |limits: WasmLimits, asks: Vec<ChainAsk>| async move {
+        published(asking_processor(BLOCK_LOCAL, "asks", &asks, 1, limits))
+            .await
+            .expect_err("past the limit")
+    };
+    let calls_bound = WasmLimits {
+        chain_calls: 1,
+        ..WasmLimits::default()
+    };
+    let many = bounded(calls_bound, vec![ChainAsk::Calls(calls)]).await;
+    assert!(
+        many.contains("a block may run at most 1 contract calls"),
+        "{many}"
+    );
+    let reads_bound = WasmLimits {
+        chain_reads: 1,
+        ..WasmLimits::default()
+    };
+    let many = bounded(reads_bound, vec![storage(RETURNS, 0), storage(RETURNS, 1)]).await;
+    assert!(
+        many.contains("a block may make at most 1 chain state reads"),
+        "{many}"
+    );
+    let both_bound = WasmLimits {
+        chain_calls: 1,
+        ..reads_bound
+    };
+    let many = bounded(both_bound, vec![storage(RETURNS, 0); 3]).await;
+    assert!(
+        many.contains("3 asks are more than the 1 contract calls and 1 chain state reads"),
+        "{many}"
+    );
+    // The module's memory is 2 MiB, and each ask answers 1 MiB.
+    let memory_bound = WasmLimits {
+        memory_bytes: 2 << 20,
+        ..WasmLimits::default()
+    };
+    let long = ChainAsk::Calls(calls_at(CALL_BLOCK, &[LONG; 16]));
+    let large = bounded(memory_bound, vec![long.clone(), long.clone(), long]).await;
+    assert!(large.contains("the asks return"), "{large}");
+}
+
 /// The host bounds the calls of a block and the bytes they return, and a
 /// call the state cannot serve fails the block's reduce as a native
 /// reducer's fails.
@@ -1657,6 +1796,40 @@ async fn a_module_names_the_calls_to_warm_before_its_reduce() {
         refused.contains("it does not export `leani_preload` as the Leani ABI defines it"),
         "{refused}"
     );
+}
+
+/// A module that names no calls to warm has the calls its last reduce ran
+/// at its own block run ahead of the next. The frames mapped just above
+/// the first wait for the first reduce; the first, whose reduce it is, and
+/// a frame far from it do not.
+#[tokio::test]
+async fn the_calls_of_the_last_reduce_run_ahead_of_the_next() {
+    let block = call_frame();
+    let calls = call_processor(&calls_at(CALL_BLOCK, &[RETURNS]), 1, WasmLimits::default());
+    let directory = tempfile::tempdir().expect("directory");
+    let store = call_store(&directory).await;
+    let warmed = || async {
+        let chain = CallChain::default();
+        calls.preload_chain_state(&block, &chain).await;
+        chain.0.blocks_read().len()
+    };
+    assert_eq!(warmed().await, 0, "no reduce to go by");
+    let at = |number| {
+        let mut frame = block.clone();
+        frame.block.number.0 = number;
+        frame
+    };
+    let chain = CallChain::default();
+    calls
+        .preload_chain_state(&at(CALL_BLOCK + 1_000), &chain)
+        .await;
+    let next = at(CALL_BLOCK + 1);
+    let mut waiting = std::pin::pin!(calls.preload_chain_state(&next, &chain));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(waiting.as_mut().poll(&mut context).is_pending());
+    apply(&store, &calls, &block).await.expect("apply");
+    waiting.await;
+    assert!(warmed().await > 0);
 }
 
 /// A chain state read fails its block's reduce where a native reducer's
@@ -2449,6 +2622,14 @@ fn build_typescript(entry: &std::path::Path, sdk: &std::path::Path) -> Vec<u8> {
     std::fs::read(out.path()).expect("module")
 }
 
+/// Build a TypeScript module of one file with this repository's SDK.
+fn typescript_module(source: &str) -> Vec<u8> {
+    let root = tempfile::tempdir().expect("directory");
+    let entry = root.path().join("index.ts");
+    std::fs::write(&entry, source).expect("write");
+    build_typescript(&entry, &repository().join("packages/wasm-guest/assembly"))
+}
+
 /// Build the Rust example `name`, one that ships no prebuilt module, with
 /// cargo.
 fn rust_example(name: &str) -> Vec<u8> {
@@ -2636,7 +2817,9 @@ async fn the_chain_calls_example_calls_a_token_in_both_languages() {
                 assert!(processor.reads_chain_state());
                 let directory = tempfile::tempdir().expect("directory");
                 let store = call_store(&directory).await;
-                let chain = CallChain::default();
+                // The state the store reads: the reduce takes the answers
+                // the preload's calls got.
+                let chain = call_chain();
                 processor.preload_chain_state(block, &chain).await;
                 apply(&store, &processor, block).await.expect("apply");
                 (
@@ -2750,10 +2933,7 @@ class Encoder extends Processor {
 register(new Encoder());
 "#
     .replace("SIGNATURE", SIGNATURE);
-    let root = tempfile::tempdir().expect("directory");
-    let entry = root.path().join("index.ts");
-    std::fs::write(&entry, source).expect("write");
-    let module = build_typescript(&entry, &repository().join("packages/wasm-guest/assembly"));
+    let module = typescript_module(&source);
     let processor = processor_with(&module, &json!({}), WasmLimits::default()).expect("processor");
     let directory = tempfile::tempdir().expect("directory");
     let store = open_store(&directory).await;
@@ -2796,6 +2976,68 @@ register(new Encoder());
     assert_eq!(
         changes(&store, &processor).await,
         [(1, "encoded".to_owned(), encoded)]
+    );
+}
+
+/// A TypeScript module declares sparse history and reads the answer of each
+/// kind of ask.
+#[tokio::test]
+#[ignore = "builds with Node.js and the compiler the SDK pins"]
+async fn a_typescript_module_asks_for_every_kind_of_chain_state() {
+    let source = r#"
+import { Block, BlockRef, Capability, ChainAsk, ChainCall, ChangeScope, Json, Manifest, Processor, Reader, Store, U256, Writer, hex, register } from "./leani";
+export * from "./leani/exports";
+
+class Asker extends Processor {
+  manifest(params: Json): Manifest {
+    return new Manifest("asker").require(Capability.Logs).addresses([new Uint8Array(20)]).sparse();
+  }
+
+  map(params: Json, block: Block, delta: Writer): void {}
+
+  reduce(params: Json, block: BlockRef, delta: Reader, store: Store): void {
+    const echo = new Uint8Array(20).fill(0xc4);
+    const answers = store.chainAsks([
+      ChainAsk.calls([new ChainCall(echo, new Uint8Array(36).fill(9))], block.number),
+      ChainAsk.changes(echo, ChangeScope.account(), block.number - 1, block.number, 5),
+      ChainAsk.account(echo, block.number),
+      ChainAsk.storage(echo, U256.fromU64(1).bytes, block.number),
+    ]);
+    const answered = Json.object()
+      .set("returned", hex(answers[0].calls![0].output))
+      .set("changed", hex(answers[1].changes!.changes[1].value))
+      .set("codeHash", hex(answers[2].account!.codeHash))
+      .set("stored", hex(answers[3].storage!));
+    store.upsert("answered", "answered", new Uint8Array(1), answered);
+  }
+}
+
+register(new Asker());
+"#;
+    let processor = processor_with(
+        &typescript_module(source),
+        &json!({}),
+        WasmLimits::default(),
+    )
+    .expect("processor");
+    assert!(processor.descriptor().requirements[0].sparse);
+    let directory = tempfile::tempdir().expect("directory");
+    let store = call_store(&directory).await;
+    apply(&store, &processor, &call_frame())
+        .await
+        .expect("apply");
+
+    let hex = |bytes: &[u8]| format!("0x{}", alloy_primitives::hex::encode(bytes));
+    let code_hash = alloy_primitives::keccak256(&call_chain().0.code[&Address::new(ECHO)]);
+    let answered = json!({
+        "returned": hex(&[9; 32]),
+        "changed": hex(&word(CALL_BLOCK)),
+        "codeHash": hex(code_hash.as_slice()),
+        "stored": hex(&word(100)),
+    });
+    assert_eq!(
+        changes(&store, &processor).await,
+        [(CALL_BLOCK, "answered".to_owned(), answered)]
     );
 }
 

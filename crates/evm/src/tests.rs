@@ -814,7 +814,7 @@ async fn identical_calls_share_reads_only_inside_their_own_batch() {
 }
 
 #[tokio::test]
-async fn a_batch_of_wide_calls_shares_one_calls_slot_concurrency() {
+async fn the_calls_of_a_batch_each_read_their_keys_side_by_side() {
     let target = address(0x24);
     let mut state = Watched::default();
     // Load and pop 32 distinct slots before returning slot zero.
@@ -838,7 +838,10 @@ async fn a_batch_of_wide_calls_shares_one_calls_slot_concurrency() {
         results,
         vec![Ok(Bytes::copy_from_slice(&word(0))); inputs.len()]
     );
-    assert!(state.most().0 <= KEYS_AT_ONCE);
+    // Over a remote archive a read waits on its requests, so a call that
+    // waited for the others' reads would take as long as all of them.
+    let most = state.most().0;
+    assert!(most > KEYS_AT_ONCE && most <= inputs.len() * KEYS_AT_ONCE);
     assert!(state.planned.load(std::sync::atomic::Ordering::Relaxed) >= 32);
 }
 
@@ -1122,12 +1125,8 @@ fn varying_calldata_cannot_flush_a_recurring_getter() {
     let mut hints = Kept::default();
     let hot = B256::ZERO;
     for i in 1..=2 * KEPT_CALLS {
-        hints.remember(hot, HELD.number.0, ChainKeys::default());
-        hints.remember(
-            B256::from(U256::from(i)),
-            HELD.number.0,
-            ChainKeys::default(),
-        );
+        hints.remember(hot, ChainKeys::default());
+        hints.remember(B256::from(U256::from(i)), ChainKeys::default());
         assert!(hints.keys.contains_key(&hot));
         assert!(hints.keys.len() <= KEPT_CALLS);
     }
@@ -1140,19 +1139,19 @@ fn all_call_hints_share_a_key_budget() {
         let mut read = ChainKeys::default();
         read.storage
             .extend((0..MAX_KEYS / 2).map(|i| (AlloyAddress::ZERO, U256::from(i))));
-        hints.remember(B256::repeat_byte(byte), HELD.number.0, read);
+        hints.remember(B256::repeat_byte(byte), read);
     }
     assert_eq!(hints.keys.len(), 2);
     assert_eq!(hints.retained, MAX_KEYS);
     assert!(hints.keys.contains_key(&B256::repeat_byte(3)));
-    hints.remember(B256::repeat_byte(2), HELD.number.0, ChainKeys::default());
-    hints.remember(B256::repeat_byte(1), HELD.number.0, ChainKeys::default());
+    hints.remember(B256::repeat_byte(2), ChainKeys::default());
+    hints.remember(B256::repeat_byte(1), ChainKeys::default());
     assert_eq!(hints.keys.len(), 3);
     assert_eq!(hints.retained, MAX_KEYS / 2);
 }
 
 #[tokio::test]
-async fn a_preload_batch_overlaps_discovery_and_stops_at_the_hint_limit() {
+async fn a_preload_batch_runs_its_first_calls_and_leaves_the_rest() {
     let mut state = Watched::default();
     let calls = ChainCalls::new(1).expect("mainnet");
     let mut frame = fixture_frame(HELD.number.0, HELD.parent_hash);
@@ -1166,27 +1165,47 @@ async fn a_preload_batch_overlaps_discovery_and_stops_at_the_hint_limit() {
             input
         })
         .collect::<Vec<_>>();
-    for (count, concurrent) in [(ChainCalls::MAX_BATCH_CALLS, 4), (inputs.len(), 8)] {
-        let mut pending = Box::pin(calls.preload_batch(&state, &frame, &inputs[..count]));
+    {
+        let mut pending = Box::pin(calls.preload_batch(&state, &frame, &inputs));
         assert!(futures::poll!(pending.as_mut()).is_pending());
-        assert_eq!(calls.kept().warming.len(), concurrent);
-        drop(pending);
-        assert!(calls.kept().warming.is_empty());
     }
+    assert!(calls.kept().answers.is_empty(), "cancelled");
     calls.preload_batch(&state, &frame, &inputs).await;
     assert_eq!(
         state.planned.load(std::sync::atomic::Ordering::Relaxed),
-        4 * ChainCalls::MAX_PRELOAD_CALLS
+        ChainCalls::MAX_PRELOAD_CALLS * MAX_KEYS
     );
     let kept = calls.kept();
     assert_eq!(kept.keys.len(), KEPT_CALLS);
+    assert_eq!(kept.answers.len(), ChainCalls::MAX_PRELOAD_CALLS);
     assert!(kept.keys.contains_key(&call_name(&inputs[0])));
     assert!(kept.keys.contains_key(&call_name(&inputs[KEPT_CALLS - 1])));
     assert!(!kept.keys.contains_key(&call_name(&inputs[KEPT_CALLS])));
 }
 
+/// A batch that names a call again runs it once, as a reducer's batch does.
 #[tokio::test]
-async fn preloading_shares_discovery_but_never_supplies_a_call_result() {
+async fn a_preload_batch_runs_the_same_call_once() {
+    let reader = address(0x11);
+    let mut state = Watched::default();
+    state.chain.code.insert(reader, SLOT_READER.to_vec());
+    let mut frame = fixture_frame(HELD.number.0, HELD.parent_hash);
+    frame.block = HELD;
+    let mut reads = Vec::new();
+    for times in [1, 3] {
+        let before = state.chain.blocks_read().len();
+        let calls = ChainCalls::new(1).expect("mainnet");
+        let batch = vec![call(reader); times];
+        calls.preload_batch(&state, &frame, &batch).await;
+        reads.push(state.chain.blocks_read().len() - before);
+    }
+    assert_eq!(reads[0], reads[1]);
+}
+
+/// A reducer's call takes the answer a preload kept only for the same
+/// call after the same block, once the state still holds that block.
+#[tokio::test]
+async fn a_preload_keeps_its_answer_for_the_same_call_after_the_same_block() {
     let reader = address(0x11);
     let mut state = Watched::default();
     state.chain.code.insert(reader, SLOT_READER.to_vec());
@@ -1195,113 +1214,79 @@ async fn preloading_shares_discovery_but_never_supplies_a_call_result() {
     let run = call(reader);
     let mut frame = fixture_frame(HELD.number.0, HELD.parent_hash);
     frame.block = HELD;
-    {
-        let mut pending = Box::pin(calls.preload(&state, &frame, &run));
-        assert!(futures::poll!(pending.as_mut()).is_pending());
-        assert_eq!(calls.kept().warming.len(), 1);
-        calls.preload(&state, &frame, &run).await;
-        assert!(calls.kept().keys.is_empty(), "the second attempt skipped");
-    }
-    assert!(calls.kept().warming.is_empty(), "cancelled");
+    let seven = Ok(Bytes::copy_from_slice(&word(7)));
+    let nine = Ok(Bytes::copy_from_slice(&word(9)));
+
     calls.preload(&state, &frame, &run).await;
-    assert_eq!(calls.kept().keys.len(), 1);
     let before = state.chain.blocks_read();
     calls.preload(&state, &frame, &run).await;
-    assert_eq!(state.chain.blocks_read(), before, "known call");
-
+    assert_eq!(state.chain.blocks_read(), before, "preloaded once");
+    // Only a stored answer still says seven.
     state.chain.storage.insert((reader, [0; 32]), word(9));
-    assert_eq!(
-        calls.call(&state, &HELD, &run).await,
-        Ok(Bytes::copy_from_slice(&word(9)))
+    let other = Call {
+        data: Bytes::from_static(&[1]),
+        ..run.clone()
+    };
+    assert_eq!(calls.call(&state, &HELD, &other).await, nine);
+    let later = BlockRef {
+        hash: BlockHash::new([0x01; 32]),
+        ..HELD
+    };
+    state.hash = Some(later.hash);
+    assert_eq!(calls.call(&state, &later, &run).await, nine);
+    assert!(
+        matches!(
+            calls.call(&state, &HELD, &run).await,
+            Err(CallError::State(ProcessorError::Input(_)))
+        ),
+        "the state no longer holds the block"
     );
-    state.hash = Some(BlockHash::new([0xab; 32]));
+    state.hash = None;
+    assert_eq!(calls.call(&state, &HELD, &run).await, seven);
+    assert_eq!(calls.call(&state, &HELD, &run).await, nine, "taken once");
+    assert!(calls.kept().answers.is_empty());
+}
+
+#[tokio::test]
+async fn a_preload_keeps_no_answer_of_a_failed_read() {
+    let reader = address(0x11);
+    let mut state = Watched {
+        unavailable: Some(reader),
+        ..Watched::default()
+    };
+    state.chain.code.insert(reader, SLOT_READER.to_vec());
+    let calls = ChainCalls::new(1).expect("mainnet");
+    let mut frame = fixture_frame(HELD.number.0, HELD.parent_hash);
+    frame.block = HELD;
+    calls.preload(&state, &frame, &call(reader)).await;
+    assert!(calls.kept().answers.is_empty());
     assert!(matches!(
-        calls.call(&state, &HELD, &run).await,
-        Err(CallError::State(ProcessorError::Input(_)))
+        calls.call(&state, &HELD, &call(reader)).await,
+        Err(CallError::State(ProcessorError::Unavailable(_)))
     ));
 }
 
 #[test]
-fn repeated_calls_adapt_to_distinct_sampled_heights_and_large_gaps() {
-    let mut access = Accesses::new(0);
-    for block in 1..=64 {
-        assert_eq!(access.visit(block), block % 16 == 0);
-        assert!(!access.visit(block));
-        assert!(!access.visit(block - 1));
+fn kept_answers_stay_within_their_bytes() {
+    let mut kept = Kept::default();
+    let run = call(address(0x11));
+    let asked = |n: usize| (B256::from(U256::from(n)), HELD, false);
+    let large = Ok(Bytes::from(vec![0; MAX_KEPT_ANSWER]));
+    kept.keep_answer(asked(1), &run, &large);
+    assert!(kept.answers.is_empty(), "too large to keep");
+    let answer = Ok(Bytes::from(vec![0; MAX_KEPT_ANSWER / 2]));
+    let each = answer_bytes(&run, &answer);
+    let fit = KEPT_ANSWER_BYTES / each;
+    for n in 0..=fit {
+        assert_eq!(kept.answers.len(), n);
+        kept.keep_answer(asked(n), &run, &answer);
     }
-    for block in (66..=128).step_by(2) {
-        assert_eq!(access.visit(block), block == 128);
-    }
-    for block in (192..=512).step_by(64) {
-        assert_eq!(access.visit(block), block % 256 == 0);
-    }
-    assert!(access.visit(1_000_000));
-    assert!(access.visit(0));
-    assert!(!access.visit(1));
-}
-
-#[tokio::test]
-async fn interleaved_backfills_keep_their_own_preload_cadence() {
-    let reader = address(0x11);
-    let mut state = Watched {
-        hash: Some(HELD.hash),
-        ..Watched::default()
-    };
-    state.chain.code.insert(reader, SLOT_READER.to_vec());
-    state.chain.storage.insert((reader, [0; 32]), word(7));
-    let run = call(reader);
-    let calls = ChainCalls::new(1).expect("mainnet");
-    calls
-        .call(&state, &HELD, &run)
-        .await
-        .expect("discover keys");
-    let before = state.chain.blocks_read().len();
-    let mut frame = fixture_frame(HELD.number.0, HELD.parent_hash);
-    frame.block = HELD;
-    let mut expected = Vec::new();
-    for offset in 0..=64 {
-        for start in [18_000_128, 21_000_192] {
-            frame.block.number = BlockNumber(start + offset);
-            calls.preload(&state, &frame, &run).await;
-            if offset % 16 == 0 {
-                expected.extend([frame.block.number; 3]);
-            }
-        }
-    }
-    assert_eq!(&state.chain.blocks_read()[before..], expected);
-}
-
-#[tokio::test]
-async fn preloading_a_later_region_warms_the_known_keys_only_once() {
-    let reader = address(0x11);
-    let mut state = Watched::default();
-    state.chain.code.insert(reader, SLOT_READER.to_vec());
-    state.chain.storage.insert((reader, [0; 32]), word(7));
-    let run = call(reader);
-    let calls = ChainCalls::new(1).expect("mainnet");
-    calls
-        .call(&state, &HELD, &run)
-        .await
-        .expect("discover keys");
-    let uses = calls.kept().last_use;
-    let before = state.chain.blocks_read().len();
-    let mut frame = fixture_frame(HELD.number.0, HELD.parent_hash);
-    frame.block = HELD;
-    frame.block.number.0 += 256;
-    calls.preload(&state, &frame, &run).await;
-    let reads = state.chain.blocks_read();
-    let fresh = &reads[before..];
-    assert_eq!(fresh, &[frame.block.number; 3], "sender, contract and slot");
-    assert_eq!(calls.kept().last_use, uses, "no additional execution");
-    frame.block.number.0 += 1;
-    frame.block.hash = BlockHash::new([1; 32]);
-    calls.preload(&state, &frame, &run).await;
-    assert_eq!(reads, state.chain.blocks_read());
-    state.chain.storage.insert((reader, [0; 32]), word(13));
-    assert_eq!(
-        calls.call(&state, &frame.block, &run).await,
-        Ok(Bytes::copy_from_slice(&word(13)))
-    );
+    assert_eq!(kept.answers.len(), 1, "dropped at the limit");
+    kept.keep_answer(asked(fit), &run, &answer);
+    assert_eq!(kept.answer_bytes, each, "kept again in place");
+    assert_eq!(kept.answer(&asked(0), &run, true), None);
+    assert_eq!(kept.answer(&asked(fit), &run, true), Some(answer));
+    assert_eq!(kept.answer_bytes, 0);
 }
 
 /// A call that ran before loads what it read then in one round, and code

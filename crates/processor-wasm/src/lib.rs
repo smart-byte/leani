@@ -23,11 +23,11 @@ pub mod scaffold;
 
 use std::{
     fmt,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
 };
 
 use async_trait::async_trait;
-use leani_evm::ChainCalls;
+use leani_evm::{Call, ChainCalls};
 use leani_primitives::{
     BlockFrame, BlockHash, BlockNumber, Capability, CapabilitySet, FilterScope, Finality,
     HeaderEnvelope, LogFieldSet, Material, ProcessorCursor, TopicFilter,
@@ -45,6 +45,10 @@ use serde::{Deserialize, Serialize};
 
 /// The processor kind every Wasm instance is configured as.
 pub const PROCESSOR_ID: &str = "wasm";
+
+/// Blocks above the first mapped one whose frames a backfill maps before
+/// it has reduced the first: no more than it warms ahead of the reducer.
+const FIRST_JOB_FRAMES: u64 = 128;
 
 /// An example module the node ships, for playgrounds, docs, and first runs.
 #[derive(Clone, Copy, Debug)]
@@ -239,6 +243,16 @@ struct Inner {
     /// What the module's calls read when they last ran, kept for the
     /// instance's life and made at its first block, which names the chain.
     calls: OnceLock<ChainCalls>,
+    /// The calls the last reduce ran at its own block, and whether the
+    /// reduce before it, if any, ran the same: at a block the module names
+    /// no calls to preload for, it is then expected to run them again.
+    /// `None` before the first reduce.
+    expected: Mutex<Option<(Arc<[Call]>, bool)>>,
+    /// The first block a preload saw, and whether a block was reduced: the
+    /// frames just above the first are taken for its job's and wait for
+    /// that reduce, which tells what they are expected to call.
+    first: OnceLock<BlockNumber>,
+    reduced: tokio::sync::watch::Sender<bool>,
 }
 
 impl WasmProcessor {
@@ -324,6 +338,9 @@ impl WasmProcessor {
                 projection,
                 limits,
                 calls: OnceLock::new(),
+                expected: Mutex::default(),
+                first: OnceLock::new(),
+                reduced: tokio::sync::watch::Sender::new(false),
             }),
         })
     }
@@ -332,6 +349,35 @@ impl WasmProcessor {
     #[must_use]
     pub fn manifest(&self) -> &Manifest {
         &self.inner.manifest
+    }
+
+    /// The calls the module's preload export names for `frame`: none when
+    /// it fails.
+    async fn named(&self, frame: &BlockFrame) -> Vec<Call> {
+        let inner = &self.inner;
+        let Ok(block) = inner.projection.project(frame) else {
+            return Vec::new();
+        };
+        let Ok(input) = postcard::to_allocvec(&MapInput {
+            params: inner.params.clone(),
+            block,
+        }) else {
+            return Vec::new();
+        };
+        let task = Arc::clone(inner);
+        let calls = tokio::task::spawn_blocking(move || {
+            host::preload(
+                &task.module,
+                &input,
+                &task.limits,
+                task.descriptor.instance.as_str(),
+            )
+        })
+        .await;
+        match calls {
+            Ok(Ok(calls)) => calls,
+            _ => Vec::new(),
+        }
     }
 
     /// The instance's call engine, made at its first block of `chain_id`.
@@ -360,33 +406,36 @@ impl Processor for WasmProcessor {
 
     async fn preload_chain_state(&self, frame: &BlockFrame, state: &dyn ChainState) {
         let inner = &self.inner;
-        if !(inner.module.calls && inner.module.preloads) {
+        if !inner.module.calls {
             return;
         }
         // A hint: whatever fails here, the reduce reads on demand.
         let Ok(engine) = self.engine(frame.chain_id.0) else {
             return;
         };
-        let Ok(block) = inner.projection.project(frame) else {
-            return;
+        let first = inner.first.get_or_init(|| frame.block.number).0;
+        let named = if inner.module.preloads {
+            self.named(frame).await
+        } else {
+            Vec::new()
         };
-        let Ok(input) = postcard::to_allocvec(&MapInput {
-            params: inner.params.clone(),
-            block,
-        }) else {
+        if !named.is_empty() {
+            engine.preload_batch(state, frame, &named).await;
             return;
-        };
-        let task = Arc::clone(inner);
-        let calls = tokio::task::spawn_blocking(move || {
-            host::preload(
-                &task.module,
-                &input,
-                &task.limits,
-                task.descriptor.instance.as_str(),
-            )
-        })
-        .await;
-        if let Ok(Ok(calls)) = calls {
+        }
+        // A frame of another job, far from the first, would wait for a
+        // reduce that tells nothing about it.
+        let above = frame.block.number.0.checked_sub(first);
+        if above.is_some_and(|above| (1..=FIRST_JOB_FRAMES).contains(&above)) {
+            let _ = inner.reduced.subscribe().wait_for(|reduced| *reduced).await;
+        }
+        let expected = inner
+            .expected
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|(calls, repeated)| repeated.then(|| calls.clone()));
+        if let Some(calls) = expected {
             engine.preload_batch(state, frame, &calls).await;
         }
     }
@@ -460,6 +509,7 @@ impl Processor for WasmProcessor {
                 block: delta.block,
                 header: rlp.map(header_of),
                 header_required: self.inner.projection.requires_header(),
+                made: Vec::new(),
             };
             (payload, Some(calls))
         } else {
@@ -477,7 +527,7 @@ impl Processor for WasmProcessor {
             delta: payload,
         })
         .map_err(|error| ProcessorError::DeltaPayload(error.to_string()))?;
-        let changes = host::reduce(
+        let (changes, made) = host::reduce(
             &self.inner.module,
             &input,
             &self.inner.limits,
@@ -487,6 +537,16 @@ impl Processor for WasmProcessor {
             transaction,
         )
         .await?;
+        if self.inner.module.calls {
+            let mut expected = self
+                .inner
+                .expected
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let repeated = expected.as_ref().is_none_or(|(last, _)| **last == *made);
+            *expected = Some((Arc::from(made.as_slice()), repeated));
+            self.inner.reduced.send_replace(true);
+        }
         for change in &changes {
             transaction.emit(change.clone()).await?;
         }

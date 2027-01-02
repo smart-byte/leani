@@ -28,14 +28,14 @@ record, and documented RPC contracts.
   holds for it, which `ChainState::block_timestamp` also gives a native
   reducer. A manifest's `sample_every` takes the last block of every so
   many, so history skips the others, and `attested` follows the head at
-  attested blocks. A module that exports `leani_preload` (`Preload` and
-  `export_preload!` in Rust, `preload` and `./leani/preload` in TypeScript)
-  names the calls to read state for before the reduce. `Signature` encodes a
-  call's input with `encode_call` and `encode_arguments`. A block runs at
-  most 1,024 calls, the new `chain_calls` limit. Modules built before load
-  and run unchanged, and an instance added from a bundled template keeps its
-  module and its data. `examples/wasm-processors/chain-calls` shows it in
-  Rust and TypeScript.
+  attested blocks. An ordered module that exports `leani_preload` (`Preload`
+  and `export_preload!` in Rust, `preload` and `./leani/preload` in
+  TypeScript) names the calls to run ahead of its reduce. `Signature`
+  encodes a call's input with `encode_call` and `encode_arguments`. A block
+  runs at most 1,024 calls, the new `chain_calls` limit. Modules built
+  before load and run unchanged, and an instance added from a bundled
+  template keeps its module and its data.
+  `examples/wasm-processors/chain-calls` shows it in Rust and TypeScript.
 - A call a processor runs may send a value and run under a state override,
   as `eth_call` does: `leani_evm::Call` gains `value` and `overrides`, and
   a Wasm processor's `chain_calls_under` takes the overrides of its calls.
@@ -51,6 +51,13 @@ record, and documented RPC contracts.
   JSON-RPC. A range past the archive's last release is tried again once a
   release holds it. `examples/wasm-processors/chain-changes` shows it in
   Rust and TypeScript.
+- A Wasm processor makes many reads of the chain's state in one request:
+  `chain_asks` (`chainAsks` in TypeScript) takes calls after a block,
+  change lists, and account and storage reads that do not depend on each
+  other, and the node makes them sixteen at a time and answers in their
+  order. Each counts against `chain_reads` or `chain_calls` as its own
+  method does. A reduce that reads the state after many earlier blocks then
+  does not wait for each read in turn.
 - A Wasm processor whose blocks without a matching log change nothing
   declares it with `sparse()` in its manifest, next to an address or topic
   filter. History then leaves those blocks out where the manifest requires
@@ -88,6 +95,20 @@ record, and documented RPC contracts.
   one request, where it made one for every 256 blocks, each waiting for the
   one before it. Neighbouring units of changes come with one request of up to
   4 MiB, where each took its own.
+- A backfill whose processor runs contract calls runs them ahead of the
+  reducer, for up to 128 mapped blocks of a job and 32 at once, on a remote
+  archive and on a local one. `ChainCalls::preload` and `preload_batch`
+  run each call in full and keep its answer, which the reducer's same call
+  after the same block takes once its chain state holds that block; they no
+  longer refresh known keys every 16, 64 or 256 blocks. A Wasm module's whole
+  reduce runs ahead where it reads nothing from the store, and only its
+  writes and changes wait for their turn; an ordered module that names
+  calls to preload has those run ahead instead. A frame's preload has a
+  minute, and may make up to 65,536 reads after `hint_preload_reads`
+  (before: 1,024, and 4,096 for a group of frames), and the limit of 32
+  simultaneous preload reads per slot is gone: a processor that reads keys in
+  `preload_chain_state` without a hint keeps its allowance of four reads per
+  log, and no longer borrows from other frames.
 
 ### Fixed
 

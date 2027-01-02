@@ -538,6 +538,26 @@ pub struct StateChanges {
     pub next: Option<u64>,
 }
 
+/// One read of the chain's state among those the `leani.asks` import
+/// takes, as a postcard `Vec<ChainAsk>`, and answers side by side: a
+/// postcard `Vec<Vec<u8>>` in the asks' order, each the bytes the ask's
+/// own import answers.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum ChainAsk {
+    /// Calls after one block, as the `leani.call` import runs them.
+    Calls(CallRequest),
+    /// Changes of an account, as the `leani.changes` import lists them.
+    Changes(ChangesRequest),
+    /// `address`'s balance, nonce and code hash after block `block`.
+    Account { address: Address, block: u64 },
+    /// `slot` of `address`'s storage after block `block`.
+    Storage {
+        address: Address,
+        slot: Word,
+        block: u64,
+    },
+}
+
 /// The material to keep. An empty list matches everything.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

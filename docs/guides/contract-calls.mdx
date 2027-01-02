@@ -177,20 +177,20 @@ instance as the reducer. For several independent calls, use
 `self.calls.preload_batch(state, frame, &calls).await`. Put the calls the
 reducer is most likely to make first. For example, filter for the swap
 event and take distinct recipients before collecting up to
-`ChainCalls::MAX_PRELOAD_CALLS` (256) inputs. Up to four calls can warm
-at once, or eight when the list spans multiple reduction batches.
+`ChainCalls::MAX_PRELOAD_CALLS` (256) inputs. The helper runs them side
+by side, while the reducer works on earlier blocks, and keeps each
+answer for the reducer's same call: the same input after the same block,
+on the block's header or without it as the frame carries it. The reducer's
+call first checks that its chain state holds that block, then takes the
+answer without running again. An answer above 64 KiB is not kept, and
+the node keeps at most 16 MiB of them.
 
 The mapper sizes its initial read allowance from the logs in each
 frame. A call such as Multicall3 can discover hundreds of slots even
-in a block without logs. The helper uses that key count to ask for
-more room within the same read limits. A processor that knows its
-keys directly can use `state.hint_preload_reads(total)` before reading
-them. The hint does not fetch any data.
-
-After discovering the keys, the helper can warm them again without running
-the EVM. It checks how many distinct blocks contained the call in the last
-16 heights. Frequent calls can refresh once per 16 blocks, less frequent
-ones once per 64 or 256. Large key sets skip this step.
+in a block without logs, so the helper asks for room for whole calls,
+up to 65,536 reads a frame. A processor that knows its keys directly
+can use `state.hint_preload_reads(total)` before reading them. The hint
+does not fetch any data.
 
 Preparation can be skipped or cancelled. Always run the call in the
 reducer to get its result. A balance read this way is the balance at the

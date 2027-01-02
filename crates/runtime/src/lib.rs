@@ -67,8 +67,10 @@ const MAXIMUM_DEFERRED_BLOCKS: u64 = 1_024;
 const SPARSE_CHUNKS_AHEAD: usize = 4;
 // Several logs may share a slow key, with many empty frames between
 // them. Keep more frames queued than there are outstanding archive reads.
-const PRELOAD_FRAMES: usize = 8;
-const PRELOAD_LOOKAHEAD: usize = 8;
+const PRELOAD_FRAMES: usize = 32;
+const PRELOAD_LOOKAHEAD: usize = 4;
+// A warming frame mostly waits for reads.
+const PRELOAD_FRAMES_PER_MAP_TASK: usize = 2;
 const PRELOAD_READS: usize = 32;
 const PRELOAD_WAIT: Duration = Duration::from_secs(5);
 /// How long a backfill tries a batch again whose reducers' input stays
@@ -457,7 +459,7 @@ impl HistoricalPipelineBudget {
             map_tasks: Arc::new(Semaphore::new(maximum_map_tasks)),
             // One full mapper window must leave a slot for another job.
             unadmitted: Arc::new(Semaphore::new(maximum_map_tasks.saturating_add(1))),
-            preloads: Arc::new(preload::Budget::new(maximum_map_tasks.min(PRELOAD_FRAMES))),
+            preloads: Arc::new(preload::Budget::new(preload_frames(maximum_map_tasks))),
             mapped_bytes: Arc::new(Semaphore::new(
                 usize::try_from(maximum_mapped_bytes).map_err(|_| {
                     RuntimeError::InvalidConfig(
@@ -1197,6 +1199,13 @@ async fn other_finality_checksums(
         }
     }
     checksums
+}
+
+/// The frames that warm at once beside `map_tasks` mappers.
+fn preload_frames(map_tasks: usize) -> usize {
+    map_tasks
+        .saturating_mul(PRELOAD_FRAMES_PER_MAP_TASK)
+        .min(PRELOAD_FRAMES)
 }
 
 // A flush stops polling the stream. Queued mappers and shared reads
@@ -3072,26 +3081,35 @@ impl HistoricalRuntime {
         };
         let processor = self.processor.clone();
         let shared = self.pipeline_budget.preloads.clone();
-        let parallel = width.min(PRELOAD_FRAMES);
         let warm_admission = admission.clone();
+        let window =
+            (preload_frames(width) * PRELOAD_LOOKAHEAD).min(self.config.commit_maximum_blocks);
+        // Frames warm side by side while earlier ones reduce and commit,
+        // and leave in block order.
         let items = mapped
-            .ready_chunks((parallel * PRELOAD_LOOKAHEAD).min(self.config.commit_maximum_blocks))
-            .then(move |batch| {
+            .map(move |item| {
+                // A full window stops polling the stream above.
                 warm_admission.pause();
                 let chain = chain.clone();
                 let processor = processor.clone();
                 let shared = shared.clone();
                 let cancel = cancellation.clone();
                 during_flush(async move {
-                    let warm = shared.warm(processor.as_ref(), &chain, &batch, parallel);
-                    tokio::select! {
-                        () = cancel.cancelled() => return Err(RuntimeError::Cancelled),
-                        _ = tokio::time::timeout(PRELOAD_WAIT, warm) => {}
+                    if let Ok(MappedFrame {
+                        material: Some(material),
+                        ..
+                    }) = &item
+                    {
+                        let warm = shared.warm(processor.as_ref(), &chain, material.frame());
+                        tokio::select! {
+                            () = cancel.cancelled() => return Err(RuntimeError::Cancelled),
+                            _ = tokio::time::timeout(PRELOAD_WAIT, warm) => {}
+                        }
                     }
-                    Ok(batch)
+                    item
                 })
             })
-            .flat_map(|batch| futures::stream::iter(batch.unwrap_or_else(|error| vec![Err(error)])))
+            .buffered(window)
             .boxed();
         admission::MappedStream { items, admission }
     }
@@ -13931,12 +13949,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_jobs_both_warm_their_frames_with_one_shared_slot() {
+    async fn concurrent_jobs_all_warm_their_frames_with_shared_slots() {
         let directory = tempfile::tempdir().expect("tempdir");
         let range = BlockRange::new(BlockNumber(1), BlockNumber(3)).expect("range");
         let (runtime, probe, state) = gated_preloads(&directory, range).await;
         let runtime = runtime
-            .with_pipeline_budget(HistoricalPipelineBudget::new(2, 1, 8192).expect("budget"));
+            .with_pipeline_budget(HistoricalPipelineBudget::new(3, 1, 8192).expect("budget"));
+        assert_eq!(runtime.pipeline_budget.preloads.available_permits(), 2);
         let job = |block| {
             runtime.map_material(
                 HistoricalMaterialCoordinator::retained(vec![fixture_frame(
@@ -13947,16 +13966,21 @@ mod tests {
             )
         };
         let mut first = job(1);
+        let mut second = job(1);
         let mut next = job(3);
         assert!(futures::poll!(first.next()).is_pending());
+        assert!(futures::poll!(second.next()).is_pending());
         assert!(futures::poll!(next.next()).is_pending());
         probe.preload_gate.as_ref().expect("gate").notify_one();
-        next.next().await.expect("second frame").expect("mapped");
+        next.next().await.expect("third frame").expect("mapped");
         first.next().await.expect("first frame").expect("mapped");
+        second.next().await.expect("second frame").expect("mapped");
+        let mut reads = state.blocks_read();
+        reads.sort_unstable();
         assert_eq!(
-            state.blocks_read(),
+            reads,
             [
-                vec![BlockNumber(1); PRELOAD_READS],
+                vec![BlockNumber(1); 2 * PRELOAD_READS],
                 vec![BlockNumber(3); PRELOAD_READS]
             ]
             .concat()
@@ -14052,7 +14076,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_wide_read_can_borrow_from_ready_frames_without_enlarging_the_group_budget() {
+    async fn a_frame_reads_no_more_than_its_own_allowance_without_a_hint() {
         let range = BlockRange::new(BlockNumber(1), BlockNumber(16)).expect("range");
         let reads = wide_preload_reads(frames(range), 0).await;
         assert_eq!(reads.len(), 16 * PRELOAD_READS);
@@ -14060,21 +14084,18 @@ mod tests {
         for read in reads {
             *counts.entry(read).or_insert(0) += 1;
         }
-        assert_eq!(
-            counts.into_values().max(),
-            Some(PRELOAD_FRAMES * PRELOAD_READS)
-        );
+        assert_eq!(counts.into_values().max(), Some(PRELOAD_READS));
     }
 
     #[tokio::test]
-    async fn each_wide_frame_can_contribute_reads_even_when_it_can_borrow() {
+    async fn each_wide_frame_reads_what_it_hinted() {
         let range = BlockRange::new(BlockNumber(1), BlockNumber(8)).expect("range");
         let reads = wide_preload_reads(frames(range), 160).await;
         assert_eq!(reads.len(), 8 * 160);
     }
 
     #[tokio::test]
-    async fn dense_frames_get_more_reads_up_to_the_frame_and_group_limits() {
+    async fn dense_frames_get_more_reads_up_to_the_frame_limit() {
         use leani_primitives::{Address, Completeness, FilterScope, Log, MissingReason};
         let logs = |count| {
             (0..count)
@@ -14107,7 +14128,7 @@ mod tests {
         for frame in &mut group {
             frame.logs = Material::Complete(logs(300));
         }
-        assert_eq!(wide_preload_reads(group, 0).await.len(), 4096);
+        assert_eq!(wide_preload_reads(group, 0).await.len(), 8 * 1024);
     }
 
     #[tokio::test]

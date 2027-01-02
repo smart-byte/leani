@@ -193,29 +193,31 @@ can run this step in parallel on a remote archive after mapping and before
 acquiring the store writer. Local archives and live reductions skip it.
 
 Preloads may be skipped, repeated, cancelled or completed out of order.
-The supplied view refuses reads above the frame's height. The mapper
-takes only frames ready now, up to eight per preload slot and 64 in
-total. Each eligible frame contributes four reads per log present in
-the frame, with a minimum of 32 and a maximum of 1,024. The group can
-spend at most 4,096 reads. In groups of at least eight, a frame that
-contributed fewer than 256 reads can borrow up to that total from the
-group. Unused allowances cause no archive requests.
+The supplied view refuses reads above the frame's height. The mapper keeps a window of mapped frames ahead of the
+reducer, up to 128 of a job: a frame's preload starts when it enters the
+window, and the frame leaves in block order once its preload ended. Each
+eligible frame may make four reads per log present in the frame, with a
+minimum of 32 and a maximum of 1,024. Unused allowances cause no archive
+requests.
 
 If a small frame leads to a wide set of independent reads, a native
 processor can call `state.hint_preload_reads(total)` before issuing them.
 The estimate includes reads already made on that frame. It can raise
-the allowance within the same caps. `ChainCalls` supplies estimates
-for batches and for wide sets of keys discovered during execution.
+the frame's allowance to at most 65,536 reads. `ChainCalls` asks for
+room for the calls it runs ahead and for wide sets of keys discovered
+during execution.
 
-The pipeline allows up to eight concurrent preloads within its mapper
-concurrency and 32 simultaneous reads per preload slot across jobs.
-A whole group shares a five-second deadline and releases its frames
-in block order. Its reads can finish while the writer commits an earlier
-batch. Dropping the stream cancels outstanding preloads.
+The pipeline runs up to 32 preloads at once across jobs, two for each
+mapper task. A frame's preload has a five-second deadline. Its reads can
+finish while the writer commits an earlier batch. Dropping the stream
+cancels outstanding preloads.
 
 Never use a preload to mutate processor state or supply an output. Run
 the call again in `reduce`, using the transaction's chain state. The
 archive reuses verified data, and the reducer checks the block it commits.
+`ChainCalls` can answer that call with what its preload of the same call
+after the same block returned, once the transaction's chain state holds
+the block: the state after a block is that of its hash.
 
 `finality_variant_checksums` defaults to the exact delta checksum. A processor
 whose mapped payload embeds included/finalized state must override it by
