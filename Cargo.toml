@@ -65,7 +65,7 @@ alloy-json-abi = { version = "1.7.3", default-features = false, features = ["std
 alloy-primitives = { version = "1.6.1", default-features = false, features = ["std", "serde"] }
 alloy-rlp = "0.3.16"
 alloy-rpc-types-eth = "2.3.0"
-alloy-rpc-types-trace = "2.7.0"
+alloy-rpc-types-trace = "2.9.1"
 alloy-trie = "0.9.8"
 op-alloy-rpc-types-engine = { version = "2.0.0", default-features = false, features = ["std"] }
 op-alloy-consensus = { version = "2.0.0", default-features = false, features = ["std", "k256", "serde", "reth-core"] }
@@ -119,7 +119,7 @@ parquet = { version = "60.2.0", default-features = false, features = [
 ] }
 postcard = { version = "1.1", features = ["alloc"] }
 rayon = "1.12"
-reqwest = { version = "0.12", default-features = false, features = ["http2", "rustls-tls"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["http2", "rustls"] }
 reth-chainspec = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-consensus = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-ethereum-consensus = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
@@ -175,7 +175,7 @@ wat = "1.262"
 tree_hash = "0.12"
 url = { version = "2.5", features = ["serde"] }
 ssz = { package = "ethereum_ssz", version = "0.9.1" }
-zstd = { version = "0.14.3", default-features = false }
+zstd = { version = "0.14.6", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

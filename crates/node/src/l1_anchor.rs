@@ -178,10 +178,11 @@ async fn lane(
     let inbox = config.batch_inbox().map_err(anyhow::Error::msg)?;
     let (filters, required) = anchor_request(&anchor, system_config, inbox.as_ref());
     let chain_id = ChainId(config.chain_entry()?.chain_id);
+    let client = reqwest::Client::builder().build()?;
     let batches = inbox.map(|inbox| {
         let blobs = matches!(inbox, BatchInbox::OpStack { .. }).then(|| {
             Arc::new(BeaconBlobs {
-                client: reqwest::Client::new(),
+                client,
                 endpoints: l1.finality.endpoints.clone(),
             }) as Arc<dyn Blobs>
         });
