@@ -62,12 +62,9 @@ jobs:
           load: true
           platforms: linux/${{ matrix.arch }}
           tags: leani:scan
-          # Refresh Debian security packages while retaining the Rust build cache.
-          no-cache-filters: runtime
           build-args: |
             LEANI_GIT_COMMIT=${{ github.sha }}
-          cache-from: type=gha,scope=container-${{ matrix.arch }}
-          cache-to: type=gha,scope=container-${{ matrix.arch }},mode=max
+            CARGO_PROFILE=${{ github.event_name == 'pull_request' && 'dev' || 'release' }}
       - name: Verify the native image
         run: |
           docker run --rm leani:scan --version
@@ -96,13 +93,16 @@ jobs:
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: "1"
+      # A pull request's image is only checked.
       - name: Record the verified image dependency inventory
+        if: github.event_name != 'pull_request'
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: leani:scan
           format: cyclonedx
           output: leani-container-${{ matrix.arch }}.cdx.json
       - name: Save the verified image
+        if: github.event_name != 'pull_request'
         env:
           ARCH: ${{ matrix.arch }}
         run: |
@@ -110,7 +110,8 @@ jobs:
           ruby scripts/check-artifact-privacy.rb "leani-container-$ARCH.cdx.json"
           docker save leani:scan | gzip > "leani-container-$ARCH.tar.gz"
           sha256sum "leani-container-$ARCH.tar.gz" "leani-container-$ARCH.cdx.json" image.id > SHA256SUMS
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: leani-container-${{ matrix.arch }}
           path: |
