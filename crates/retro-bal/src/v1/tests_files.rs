@@ -300,6 +300,21 @@ impl crate::RangeRead for AskedAhead {
         crate::RangeRead::read_exact_at(&self.file, buffer, offset)
     }
 
+    fn read_records(
+        &self,
+        mut buffer: &mut [u8],
+        mut offset: u64,
+        lengths: &[usize],
+    ) -> std::io::Result<()> {
+        for length in lengths {
+            let record = buffer.split_off_mut(..*length).expect("within the buffer");
+            self.read_exact_at(record, offset)?;
+            offset += *length as u64;
+        }
+        assert!(buffer.is_empty());
+        Ok(())
+    }
+
     fn read_ahead(&self, offset: u64, length: usize) -> bool {
         self.ahead.lock().expect("ahead").push((offset, length));
         true
@@ -574,25 +589,23 @@ fn with_routes(
     *blake3::hash(&payload).as_bytes()
 }
 
-/// `verify` refuses a file whose header chunks, but for the last, are not
-/// whole, which reads find a block's header by, though every record still
+/// The root of the file at `path` once its headers lie in a chunk of the
+/// first `split` and one of the rest, another record between them, appended
+/// after what the file holds with a footer of its own: every record still
 /// hashes as its location says.
-#[test]
-fn verify_refuses_header_chunks_of_other_sizes() {
+fn with_header_chunks(path: &std::path::Path, root: &[u8; 32], split: usize) -> [u8; 32] {
     use super::{
         FOOTER, Location,
         write::{HEADER_CHUNK, HEADER_INDEX},
     };
 
-    let directory = tempfile::tempdir().expect("tempdir");
-    let (path, era, _, _) = era_file(directory.path());
-    let file = open(&path, &era.root);
+    let file = open(path, root);
     let (parent, headers) = file.headers().expect("headers");
     let mut out = std::fs::OpenOptions::new()
         .append(true)
-        .open(&path)
+        .open(path)
         .expect("append");
-    let mut at = std::fs::metadata(&path).expect("size").len();
+    let mut at = std::fs::metadata(path).expect("size").len();
     let mut put = |kind: [u8; 2], payload: &[u8]| {
         let bytes = crate::format::write_record(&mut out, kind, payload).expect("record");
         let location = Location {
@@ -607,7 +620,7 @@ fn verify_refuses_header_chunks_of_other_sizes() {
     index.extend_from_slice(&file.footer().first_block.to_le_bytes());
     index.extend_from_slice(&(headers.len() as u64).to_le_bytes());
     index.extend_from_slice(&parent);
-    for chunk in [&headers[..100], &headers[100..]] {
+    for chunk in [&headers[..split], &headers[split..]] {
         let payload: Vec<u8> = chunk
             .iter()
             .flat_map(|(hash, timestamp, state_root)| {
@@ -615,6 +628,7 @@ fn verify_refuses_header_chunks_of_other_sizes() {
             })
             .collect();
         put(HEADER_CHUNK, &payload).encode(&mut index);
+        put(HEADER_CHUNK, &[]);
     }
     let index = put(HEADER_INDEX, &index);
     let mut footer = file.footer().clone();
@@ -625,11 +639,164 @@ fn verify_refuses_header_chunks_of_other_sizes() {
     }
     let payload = footer.encode();
     put(FOOTER, &payload);
-    let root = alloy_primitives::B256::from(*blake3::hash(&payload).as_bytes());
-    let error = EraFile::open(&path, &root)
+    *blake3::hash(&payload).as_bytes()
+}
+
+/// `verify` refuses a file whose header chunks, but for the last, are not
+/// whole, which reads find a block's header by.
+#[test]
+fn verify_refuses_header_chunks_of_other_sizes() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let (path, era, _, _) = era_file(directory.path());
+    let root = with_header_chunks(&path, &era.root, 100);
+    let error = EraFile::open(&path, &root.into())
         .and_then(|file| file.verify())
         .expect_err("chunks of 100 and 200 blocks");
     assert!(error.to_string().contains("chunk"), "{error}");
+}
+
+/// Copies of a file's ranges that are spoiled until they are forgotten.
+#[derive(Debug)]
+struct SpoiledCopies {
+    file: std::fs::File,
+    copies: std::sync::Mutex<Vec<(u64, usize)>>,
+}
+
+impl crate::RangeRead for SpoiledCopies {
+    fn size(&self) -> std::io::Result<u64> {
+        crate::RangeRead::size(&self.file)
+    }
+
+    fn read_exact_at(&self, buffer: &mut [u8], offset: u64) -> std::io::Result<()> {
+        crate::RangeRead::read_exact_at(&self.file, buffer, offset)?;
+        for (at, _) in self.copies.lock().expect("copies").iter() {
+            let byte = at
+                .checked_sub(offset)
+                .and_then(|at| usize::try_from(at).ok());
+            if let Some(byte) = byte.and_then(|at| buffer.get_mut(at)) {
+                *byte ^= 0xff;
+            }
+        }
+        Ok(())
+    }
+
+    fn forget(&self, offset: u64, length: usize) {
+        let mut copies = self.copies.lock().expect("copies");
+        copies.retain(|copy| *copy != (offset, length));
+    }
+}
+
+/// Every spoiled record of one read is forgotten before the read is made
+/// once more.
+#[test]
+fn records_spoiled_in_one_read_are_all_read_again() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let (path, era, _, _) = era_file(directory.path());
+    let chunks = open(&path, &era.root).header_index().expect("index").1;
+    let reader = Arc::new(SpoiledCopies {
+        file: std::fs::File::open(&path).expect("open"),
+        copies: std::sync::Mutex::default(),
+    });
+    let file = EraFile::open_range(reader.clone(), &path, &era.root.into()).expect("opens");
+    let copies = chunks.iter().map(|at| (at.offset, at.bytes as usize));
+    reader.copies.lock().expect("copies").extend(copies);
+    let cache = crate::RecordCache::new(1 << 20);
+    file.load_headers(8_192, 8_192 + 299, &cache).expect("load");
+}
+
+/// Header chunks need not follow one another in the file: those apart are
+/// loaded with a read each.
+#[test]
+fn header_chunks_apart_from_each_other_are_read() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let (path, era, _, _) = era_file(directory.path());
+    let root = with_header_chunks(&path, &era.root, super::write::HEADER_CHUNK_BLOCKS);
+    let file = EraFile::open(&path, &root.into()).expect("opens");
+    file.verify().expect("whole chunks");
+    let cache = crate::RecordCache::new(1 << 20);
+    let (first, last) = (8_192, 8_192 + 299);
+    file.load_headers(first, last, &cache).expect("load");
+    let hash = file.cached_block_hash(last, &cache).expect("loaded");
+    assert_eq!(hash.0, [49; 32]);
+}
+
+/// A reader learns of each record a read takes, so it can keep and find
+/// each as a read of it alone would.
+#[test]
+fn a_read_of_header_chunks_names_each_of_them() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let (path, era, _, _) = era_file(directory.path());
+    let chunks = open(&path, &era.root).header_index().expect("index").1;
+    assert_eq!(chunks.len(), 2);
+    let reader = Arc::new(AskedAhead {
+        file: std::fs::File::open(&path).expect("open"),
+        ahead: std::sync::Mutex::default(),
+        reads: std::sync::Mutex::default(),
+    });
+    let file = EraFile::open_range(reader.clone(), &path, &era.root.into()).expect("opens");
+    let cache = crate::RecordCache::new(1 << 20);
+    file.load_headers(8_192, 8_192 + 299, &cache).expect("load");
+    let reads = reader.reads.lock().expect("reads");
+    for at in chunks {
+        assert!(reads.contains(&(at.offset, at.bytes as usize)));
+    }
+}
+
+/// One read takes no more header chunks than a read of units holds.
+#[test]
+fn header_chunks_past_a_window_take_another_read() {
+    use super::{FOOTER, Location, write::HEADER_CHUNK};
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let (path, era, _, _) = era_file(directory.path());
+    let footer = open(&path, &era.root).footer().encode();
+    let mut at = std::fs::metadata(&path).expect("size").len();
+    let mut out = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("append");
+    let chunk = vec![0; 72 * 28_000];
+    let chunks: Vec<Location> = (0..5)
+        .map(|_| {
+            let bytes = crate::format::write_record(&mut out, HEADER_CHUNK, &chunk);
+            let bytes = bytes.expect("record");
+            at += bytes;
+            Location {
+                offset: at - bytes,
+                bytes: u32::try_from(bytes).expect("bytes"),
+                hash: *blake3::hash(&chunk).as_bytes(),
+            }
+        })
+        .collect();
+    crate::format::write_record(&mut out, FOOTER, &footer).expect("footer");
+    let file = open(&path, &era.root);
+    let read = |chunks| file.header_chunks(chunks).expect("headers").len();
+    assert_eq!((read(&chunks), read(&chunks[4..])), (2, 1));
+}
+
+/// Key units that one read takes are decoded one by one as their reader
+/// comes to them: one may decode to 64 MiB.
+#[test]
+fn key_units_read_together_are_decoded_in_turn() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let (path, era, _, _) = era_file(directory.path());
+    let file = open(&path, &era.root);
+    let root = alloy_primitives::B256::from(era.root);
+    let cache = crate::RecordCache::new(64 << 20);
+    let units = file
+        .key_units_between(&[], &[0xff; 64], &cache)
+        .expect("units");
+    assert!(units.len() > 2, "{} units", units.len());
+    let kept = || {
+        let kept = units.iter().map(|unit| cache.groups(&root, unit.at.offset));
+        kept.flatten().count()
+    };
+    let mut groups = file.groups_in_turn(&units, &cache);
+    for read in 1..=units.len() {
+        groups.next().expect("a unit").expect("its groups");
+        assert_eq!(kept(), read);
+    }
+    assert!(groups.next().is_none());
 }
 
 /// `verify` refuses a file whose index routes a read to another unit than

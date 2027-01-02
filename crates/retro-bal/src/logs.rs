@@ -12,7 +12,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc, LazyLock,
+        Arc, LazyLock, Mutex, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -37,7 +37,7 @@ use crate::{
     BLOCKS_PER_ERA, CorpusError, EraFile, LOGS_FORMAT, MANIFEST, Manifest, ManifestFile, RangeRead,
     RecordCache,
     keys::EraContent,
-    v1::{HEADER_CHUNK_BLOCKS, LogUnit},
+    v1::{HEADER_CHUNK_BLOCKS, LogUnit, LogsFilters},
 };
 
 /// One block's logs, as a logs corpus takes them.
@@ -386,6 +386,11 @@ const CACHE_BYTES: u64 = 64 << 20;
 pub const LOGS_OPEN_FILES: usize = 1_024;
 /// Files a sparse request's plan looks its emitters up in at once.
 const LOOKUPS_AT_ONCE: usize = 128;
+/// Lookups of a plan that may fail before its source counts as away.
+const FAILED_LOOKUPS: usize = 8;
+/// How far apart two blocks a sparse chunk sends may be for the hashes of
+/// those between them to be read, 72 bytes each: two header chunks.
+const LISTED_APART: u64 = 512;
 
 /// Eras one query looks at side by side at most.
 const ERAS_AT_ONCE: usize = 64;
@@ -419,7 +424,15 @@ pub struct LogsSource {
     cache: Arc<RecordCache>,
     /// The files opened so far, by their place in the manifest: an opened
     /// file keeps its footer, index top and chunk hashes.
-    opened: Arc<std::sync::Mutex<crate::Lru<usize, Arc<EraFile>>>>,
+    opened: Arc<Mutex<crate::Lru<usize, Arc<Opened>>>>,
+}
+
+/// What is open of a file of the manifest, each part once a read needed it.
+#[derive(Default)]
+struct Opened {
+    era: OnceLock<Arc<EraFile>>,
+    /// The filters of the file's sidecar.
+    filters: OnceLock<LogsFilters>,
 }
 
 impl std::fmt::Debug for LogsSource {
@@ -505,7 +518,7 @@ impl LogsSource {
             opener: Arc::from(opener),
             local: false,
             cache: Arc::new(RecordCache::new(CACHE_BYTES)),
-            opened: Arc::new(std::sync::Mutex::new(crate::Lru::new(LOGS_OPEN_FILES))),
+            opened: Arc::new(Mutex::new(crate::Lru::new(LOGS_OPEN_FILES))),
         })
     }
 
@@ -533,15 +546,11 @@ impl LogsSource {
             if from_block.is_some_and(|from| file.last_block < from) {
                 continue;
             }
-            let era = self.era(index, file)?;
-            let warmed = era
-                .warm_address(address, &self.cache)
-                .map_err(|error| match error {
-                    CorpusError::Io { path, source } => {
-                        SourceError::Unavailable(format!("{}: {source}", path.display()))
-                    }
-                    other => SourceError::CorruptFrame(other.to_string()),
-                })?;
+            if self.rules_out(index, address, None)? {
+                continue;
+            }
+            let era = self.era(index)?;
+            let warmed = era.warm_address(address, &self.cache).map_err(unread)?;
             if warmed > 0 {
                 files_matched += 1;
                 units_warmed += warmed;
@@ -596,18 +605,15 @@ impl LogsSource {
             if stopped() {
                 break;
             }
-            let file = &self.manifest.files[index];
-            let era = self.era(index, file)?;
-            let (_, bytes) = era
-                .estimate_address_bytes(address, &self.cache)
-                .map_err(|error| match error {
-                    CorpusError::Io { path, source } => {
-                        SourceError::Unavailable(format!("{}: {source}", path.display()))
-                    }
-                    other => SourceError::CorruptFrame(other.to_string()),
-                })?;
-            sampled_bytes = sampled_bytes.saturating_add(bytes);
             sampled_count += 1;
+            if self.rules_out(index, address, None)? {
+                continue;
+            }
+            let (_, bytes) = self
+                .era(index)?
+                .estimate_address_bytes(address, &self.cache)
+                .map_err(unread)?;
+            sampled_bytes = sampled_bytes.saturating_add(bytes);
         }
         let estimated = if sampled_count == 0 {
             0
@@ -622,37 +628,67 @@ impl LogsSource {
         Ok((total, sampled_count, estimated))
     }
 
-    /// The manifest's file at `index`, kept open among the
+    /// What is open of the manifest's file at `index`, among the
     /// [`LOGS_OPEN_FILES`] used last.
-    fn era(&self, index: usize, file: &ManifestFile) -> Result<Arc<EraFile>, SourceError> {
-        let opened = || {
-            self.opened
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        };
-        if let Some(era) = opened().get(&index) {
-            return Ok(era);
-        }
-        let era = Arc::new(self.open_era(file)?);
-        opened().insert(index, era.clone());
-        Ok(era)
+    fn opened(&self, index: usize) -> Arc<Opened> {
+        let mut files = self.opened.lock().unwrap_or_else(PoisonError::into_inner);
+        files.get(&index).unwrap_or_else(|| {
+            let file = Arc::new(Opened::default());
+            files.insert(index, file.clone());
+            file
+        })
     }
 
-    fn open_era(&self, file: &ManifestFile) -> Result<EraFile, SourceError> {
-        let opener = |name: &str| (self.opener)(name);
+    /// The manifest's file at `index`, without its sidecar.
+    fn era(&self, index: usize) -> Result<Arc<EraFile>, SourceError> {
+        let held = self.opened(index);
+        if let Some(era) = held.era.get() {
+            return Ok(era.clone());
+        }
         let era = EraFile::open_listed(
-            &opener,
+            &|name| (self.opener)(name),
             &self.location,
-            file,
+            &ManifestFile {
+                sidecar: None,
+                ..self.manifest.files[index].clone()
+            },
             crate::Listing::Logs,
             self.manifest.chain_id,
         )
         .map_err(unread)?;
-        Ok(era)
+        Ok(held.era.get_or_init(|| Arc::new(era)).clone())
     }
 
-    /// The frames of `range`, a chunk of `file`, the manifest's file at
-    /// `index`: each block's logs that `scope` takes.
+    /// Whether the filters of the manifest's file at `index` rule out that it
+    /// holds a log of `emitter`, with `topic0` as its first topic when it is
+    /// given. It does not open the file.
+    fn rules_out(
+        &self,
+        index: usize,
+        emitter: &Address,
+        topic0: Option<&[u8; 32]>,
+    ) -> Result<bool, SourceError> {
+        let held = self.opened(index);
+        let filters = if let Some(filters) = held.filters.get() {
+            filters
+        } else {
+            let file = &self.manifest.files[index];
+            let opened =
+                LogsFilters::open_listed(&|name| (self.opener)(name), &self.location, file)
+                    .map_err(unread)?;
+            let Some(filters) = opened else {
+                return Ok(false);
+            };
+            held.filters.get_or_init(|| filters)
+        };
+        let may_hold = filters.may_hold(emitter, topic0, &self.cache);
+        may_hold.map(|may_hold| !may_hold).map_err(unread)
+    }
+
+    /// Send the frames of `range`, the chunk `partition` describes: each
+    /// block's logs that its scope takes, without the blocks between that
+    /// hold none when it is sparse. Those are listed by their hashes, except
+    /// between blocks more than [`LISTED_APART`] apart.
     #[allow(clippy::too_many_lines)]
     fn send_frames(
         &self,
@@ -664,50 +700,56 @@ impl LogsSource {
         sender: &tokio::sync::mpsc::Sender<BlockFrame>,
     ) -> Result<(), SourceError> {
         let scope = &partition.scope;
-        let era = self.era(partition.index, file)?;
+        if let Some(last) = partition.empty_to {
+            return self.send_ends(partition, last, range, sender);
+        }
         let stopped = || cancellation.is_cancelled() || sender.is_closed();
         let (from, to) = (range.start().0, range.end().0);
-        if let Some(last) = partition.empty_to {
-            return self.send_ends(file, last, range, scope, sender);
-        }
-        let (mut logs, held) = (Vec::new(), Held::within(budget));
-        let keys = Keys::of(scope);
-        let mut last: Option<LogUnit> = None;
-        for key in 0..keys.len() {
-            if stopped() {
-                return Err(SourceError::Cancelled);
+        let mut query = Query {
+            source: self,
+            keys: Keys::of(scope),
+            scope: scope.clone(),
+            range,
+            held: Held::within(budget),
+            at_once: budget.max_in_flight_requests,
+            stopped: &stopped,
+        };
+        let (era, logs, runs) = self.reading(|| {
+            let era = self.era(partition.index)?;
+            if partition.sparse {
+                query.leave_out_absent(partition.index);
             }
-            let (emitter, topic) = keys.get(key);
-            let units = era
-                .log_units(emitter, topic, (from, to), &self.cache)
-                .map_err(unread)?;
-            for unit in units {
-                // A unit two keys share holds the logs of both.
-                if last.as_ref().is_some_and(|last| last.is(&unit)) {
-                    continue;
-                }
-                if stopped() {
-                    return Err(SourceError::Cancelled);
-                }
-                let read = era
-                    .logs_in(
-                        &unit,
-                        Some(&self.cache),
-                        |emitter, topic| keys.hold(emitter, topic),
-                        |topics, data| takes(scope, topics) && held.take_log(topics, data),
-                    )
-                    .map_err(unread)?;
-                held.check()?;
-                logs.extend(read);
-                last = Some(unit);
-            }
-        }
-        in_order(file, &mut logs)?;
+            let eras = [QueryEra {
+                file,
+                range,
+                logs: era.clone(),
+            }];
+            let mut logs = query.logs(&eras, usize::MAX)?.concat();
+            in_order(file, &mut logs)?;
+            // A sparse request still takes its range's first and last blocks.
+            let runs = if partition.sparse {
+                let mut sent = vec![from];
+                sent.extend(logs.iter().map(|(block, _)| *block));
+                sent.push(to);
+                sent.chunk_by(|block, next| next - block <= LISTED_APART)
+                    .map(|run| (run[0], run[run.len() - 1]))
+                    .collect()
+            } else {
+                vec![(from, to)]
+            };
+            runs.par_iter()
+                .with_min_len(query.reads_of_a_thread(runs.len()))
+                .try_for_each(|(first, last)| {
+                    query.running()?;
+                    era.load_headers(*first, *last, &self.cache).map_err(unread)
+                })?;
+            Ok::<_, SourceError>((era, logs, runs))
+        })?;
         let mut sent = Sent { budget, bytes: 0 };
         let mut logs = logs.into_iter().peekable();
         let mut skipped = Vec::new();
-        era.load_headers(from, to, &self.cache).map_err(unread)?;
-        for number in from..=to {
+        let mut next = from;
+        for number in runs.into_iter().flat_map(|(first, last)| first..=last) {
             if stopped() {
                 return Err(SourceError::Cancelled);
             }
@@ -719,7 +761,8 @@ impl LogsSource {
                 .block(number, &self.cache)
                 .map_err(unread)?
                 .ok_or_else(|| lacks_block(file, number))?;
-            // A sparse request still takes its range's first and last blocks.
+            let unlisted = number - next;
+            next = number + 1;
             if partition.sparse && block_logs.is_empty() && number != from && number != to {
                 skipped.push(hash);
                 continue;
@@ -733,6 +776,10 @@ impl LogsSource {
                 block_logs,
             );
             frame.skipped = std::mem::take(&mut skipped);
+            if unlisted > 0 {
+                frame.unlisted = unlisted;
+                frame.verification.parent_continuity = VerificationCheck::NOT_CHECKED;
+            }
             sent.add(&frame)?;
             if sender.blocking_send(frame).is_err() {
                 return Ok(());
@@ -741,25 +788,25 @@ impl LogsSource {
         Ok(())
     }
 
-    /// The first and last block of `range`, whose files, from `file` to the
-    /// manifest's at `last`, hold no log in scope.
+    /// The first and last block of `range`, whose files, from the manifest's
+    /// at the partition's index to the one at `last`, hold no log in scope.
     fn send_ends(
         &self,
-        file: &ManifestFile,
+        partition: &Partition,
         last: usize,
         range: BlockRange,
-        scope: &FilterScope,
         sender: &tokio::sync::mpsc::Sender<BlockFrame>,
     ) -> Result<(), SourceError> {
         let (from, to) = (range.start().0, range.end().0);
-        let ends = [(file, from), (&self.manifest.files[last], to)];
-        for (file, number) in ends.into_iter().take(if from == to { 1 } else { 2 }) {
+        let ends = [(partition.index, from), (last, to)];
+        for (index, number) in ends.into_iter().take(if from == to { 1 } else { 2 }) {
+            let file = &self.manifest.files[index];
             let block = self
-                .open_era(file)?
+                .era(index)?
                 .block(number, &self.cache)
                 .map_err(unread)?
                 .ok_or_else(|| lacks_block(file, number))?;
-            let mut frame = self.frame(file, range, scope, number, block, Vec::new());
+            let mut frame = self.frame(file, range, &partition.scope, number, block, Vec::new());
             if number > from {
                 frame.unlisted = number - from - 1;
                 frame.verification.parent_continuity = VerificationCheck::NOT_CHECKED;
@@ -772,17 +819,27 @@ impl LogsSource {
     }
 
     /// Whether the manifest's file at `index` may hold a log in `scope`: one
-    /// of its emitters and first topics. A file that cannot be read may, and
-    /// its chunk reports why.
-    fn may_hold(&self, index: usize, scope: &FilterScope) -> bool {
-        let Ok(era) = self.era(index, &self.manifest.files[index]) else {
-            return true;
-        };
+    /// of its emitters and first topics.
+    fn may_hold(&self, index: usize, scope: &FilterScope) -> Result<bool, SourceError> {
         let keys = Keys::of(scope);
-        (0..keys.len()).any(|key| {
-            let (emitter, topic) = keys.get(key);
-            era.holds_log(emitter, topic, &self.cache).unwrap_or(true)
-        })
+        let topics = keys.len() / keys.emitters.len();
+        for (at, emitter) in keys.emitters.iter().enumerate() {
+            if topics > 1 && self.rules_out(index, emitter, None)? {
+                continue;
+            }
+            for key in at * topics..(at + 1) * topics {
+                let (_, topic) = keys.get(key);
+                if !self.rules_out(index, emitter, topic)?
+                    && self
+                        .era(index)?
+                        .holds_log(emitter, topic, &self.cache)
+                        .map_err(unread)?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     fn frame(
@@ -1067,6 +1124,15 @@ impl LogsSource {
 }
 
 impl LogsSource {
+    /// What `read` makes of files it reads side by side: on threads of their
+    /// own where reads wait for a mirror.
+    fn reading<T: Send>(&self, read: impl FnOnce() -> T + Send) -> T {
+        match READERS.as_ref() {
+            Some(readers) if !self.local => readers.install(read),
+            _ => read(),
+        }
+    }
+
     /// The fewest reads a query gives a thread of their own.
     fn reads_of_a_thread(&self) -> usize {
         if self.local {
@@ -1115,7 +1181,8 @@ impl LogsSource {
             scope,
             range: request.range,
             held: Held::within(budget),
-            cancellation,
+            at_once: usize::MAX,
+            stopped: &|| cancellation.is_cancelled(),
         };
         let parts = self.parts(request.range)?;
         let (mut parts, mut next) = (parts.as_slice(), 2);
@@ -1130,12 +1197,10 @@ impl LogsSource {
                 .with_min_len(self.reads_of_a_thread())
                 .map(|(index, range)| {
                     query.running()?;
-                    let file = &self.manifest.files[*index];
-                    let logs = self.era(*index, file)?;
                     Ok(QueryEra {
-                        file,
+                        file: &self.manifest.files[*index],
                         range: *range,
-                        logs,
+                        logs: self.era(*index)?,
                     })
                 })
                 .collect::<Result<_, SourceError>>()?;
@@ -1198,15 +1263,48 @@ struct Query<'a> {
     range: BlockRange,
     /// The logs it took and its frames' copies of the scope.
     held: Held,
-    cancellation: &'a CancellationToken,
+    /// The reads it may make at once.
+    at_once: usize,
+    /// Whether nobody waits for its answer any more.
+    stopped: &'a (dyn Fn() -> bool + Sync),
 }
 
 impl Query<'_> {
     fn running(&self) -> Result<(), SourceError> {
-        if self.cancellation.is_cancelled() {
+        if (self.stopped)() {
             return Err(SourceError::Cancelled);
         }
         Ok(())
+    }
+
+    /// The fewest of `reads` one of its threads takes.
+    fn reads_of_a_thread(&self, reads: usize) -> usize {
+        self.source
+            .reads_of_a_thread()
+            .max(reads.div_ceil(self.at_once))
+    }
+
+    /// Ask no more for the emitters whose logs the file at `index` of the
+    /// manifest holds none of, as its sidecar's filters say. The file itself
+    /// tells what a sidecar that cannot be read does not.
+    fn leave_out_absent(&mut self, index: usize) {
+        if self.keys.emitters.len() < 2 {
+            return;
+        }
+        let held = self
+            .keys
+            .emitters
+            .par_iter()
+            .with_min_len(self.reads_of_a_thread(self.keys.emitters.len()))
+            .map(|emitter| {
+                self.running()?;
+                let absent = self.source.rules_out(index, emitter, None)?;
+                Ok((!absent).then_some(*emitter))
+            })
+            .collect::<Result<Vec<_>, SourceError>>();
+        if let Ok(held) = held {
+            self.keys.emitters = held.into_iter().flatten().collect();
+        }
     }
 
     /// The units of `eras` that may hold logs the query takes, each once,
@@ -1217,9 +1315,11 @@ impl Query<'_> {
         let pairs = eras.len() * self.keys.len();
         let mut units: Vec<(Place, LogUnit)> = Vec::new();
         for first in (0..pairs).step_by(KEYS_AT_ONCE) {
-            let found = (first..pairs.min(first + KEYS_AT_ONCE))
+            let keys = first..pairs.min(first + KEYS_AT_ONCE);
+            let share = self.reads_of_a_thread(keys.len());
+            let found = keys
                 .into_par_iter()
-                .with_min_len(self.source.reads_of_a_thread())
+                .with_min_len(share)
                 .map(|at| {
                     self.running()?;
                     let (era, key) = (at / self.keys.len(), at % self.keys.len());
@@ -1276,7 +1376,7 @@ impl Query<'_> {
             left = later;
             let read = now
                 .par_iter()
-                .with_min_len(self.source.reads_of_a_thread())
+                .with_min_len(self.reads_of_a_thread(now.len()))
                 .map(|(place, unit)| {
                     self.running()?;
                     let logs = (eras[place.0].logs)
@@ -1336,7 +1436,7 @@ impl Query<'_> {
             .collect();
         let headers = chunks
             .par_iter()
-            .with_min_len(self.source.reads_of_a_thread())
+            .with_min_len(self.reads_of_a_thread(chunks.len()))
             .map(|blocks| {
                 self.running()?;
                 let header = |(era, number, _): &(&QueryEra<'_>, u64, _)| {
@@ -1388,11 +1488,8 @@ impl HistorySource for LogsSource {
     ) -> Result<Option<Vec<BlockFrame>>, SourceError> {
         let budget = budget.validate()?;
         let (source, request) = (self.clone(), request.clone());
-        let find = move || source.find(&request, most, budget, &cancellation);
-        let readers = if self.local { None } else { READERS.as_ref() };
-        tokio::task::spawn_blocking(move || match readers {
-            Some(readers) => readers.install(find),
-            None => find(),
+        tokio::task::spawn_blocking(move || {
+            source.reading(|| source.find(&request, most, budget, &cancellation))
         })
         .await
         .map_err(|error| SourceError::Unavailable(error.to_string()))?
@@ -1404,19 +1501,30 @@ impl HistorySource for LogsSource {
         let parts = self.parts(request.range)?;
         // A walk of a rare emitter's logs meets mostly eras without any.
         // They are looked up side by side here, and each run of them is one
-        // chunk, which needs no other block's header than its ends'.
+        // chunk, which needs no other block's header than its ends'. An era
+        // whose lookup fails may hold some: its own chunk reads the file,
+        // which needs no sidecar, and reports what is wrong with it.
+        let mut failed = 0;
         let may_hold: Vec<bool> = if request.sparse {
             stream::iter(parts.clone())
                 .map(|(index, _)| {
                     let (source, scope) = (self.clone(), scope.clone());
                     async move {
-                        tokio::task::spawn_blocking(move || source.may_hold(index, &scope)).await
+                        tokio::task::spawn_blocking(move || source.may_hold(index, &scope))
+                            .await
+                            .map_err(|error| SourceError::Unavailable(error.to_string()))?
                     }
                 })
                 .buffered(LOOKUPS_AT_ONCE)
+                .map(|held| match held {
+                    Err(_) if failed < FAILED_LOOKUPS => {
+                        failed += 1;
+                        Ok(true)
+                    }
+                    held => held,
+                })
                 .try_collect()
-                .await
-                .map_err(|error| SourceError::Unavailable(error.to_string()))?
+                .await?
         } else {
             vec![true; parts.len()]
         };
@@ -1491,16 +1599,20 @@ impl HistorySource for LogsSource {
         }
         let source = self.clone();
         let range = chunk.range;
-        if partition.empty_to.is_none() && range.len() > budget.max_frames {
+        let frames = match partition.empty_to {
+            Some(_) => range.len().min(2),
+            None => range.len(),
+        };
+        if frames > budget.max_frames {
             return Err(SourceError::BudgetExceeded {
                 resource: "frames",
                 limit: budget.max_frames,
-                observed: range.len(),
+                observed: frames,
             });
         }
         let capacity = budget
             .max_buffered_frames
-            .min(usize::try_from(range.len()).unwrap_or(usize::MAX));
+            .min(usize::try_from(frames).unwrap_or(usize::MAX));
         let (sender, receiver) = tokio::sync::mpsc::channel(capacity);
         let reader = tokio::task::spawn_blocking(move || {
             source.send_frames(&partition, &file, range, budget, &cancellation, &sender)

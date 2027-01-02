@@ -999,16 +999,70 @@ impl Cached {
             .tell(Come::Bytes(Arc::new(buffer.to_vec())));
     }
 
-    fn demand(&self, buffer: &mut [u8], offset: u64) -> std::io::Result<Option<Answering>> {
-        let range = (offset, buffer.len());
-        let mut request = self.start(range);
-        while let Err(pending) = request {
-            if pending.receive(buffer)? {
-                return Ok(None);
+    /// Fill `buffer` from the read of the range at `offset` that answers
+    /// `pending`. When that one gave up, the read is the caller's to do.
+    fn join(
+        &self,
+        mut pending: Arc<Answer>,
+        buffer: &mut [u8],
+        offset: u64,
+    ) -> std::io::Result<Option<Answering>> {
+        while !pending.receive(buffer)? {
+            match self.claim((offset, buffer.len()), Some(&pending)) {
+                Ok(answering) => return Ok(Some(answering)),
+                Err(next) => pending = next,
             }
-            request = self.claim(range, Some(&pending));
         }
-        Ok(request.ok())
+        Ok(None)
+    }
+
+    /// Fill `buffer`, the range `answering` answers, from the disk's copy of
+    /// it; `false` when the disk keeps none.
+    fn copied(&self, answering: &Answering, buffer: &mut [u8]) -> bool {
+        let kept = (self.disk.as_ref()).and_then(|disk| disk.get(answering.range.0, buffer.len()));
+        let Some(bytes) = kept else {
+            return false;
+        };
+        buffer.copy_from_slice(&bytes);
+        answering.answer.tell(Come::Bytes(Arc::new(bytes)));
+        true
+    }
+
+    /// Fill `buffer`, the bytes at `offset`, with one request, answer each
+    /// of `records`, the ranges that make it up, and keep each of them.
+    fn fetch(
+        &self,
+        buffer: &mut [u8],
+        offset: u64,
+        records: impl Iterator<Item = Answering>,
+    ) -> std::io::Result<()> {
+        if let Err(error) = self.file.read_exact_at(buffer, offset) {
+            if crate::Stop::check_current().is_err() {
+                return Err(error);
+            }
+            let error = Arc::new(error);
+            for mut answering in records {
+                answering.fail(error.clone());
+            }
+            return Err(std::io::Error::new(error.kind(), error));
+        }
+        let mut left = &*buffer;
+        let records: Vec<_> = records
+            .map(|mut answering| {
+                let bytes;
+                (bytes, left) = left.split_at(answering.range.1);
+                self.publish(&mut answering, bytes);
+                (answering, bytes)
+            })
+            .collect();
+        if let Some(disk) = &self.disk {
+            for (answering, bytes) in records {
+                let pin = crate::is_pinning();
+                disk.keep(answering.range.0, bytes, pin, &answering.answer);
+            }
+            disk.fetched(&self.file, buffer.len());
+        }
+        Ok(())
     }
 }
 
@@ -1018,6 +1072,15 @@ impl RangeRead for Cached {
     }
 
     fn read_exact_at(&self, buffer: &mut [u8], offset: u64) -> std::io::Result<()> {
+        self.read_records(buffer, offset, &[buffer.len()])
+    }
+
+    fn read_records(
+        &self,
+        buffer: &mut [u8],
+        offset: u64,
+        lengths: &[usize],
+    ) -> std::io::Result<()> {
         if !crate::waits() {
             return Err(crate::would_wait());
         }
@@ -1028,30 +1091,44 @@ impl RangeRead for Cached {
         {
             return Ok(());
         }
-        // Register before looking on disk so two concurrent misses cannot
-        // both start a request.
-        let Some(mut answering) = self.demand(buffer, offset)? else {
-            return Ok(());
-        };
-        let kept = (self.disk.as_ref()).and_then(|disk| disk.get(offset, buffer.len()));
-        if let Some(bytes) = kept {
-            buffer.copy_from_slice(&bytes);
-            answering.answer.tell(Come::Bytes(Arc::new(bytes)));
-            return Ok(());
-        }
-        if let Err(error) = self.file.read_exact_at(buffer, offset) {
-            if crate::Stop::check_current().is_err() {
-                return Err(error);
+        let at = |start: usize| offset + start as u64;
+        let (mut absent, mut asked) = (Vec::new(), Vec::new());
+        let mut end = 0;
+        for length in lengths {
+            let record = end..end + length;
+            end = record.end;
+            // Register before looking on disk so two concurrent misses cannot
+            // both start a request.
+            match self.start((at(record.start), *length)) {
+                Ok(answering) => {
+                    if !self.copied(&answering, &mut buffer[record.clone()]) {
+                        absent.push((record, answering));
+                    }
+                }
+                Err(pending) => asked.push((record, pending)),
             }
-            let error = Arc::new(error);
-            answering.fail(error.clone());
-            return Err(std::io::Error::new(error.kind(), error));
         }
-        self.publish(&mut answering, buffer);
-        if let Some(disk) = &self.disk {
-            disk.keep(offset, buffer, crate::is_pinning(), &answering.answer);
-            drop(answering);
-            disk.fetched(&self.file, buffer.len());
+        // This read's own requests end before it waits for another's, which
+        // may be waiting for one of them.
+        let mut absent = absent.into_iter().peekable();
+        while let Some((first, answering)) = absent.next() {
+            let mut run = first.clone();
+            let mut records = vec![answering];
+            while let Some((next, answering)) = absent.next_if(|(next, _)| next.start == run.end) {
+                run.end = next.end;
+                records.push(answering);
+            }
+            let start = at(run.start);
+            self.fetch(&mut buffer[run], start, records.into_iter())?;
+        }
+        for (record, pending) in asked {
+            let start = at(record.start);
+            let bytes = &mut buffer[record];
+            if let Some(answering) = self.join(pending, bytes, start)?
+                && !self.copied(&answering, bytes)
+            {
+                self.fetch(bytes, start, std::iter::once(answering))?;
+            }
         }
         Ok(())
     }
@@ -1189,6 +1266,36 @@ mod tests {
             .map(|entry| entry.expect("entry").file_name())
             .collect();
         assert_eq!(kept, [format!("{:x}", B256::repeat_byte(3)).as_str()]);
+    }
+
+    /// Records read together are kept one by one, and those kept before are
+    /// not asked for again.
+    #[test]
+    fn records_read_together_share_their_copies_with_reads_of_each() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let cache = Arc::new(DiskCache::open(directory.path(), 1 << 20).expect("cache"));
+        let bytes: Vec<u8> = (0..100).collect();
+        let file = Arc::new(Counted {
+            bytes: bytes.clone(),
+            reads: AtomicUsize::new(0),
+        });
+        let cached = cache.cached(B256::repeat_byte(1), file.clone(), false);
+        let reads = || file.reads.load(Ordering::Relaxed);
+        let mut one = [0; 20];
+        cached.read_exact_at(&mut one, 40).expect("the third");
+        assert_eq!(reads(), 1);
+
+        let mut all = [0; 90];
+        let lengths = [30, 10, 20, 5, 25];
+        cached.read_records(&mut all, 0, &lengths).expect("all");
+        assert_eq!(all[..], bytes[..90]);
+        assert_eq!(reads(), 3, "a request for those on either side of it");
+
+        cached.read_records(&mut all, 0, &lengths).expect("again");
+        cached
+            .read_exact_at(&mut one[..10], 30)
+            .expect("the second");
+        assert_eq!((one[..10].to_vec(), reads()), (bytes[30..40].to_vec(), 3));
     }
 
     /// A file of the bytes 0 to 255 that counts its reads and keeps what it

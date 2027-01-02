@@ -98,6 +98,81 @@ pub struct EraFile {
     header_index: OnceLock<([u8; 32], Vec<super::Location>)>,
 }
 
+/// The filters of a logs file's sidecar, opened without the file, which they
+/// can rule out.
+#[derive(Debug)]
+pub(crate) struct LogsFilters(File);
+
+impl LogsFilters {
+    /// Open the sidecar `listed` names in `directory` through `open` (by
+    /// name), checked against the roots listed. `None` when the listing has
+    /// no sidecar, or no content root to check that it is the file's.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the sidecar cannot be opened or is another
+    /// file's.
+    pub(crate) fn open_listed(
+        open: &dyn Fn(&str) -> std::io::Result<Arc<dyn RangeRead>>,
+        directory: &Path,
+        listed: &crate::ManifestFile,
+    ) -> Result<Option<Self>, CorpusError> {
+        let (Some(sidecar), Some(primary)) = (&listed.sidecar, &listed.content_root) else {
+            return Ok(None);
+        };
+        let path = directory.join(&sidecar.name);
+        let reader = open(&sidecar.name).map_err(|source| CorpusError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let expected = Some(FileKind::EraSidecar);
+        open_sidecar(reader, &path, &sidecar.root, expected, &primary.0)
+            .map(|side| Some(Self(side)))
+    }
+
+    /// Whether the file may hold a log of `emitter`, with `topic0` as its
+    /// first topic when it is given: `false` means it holds none. It reads
+    /// one filter chunk at most.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the filter cannot be read or does not hash as
+    /// the sidecar says.
+    pub(crate) fn may_hold(
+        &self,
+        emitter: &Address,
+        topic0: Option<&[u8; 32]>,
+        cache: &RecordCache,
+    ) -> Result<bool, CorpusError> {
+        use super::write::{ADDRESS_CHUNKS, ADDRESS_FILTER, KEY_CHUNKS, KEY_FILTER};
+        match topic0 {
+            Some(topic) => {
+                let key = super::key(&emitter.0, super::LOG, topic);
+                self.0.may_hold_cached(&key, KEY_FILTER, KEY_CHUNKS, cache)
+            }
+            None => self
+                .0
+                .may_hold_cached(&emitter.0, ADDRESS_FILTER, ADDRESS_CHUNKS, cache),
+        }
+    }
+}
+
+/// Open the sidecar `reader` reads, whose footer hashes to `root`, as one of
+/// kind `expected` of the file whose content hashes to `primary`.
+fn open_sidecar(
+    reader: Arc<dyn RangeRead>,
+    path: &Path,
+    root: &B256,
+    expected: Option<FileKind>,
+    primary: &[u8; 32],
+) -> Result<File, CorpusError> {
+    let side = File::open(reader, path, &root.0)?;
+    if Some(side.kind()) != expected || side.primary()? != *primary {
+        return Err(side.invalid("it is not the sidecar of its file"));
+    }
+    Ok(side)
+}
+
 /// What a listing holds, which a file opened through it must be.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Listing {
@@ -253,15 +328,18 @@ impl EraFile {
         path: &Path,
         root: &B256,
     ) -> Result<Self, CorpusError> {
-        let side = File::open(sidecar, path, &root.0)?;
         let expected = match self.file.kind() {
             FileKind::Era | FileKind::Logs => Some(FileKind::EraSidecar),
             FileKind::Period => Some(FileKind::PeriodSidecar),
             _ => None,
         };
-        if Some(side.kind()) != expected || side.primary()? != self.file.footer().content_root {
-            return Err(side.invalid("it is not the sidecar of its file"));
-        }
+        let side = open_sidecar(
+            sidecar,
+            path,
+            root,
+            expected,
+            &self.file.footer().content_root,
+        )?;
         self.sidecar = Some(side);
         Ok(self)
     }
@@ -547,9 +625,9 @@ impl EraFile {
     }
 
     /// Keep in `cache` the header chunks of blocks `from..=to` and of the
-    /// block before them, taken with one read where `cache` lacks more than
-    /// one. A walk of the blocks otherwise reads each chunk as it reaches
-    /// it, and over a mirror waits for each.
+    /// block before them, those that follow one another in the file taken
+    /// together. A walk of the blocks otherwise reads each chunk as it
+    /// reaches it, and over a mirror waits for each.
     ///
     /// # Errors
     ///
@@ -576,12 +654,14 @@ impl EraFile {
         ) else {
             return Ok(());
         };
-        if first == last {
-            return Ok(());
-        }
-        let chunks = &chunks[first..=last];
-        for (at, headers) in chunks.iter().zip(self.file.header_chunks(chunks)?) {
-            cache.insert_header_chunk(&root, at.offset, Arc::new(headers));
+        let mut chunks = &chunks[first..=last];
+        while !chunks.is_empty() {
+            let read = self.file.header_chunks(chunks)?;
+            let (at, rest) = chunks.split_at(read.len());
+            for (at, headers) in at.iter().zip(read) {
+                cache.insert_header_chunk(&root, at.offset, Arc::new(headers));
+            }
+            chunks = rest;
         }
         Ok(())
     }
