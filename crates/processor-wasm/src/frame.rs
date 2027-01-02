@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 
-use leani_primitives::{BlockFrame, Capability, CapabilitySet, FilterScope};
+use leani_primitives::{BlockFrame, Capability, CapabilitySet, FilterScope, Sampling};
 use leani_processor_api::{DataRequirement, ProcessorError};
 use leani_wasm_guest as abi;
 
@@ -22,6 +22,7 @@ pub(crate) struct Projection {
     groups: CapabilitySet,
     log_transaction_hash: bool,
     filter: FilterScope,
+    attested: bool,
 }
 
 const TRANSACTION_GROUPS: [Capability; 5] = [
@@ -70,6 +71,13 @@ impl Projection {
                 .copied()
                 .map(Into::into)
                 .collect(),
+            sampling: match requires.sampling {
+                Some(abi::Sampling::Blocks(0)) => {
+                    return Err("sampling needs at least 1 block".to_owned());
+                }
+                Some(abi::Sampling::Blocks(blocks)) => Some(Sampling::Blocks(blocks)),
+                None => None,
+            },
             ..FilterScope::default()
         };
         let has_transactions = TRANSACTION_GROUPS
@@ -100,6 +108,7 @@ impl Projection {
             groups,
             log_transaction_hash: requires.log_transaction_hash,
             filter,
+            attested: requires.minimum_finality == abi::MinimumFinality::Attested,
         })
     }
 
@@ -108,7 +117,12 @@ impl Projection {
             self.capabilities,
             self.log_transaction_hash,
             self.filter.clone(),
+            self.attested,
         )
+    }
+
+    pub(crate) fn requires_header(&self) -> bool {
+        self.groups.contains(Capability::Header)
     }
 
     pub(crate) fn project(&self, frame: &BlockFrame) -> Result<abi::Block, ProcessorError> {

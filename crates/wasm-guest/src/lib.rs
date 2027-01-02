@@ -45,9 +45,10 @@ use serde::{Serialize, de::DeserializeOwned};
 
 pub use crate::{
     abi::{
-        ABI_VERSION, Address, Block, BlockRef, Capability, ChainRead, Entries, Filter, Hash,
-        Header, Log, Manifest, MapInput, Receipt, ReduceInput, Reduction, Requirements,
-        TopicFilter, Transaction, Withdrawal, Word, WriteOperation, hex, parse_hex,
+        ABI_VERSION, Address, Block, BlockRef, CallOutcome, CallRequest, Capability, ChainCall,
+        ChainRead, Entries, Filter, Hash, Header, Log, Manifest, MapInput, MinimumFinality,
+        Receipt, ReduceInput, Reduction, Requirements, Sampling, TopicFilter, Transaction,
+        Withdrawal, Word, WriteOperation, hex, parse_hex,
     },
     u256::U256,
 };
@@ -135,6 +136,20 @@ impl From<postcard::Error> for Error {
     fn from(error: postcard::Error) -> Self {
         Self(error.to_string())
     }
+}
+
+/// A processor that names the contract calls its `reduce` is likely to run
+/// after a block, so the node reads their state before the reduce and
+/// while it maps other blocks. Export it with [`export_preload`].
+pub trait Preload: Processor {
+    /// The calls `reduce` is likely to run on the chain's state after
+    /// `block`, most likely first: the node warms up to 256. It is a hint:
+    /// the node may skip it, and `reduce` runs its calls either way.
+    ///
+    /// # Errors
+    ///
+    /// An error skips the block's warming and fails nothing.
+    fn preload(params: &Self::Params, block: &Block) -> Result<Vec<ChainCall>, Error>;
 }
 
 /// An account's balance, nonce and code hash after a block: an account the
@@ -324,6 +339,41 @@ impl Store {
     pub fn chain_block_hash(&mut self, number: u64) -> Option<Hash> {
         host::chain(ChainRead::BlockHash, number, &[0; 20], &[0; 32]).map(|hash| array(&hash))
     }
+
+    /// Run `call` on the chain's state after `block`, as `eth_call` would
+    /// at that block, on a node with an archive. `block` is the block
+    /// being reduced or an earlier one, with its own hash and timestamp. A
+    /// call at the block being reduced also reads that block's base fee
+    /// and other header fields when the manifest requires
+    /// [`Capability::Header`]. A revert is an answer; state the node
+    /// cannot read fails the block, as [`Self::chain_account`] does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the host's answer does not decode.
+    pub fn chain_call(&mut self, block: &BlockRef, call: &ChainCall) -> Result<CallOutcome, Error> {
+        self.chain_calls(block, std::slice::from_ref(call))?
+            .pop()
+            .ok_or_else(|| Error::new("the host answered no call"))
+    }
+
+    /// [`Self::chain_call`] for calls that do not depend on each other:
+    /// the node runs them side by side and answers in their order.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::chain_call`].
+    pub fn chain_calls(
+        &mut self,
+        block: &BlockRef,
+        calls: &[ChainCall],
+    ) -> Result<Vec<CallOutcome>, Error> {
+        let request = postcard::to_allocvec(&CallRequest {
+            block: *block,
+            calls: calls.to_vec(),
+        })?;
+        postcard::from_bytes(&host::call(&request)).map_err(Error::from)
+    }
 }
 
 /// `bytes` as the `N` the host answered with.
@@ -346,6 +396,20 @@ pub fn keccak256(bytes: &[u8]) -> Hash {
 /// Log a debug message through the node, which bounds and labels it.
 pub fn log(message: &str) {
     host::log(message);
+}
+
+/// Export `$processor`'s [`Preload`] as the module's `leani_preload`
+/// entry point, beside [`export_processor`]. Off wasm32 it expands to
+/// nothing.
+#[macro_export]
+macro_rules! export_preload {
+    ($processor:ty) => {
+        #[cfg(target_arch = "wasm32")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn leani_preload(ptr: u32, len: u32) -> u32 {
+            $crate::__private::preload::<$processor>(ptr, len)
+        }
+    };
 }
 
 /// Export `$processor` as the module's Leani entry points, `leani_alloc`,
@@ -384,7 +448,7 @@ macro_rules! export_processor {
 #[doc(hidden)]
 #[cfg(target_arch = "wasm32")]
 pub mod __private {
-    pub use crate::ffi::{alloc, describe, map, reduce};
+    pub use crate::ffi::{alloc, describe, map, preload, reduce};
 }
 
 /// Host access: real imports inside the Wasm host, a clear panic natively.
@@ -394,7 +458,7 @@ mod host {
     use crate::{Entries, Error};
 
     #[cfg(target_arch = "wasm32")]
-    pub(crate) use crate::ffi::{chain, emit, keccak256, log, read, write};
+    pub(crate) use crate::ffi::{call, chain, emit, keccak256, log, read, write};
 
     pub(crate) fn scan(
         state: bool,
@@ -430,6 +494,11 @@ mod host {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn chain(_: ChainRead, _: u64, _: &Address, _: &Word) -> Option<Vec<u8>> {
+        outside_host()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn call(_: &[u8]) -> Vec<u8> {
         outside_host()
     }
 

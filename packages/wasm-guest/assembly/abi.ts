@@ -5,7 +5,7 @@
 // big-endian bytes. The manifest is JSON.
 
 import { Json, Jsonable } from "./json";
-import { Reader } from "./postcard";
+import { Reader, Writer } from "./postcard";
 import { U256 } from "./u256";
 
 /** The ABI version a manifest declares. */
@@ -214,6 +214,61 @@ export class BlockRef {
     block.timestamp = input.uint();
     return block;
   }
+
+  write(output: Writer): void {
+    output.uint(this.chainId).uint(this.number).raw(this.hash).raw(this.parentHash).uint(this.timestamp);
+  }
+}
+
+/** A contract call for the node to run on the chain's state after a block, as `eth_call` would. */
+export class ChainCall {
+  /** The caller the contract sees, 20 bytes: the zero address unless set. */
+  from: Uint8Array = new Uint8Array(20);
+
+  constructor(
+    /** The contract, 20 bytes. */
+    public to: Uint8Array,
+    /** The call's input: a function's selector and its arguments. */
+    public data: Uint8Array,
+  ) {}
+}
+
+export enum CallKind {
+  /** The call returned `output`. */
+  Returned,
+  /** The contract reverted with `output`. */
+  Reverted,
+  /**
+   * The call ended otherwise, for `reason`: such as out of gas or on a header
+   * field of a block whose header the host does not hold.
+   */
+  Failed,
+}
+
+/** What a contract call came to. */
+export class CallOutcome {
+  output: Uint8Array = new Uint8Array(0);
+  reason: string = "";
+
+  constructor(public kind: CallKind) {}
+
+  static read(input: Reader): CallOutcome {
+    const kind = <i32>input.uint();
+    if (kind > CallKind.Failed) throw new Error(`${kind} is not a call outcome`);
+    const outcome = new CallOutcome(kind);
+    if (kind == CallKind.Failed) outcome.reason = input.text();
+    else outcome.output = input.bytes();
+    return outcome;
+  }
+}
+
+/**
+ * Whether block `number` is the last of a period of `blocks` blocks.
+ * History also sends a sampled processor the ends of the ranges it reads,
+ * and the head every block, so its `reduce` asks this of each block.
+ */
+export function endsPeriod(blocks: u64, number: u64): bool {
+  return blocks != 0 && number != u64.MAX_VALUE && (number + 1) % blocks == 0;
 }
 
 /** A material or field group of a block, as named in node configuration. */
@@ -251,6 +306,8 @@ export class Manifest {
   private recipientFilter: Uint8Array[] = [];
   private topicPositions: u8[] = [];
   private topicAlternatives: Array<Uint8Array[]> = [];
+  private sampledBlocks: u64 = 0;
+  private attestedOnly: bool = false;
 
   /** A block-local processor with no requirements yet. `name` is short and portable, the default schema prefix. */
   constructor(public name: string) {}
@@ -298,6 +355,23 @@ export class Manifest {
     return this;
   }
 
+  /**
+   * Take only the last block of every `blocks` blocks: history may leave
+   * out the others, which must change nothing in this processor. `reduce`
+   * still sees blocks that end no period and skips them with `endsPeriod`.
+   */
+  sampleEvery(blocks: u64): Manifest {
+    if (blocks == 0) throw new Error("sampling needs at least 1 block");
+    this.sampledBlocks = blocks;
+    return this;
+  }
+
+  /** Follow the head at attested blocks only, as reads of chain state past the archive's last block need. */
+  attested(): Manifest {
+    this.attestedOnly = true;
+    return this;
+  }
+
   /** The manifest as the host reads it. */
   toJson(): Json {
     const filter = Json.object();
@@ -313,17 +387,17 @@ export class Manifest {
     }
     if (this.senderFilter.length) filter.set("senders", this.senderFilter);
     if (this.recipientFilter.length) filter.set("recipients", this.recipientFilter);
+    const requires = Json.object()
+      .set("capabilities", this.capabilities)
+      .set("log_transaction_hash", this.logTransactionHash)
+      .set("filter", filter);
+    if (this.sampledBlocks != 0) requires.set("sampling", Json.object().set("blocks", this.sampledBlocks));
+    if (this.attestedOnly) requires.set("minimum_finality", "attested");
     return Json.object()
       .set("abi", ABI_VERSION)
       .set("name", this.name)
       .set("reduction", this.reduction)
-      .set(
-        "requires",
-        Json.object()
-          .set("capabilities", this.capabilities)
-          .set("log_transaction_hash", this.logTransactionHash)
-          .set("filter", filter),
-      );
+      .set("requires", requires);
   }
 }
 

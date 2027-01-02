@@ -254,6 +254,56 @@ fn every_template_describes_itself_with_its_example_parameters() {
     }
 }
 
+/// A manifest's sampling and minimum finality become the requirement's, as
+/// a native processor declares them: sampled history may leave out the
+/// blocks between two samples. A manifest without them asks for every
+/// block at any finality.
+#[test]
+fn a_manifest_declares_sampling_and_minimum_finality() {
+    let describe = |manifest: &str| {
+        let limits = WasmLimits::default();
+        let module = host_module(manifest, OUTPUT_NOTHING, "(i32.const 0)");
+        processor_with(&module, &json!({}), limits).map(|processor| {
+            let requirement = &processor.descriptor().requirements[0];
+            (
+                requirement.filter.sampling,
+                requirement.sparse,
+                requirement.minimum_finality,
+            )
+        })
+    };
+    assert_eq!(
+        describe(
+            r#"{"abi":1,"name":"host","reduction":"block_local","requires":{"capabilities":["header"],"sampling":{"blocks":64},"minimum_finality":"attested"}}"#
+        )
+        .expect("sampled"),
+        (
+            Some(leani_primitives::Sampling::Blocks(64)),
+            true,
+            Finality::Attested
+        )
+    );
+    assert_eq!(
+        describe(BLOCK_LOCAL).expect("every block"),
+        (None, false, Finality::Unattested)
+    );
+    let none = message(describe(
+        r#"{"abi":1,"name":"host","reduction":"block_local","requires":{"capabilities":["header"],"sampling":{"blocks":0}}}"#,
+    ));
+    assert!(none.contains("sampling needs at least 1 block"), "{none}");
+    // The SDK's builder writes the same manifest.
+    let built = leani_wasm_guest::Manifest::new("host")
+        .require(leani_wasm_guest::Capability::Header)
+        .sample_every(64)
+        .attested();
+    assert_eq!(
+        serde_json::to_string(&built).expect("manifest"),
+        r#"{"abi":1,"name":"host","reduction":"block_local","requires":{"capabilities":["header"],"log_transaction_hash":false,"filter":{},"sampling":{"blocks":64},"minimum_finality":"attested"}}"#
+    );
+    assert!(leani_wasm_guest::Sampling::Blocks(64).ends_period(127));
+    assert!(!leani_wasm_guest::Sampling::Blocks(64).ends_period(128));
+}
+
 #[test]
 fn the_descriptor_names_the_module_and_canonical_parameters() {
     let limits = WasmLimits::default();
@@ -758,6 +808,501 @@ async fn chain_state_reads_through_the_import_stop_at_the_reduced_block() {
     assert!(
         error.contains("chain state at block 2 is above the block being reduced, 1"),
         "{error}"
+    );
+}
+
+/// Mainnet block 20,000,005 with a header a call can read: base fee 7.
+const CALL_BLOCK: u64 = 20_000_005;
+const CALL_TIMESTAMP: u64 = 1_717_000_000;
+/// Returns 42 as a word, reverts with it, returns the block's base fee,
+/// returns the first argument of the call, and returns 8 KiB; no state of
+/// the last can be read.
+const RETURNS: [u8; 20] = [0xc1; 20];
+const REVERTS: [u8; 20] = [0xc2; 20];
+const BASE_FEE: [u8; 20] = [0xc3; 20];
+const ECHO: [u8; 20] = [0xc4; 20];
+const LARGE: [u8; 20] = [0xc6; 20];
+const UNREADABLE: [u8; 20] = [0xc7; 20];
+
+fn call_header() -> alloy_consensus::Header {
+    alloy_consensus::Header {
+        number: CALL_BLOCK,
+        timestamp: CALL_TIMESTAMP,
+        base_fee_per_gas: Some(7),
+        gas_limit: 30_000_000,
+        withdrawals_root: Some(alloy_primitives::B256::ZERO),
+        blob_gas_used: Some(0),
+        excess_blob_gas: Some(0),
+        parent_beacon_block_root: Some(alloy_primitives::B256::ZERO),
+        ..Default::default()
+    }
+}
+
+/// `MemoryChainState` with the contracts, whose block `CALL_BLOCK` is the
+/// one `call_header` hashes to.
+#[derive(Debug, Default)]
+struct CallChain(leani_testkit::MemoryChainState);
+
+#[async_trait::async_trait]
+impl leani_processor_api::ChainState for CallChain {
+    async fn account(
+        &self,
+        address: Address,
+        block: BlockNumber,
+    ) -> Result<leani_processor_api::ChainAccount, ProcessorError> {
+        if address == Address::new(UNREADABLE) {
+            return Err(ProcessorError::State("unreadable".to_owned()));
+        }
+        self.0.account(address, block).await
+    }
+
+    async fn storage(
+        &self,
+        address: Address,
+        slot: [u8; 32],
+        block: BlockNumber,
+    ) -> Result<[u8; 32], ProcessorError> {
+        self.0.storage(address, slot, block).await
+    }
+
+    async fn code(&self, address: Address, block: BlockNumber) -> Result<Vec<u8>, ProcessorError> {
+        self.0.code(address, block).await
+    }
+
+    async fn block_hash(&self, number: BlockNumber) -> Result<Option<BlockHash>, ProcessorError> {
+        if number.0 == CALL_BLOCK {
+            return Ok(Some(BlockHash::new(call_header().hash_slow().0)));
+        }
+        self.0.block_hash(number).await
+    }
+}
+
+async fn call_store(directory: &tempfile::TempDir) -> SqliteStore {
+    let mut chain = CallChain::default();
+    // PUSH1 42, PUSH1 0, MSTORE, PUSH1 32, PUSH1 0, then RETURN or REVERT.
+    let answer = |end: u8| vec![0x60, 0x2a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, end];
+    chain.0.code.insert(Address::new(RETURNS), answer(0xf3));
+    chain.0.code.insert(Address::new(REVERTS), answer(0xfd));
+    // BASEFEE in place of PUSH1 42.
+    chain.0.code.insert(
+        Address::new(BASE_FEE),
+        vec![0x48, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3],
+    );
+    // PUSH2 8192, PUSH1 0, RETURN.
+    chain.0.code.insert(
+        Address::new(LARGE),
+        vec![0x61, 0x20, 0x00, 0x60, 0x00, 0xf3],
+    );
+    // PUSH1 4, CALLDATALOAD in place of PUSH1 42.
+    chain.0.code.insert(
+        Address::new(ECHO),
+        vec![
+            0x60, 0x04, 0x35, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ],
+    );
+    SqliteStore::open(
+        StoreConfig::new(directory.path().join("wasm.sqlite"))
+            .with_chain_state(std::sync::Arc::new(chain)),
+    )
+    .await
+    .expect("store")
+}
+
+/// `CALL_BLOCK`'s frame, finalized so its changes need no entity writes to
+/// undo them by, with the header's canonical bytes as a raw source sends
+/// them.
+fn call_frame() -> BlockFrame {
+    let header = call_header();
+    let mut block = frame(CALL_BLOCK, BlockHash::ZERO, Vec::new());
+    block.finality = Finality::Finalized;
+    block.block.hash = BlockHash::new(header.hash_slow().0);
+    block.block.timestamp = CALL_TIMESTAMP;
+    let Material::Complete(envelope) = &mut block.header else {
+        unreachable!("frame sets a header")
+    };
+    envelope.rlp = Some(alloy_rlp::encode(&header));
+    block
+}
+
+fn calls_at(block: &BlockFrame, to: &[[u8; 20]]) -> leani_wasm_guest::CallRequest {
+    leani_wasm_guest::CallRequest {
+        block: leani_wasm_guest::BlockRef {
+            chain_id: block.chain_id.0,
+            number: block.block.number.0,
+            hash: block.block.hash.0,
+            parent_hash: block.block.parent_hash.0,
+            timestamp: block.block.timestamp,
+        },
+        calls: to
+            .iter()
+            .map(|to| leani_wasm_guest::ChainCall {
+                from: [0; 20],
+                to: *to,
+                data: Vec::new(),
+            })
+            .collect(),
+    }
+}
+
+fn call_processor(
+    request: &leani_wasm_guest::CallRequest,
+    times: usize,
+    limits: WasmLimits,
+) -> WasmProcessor {
+    asking_processor(BLOCK_LOCAL, request, times, limits)
+}
+
+/// A hand-written module of `manifest` whose `reduce` asks the host `times`
+/// times to run `request` and publishes the last answer as the key of a
+/// change of kind `o`.
+fn asking_processor(
+    manifest: &str,
+    request: &leani_wasm_guest::CallRequest,
+    times: usize,
+    limits: WasmLimits,
+) -> WasmProcessor {
+    let request = postcard::to_allocvec(request).expect("request");
+    let escaped = request.iter().fold(String::new(), |mut escaped, byte| {
+        use std::fmt::Write as _;
+        let _ = write!(escaped, "\\{byte:02x}");
+        escaped
+    });
+    let ask = format!(
+        "(local.set $i (call $call (i32.const 200000) (i32.const {})))",
+        request.len()
+    );
+    let module = wat::parse_str(format!(
+        r#"(module
+  (import "leani" "output" (func $output (param i32 i32)))
+  (import "leani" "take_value" (func $take_value (param i32)))
+  (import "leani" "emit" (func $emit (param i32 i32 i32 i32 i32 i32 i32)))
+  (import "leani" "call" (func $call (param i32 i32) (result i32)))
+  (memory (export "memory") 32)
+  (data (i32.const 0) "{manifest}")
+  (data (i32.const 131072) "0")
+  (data (i32.const 200000) "{escaped}")
+  (data (i32.const 400000) "o")
+  (func (export "leani_alloc") (param i32) (result i32) (i32.const 1048576))
+  (func (export "leani_describe") (param i32 i32) (result i32)
+    (call $output (i32.const 0) (i32.const {length})) (i32.const 0))
+  (func (export "leani_map") (param i32 i32) (result i32) {map})
+  (func (export "leani_reduce") (param i32 i32) (result i32) (local $i i32)
+    {asks}
+    (call $take_value (i32.const 300000))
+    (call $emit (i32.const 400000) (i32.const 1) (i32.const 300000) (local.get $i)
+      (i32.const 0) (i32.const 131072) (i32.const 1))
+    (i32.const 0)))"#,
+        manifest = manifest.replace('"', "\\\""),
+        length = manifest.len(),
+        map = OUTPUT_NOTHING,
+        asks = ask.repeat(times),
+    ))
+    .expect("wat");
+    WasmProcessor::new(
+        WasmModule::new(&module, &limits).expect("module"),
+        &json!({}),
+        contract(),
+        limits,
+    )
+    .expect("processor")
+}
+
+async fn outcomes(
+    store: &SqliteStore,
+    processor: &WasmProcessor,
+) -> Vec<leani_wasm_guest::CallOutcome> {
+    let changes = store
+        .changes(processor.descriptor(), ChainId(1), 0, 1_000)
+        .await
+        .expect("changes");
+    postcard::from_bytes(&changes[0].change.key).expect("outcomes")
+}
+
+/// A module that imports the call runs contract calls on the chain's state
+/// after the block it names, as a native reducer's `ChainCalls` does: a
+/// return and a revert are answers in the calls' order, and a call at the
+/// block being reduced reads that block's header.
+#[tokio::test]
+async fn a_module_runs_contract_calls_in_reduce() {
+    use leani_wasm_guest::CallOutcome;
+
+    let block = call_frame();
+    let calls = call_processor(
+        &calls_at(&block, &[RETURNS, REVERTS, BASE_FEE, RETURNS]),
+        1,
+        WasmLimits::default(),
+    );
+    assert!(calls.reads_chain_state());
+    let directory = tempfile::tempdir().expect("directory");
+    let store = call_store(&directory).await;
+    apply(&store, &calls, &block).await.expect("apply");
+    assert_eq!(
+        outcomes(&store, &calls).await,
+        [
+            CallOutcome::Returned(word(42).to_vec()),
+            CallOutcome::Reverted(word(42).to_vec()),
+            CallOutcome::Returned(word(7).to_vec()),
+            CallOutcome::Returned(word(42).to_vec()),
+        ]
+    );
+
+    // More calls than run side by side.
+    let echoes = leani_wasm_guest::CallRequest {
+        calls: (0..40)
+            .map(|value| leani_wasm_guest::ChainCall {
+                from: [0; 20],
+                to: ECHO,
+                data: [&[0; 4][..], &word(value)].concat(),
+            })
+            .collect(),
+        ..calls_at(&block, &[])
+    };
+    let calls = call_processor(&echoes, 1, WasmLimits::default());
+    let directory = tempfile::tempdir().expect("directory");
+    let store = call_store(&directory).await;
+    apply(&store, &calls, &block).await.expect("apply");
+    assert_eq!(
+        outcomes(&store, &calls).await,
+        (0..40)
+            .map(|value| CallOutcome::Returned(word(value).to_vec()))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// What a call answers does not depend on what a source sends beyond the
+/// manifest's requirements, nor on a source that sends headers without
+/// their bytes: a call that reads a field of a header the module requires
+/// then fails the reduce, and one that reads none runs.
+#[tokio::test]
+async fn a_call_reads_header_fields_by_the_manifest_not_the_source() {
+    use leani_wasm_guest::CallOutcome;
+
+    let whole = call_frame();
+    let mut bare = whole.clone();
+    bare.header = Material::Missing(MissingReason::NotRequested);
+    let logs_only = asking_processor(
+        &BLOCK_LOCAL.replace("header", "logs"),
+        &calls_at(&whole, &[BASE_FEE]),
+        1,
+        WasmLimits::default(),
+    );
+    assert_eq!(
+        logs_only.map(&whole).await.expect("a header unasked for"),
+        logs_only.map(&bare).await.expect("no header"),
+    );
+    let directory = tempfile::tempdir().expect("directory");
+    let store = call_store(&directory).await;
+    apply(&store, &logs_only, &whole).await.expect("apply");
+    let answers = outcomes(&store, &logs_only).await;
+    assert!(
+        matches!(&answers[..], [CallOutcome::Failed(why)] if why.contains("base fee")),
+        "{answers:?}"
+    );
+
+    let mut projected = whole;
+    let Material::Complete(envelope) = &mut projected.header else {
+        unreachable!("call_frame sets a header")
+    };
+    envelope.rlp = None;
+    let directory = tempfile::tempdir().expect("directory");
+    let reads = message(
+        apply(
+            &call_store(&directory).await,
+            &call_processor(&calls_at(&projected, &[BASE_FEE]), 1, WasmLimits::default()),
+            &projected,
+        )
+        .await,
+    );
+    assert!(
+        reads.contains("base fee") && reads.contains("without its bytes"),
+        "{reads}"
+    );
+    let none = call_processor(&calls_at(&projected, &[RETURNS]), 1, WasmLimits::default());
+    let directory = tempfile::tempdir().expect("directory");
+    let store = call_store(&directory).await;
+    apply(&store, &none, &projected).await.expect("apply");
+    assert_eq!(
+        outcomes(&store, &none).await,
+        [CallOutcome::Returned(word(42).to_vec())]
+    );
+}
+
+/// A call at an earlier block runs on that block's number and timestamp
+/// alone: the host holds no header for it, so reading a header field is
+/// the call's answer, a failure.
+#[tokio::test]
+async fn a_call_below_the_reduced_block_reads_no_header() {
+    use leani_wasm_guest::CallOutcome;
+
+    let block = call_frame();
+    let mut earlier = calls_at(&block, &[RETURNS, BASE_FEE]);
+    earlier.block.number = CALL_BLOCK - 1;
+    earlier.block.hash = [(CALL_BLOCK - 1).to_le_bytes()[0]; 32];
+    let calls = call_processor(&earlier, 1, WasmLimits::default());
+    let directory = tempfile::tempdir().expect("directory");
+    let store = call_store(&directory).await;
+    apply(&store, &calls, &block).await.expect("apply");
+    let answers = outcomes(&store, &calls).await;
+    assert_eq!(answers[0], CallOutcome::Returned(word(42).to_vec()));
+    assert!(
+        matches!(&answers[1], CallOutcome::Failed(reason) if reason.contains("base fee")),
+        "{answers:?}"
+    );
+}
+
+/// The host bounds the calls of a block and the bytes they return, and a
+/// call the state cannot serve fails the block's reduce as a native
+/// reducer's fails.
+#[tokio::test]
+async fn calls_are_bounded_and_fail_as_a_native_reducers() {
+    let block = call_frame();
+    let limits = WasmLimits {
+        chain_calls: 3,
+        ..WasmLimits::default()
+    };
+    let two = calls_at(&block, &[RETURNS, REVERTS]);
+    let directory = tempfile::tempdir().expect("directory");
+    let many = message(
+        apply(
+            &call_store(&directory).await,
+            &call_processor(&two, 2, limits),
+            &block,
+        )
+        .await,
+    );
+    assert!(
+        many.contains("a block may run at most 3 contract calls"),
+        "{many}"
+    );
+    // The first sixteen calls return 128 KiB, so the one after them, which
+    // would fail the reduce in its own way, never runs.
+    let large = calls_at(&block, &[&[LARGE; 16][..], &[UNREADABLE]].concat());
+    let narrow = WasmLimits {
+        value_bytes: 64 << 10,
+        ..WasmLimits::default()
+    };
+    let directory = tempfile::tempdir().expect("directory");
+    let bytes = message(
+        apply(
+            &call_store(&directory).await,
+            &call_processor(&large, 1, narrow),
+            &block,
+        )
+        .await,
+    );
+    assert!(bytes.contains("more than the 65536-byte limit"), "{bytes}");
+
+    let mut other = calls_at(&block, &[RETURNS]);
+    other.block.hash = [1; 32];
+    let directory = tempfile::tempdir().expect("directory");
+    let fork = message(
+        apply(
+            &call_store(&directory).await,
+            &call_processor(&other, 1, WasmLimits::default()),
+            &block,
+        )
+        .await,
+    );
+    assert!(
+        fork.contains(&format!("the chain state holds another block {CALL_BLOCK}")),
+        "{fork}"
+    );
+
+    let directory = tempfile::tempdir().expect("directory");
+    let without = message(
+        apply(
+            &open_store(&directory).await,
+            &call_processor(&two, 1, WasmLimits::default()),
+            &block,
+        )
+        .await,
+    );
+    assert!(
+        without.contains("the node has no chain state: it reads none without an [archive]"),
+        "{without}"
+    );
+}
+
+/// A module that exports `leani_preload` names the calls it is likely to
+/// run after a mapped block, and the node warms them before the reduce, as
+/// a native processor's `preload_chain_state` does, up to as many as its
+/// reduce may run. A module without the export, or whose preload fails,
+/// leaves every read to the reduce.
+#[tokio::test]
+async fn a_module_names_the_calls_to_warm_before_its_reduce() {
+    let block = call_frame();
+    let limits = WasmLimits::default();
+    let request = calls_at(&block, &[RETURNS]);
+    let hints = postcard::to_allocvec(&request.calls).expect("hints");
+    let escaped = hints.iter().fold(String::new(), |mut escaped, byte| {
+        use std::fmt::Write as _;
+        let _ = write!(escaped, "\\{byte:02x}");
+        escaped
+    });
+    let module = |preload: &str, limits: WasmLimits| {
+        let module = wat::parse_str(format!(
+            r#"(module
+  (import "leani" "output" (func $output (param i32 i32)))
+  (import "leani" "call" (func $call (param i32 i32) (result i32)))
+  (memory (export "memory") 32)
+  (data (i32.const 0) "{manifest}")
+  (data (i32.const 200000) "{escaped}")
+  (func (export "leani_alloc") (param i32) (result i32) (i32.const 1048576))
+  (func (export "leani_describe") (param i32 i32) (result i32)
+    (call $output (i32.const 0) (i32.const {length})) (i32.const 0))
+  (func (export "leani_map") (param i32 i32) (result i32) {map})
+  {preload}
+  (func (export "leani_reduce") (param i32 i32) (result i32) (i32.const 0)))"#,
+            manifest = BLOCK_LOCAL.replace('"', "\\\""),
+            length = BLOCK_LOCAL.len(),
+            map = OUTPUT_NOTHING,
+        ))
+        .expect("wat");
+        processor_with(&module, &json!({}), limits).expect("processor")
+    };
+    let warmed = |processor: WasmProcessor| {
+        let block = block.clone();
+        async move {
+            let chain = CallChain::default();
+            processor.preload_chain_state(&block, &chain).await;
+            chain.0.blocks_read()
+        }
+    };
+    let names = format!(
+        r#"(func (export "leani_preload") (param i32 i32) (result i32)
+             (call $output (i32.const 200000) (i32.const {})) (i32.const 0))"#,
+        hints.len()
+    );
+    let read = warmed(module(&names, limits)).await;
+    assert!(
+        !read.is_empty() && read.iter().all(|block| block.0 == CALL_BLOCK),
+        "{read:?}"
+    );
+    let no_calls = WasmLimits {
+        chain_calls: 0,
+        ..limits
+    };
+    assert_eq!(warmed(module(&names, no_calls)).await, []);
+    assert_eq!(warmed(module("", limits)).await, []);
+    let fails = module(
+        r#"(func (export "leani_preload") (param i32 i32) (result i32) (i32.const 1))"#,
+        limits,
+    );
+    assert_eq!(warmed(fails).await, []);
+    let mistyped = wat::parse_str(
+        r#"(module
+  (memory (export "memory") 1)
+  (func (export "leani_alloc") (param i32) (result i32) (i32.const 0))
+  (func (export "leani_describe") (param i32 i32) (result i32) (i32.const 0))
+  (func (export "leani_map") (param i32 i32) (result i32) (i32.const 0))
+  (func (export "leani_preload") (param i32) (result i32) (i32.const 0))
+  (func (export "leani_reduce") (param i32 i32) (result i32) (i32.const 0)))"#,
+    )
+    .expect("wat");
+    let refused = message(WasmModule::new(&mistyped, &limits));
+    assert!(
+        refused.contains("it does not export `leani_preload` as the Leani ABI defines it"),
+        "{refused}"
     );
 }
 
@@ -1640,6 +2185,81 @@ async fn the_chain_reads_example_reads_chain_state_in_both_languages() {
         }
         assert_eq!(changes(&store, &processor).await, expected);
     }
+}
+
+/// The call example publishes, in Rust and in TypeScript, what a token's
+/// `totalSupply()` and `balanceOf(address)` return after a sampled block,
+/// `null` for a call that reverts, and nothing for a block between samples.
+#[tokio::test]
+#[ignore = "builds with cargo, the wasm32-unknown-unknown target, Node.js and the compiler the SDK pins"]
+async fn the_chain_calls_example_calls_a_token_in_both_languages() {
+    let hex = |bytes: &[u8]| format!("0x{}", alloy_primitives::hex::encode(bytes));
+    let holder = [0x77; 20];
+    let block = call_frame();
+    let params = |every: u64, token: &[u8]| json!({ "every": every, "token": hex(token), "holders": [hex(&holder)] });
+    let snapshot = |supply: Value, balance: Value| {
+        vec![(
+            CALL_BLOCK,
+            "supply.snapshot".to_owned(),
+            json!({
+                "blockNumber": CALL_BLOCK,
+                "timestamp": CALL_TIMESTAMP,
+                "totalSupply": supply,
+                "balances": [{ "holder": hex(&holder), "balance": balance }],
+            }),
+        )]
+    };
+    // The echo answers `balanceOf` with the holder, as a number, and
+    // `totalSupply`, which has no argument, with zero.
+    let echoed = alloy_primitives::U256::from_be_slice(&holder).to_string();
+    let mut manifests = Vec::new();
+    for module in [
+        rust_example("chain-calls"),
+        typescript_example("chain-calls"),
+    ] {
+        let run = |params: Value| {
+            let module = &module;
+            let block = &block;
+            async move {
+                let processor =
+                    processor_with(module, &params, WasmLimits::default()).expect("processor");
+                assert!(processor.reads_chain_state());
+                let directory = tempfile::tempdir().expect("directory");
+                let store = call_store(&directory).await;
+                let chain = CallChain::default();
+                processor.preload_chain_state(block, &chain).await;
+                apply(&store, &processor, block).await.expect("apply");
+                (
+                    changes(&store, &processor).await,
+                    chain.0.blocks_read().len(),
+                )
+            }
+        };
+        let (published, warmed) = run(params(2, &ECHO)).await;
+        assert_eq!(published, snapshot(json!("0"), json!(echoed)));
+        assert!(warmed > 0, "the sampled block's calls are warmed");
+        let (published, _) = run(params(2, &REVERTS)).await;
+        assert_eq!(published, snapshot(Value::Null, Value::Null));
+        let (published, warmed) = run(params(4, &ECHO)).await;
+        assert_eq!((published, warmed), (Vec::new(), 0));
+        let sampled =
+            processor_with(&module, &params(2, &ECHO), WasmLimits::default()).expect("processor");
+        let requirement = &sampled.descriptor().requirements[0];
+        assert_eq!(
+            (
+                requirement.filter.sampling,
+                requirement.sparse,
+                requirement.minimum_finality
+            ),
+            (
+                Some(leani_primitives::Sampling::Blocks(2)),
+                true,
+                Finality::Attested
+            )
+        );
+        manifests.push(sampled.manifest().clone());
+    }
+    assert_eq!(manifests[0], manifests[1]);
 }
 
 fn typescript_example(name: &str) -> Vec<u8> {

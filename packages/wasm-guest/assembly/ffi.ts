@@ -53,6 +53,11 @@ declare function host_emit(kind: usize, kindLen: usize, key: usize, keyLen: usiz
 @external("leani", "chain")
 declare function host_chain(read: u32, block: u64, address: usize, slot: usize): i32;
 
+/** Returns the length of the encoded outcomes, one per call of the postcard request. */
+// @ts-ignore: decorator
+@external("leani", "call")
+declare function host_call(request: usize, requestLen: usize): i32;
+
 /** What `leani.chain` reads of the chain's state after a block. */
 export const CHAIN_ACCOUNT: u32 = 0;
 export const CHAIN_STORAGE: u32 = 1;
@@ -105,6 +110,10 @@ export function chain(read: u32, block: u64, address: Uint8Array, slot: Uint8Arr
   if (slot.length != 32) throw new Error(`a slot is 32 bytes, not ${slot.length}`);
   const len = host_chain(read, block, address.dataStart, slot.dataStart);
   return len < 0 ? null : take(len);
+}
+
+export function call(request: Uint8Array): Uint8Array {
+  return take(host_call(request.dataStart, request.length));
 }
 
 export function keccak(bytes: Uint8Array): Uint8Array {

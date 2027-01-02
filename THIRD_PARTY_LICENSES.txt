@@ -9096,6 +9096,7 @@ reth-trie 2.12.1 — https://github.com/paradigmxyz/reth
 leani-api 0.2.0-rc.5 — https://github.com/smart-byte/leani
 leani-archive 0.2.0-rc.5 — https://github.com/smart-byte/leani
 leani-chain 0.2.0-rc.5 — https://github.com/smart-byte/leani
+leani-evm 0.2.0-rc.5 — https://github.com/smart-byte/leani
 leani-finality-beacon-api 0.2.0-rc.5 — https://github.com/smart-byte/leani
 leani-finality-consensus-p2p 0.2.0-rc.5 — https://github.com/smart-byte/leani
 leani-finality-op-gossip 0.2.0-rc.5 — https://github.com/smart-byte/leani

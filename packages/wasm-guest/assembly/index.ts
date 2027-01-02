@@ -26,14 +26,14 @@
 // instantiates it afresh for every call, so `map` is a pure function of the
 // parameters and the block. A thrown error fails the call with its message.
 
-import { Block, BlockRef, Manifest } from "./abi";
+import { Block, BlockRef, CallOutcome, ChainCall, Manifest } from "./abi";
 import { text, utf8 } from "./bytes";
 import * as ffi from "./ffi";
 import { Json, Jsonable } from "./json";
 import { Reader, Writer } from "./postcard";
 import { U256 } from "./u256";
 
-export { ABI_VERSION, Block, BlockRef, Capability, Header, Log, Manifest, Receipt, Some, Transaction, Withdrawal } from "./abi";
+export { ABI_VERSION, Block, BlockRef, CallKind, CallOutcome, Capability, ChainCall, Header, Log, Manifest, Receipt, Some, Transaction, Withdrawal, endsPeriod } from "./abi";
 export { bigEndian32, bigEndian64, concat, equal, hex, indexOf, parseHex, text, utf8 } from "./bytes";
 export { Json, JsonKind, Jsonable } from "./json";
 export { Reader, Writer } from "./postcard";
@@ -57,6 +57,18 @@ export abstract class Processor {
    * is `ordered()`. A thrown error fails the block's commit.
    */
   abstract reduce(params: Json, block: BlockRef, delta: Reader, store: Store): void;
+
+  /**
+   * The contract calls `reduce` is likely to run on the chain's state after
+   * `block`, most likely first, so the node reads their state before the
+   * reduce: it warms up to 256. The node asks only a module that exports
+   * `leani_preload`, with `export * from "./leani/preload";`. It is a hint:
+   * the node may skip it, `reduce` runs its calls either way, and a thrown
+   * error skips the block's warming and fails nothing.
+   */
+  preload(params: Json, block: Block): ChainCall[] {
+    return [];
+  }
 }
 
 let registered: Processor | null = null;
@@ -206,6 +218,31 @@ export class Store {
   chainBlockHash(number: u64): Uint8Array | null {
     return ffi.chain(ffi.CHAIN_BLOCK_HASH, number, new Uint8Array(20), new Uint8Array(32));
   }
+
+  /**
+   * Run `call` on the chain's state after `block`, as `eth_call` would at
+   * that block, on a node with an archive. `block` is the block being
+   * reduced or an earlier one, with its own hash and timestamp. A call at
+   * the block being reduced also reads that block's base fee and other
+   * header fields when the manifest requires `Capability.Header`. A revert
+   * is an answer; state the node cannot read fails the block, as
+   * `chainAccount` does.
+   */
+  chainCall(block: BlockRef, call: ChainCall): CallOutcome {
+    return this.chainCalls(block, [call])[0];
+  }
+
+  /** `chainCall` for calls that do not depend on each other: the node runs them side by side and answers in their order. */
+  chainCalls(block: BlockRef, calls: ChainCall[]): CallOutcome[] {
+    const request = new Writer();
+    block.write(request);
+    writeCalls(request, calls);
+    const answer = new Reader(ffi.call(request.finish()));
+    const count = <i32>answer.uint();
+    const outcomes = new Array<CallOutcome>(count);
+    for (let index = 0; index < count; index++) outcomes[index] = CallOutcome.read(answer);
+    return outcomes;
+  }
 }
 
 /** Keccak-256, computed natively by the host. */
@@ -228,6 +265,16 @@ function entries(encoded: Uint8Array): Entry[] {
   const list = new Array<Entry>(count);
   for (let index = 0; index < count; index++) list[index] = new Entry(input.bytes(), input.bytes());
   return list;
+}
+
+/** `calls` as the host reads a list of them. */
+export function writeCalls(output: Writer, calls: ChainCall[]): void {
+  output.uint(<u64>calls.length);
+  for (let index = 0; index < calls.length; index++) {
+    const call = calls[index];
+    if (call.from.length != 20 || call.to.length != 20) throw new Error("an address is 20 bytes");
+    output.raw(call.from).raw(call.to).bytes(call.data);
+  }
 }
 
 /** Parse the configured parameters. */

@@ -11,11 +11,12 @@
 //! | `leani_describe` | `(ptr, len) -> i32` | the parameters as JSON |
 //! | `leani_map` | `(ptr, len) -> i32` | postcard [`MapInput`] |
 //! | `leani_reduce` | `(ptr, len) -> i32` | postcard [`ReduceInput`] |
+//! | `leani_preload` | `(ptr, len) -> i32` | optional: postcard [`MapInput`] |
 //!
 //! Each entry returns 0 on success; any other value, or a trap, is a failure,
 //! whose message the guest reports with `fail`. Results go to `output`: the
-//! manifest JSON from `leani_describe`, the delta bytes from `leani_map`. A
-//! module may import:
+//! manifest JSON from `leani_describe`, the delta bytes from `leani_map`, a
+//! postcard `Vec<ChainCall>` from `leani_preload`. A module may import:
 //!
 //! | Import | Signature | Effect |
 //! |---|---|---|
@@ -29,14 +30,16 @@
 //! | `write` | `(operation, name, name_len, key, key_len, value, value_len) -> i32` | a [`WriteOperation`] |
 //! | `emit` | `(kind, kind_len, key, key_len, delete, payload, payload_len)` | publish a change |
 //! | `chain` | `(read, block: i64, address, slot) -> i32` | length of what a [`ChainRead`] reads of the chain's state after `block`, or -1 for a block hash the state does not hold; `address` is 20 bytes, `slot` 32 |
+//! | `call` | `(request, request_len) -> i32` | length of a postcard `Vec<CallOutcome>`, one per call of the postcard [`CallRequest`](crate::CallRequest) |
 //!
 //! State imports are available only in `leani_reduce`, and reads of the
 //! processor's own state only in ordered reduction. A module that imports
-//! `chain` declares that it reads chain state, which a node without an
-//! archive refuses to load.
+//! `chain` or `call` declares that it reads chain state, which a node
+//! without an archive refuses to load.
 
 use crate::{
-    Address, ChainRead, Error, Hash, MapInput, Processor, ReduceInput, Store, Word, WriteOperation,
+    Address, ChainRead, Error, Hash, MapInput, Preload, Processor, ReduceInput, Store, Word,
+    WriteOperation,
 };
 
 #[link(wasm_import_module = "leani")]
@@ -94,6 +97,9 @@ unsafe extern "C" {
     /// state does not hold.
     #[link_name = "chain"]
     fn host_chain(read: u32, block: u64, address: *const u8, slot: *const u8) -> i32;
+    /// Returns the length of the encoded outcomes.
+    #[link_name = "call"]
+    fn host_call(request: *const u8, request_len: usize) -> i32;
 }
 
 // Wasm32 pointers are 32 bits wide.
@@ -117,6 +123,16 @@ pub fn map<P: Processor>(ptr: u32, len: u32) -> u32 {
             .map_err(|error| Error::new(format!("the map input does not decode: {error}")))?;
         let delta = P::map(&params::<P>(&input.params)?, &input.block)?;
         set_output(&postcard::to_allocvec(&delta)?);
+        Ok(())
+    })
+}
+
+pub fn preload<P: Preload>(ptr: u32, len: u32) -> u32 {
+    run(|| {
+        let input: MapInput = postcard::from_bytes(input(ptr, len))
+            .map_err(|error| Error::new(format!("the preload input does not decode: {error}")))?;
+        let calls = P::preload(&params::<P>(&input.params)?, &input.block)?;
+        set_output(&postcard::to_allocvec(&calls)?);
         Ok(())
     })
 }
@@ -242,6 +258,11 @@ pub(crate) fn chain(
     // `slot`.
     let len = unsafe { host_chain(read as u32, block, address.as_ptr(), slot.as_ptr()) };
     (len >= 0).then(|| take(len))
+}
+
+pub(crate) fn call(request: &[u8]) -> Vec<u8> {
+    // SAFETY: as `read`.
+    take(unsafe { host_call(request.as_ptr(), request.len()) })
 }
 
 pub(crate) fn keccak256(bytes: &[u8]) -> Hash {

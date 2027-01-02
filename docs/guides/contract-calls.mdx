@@ -88,8 +88,9 @@ archive's state, returns an error for such a block instead.
 The example stops at the block whose call fails. Add the contract the error
 names to `contracts`, replay a corpus that keeps it, and re-index. Each call
 may use up to 50 million gas and loads the keys it reads in rounds: a round
-runs the call on what it has loaded and loads every key it lacked. Wasm
-processors cannot call contracts.
+runs the call on what it has loaded and loads every key it lacked. A Wasm
+processor cannot keep contracts' state this way; it
+[calls on an archive node](/docs/guides/wasm-processors/#the-contract).
 
 Complete files: <SourceLink path="examples/contract-calls/src/main.rs" label="Rust implementation and test" />
 and <SourceLink path="examples/contract-calls/node.toml" label="node configuration" />.

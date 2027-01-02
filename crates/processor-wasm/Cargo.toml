@@ -13,6 +13,7 @@ publish = false
 alloy-primitives.workspace = true
 async-trait.workspace = true
 blake3.workspace = true
+leani-evm = { path = "../evm" }
 leani-primitives = { path = "../primitives" }
 leani-processor-api = { path = "../processor-api" }
 leani-wasm-guest = { path = "../wasm-guest" }
@@ -25,6 +26,8 @@ tracing.workspace = true
 wasmi.workspace = true
 
 [dev-dependencies]
+alloy-consensus.workspace = true
+alloy-rlp.workspace = true
 leani-processor-evm-events = { path = "../processor-evm-events" }
 leani-store-sqlite = { path = "../store-sqlite" }
 leani-testkit = { path = "../testkit" }

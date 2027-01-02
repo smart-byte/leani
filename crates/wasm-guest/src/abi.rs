@@ -224,6 +224,24 @@ impl Manifest {
         self
     }
 
+    /// Take only the last block of every `blocks` blocks: history may
+    /// leave out the others, which must change nothing in this processor.
+    /// `reduce` still sees blocks that end no period and skips them with
+    /// [`Sampling::ends_period`].
+    #[must_use]
+    pub fn sample_every(mut self, blocks: u64) -> Self {
+        self.requires.sampling = Some(Sampling::Blocks(blocks));
+        self
+    }
+
+    /// Follow the head at attested blocks only, as reads of chain state
+    /// past the archive's last block need.
+    #[must_use]
+    pub fn attested(mut self) -> Self {
+        self.requires.minimum_finality = MinimumFinality::Attested;
+        self
+    }
+
     /// Keep only logs whose topic at `position` is one of `alternatives`;
     /// position 0 is the event signature.
     #[must_use]
@@ -255,6 +273,53 @@ pub struct Requirements {
     pub log_transaction_hash: bool,
     #[serde(default)]
     pub filter: Filter,
+    /// Take blocks at the ends of periods only: history may leave out the
+    /// others, which must change nothing in this processor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling: Option<Sampling>,
+    /// The least finality of the blocks the node hands the processor
+    /// while it follows the head.
+    #[serde(default, skip_serializing_if = "MinimumFinality::is_unattested")]
+    pub minimum_finality: MinimumFinality,
+}
+
+/// The periods a sampled processor takes blocks at: their last blocks.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sampling {
+    /// Every `n` blocks: the blocks whose number plus one is a multiple of `n`.
+    Blocks(u64),
+}
+
+impl Sampling {
+    /// Whether block `number` is the last of its period. History also
+    /// sends the ends of the ranges it reads, and the head every block, so
+    /// a sampled processor asks this of each block it reduces.
+    #[must_use]
+    pub fn ends_period(self, number: u64) -> bool {
+        let Self::Blocks(blocks) = self;
+        blocks != 0 && number.checked_add(1).is_some_and(|next| next % blocks == 0)
+    }
+}
+
+/// How settled a block must be before the node hands it to a processor.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MinimumFinality {
+    /// Any block of the canonical chain.
+    #[default]
+    Unattested,
+    /// A block consensus attested, whose state root backs a proof: what
+    /// reads of chain state past the archive's last block need.
+    Attested,
+}
+
+impl MinimumFinality {
+    // Serde passes the field by reference.
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    fn is_unattested(&self) -> bool {
+        *self == Self::Unattested
+    }
 }
 
 /// A material or field group of a block, as named in node configuration.
@@ -340,6 +405,37 @@ impl TryFrom<u32> for ChainRead {
             other => return Err(other),
         })
     }
+}
+
+/// A contract call for the `leani.call` import: `data` sent to `to` by
+/// `from`, which the call sees as an account without balance or code
+/// unless the chain holds one there.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ChainCall {
+    pub from: Address,
+    pub to: Address,
+    pub data: Vec<u8>,
+}
+
+/// What the `leani.call` import takes, postcard encoded: calls to run on
+/// the chain's state after `block`, each on its own.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CallRequest {
+    pub block: BlockRef,
+    pub calls: Vec<ChainCall>,
+}
+
+/// A call's answer. Each is the same on every run, so a processor may
+/// publish it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum CallOutcome {
+    /// The bytes the call returned.
+    Returned(Vec<u8>),
+    /// The call reverted with these bytes.
+    Reverted(Vec<u8>),
+    /// The call ended otherwise, such as out of gas or on a header field
+    /// of a block whose header the host does not hold.
+    Failed(String),
 }
 
 /// The material to keep. An empty list matches everything.

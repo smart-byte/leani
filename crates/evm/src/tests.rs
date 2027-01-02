@@ -316,6 +316,8 @@ struct Watched {
     chain: MemoryChainState,
     unavailable: Option<Address>,
     stalled: Option<Address>,
+    /// A block whose hash the state lacks.
+    unhashed: Option<BlockNumber>,
     /// The hash of every block, where the chain's own is not asked for.
     hash: Option<BlockHash>,
     in_flight: std::sync::atomic::AtomicUsize,
@@ -387,6 +389,7 @@ impl ChainState for Watched {
 
     async fn block_hash(&self, number: BlockNumber) -> Result<Option<BlockHash>, ProcessorError> {
         match self.hash {
+            _ if self.unhashed == Some(number) => Ok(None),
             Some(hash) => Ok(Some(hash)),
             None => self.chain.block_hash(number).await,
         }
@@ -438,6 +441,23 @@ impl ChainState for Reorging {
         }
         self.chain.block_hash(number).await
     }
+}
+
+/// A block hash a call reads and the state lacks is no answer of the call:
+/// a state that holds the hash would answer otherwise.
+#[tokio::test]
+async fn a_call_waits_for_a_block_hash_the_state_lacks() {
+    let hasher = address(0x55);
+    let mut watched = Watched {
+        unhashed: Some(BlockNumber(HELD.number.0 - 1)),
+        ..Watched::default()
+    };
+    watched.chain.code.insert(hasher, PARENT_HASH.to_vec());
+    let calls = ChainCalls::new(1).expect("mainnet");
+    assert!(matches!(
+        calls.call_batch(&watched, &HELD, None, &[call(hasher)]).await,
+        Err(ProcessorError::Unavailable(what)) if what.contains("19999999")
+    ));
 }
 
 /// A call whose reads straddle a reorg of its block answers nothing: the

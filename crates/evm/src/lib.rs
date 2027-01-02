@@ -1095,10 +1095,16 @@ impl ChainCalls {
             .try_collect::<Vec<_>>();
         let block_hashes = futures::stream::iter(keys.hashes.iter().copied())
             .map(|number| async move {
+                // The EVM asks for the 256 blocks before the call's alone, so
+                // one the state lacks is a gap it may close, and no answer.
                 let hash = state
                     .block_hash(BlockNumber(number))
                     .await?
-                    .ok_or_else(|| CallError::Unknown(format!("the hash of block {number}")))?;
+                    .ok_or_else(|| {
+                        ProcessorError::Unavailable(format!(
+                            "the chain state does not hold the hash of block {number}"
+                        ))
+                    })?;
                 Ok::<_, CallError>((number, B256::from(*hash.as_array())))
             })
             .buffer_unordered(self.keys_at_once)

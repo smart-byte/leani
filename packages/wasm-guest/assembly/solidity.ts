@@ -17,7 +17,7 @@
 // `bytes<N>`, `bytes`, and `string`; tuples and arrays are not. An indexed
 // `bytes` or `string` decodes to its hash.
 
-import { hex, text, utf8 } from "./bytes";
+import { concat, equal, hex, text, utf8 } from "./bytes";
 import { keccak } from "./ffi";
 import { Json, Jsonable } from "./json";
 import { U256 } from "./u256";
@@ -173,6 +173,48 @@ export class Signature {
     }
     return values;
   }
+
+  /**
+   * The input of a call to this function with `values` as its arguments:
+   * the selector, then the arguments as `encodeArguments` encodes them.
+   * Decode what the call returns with `decodeArguments` of a signature that
+   * lists the return types.
+   */
+  encodeCall(values: Value[]): Uint8Array | null {
+    const encoded = this.encodeArguments(values);
+    return encoded == null ? null : concat(this.selector(), encoded);
+  }
+
+  /**
+   * ABI-encode `values` as this signature's arguments, or `null` when their
+   * number differs from the declared one or a value does not fit its
+   * declared type.
+   */
+  encodeArguments(values: Value[]): Uint8Array | null {
+    if (values.length != this.inputs.length) return null;
+    const head = new Uint8Array(values.length * 32);
+    let tail = new Uint8Array(0);
+    for (let index = 0; index < values.length; index++) {
+      const input = this.inputs[index];
+      const value = values[index];
+      let word: Uint8Array;
+      if (input.kind == Kind.Bytes || input.kind == Kind.String) {
+        if (value.kind != (input.kind == Kind.Bytes ? ValueKind.Bytes : ValueKind.String)) return null;
+        const bytes = input.kind == Kind.Bytes ? value.bytes : utf8(value.text);
+        word = lengthWord(head.length + tail.length);
+        const padded = new Uint8Array(32 + ((bytes.length + 31) & ~31));
+        padded.set(lengthWord(bytes.length));
+        padded.set(bytes, 32);
+        tail = concat(tail, padded);
+      } else {
+        const encoded = encodeWord(input, value);
+        if (encoded == null) return null;
+        word = encoded;
+      }
+      head.set(word, index * 32);
+    }
+    return concat(head, tail);
+  }
 }
 
 export enum ValueKind {
@@ -203,6 +245,38 @@ export class Value extends Jsonable {
   static ofBytes(bytes: Uint8Array): Value {
     const value = new Value(ValueKind.Bytes);
     value.bytes = bytes;
+    return value;
+  }
+
+  static ofAddress(address: Uint8Array): Value {
+    const value = new Value(ValueKind.Address);
+    value.bytes = address;
+    return value;
+  }
+
+  static ofBool(flag: bool): Value {
+    const value = new Value(ValueKind.Bool);
+    value.flag = flag;
+    return value;
+  }
+
+  static ofUint(magnitude: U256): Value {
+    const value = new Value(ValueKind.Uint);
+    value.magnitude = magnitude;
+    return value;
+  }
+
+  /** A signed integer, from its sign and magnitude. */
+  static ofInt(negative: bool, magnitude: U256): Value {
+    const value = new Value(ValueKind.Int);
+    value.negative = negative;
+    value.magnitude = magnitude;
+    return value;
+  }
+
+  static ofString(text: string): Value {
+    const value = new Value(ValueKind.String);
+    value.text = text;
     return value;
   }
 
@@ -336,6 +410,55 @@ function decodeWord(input: Input, word: Uint8Array): Value | null {
     default:
       return null;
   }
+}
+
+/** A length or offset as a word. */
+function lengthWord(value: i32): Uint8Array {
+  const word = new Uint8Array(32);
+  for (let index = 0; index < 4; index++) word[31 - index] = <u8>(value >> (8 * index));
+  return word;
+}
+
+/** A static value as its word, or `null` when it is not of the input's type or exceeds its width: the word must decode to the same value. */
+function encodeWord(input: Input, value: Value): Uint8Array | null {
+  let word = new Uint8Array(32);
+  switch (value.kind) {
+    case ValueKind.Address:
+      if (value.bytes.length != 20) return null;
+      word.set(value.bytes, 12);
+      break;
+    case ValueKind.Bool:
+      word[31] = value.flag ? 1 : 0;
+      break;
+    case ValueKind.Uint:
+      word = value.magnitude.bytes.slice(0);
+      break;
+    case ValueKind.Int: {
+      word = value.magnitude.bytes.slice(0);
+      if (value.negative) {
+        // Two's complement: invert and add one.
+        for (let index = 0; index < 32; index++) word[index] = ~word[index];
+        const sum = new U256(word).checkedAdd(U256.fromU64(1));
+        if (sum == null) return null;
+        word = sum.bytes.slice(0);
+      }
+      break;
+    }
+    case ValueKind.Bytes:
+      if (value.bytes.length > 32) return null;
+      word.set(value.bytes);
+      break;
+    default:
+      return null;
+  }
+  const decoded = decodeWord(input, word);
+  if (decoded == null || decoded.kind != value.kind) return null;
+  const same =
+    equal(decoded.bytes, value.bytes) &&
+    decoded.flag == value.flag &&
+    decoded.negative == value.negative &&
+    decoded.magnitude.compare(value.magnitude) == 0;
+  return same ? word : null;
 }
 
 /** A `bytes` or `string` value from the tail its head slot points at. */

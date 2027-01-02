@@ -18,6 +18,24 @@ record, and documented RPC contracts.
 - `leani archive generate corpus --base` goes on with an import that was
   interrupted, where it used to start over, and reads the base on several
   threads.
+- A Wasm processor runs contract calls on an archive node, as a native
+  processor does with `leani_evm::ChainCalls`: `chain_call` and
+  `chain_calls` in `reduce` run a contract's view functions on the state
+  after the reduced block or an earlier one, named by its number, a batch
+  side by side, and return what each call returned or reverted with. A call
+  at the reduced block reads its header's fields when the manifest requires
+  `header`; one at an earlier block runs at the timestamp the chain's state
+  holds for it, which `ChainState::block_timestamp` also gives a native
+  reducer. A manifest's `sample_every` takes the last block of every so
+  many, so history skips the others, and `attested` follows the head at
+  attested blocks. A module that exports `leani_preload` (`Preload` and
+  `export_preload!` in Rust, `preload` and `./leani/preload` in TypeScript)
+  names the calls to read state for before the reduce. `Signature` encodes a
+  call's input with `encode_call` and `encode_arguments`. A block runs at
+  most 1,024 calls, the new `chain_calls` limit. Modules built before load
+  and run unchanged, and an instance added from a bundled template keeps its
+  module and its data. `examples/wasm-processors/chain-calls` shows it in
+  Rust and TypeScript.
 
 ### Changed
 
@@ -43,6 +61,9 @@ record, and documented RPC contracts.
 
 - AWS public history no longer downloads a byte range twice when a second
   reader asks for it just as the first one has kept it.
+- A contract call of a processor that reads the hash of a block the chain
+  state does not hold is tried again, as its other reads are. It failed as if
+  the chain had no such block.
 
 ## [0.2.0-rc.5] - 2027-01-01
 

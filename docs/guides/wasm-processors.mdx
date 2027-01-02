@@ -447,8 +447,43 @@ it fails a native reducer; one it cannot answer yet makes the node
 decides it. Each read is a lookup of its own, which over a remote archive
 waits on the network, so read the keys a block needs, not a contract's whole
 storage. `examples/wasm-processors/chain-reads` reads an account, its code,
-and chosen slots after every block, in Rust and TypeScript. A module cannot
-run a contract call; a [native processor](/docs/guides/contract-calls/) can.
+and chosen slots after every block, in Rust and TypeScript.
+
+**Contract calls.** On the same node, `reduce` runs a contract's view
+functions on the state after a block, as `eth_call` would at that block:
+`chain_call(block, call)` for one call, `chain_calls(block, calls)` for calls
+that do not depend on each other, which the node runs side by side and
+answers in their order. A call names the contract, the caller the contract
+sees, and its input, which `Signature::encode_call` builds from a Solidity
+signature and its arguments; `decode_arguments` of a signature that lists
+the return types reads the answer. The outcome is what the call returned,
+what it reverted with, or why it could not run, such as running out of its
+50 million gas: none of the three fails the block. State the node cannot
+read does, as a chain state read's failure does. The node runs the same
+engine a [native processor's `ChainCalls`](/docs/guides/contract-calls/#call-any-contract-on-an-archive-node)
+does, with its limits and its memory of the keys a call read last time.
+
+`block` is the block being reduced, as `reduce` receives it, or an earlier
+one with its own number, hash, and timestamp. A call at the block being
+reduced also reads that block's base fee, fee recipient, and other header
+fields when the manifest requires `header`. A source that sends no complete
+header, such as Xatu, then fails the block if a call reads one of them.
+Without `header`, and at an earlier block, such a call fails.
+
+A processor that calls after some blocks only declares it, so history
+skips the rest: `sample_every(n)` in the manifest takes the last block of
+every `n`, and `reduce` checks `Sampling::Blocks(n).ends_period(number)`
+(`endsPeriod(n, number)` in TypeScript), because the node still hands it
+the ends of the ranges it reads and, at the head, every block. `attested()`
+makes the processor follow the head at attested blocks, whose state the
+node can prove past the archive's last block.
+
+To have the node read a block's state before its reduce, while it maps
+other blocks, name the calls `reduce` is likely to run: implement `Preload`
+and add `export_preload!` in Rust, or override `preload` and add
+`export * from "./leani/preload";` in TypeScript. It is a hint that changes
+no result. `examples/wasm-processors/chain-calls` publishes a token's total
+supply and holders' balances after every sampled block, in both languages.
 
 **Changes.** Publish with `emit_upsert`/`emit_delete`, or `upsert`/`remove` to
 write and publish together. A block publishes at most one change per key; the
@@ -476,10 +511,11 @@ Defaults, overridable per instance in `[processors.settings.limits]`:
 | `module_bytes` | 16 MiB | the module file is larger |
 | `memory_bytes` | 64 MiB | an instance grows its memory past it |
 | `fuel` | 1,000,000,000 | one describe, map, or reduce call runs about that many instructions, or copies that many bytes through the host |
-| `value_bytes` | 8 MiB | a delta, entity, state value, change payload, or hash input is larger |
+| `value_bytes` | 8 MiB | a delta, entity, state value, change payload, hash input, contract code, or the request or answer of contract calls is larger |
 | `changes` | 100,000 | one block emits more changes |
 | `host_calls` | 1,000,000 | one block's reduce makes more state accesses and emits |
 | `chain_reads` | 4,096 | one block's reduce reads chain state more often |
+| `chain_calls` | 1,024 | one block's reduce runs more contract calls |
 
 Fixed for every module: names of collections, namespaces, indexes, and change
 kinds up to 128 bytes; keys up to 64 KiB; at most 10,000 entries per scan;
@@ -520,6 +556,11 @@ cores, and with storage and sources in the loop the difference shrinks: source
 throughput usually bounds a backfill before either does. Filter in the
 manifest rather than in `map`, and prefer typed `#[derive(Serialize)]`
 entities to `serde_json::Value`.
+
+A contract call runs in the node, not in the module, so a calling module
+keeps pace with a native processor: the archive's reads decide the time. The
+Rust and the TypeScript `chain-calls` example and a native processor published
+the same values for each of 10,001 blocks.
 
 ## ABI
 
