@@ -106,6 +106,10 @@ record, and documented RPC contracts.
   one request, where it made one for every 256 blocks, each waiting for the
   one before it. Neighbouring units of changes come with one request of up to
   4 MiB, where each took its own.
+- A backfill that reads only sampled blocks (every 256 blocks or more) no
+  longer reads the hashes of the blocks between them from the archive:
+  coverage counts those blocks and answers no hash for them. A wide sampling
+  interval no longer fails with a budget error.
 - Threads that run Wasm modules no longer wait for each other to start one.
 - History maps and preloads the next batch while the one before it commits.
 - A finalized batch writes each entity once, with its last value, unless
@@ -138,6 +142,9 @@ record, and documented RPC contracts.
 - A contract call of a processor that reads the hash of a block the chain
   state does not hold is tried again, as its other reads are. It failed as if
   the chain had no such block.
+- A store near `budgets.store.maximum_physical_bytes` empties its write-ahead
+  log before it refuses live delivery, and gives its free pages back before it
+  refuses a commit.
 
 ## [0.2.0-rc.5] - 2027-01-01
 
