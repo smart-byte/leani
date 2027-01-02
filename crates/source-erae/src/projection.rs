@@ -385,6 +385,7 @@ pub(super) fn normalize_block(
             consensus_anchor: None,
         },
         skipped: Vec::new(),
+        unlisted: 0,
     })
 }
 

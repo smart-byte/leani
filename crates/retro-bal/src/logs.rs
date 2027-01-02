@@ -19,7 +19,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use futures::stream;
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use leani_primitives::{
     Address, BlockFrame, BlockHash, BlockNumber, BlockRange, BlockRef, Capability, CapabilitySet,
     ChainId, Completeness, FilterScope, Finality, Log, Material, MissingReason, ObjectIdentity,
@@ -384,6 +384,8 @@ const CACHE_BYTES: u64 = 64 << 20;
 /// sidecar: a third of Mainnet's, so a sweep across all of them opens the
 /// oldest again.
 pub const LOGS_OPEN_FILES: usize = 1_024;
+/// Files a sparse request's plan looks its emitters up in at once.
+const LOOKUPS_AT_ONCE: usize = 128;
 
 /// Eras one query looks at side by side at most.
 const ERAS_AT_ONCE: usize = 64;
@@ -665,6 +667,9 @@ impl LogsSource {
         let era = self.era(partition.index, file)?;
         let stopped = || cancellation.is_cancelled() || sender.is_closed();
         let (from, to) = (range.start().0, range.end().0);
+        if let Some(last) = partition.empty_to {
+            return self.send_ends(file, last, range, scope, sender);
+        }
         let (mut logs, held) = (Vec::new(), Held::within(budget));
         let keys = Keys::of(scope);
         let mut last: Option<LogUnit> = None;
@@ -736,6 +741,50 @@ impl LogsSource {
         Ok(())
     }
 
+    /// The first and last block of `range`, whose files, from `file` to the
+    /// manifest's at `last`, hold no log in scope.
+    fn send_ends(
+        &self,
+        file: &ManifestFile,
+        last: usize,
+        range: BlockRange,
+        scope: &FilterScope,
+        sender: &tokio::sync::mpsc::Sender<BlockFrame>,
+    ) -> Result<(), SourceError> {
+        let (from, to) = (range.start().0, range.end().0);
+        let ends = [(file, from), (&self.manifest.files[last], to)];
+        for (file, number) in ends.into_iter().take(if from == to { 1 } else { 2 }) {
+            let block = self
+                .open_era(file)?
+                .block(number, &self.cache)
+                .map_err(unread)?
+                .ok_or_else(|| lacks_block(file, number))?;
+            let mut frame = self.frame(file, range, scope, number, block, Vec::new());
+            if number > from {
+                frame.unlisted = number - from - 1;
+                frame.verification.parent_continuity = VerificationCheck::NOT_CHECKED;
+            }
+            if sender.blocking_send(frame).is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the manifest's file at `index` may hold a log in `scope`: one
+    /// of its emitters and first topics. A file that cannot be read may, and
+    /// its chunk reports why.
+    fn may_hold(&self, index: usize, scope: &FilterScope) -> bool {
+        let Ok(era) = self.era(index, &self.manifest.files[index]) else {
+            return true;
+        };
+        let keys = Keys::of(scope);
+        (0..keys.len()).any(|key| {
+            let (emitter, topic) = keys.get(key);
+            era.holds_log(emitter, topic, &self.cache).unwrap_or(true)
+        })
+    }
+
     fn frame(
         &self,
         file: &ManifestFile,
@@ -789,6 +838,7 @@ impl LogsSource {
                 ..VerificationReport::default()
             },
             skipped: Vec::new(),
+            unlisted: 0,
         }
     }
 }
@@ -954,6 +1004,9 @@ struct Partition {
     index: usize,
     scope: FilterScope,
     sparse: bool,
+    /// The last of the files from `index` on that hold no log in scope,
+    /// when the chunk is a run of them.
+    empty_to: Option<usize>,
 }
 
 impl LogsSource {
@@ -1344,24 +1397,50 @@ impl HistorySource for LogsSource {
 
     async fn plan(&self, request: &DataRequest) -> Result<SourcePlan, SourceError> {
         let scope = self.scope(request)?;
+        let parts = self.parts(request.range)?;
+        // A walk of a rare emitter's logs meets mostly eras without any.
+        // They are looked up side by side here, and each run of them is one
+        // chunk, which needs no other block's header than its ends'.
+        let may_hold: Vec<bool> = if request.sparse {
+            stream::iter(parts.clone())
+                .map(|(index, _)| {
+                    let (source, scope) = (self.clone(), scope.clone());
+                    async move {
+                        tokio::task::spawn_blocking(move || source.may_hold(index, &scope)).await
+                    }
+                })
+                .buffered(LOOKUPS_AT_ONCE)
+                .try_collect()
+                .await
+                .map_err(|error| SourceError::Unavailable(error.to_string()))?
+        } else {
+            vec![true; parts.len()]
+        };
+        let parts: Vec<_> = parts.into_iter().zip(may_hold).collect();
         let mut chunks = Vec::new();
         let mut estimated_bytes = 0_u64;
-        for (index, range) in self.parts(request.range)? {
+        for run in parts.chunk_by(|(_, may_hold), (_, next)| !may_hold && !next) {
+            let (((first, from), may_hold), ((last, to), _)) = (run[0], run[run.len() - 1]);
             let partition = postcard::to_allocvec(&Partition {
-                index,
+                index: first,
                 scope: scope.clone(),
                 sparse: request.sparse,
+                empty_to: (!may_hold).then_some(last),
             })
             .map_err(|error| SourceError::InvalidPlan(format!("logs chunk: {error}")))?;
             chunks.push(SourceChunk {
                 source_id: self.descriptor.id.clone(),
-                range,
+                range: BlockRange::new(from.start(), to.end())
+                    .map_err(|error| SourceError::InvalidPlan(error.to_string()))?,
                 partition,
                 schema_version: self.descriptor.schema_version.clone(),
                 expected_parent: None,
                 estimated_bytes: None,
             });
-            estimated_bytes = estimated_bytes.saturating_add(self.manifest.files[index].bytes / 64);
+            for ((index, _), _) in run {
+                estimated_bytes =
+                    estimated_bytes.saturating_add(self.manifest.files[*index].bytes / 64);
+            }
         }
         let plan = SourcePlan {
             source_id: self.descriptor.id.clone(),
@@ -1393,12 +1472,13 @@ impl HistorySource for LogsSource {
                     && chunk.schema_version == self.descriptor.schema_version
             })
             .ok_or_else(|| SourceError::InvalidPlan("logs chunk is invalid".to_owned()))?;
-        let file = self
-            .manifest
-            .files
+        let files = &self.manifest.files;
+        let last = files.get(partition.empty_to.unwrap_or(partition.index));
+        let file = files
             .get(partition.index)
             .filter(|file| {
-                file.first_block <= chunk.range.start().0 && chunk.range.end().0 <= file.last_block
+                file.first_block <= chunk.range.start().0
+                    && last.is_some_and(|last| chunk.range.end().0 <= last.last_block)
             })
             .cloned()
             .ok_or_else(|| SourceError::InvalidPlan("unknown logs file".to_owned()))?;
@@ -1407,7 +1487,7 @@ impl HistorySource for LogsSource {
         }
         let source = self.clone();
         let range = chunk.range;
-        if range.len() > budget.max_frames {
+        if partition.empty_to.is_none() && range.len() > budget.max_frames {
             return Err(SourceError::BudgetExceeded {
                 resource: "frames",
                 limit: budget.max_frames,

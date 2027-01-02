@@ -210,6 +210,7 @@ fn l1_block(number: u64, transactions: Vec<Posted>, logs: Vec<Log>) -> BlockFram
                 .collect(),
         ),
         skipped: Vec::new(),
+        unlisted: 0,
     }
 }
 

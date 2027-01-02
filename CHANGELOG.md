@@ -91,6 +91,13 @@ record, and documented RPC contracts.
 - **Breaking for Rust integrations.** `leani_evm::Call` has two more fields,
   `value` and `overrides`. A native processor that builds one with a struct
   literal adds `..Call::default()`.
+- **Breaking for Rust integrations.** `BlockFrame` and `HistoricalBatchItem`
+  have one more field, `unlisted`: how many blocks before the frame a sparse
+  source left out without their hashes. A frame with any lists none in
+  `skipped`. Coverage counts them and answers no hash for them. A source
+  that leaves blocks out returns `true` from the new
+  `HistorySource::leaves_blocks_out`: without it the runtime refuses such
+  frames.
 - A walk over the archive's logs reads the headers of a file's blocks with
   one request, where it made one for every 256 blocks, each waiting for the
   one before it. Neighbouring units of changes come with one request of up to

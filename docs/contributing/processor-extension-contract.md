@@ -37,8 +37,11 @@ before opening existing data.
   dense history. Set `FilterScope.slots` to an empty vector and
   `FilterScope.sampling` to `None` to retain the previous selection.
   Supply an empty `skipped` vector on both `BlockFrame` and
-  `HistoricalBatchItem` for contiguous blocks. For sparse history carry
-  the omitted hashes through to the store in ascending block order.
+  `HistoricalBatchItem` for contiguous blocks, and an `unlisted` of 0.
+  For sparse history carry the omitted hashes through to the store in
+  ascending block order, or count in `unlisted` the omitted blocks whose
+  hashes the source does not know: coverage then answers no hash inside
+  them.
 - Start with `StoreConfig::new(path)`. It defaults `chain_state` and
   `history_event_size` to `None`. Use `with_chain_state` to supply a state
   provider. For HTTP backfills set `history_event_size` to

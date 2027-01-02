@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use leani_primitives::{
     BlockHash, BlockNumber, BlockRange, BlockRef, Finality, LogFieldSet, ProcessorCursor,
     SourceKind, TrustModel, capability::CapabilitySet,
@@ -63,7 +63,7 @@ const UNAVAILABLE_INPUT_RETRY_GROWTH: u32 = 30;
 /// How many blocks a live lane that skips sets aside at most, about three
 /// hours of Mainnet: a lane whose input stays away that long waits.
 const MAXIMUM_DEFERRED_BLOCKS: u64 = 1_024;
-/// Chunks of a sparse request opened after the one being reduced.
+/// Chunks of a sparse request opened after the one being read.
 const SPARSE_CHUNKS_AHEAD: usize = 4;
 // Several logs may share a slow key, with many empty frames between
 // them. Keep more frames queued than there are outstanding archive reads.
@@ -1122,6 +1122,7 @@ struct MappedFrame {
     estimated_bytes: u64,
     /// The frame's skipped hashes, which outlive the material a pause drops.
     skipped: Vec<BlockHash>,
+    unlisted: u64,
     material: Option<HistoricalMaterialFrame>,
     _mapped_byte_permit: Option<OwnedSemaphorePermit>,
 }
@@ -1199,6 +1200,81 @@ async fn other_finality_checksums(
         }
     }
     checksums
+}
+
+/// The frames of a sparse request's `chunks`, one chunk after another. They
+/// send few, so one that waited for the last to be reduced would leave the
+/// reads of both without company. The block range of a chunk whose error
+/// ends the frames is left in `failed`.
+fn sparse_frames(
+    source: Arc<dyn HistorySource>,
+    chunks: VecDeque<(SourceChunk, BlockRange)>,
+    budget: SourceBudget,
+    cancellation: CancellationToken,
+    failed: Arc<StdMutex<Option<BlockRange>>>,
+) -> leani_source_api::BlockFrameStream {
+    let opened = VecDeque::new();
+    futures::stream::unfold((chunks, opened), move |(mut chunks, mut opened)| {
+        let source = source.clone();
+        let cancellation = cancellation.clone();
+        async move {
+            while opened.len() <= SPARSE_CHUNKS_AHEAD
+                && let Some((chunk, range)) = chunks.pop_front()
+            {
+                let frames = source.open(&chunk, budget, cancellation.clone()).await;
+                opened.push_back(
+                    frames
+                        .map(|frames| {
+                            whole_chunk(frames, range).map_err(move |error| (range, error))
+                        })
+                        .map_err(|error| (range, error)),
+                );
+            }
+            Some((opened.pop_front()?, (chunks, opened)))
+        }
+    })
+    .try_flatten()
+    .map_err(move |(range, error)| {
+        *failed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(range);
+        error
+    })
+    .boxed()
+}
+
+/// `frames`, failing unless they and the blocks they leave out are those of
+/// `range`. The runtime checks chunks it reads as one stream only together,
+/// where a chunk could count blocks the one before it never sent as left out.
+fn whole_chunk(
+    frames: leani_source_api::BlockFrameStream,
+    range: BlockRange,
+) -> leani_source_api::BlockFrameStream {
+    let (start, end) = (range.start().0, range.end().0);
+    futures::stream::try_unfold((frames, start), move |(mut frames, next)| async move {
+        let Some(frame) = frames.try_next().await? else {
+            if next > end {
+                return Ok(None);
+            }
+            return Err(SourceError::IncompleteRange {
+                range,
+                detail: format!("its frames end before block {next}"),
+            });
+        };
+        let number = frame.block.number;
+        let left_out = u64::try_from(frame.skipped.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(frame.unlisted);
+        if next.checked_add(left_out) != Some(number.0) {
+            return Err(SourceError::CorruptFrame(format!(
+                "chunk expected block {next}, received {}",
+                number.0
+            )));
+        }
+        verify_within(range, number)?;
+        Ok(Some((frame, (frames, number.0.saturating_add(1)))))
+    })
+    .boxed()
 }
 
 /// The frames that warm at once beside `map_tasks` mappers.
@@ -2929,15 +3005,23 @@ impl HistoricalRuntime {
         }
 
         startup_registration.complete();
-        // A sparse request's chunks send few frames, so the reduce of one
-        // is short next to its source's reads: the chunks after it are
-        // opened meanwhile, each holding the frames its source buffers.
-        let ahead = if request.sparse {
-            SPARSE_CHUNKS_AHEAD
-        } else {
-            0
-        };
-        let mut opened = VecDeque::new();
+        let failed_ahead = Arc::new(StdMutex::new(None));
+        let mut sparse = None;
+        if request.sparse
+            && let (Some((first, start)), Some((_, end))) =
+                (planned.front().cloned(), planned.back())
+        {
+            let range = BlockRange::new(start.start(), end.end())
+                .map_err(|error| RuntimeError::InvalidConfig(error.to_string()))?;
+            sparse = Some(sparse_frames(
+                source.clone(),
+                std::mem::take(&mut planned),
+                budget,
+                cancellation.clone(),
+                failed_ahead.clone(),
+            ));
+            planned.push_back((first, range));
+        }
         while let Some((chunk, logical_range)) = planned.pop_front() {
             let completes_subscription = completes_subscription && planned.is_empty();
             let mut active_chunk = Some(
@@ -2945,18 +3029,14 @@ impl HistoricalRuntime {
                     .acquire_active_chunk(&cancellation)
                     .await?,
             );
-            let stream = match opened.pop_front() {
+            let stream = match sparse.take() {
                 Some(stream) => stream,
-                None => source.open(&chunk, budget, cancellation.clone()).await,
+                None => source
+                    .open(&chunk, budget, cancellation.clone())
+                    .await
+                    .inspect_err(|_| *failed_chunk = Some(logical_range))?,
             };
-            while opened.len() < ahead
-                && let Some((next, _)) = planned.get(opened.len())
-            {
-                opened.push_back(source.open(next, budget, cancellation.clone()).await);
-            }
-            let stream = HistoricalMaterialCoordinator::standalone(
-                stream.inspect_err(|_| *failed_chunk = Some(logical_range))?,
-            );
+            let stream = HistoricalMaterialCoordinator::standalone(stream);
             prior_chunk_last = match self
                 .run_material_chunk(
                     stream,
@@ -2988,8 +3068,13 @@ impl HistoricalRuntime {
                     &mut || active_chunk = None,
                 )
                 .await
-                .inspect_err(|_| *failed_chunk = Some(logical_range))?
-            {
+                .inspect_err(|_| {
+                    let failed = failed_ahead.lock();
+                    let failed = failed
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    *failed_chunk = failed.or(Some(logical_range));
+                })? {
                 ChunkOutcome::Committed(last) => last,
                 // The job replans the rest of the gap from its progress.
                 ChunkOutcome::Released => return Ok(()),
@@ -3057,6 +3142,7 @@ impl HistoricalRuntime {
                         finality: frame.finality,
                         estimated_bytes: frame.estimated_heap_bytes(),
                         skipped: frame.skipped.clone(),
+                        unlisted: frame.unlisted,
                         material: Some(material),
                         _mapped_byte_permit: Some(permit),
                     })
@@ -3432,13 +3518,15 @@ impl HistoricalRuntime {
             for result in results {
                 let mapped = match result.and_then(|mapped| {
                     let skipped = mapped.skipped.as_slice();
-                    if !skipped.is_empty() && !sparse {
+                    let skipped_blocks = u64::try_from(skipped.len())
+                        .unwrap_or(u64::MAX)
+                        .saturating_add(mapped.unlisted);
+                    if skipped_blocks > 0 && !sparse {
                         return Err(RuntimeError::Source(SourceError::CorruptFrame(format!(
                             "block {} skips blocks, but the request asked for every block",
                             mapped.delta.block.number.0
                         ))));
                     }
-                    let skipped_blocks = u64::try_from(skipped.len()).unwrap_or(u64::MAX);
                     if Some(mapped.delta.block.number.0) != next_number.checked_add(skipped_blocks)
                     {
                         return Err(RuntimeError::Source(SourceError::CorruptFrame(format!(
@@ -3448,7 +3536,8 @@ impl HistoricalRuntime {
                     }
                     // A skipped block's own parent is not listed, so only the
                     // frame's link to the last of them is checked.
-                    if let Some(parent) = skipped.last().copied().or(expected_parent)
+                    if let Some(parent) = (skipped.last().copied())
+                        .or(expected_parent.filter(|_| mapped.unlisted == 0))
                         && mapped.delta.block.parent_hash != parent
                     {
                         return Err(RuntimeError::Source(SourceError::CorruptFrame(format!(
@@ -3604,6 +3693,7 @@ impl HistoricalRuntime {
                         PublicationPolicy::JobResult
                     ) || mapped.delta.block.number == job.request.range.end(),
                     skipped: mapped.skipped.clone(),
+                    unlisted: mapped.unlisted,
                 })
                 .collect::<Vec<_>>();
             let limits = HistoricalCommitLimits {
@@ -5489,6 +5579,7 @@ impl SharedLiveRuntime {
                     finality: frame.finality,
                     estimated_bytes: 0,
                     skipped: Vec::new(),
+                    unlisted: 0,
                     material: None,
                     _mapped_byte_permit: None,
                 })),
@@ -9639,20 +9730,26 @@ fn verify_successor_anchor(
 }
 
 /// Refuse a block past `range`, which a commit would cover outside what its
-/// job claimed, and one ending `range` under another hash than the stored
-/// block after it expects.
+/// job claimed.
+fn verify_within(range: BlockRange, block: BlockNumber) -> Result<(), SourceError> {
+    if block > range.end() {
+        return Err(SourceError::CorruptFrame(format!(
+            "block {} lies past block {}, the last of its chunk",
+            block.0,
+            range.end().0,
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse a block past `range`, and one ending it under another hash than
+/// the stored block after it expects.
 fn verify_range_end_hash(
     range: BlockRange,
     delta: &EncodedDelta,
     expected_end_hash: Option<BlockHash>,
 ) -> Result<(), RuntimeError> {
-    if delta.block.number > range.end() {
-        return Err(RuntimeError::Source(SourceError::CorruptFrame(format!(
-            "block {} lies past block {}, the last of its chunk",
-            delta.block.number.0,
-            range.end().0,
-        ))));
-    }
+    verify_within(range, delta.block.number)?;
     if delta.block.number == range.end()
         && let Some(expected) = expected_end_hash
         && delta.block.hash != expected
@@ -18312,81 +18409,88 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_failed_chunk_moves_to_the_next_source() {
-        let range = BlockRange::new(BlockNumber(1), BlockNumber(9)).expect("range");
-        let all_frames = frames(range);
-        let mut primary_descriptor = fixture_source_descriptor("primary", range);
-        primary_descriptor.priority = 0;
-        let chunks = [(1_u64, 3_u64), (4, 6), (7, 9)]
-            .into_iter()
-            .map(|(start, end)| ScriptedChunk {
-                range: BlockRange::new(BlockNumber(start), BlockNumber(end)).expect("chunk"),
-                schema_version: primary_descriptor.schema_version.clone(),
-                estimated_bytes: None,
-                steps: all_frames
+        for sparse in [false, true] {
+            let range = BlockRange::new(BlockNumber(1), BlockNumber(9)).expect("range");
+            let all_frames = frames(range);
+            let mut primary_descriptor = fixture_source_descriptor("primary", range);
+            primary_descriptor.priority = 0;
+            let chunks = [(1_u64, 3_u64), (4, 6), (7, 9)]
+                .into_iter()
+                .map(|(start, end)| ScriptedChunk {
+                    range: BlockRange::new(BlockNumber(start), BlockNumber(end)).expect("chunk"),
+                    schema_version: primary_descriptor.schema_version.clone(),
+                    estimated_bytes: None,
+                    steps: all_frames
+                        .iter()
+                        .filter(|frame| (start..=end).contains(&frame.block.number.0))
+                        .cloned()
+                        .map(|frame| HistoryStep::Frame(Box::new(frame)))
+                        .collect(),
+                })
+                .collect();
+            let primary: Arc<dyn HistorySource> = Arc::new(FlakyHistorySource::new(
+                ScriptedHistorySource::new(primary_descriptor, chunks),
+                [BlockNumber(4)],
+            ));
+            let mut fallback_descriptor = fixture_source_descriptor("fallback", range);
+            fallback_descriptor.priority = 1;
+            let fallback: Arc<dyn HistorySource> = Arc::new(ScriptedHistorySource::from_frames(
+                fallback_descriptor,
+                all_frames,
+            ));
+            let mut requirements = BlockLocalCounter::default()
+                .descriptor()
+                .requirements
+                .clone();
+            requirements[0].sparse = sparse;
+            let processor = Arc::new(FilteredCounter::new(requirements));
+            let (_directory, store) = store().await;
+            let runtime = HistoricalRuntime::new_with_sources(
+                store,
+                vec![fallback, primary],
+                processor.clone(),
+                HistoricalRuntimeConfig {
+                    mapper_concurrency: 1,
+                    max_attempts: 3,
+                    retry_base: Duration::from_millis(1),
+                    retry_max: Duration::from_millis(1),
+                    ..HistoricalRuntimeConfig::default()
+                },
+            )
+            .expect("runtime");
+            let job = BackfillJob::for_processor(
+                "chunk-failover",
+                processor.as_ref(),
+                ChainId(1),
+                range,
+                VerificationPolicy::CompleteCryptographic,
+            )
+            .expect("job");
+
+            let report = runtime
+                .run(job, default_source_budget(), CancellationToken::new())
+                .await
+                .expect("backfill");
+
+            let committed = |id: &str| {
+                report
+                    .sources
                     .iter()
-                    .filter(|frame| (start..=end).contains(&frame.block.number.0))
-                    .cloned()
-                    .map(|frame| HistoryStep::Frame(Box::new(frame)))
-                    .collect(),
-            })
-            .collect();
-        let primary: Arc<dyn HistorySource> = Arc::new(FlakyHistorySource::new(
-            ScriptedHistorySource::new(primary_descriptor, chunks),
-            [BlockNumber(4)],
-        ));
-        let mut fallback_descriptor = fixture_source_descriptor("fallback", range);
-        fallback_descriptor.priority = 1;
-        let fallback: Arc<dyn HistorySource> = Arc::new(ScriptedHistorySource::from_frames(
-            fallback_descriptor,
-            all_frames,
-        ));
-        let processor = Arc::new(BlockLocalCounter::default());
-        let (_directory, store) = store().await;
-        let runtime = HistoricalRuntime::new_with_sources(
-            store,
-            vec![fallback, primary],
-            processor.clone(),
-            HistoricalRuntimeConfig {
-                mapper_concurrency: 1,
-                max_attempts: 3,
-                retry_base: Duration::from_millis(1),
-                retry_max: Duration::from_millis(1),
-                ..HistoricalRuntimeConfig::default()
-            },
-        )
-        .expect("runtime");
-        let job = BackfillJob::for_processor(
-            "chunk-failover",
-            processor.as_ref(),
-            ChainId(1),
-            range,
-            VerificationPolicy::CompleteCryptographic,
-        )
-        .expect("job");
-
-        let report = runtime
-            .run(job, default_source_budget(), CancellationToken::new())
-            .await
-            .expect("backfill");
-
-        let committed = |id: &str| {
-            report
-                .sources
-                .iter()
-                .find(|source| source.source_id == id)
-                .map(|source| source.frames_committed)
-        };
-        assert_eq!(
-            committed("fallback"),
-            Some(3),
-            "only blocks 4..=6 fall over"
-        );
-        assert_eq!(
-            committed("primary"),
-            Some(6),
-            "the primary takes the gap back after them"
-        );
-        assert_eq!(report.final_coverage, vec![range]);
+                    .find(|source| source.source_id == id)
+                    .map(|source| source.frames_committed)
+            };
+            assert_eq!(
+                committed("fallback"),
+                Some(3),
+                "only blocks 4..=6 fall over"
+            );
+            assert_eq!(
+                committed("primary"),
+                Some(6),
+                "the primary takes the gap back after them"
+            );
+            assert_eq!(report.final_coverage, vec![range]);
+        }
     }
 
     #[tokio::test]
@@ -24887,6 +24991,7 @@ mod tests {
                         finality: Finality::Attested,
                         estimated_bytes: 0,
                         skipped: Vec::new(),
+                        unlisted: 0,
                         material: None,
                         _mapped_byte_permit: None,
                     },
@@ -24916,6 +25021,7 @@ mod tests {
                         finality: Finality::Finalized,
                         estimated_bytes: 0,
                         skipped: Vec::new(),
+                        unlisted: 0,
                         material: None,
                         _mapped_byte_permit: None,
                     },
@@ -25197,6 +25303,7 @@ mod tests {
                     finality: Finality::Finalized,
                     estimated_bytes: 0,
                     skipped: Vec::new(),
+                    unlisted: 0,
                     material: None,
                     _mapped_byte_permit: None,
                 },

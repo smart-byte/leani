@@ -608,6 +608,7 @@ pub(crate) mod tests {
             provenance: Vec::new(),
             verification: VerificationReport::default(),
             skipped: Vec::new(),
+            unlisted: 0,
         }
     }
 

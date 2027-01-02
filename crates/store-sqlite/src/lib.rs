@@ -798,6 +798,9 @@ pub struct HistoricalBatchItem {
     /// with any commits only as a compact interval, whose hash list keeps
     /// them.
     pub skipped: Vec<BlockHash>,
+    /// How many blocks before those it left out without their hashes
+    /// ([`leani_primitives::BlockFrame::unlisted`]).
+    pub unlisted: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4504,9 +4507,20 @@ impl SqliteStore {
         if delivery_enabled {
             self.validate_delivery_stream(&instance, &stream_id).await?;
         }
-        let skipped_blocks = |item: &HistoricalBatchItem| u64::try_from(item.skipped.len());
+        if items
+            .iter()
+            .any(|item| !item.skipped.is_empty() && item.unlisted > 0)
+        {
+            return Err(StoreError::InvalidConfig(
+                "a block lists only some of the blocks it skips".to_owned(),
+            ));
+        }
+        let skipped_blocks = |item: &HistoricalBatchItem| {
+            u64::try_from(item.skipped.len())
+                .ok()
+                .and_then(|listed| listed.checked_add(item.unlisted))
+        };
         let first_block = skipped_blocks(&items[0])
-            .ok()
             .and_then(|skipped| items[0].delta.block.number.0.checked_sub(skipped))
             .map(BlockNumber)
             .ok_or_else(|| {
@@ -4519,11 +4533,10 @@ impl SqliteStore {
             item.delta.validate(descriptor)?;
             // A skipped block's own parent is not listed, so only the delta's
             // link to the last of them is checked.
-            let parent = item.skipped.last().copied().or(expected_parent);
+            let parent =
+                (item.skipped.last().copied()).or(expected_parent.filter(|_| item.unlisted == 0));
             if item.delta.chain_id != chain_id
-                || skipped_blocks(item)
-                    .ok()
-                    .and_then(|skipped| expected_number.checked_add(skipped))
+                || skipped_blocks(item).and_then(|skipped| expected_number.checked_add(skipped))
                     != Some(item.delta.block.number.0)
                 || parent.is_some_and(|parent| item.delta.block.parent_hash != parent)
             {
@@ -4535,7 +4548,7 @@ impl SqliteStore {
             expected_number = item.delta.block.number.0.saturating_add(1);
             expected_parent = Some(item.delta.block.hash);
         }
-        let sparse = items.iter().any(|item| !item.skipped.is_empty());
+        let sparse = items.iter().any(|item| skipped_blocks(item) != Some(0));
         // The per-block path has no frames for the blocks a sparse batch
         // skipped, so such a batch is refused instead.
         let fallback = || {
@@ -4696,7 +4709,7 @@ impl SqliteStore {
                 "a batch that skips blocks commits only as a compact interval".to_owned(),
             ));
         }
-        let start_parent = if items[0].skipped.is_empty() {
+        let start_parent = if first_block == items[0].delta.block.number {
             items[0].delta.block.parent_hash
         } else {
             let before = first_block
@@ -9108,9 +9121,10 @@ impl SqliteStore {
     }
 
     /// Whether history may leave out blocks of `range` for `descriptor`'s
-    /// instance ([`HistoricalBatchItem::skipped`]): its finalized batches
-    /// there commit as compact intervals, and the store holds nothing yet for
-    /// any of its blocks.
+    /// instance ([`HistoricalBatchItem::skipped`] and
+    /// [`HistoricalBatchItem::unlisted`]): its finalized batches there commit
+    /// as compact intervals, and the store holds nothing yet for any of its
+    /// blocks.
     ///
     /// # Errors
     ///
@@ -9424,7 +9438,7 @@ impl SqliteStore {
             (first.0, last.0),
             segment_size,
             &segments,
-            exact.iter().map(|(_, hash, _)| *hash),
+            Some(exact.iter().map(|(_, hash, _)| *hash)),
         )
         .await?;
         let exact_coverage_deleted = sqlx::query(
@@ -20787,45 +20801,53 @@ fn compact_interval_digest<'a>(
 
 /// Record a finalized batch's contiguous, parent-linked blocks from `first`,
 /// those its source skipped included, as one compact interval of one
-/// segment, as finalized coverage compaction would fold their exact rows.
+/// segment, as finalized coverage compaction would fold their exact rows,
+/// and each run of blocks without a listed hash as another.
 /// `start_parent` is the parent of block `first`.
 async fn insert_compact_batch(
     transaction: &mut Transaction<'_, Sqlite>,
     instance: &str,
     items: &[HistoricalBatchItem],
-    first: BlockNumber,
-    start_parent: BlockHash,
+    mut first: BlockNumber,
+    mut start_parent: BlockHash,
 ) -> Result<(), StoreError> {
-    let Some(last) = items.last().map(|item| item.delta.block) else {
-        return Err(StoreError::Invariant(
-            "a compact batch needs at least one block".to_owned(),
-        ));
-    };
-    insert_compact_interval(
-        transaction,
-        instance,
-        (first, last.number),
-        last.number.0 - first.0 + 1,
-        &[(first, last.number, start_parent, last.hash)],
-        items.iter().flat_map(|item| {
+    // Blocks without a hash end an interval that has no hash list, up to
+    // the block after them.
+    for run in items.chunk_by(|item, next| item.unlisted == 0 && next.unlisted == 0) {
+        let Some(last) = run.last().map(|item| item.delta.block) else {
+            continue;
+        };
+        let hashes = run.iter().flat_map(|item| {
             item.skipped
                 .iter()
                 .copied()
                 .chain(std::iter::once(item.delta.block.hash))
-        }),
-    )
-    .await
+        });
+        insert_compact_interval(
+            transaction,
+            instance,
+            (first, last.number),
+            last.number.0 - first.0 + 1,
+            &[(first, last.number, start_parent, last.hash)],
+            (run[0].unlisted == 0).then_some(hashes),
+        )
+        .await?;
+        first = BlockNumber(last.number.0.saturating_add(1));
+        start_parent = last.hash;
+    }
+    Ok(())
 }
 
 /// Record a compact interval over `interval`, its `segments` as start, end,
-/// start parent hash and end hash, and the hash of each of its blocks.
+/// start parent hash and end hash, and the hash of each of its blocks where
+/// they are known.
 async fn insert_compact_interval(
     transaction: &mut Transaction<'_, Sqlite>,
     instance: &str,
     (first, last): (BlockNumber, BlockNumber),
     segment_size: u64,
     segments: &[(BlockNumber, BlockNumber, BlockHash, BlockHash)],
-    hashes: impl Iterator<Item = BlockHash>,
+    hashes: Option<impl Iterator<Item = BlockHash>>,
 ) -> Result<(), StoreError> {
     let digests = segments
         .iter()
@@ -20863,7 +20885,10 @@ async fn insert_compact_interval(
         .execute(&mut **transaction)
         .await?;
     }
-    insert_block_hashes(transaction, instance, first, last, hashes).await
+    if let Some(hashes) = hashes {
+        insert_block_hashes(transaction, instance, first, last, hashes).await?;
+    }
+    Ok(())
 }
 
 /// List the hashes of the blocks from `start` to `end` of a compact interval
@@ -22437,6 +22462,7 @@ mod tests {
             provenance: Vec::new(),
             verification: VerificationReport::default(),
             skipped: Vec::new(),
+            unlisted: 0,
         }
     }
 
@@ -25975,6 +26001,7 @@ mod tests {
                 finality: Finality::Finalized,
                 publish_changes: false,
                 skipped: Vec::new(),
+                unlisted: 0,
             });
             parent = current.block.hash;
         }
@@ -26132,6 +26159,7 @@ mod tests {
                     finality: Finality::Finalized,
                     publish_changes: true,
                     skipped: Vec::new(),
+                    unlisted: 0,
                 });
             }
             commit_materialization_batch(&batched, &processor, &items)
@@ -26195,6 +26223,7 @@ mod tests {
                     finality: Finality::Finalized,
                     publish_changes: true,
                     skipped: Vec::new(),
+                    unlisted: 0,
                 });
             }
             commit_materialization_batch(&store, &big, &items[..1])
@@ -26276,6 +26305,7 @@ mod tests {
                     finality: Finality::Finalized,
                     publish_changes: true,
                     skipped: Vec::new(),
+                    unlisted: 0,
                 });
             }
             let committed = commit_materialization_batch(&store, &processor, &items).await;
@@ -26308,6 +26338,7 @@ mod tests {
                 finality: Finality::Finalized,
                 publish_changes: false,
                 skipped: Vec::new(),
+                unlisted: 0,
             });
             parent = current.block.hash;
         }
@@ -26388,6 +26419,7 @@ mod tests {
                 finality: Finality::Finalized,
                 publish_changes: false,
                 skipped: Vec::new(),
+                unlisted: 0,
             });
             parent = current.block.hash;
         }
@@ -30338,6 +30370,7 @@ mod tests {
                 finality: Finality::Finalized,
                 publish_changes: true,
                 skipped: Vec::new(),
+                unlisted: 0,
             });
             parent = current.block.hash;
         }
@@ -30754,6 +30787,7 @@ mod tests {
                     finality: Finality::Finalized,
                     publish_changes: true,
                     skipped: Vec::new(),
+                    unlisted: 0,
                 });
             }
             if batch == batches - 1 {
@@ -31317,6 +31351,21 @@ mod tests {
                 block.number.0
             );
         }
+    }
+
+    /// A count beside listed hashes would leave open which blocks they are.
+    #[tokio::test]
+    async fn a_block_that_lists_some_of_those_it_skips_is_refused() {
+        let (_directory, store) = store().await;
+        let processor = FixtureProcessor::block_output();
+        let mut items = finalized_items(&processor, 4).await;
+        let skipped = items.drain(1..3).next_back().expect("block 3");
+        items[1].skipped = vec![skipped.delta.block.hash];
+        items[1].unlisted = 1;
+        let refused = commit_materialization_batch(&store, &processor, &items)
+            .await
+            .expect_err("one hash for two blocks");
+        assert!(refused.to_string().contains("lists only some"), "{refused}");
     }
 
     #[tokio::test]

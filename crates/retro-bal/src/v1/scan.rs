@@ -96,6 +96,38 @@ impl EraFile {
             .collect())
     }
 
+    /// Whether the file holds a log of `emitter`, with `topic0` as its first
+    /// topic when it is given. It reads two units at most.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::log_units`] and [`Self::logs_in`].
+    pub(crate) fn holds_log(
+        &self,
+        emitter: &Address,
+        topic0: Option<&[u8; 32]>,
+        cache: &RecordCache,
+    ) -> Result<bool, CorpusError> {
+        let blocks = (self.first_block(), self.last_block());
+        let units = self.log_units(emitter, topic0, blocks, cache)?;
+        // A unit between two others starts and ends among the logs asked for.
+        if units.len() > 2 {
+            return Ok(true);
+        }
+        for unit in &units {
+            let asked = |of: &Address, topic: Option<&[u8; 32]>| {
+                of == emitter && (topic0.is_none() || topic == topic0)
+            };
+            if !self
+                .logs_in(unit, Some(cache), asked, |_, _| true)?
+                .is_empty()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The logs of `unit` in the query's blocks that it takes, with their
     /// blocks: of the emitters and first topics `of` takes, those whose
     /// topics and data `takes` takes, before any of them is copied. The unit

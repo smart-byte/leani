@@ -883,8 +883,8 @@ impl EraFile {
             return Ok(None);
         }
         let mut remaining = UNITS * super::UNIT_BYTES;
-        for unit in units {
-            for (group, _) in self.file.groups_cached(unit.at, cache)?.iter() {
+        for groups in self.file.groups_in_turn(&units, cache) {
+            for (group, _) in groups?.iter() {
                 if group.key != key {
                     continue;
                 }
@@ -1214,8 +1214,9 @@ impl EraFile {
                 position(&super::key(&address.0, u8::MAX, &[u8::MAX; 32]), u32::MAX),
             ),
         };
-        for unit in self.file.key_units_between(&low, &high, cache)? {
-            for (group, _) in self.file.groups_cached(unit.at, cache)?.iter() {
+        let units = self.file.key_units_between(&low, &high, cache)?;
+        for groups in self.file.groups_in_turn(&units, cache) {
+            for (group, _) in groups?.iter() {
                 if group.key[..20] != address.0 {
                     continue;
                 }

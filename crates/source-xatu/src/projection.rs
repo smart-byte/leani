@@ -1758,6 +1758,7 @@ fn normalize_generic_frames(
             provenance: inputs.provenance.to_vec(),
             verification: VerificationReport::default(),
             skipped: Vec::new(),
+            unlisted: 0,
         });
     }
     hole.map_or(Ok(frames), Err)
@@ -2399,6 +2400,7 @@ fn normalize_frames(inputs: NormalizationInputs<'_>) -> Result<Vec<BlockFrame>, 
             provenance: provenance.to_vec(),
             verification: VerificationReport::default(),
             skipped: Vec::new(),
+            unlisted: 0,
         });
     }
     if let Some(hole) = hole {

@@ -1,5 +1,5 @@
 //! A sparse backfill maps only the blocks its source sends, and still covers
-//! every block with its hash.
+//! every block, with its hash where the source lists it.
 
 use std::{
     sync::{
@@ -50,6 +50,9 @@ struct SparseSource {
     planned: Arc<Mutex<Vec<BlockRange>>>,
     /// Leaves blocks out even for a request that needs every block.
     skips_unasked: bool,
+    /// Lists no hash of the blocks it leaves out before frames from this
+    /// block on.
+    unlisted_from: u64,
 }
 
 #[async_trait]
@@ -82,6 +85,7 @@ impl HistorySource for SparseSource {
         let sparse = inner.partition.remove(0) == 1;
         let range = chunk.range;
         let sent = self.sent.clone();
+        let unlisted_from = self.unlisted_from;
         let mut skipped = Vec::new();
         let frames = self.inner.open(&inner, budget, cancellation).await?;
         Ok(Box::pin(frames.try_filter_map(move |mut frame| {
@@ -93,6 +97,9 @@ impl HistorySource for SparseSource {
             let frame = if kept {
                 sent.fetch_add(1, Ordering::Relaxed);
                 frame.skipped = std::mem::take(&mut skipped);
+                if number.0 >= unlisted_from {
+                    frame.unlisted = std::mem::take(&mut frame.skipped).len() as u64;
+                }
                 Some(frame)
             } else {
                 skipped.push(frame.block.hash);
@@ -177,6 +184,13 @@ fn runtime(
 
 #[tokio::test]
 async fn a_sparse_backfill_maps_only_sent_blocks_and_covers_every_block() {
+    // Coverage answers the hash of every block the source sent or listed.
+    for unlisted_from in [u64::MAX, BLOCKS / 2] {
+        a_sparse_backfill_covers_every_block(unlisted_from).await;
+    }
+}
+
+async fn a_sparse_backfill_covers_every_block(unlisted_from: u64) {
     let (inner, manifest) =
         GeneratedHistorySource::new(SyntheticCorpusKind::Sparse, BLOCKS, 7, 256)
             .expect("generated history");
@@ -212,6 +226,7 @@ async fn a_sparse_backfill_maps_only_sent_blocks_and_covers_every_block() {
         sent: sent.clone(),
         planned: Arc::default(),
         skips_unasked: false,
+        unlisted_from,
     };
     runtime(&store, source, &processor)
         .with_material_coordinator(
@@ -233,12 +248,16 @@ async fn a_sparse_backfill_maps_only_sent_blocks_and_covers_every_block() {
         vec![manifest.range]
     );
     for (number, hash) in (manifest.range.start().0..).zip(hashes) {
+        let in_chunk = (number - manifest.range.start().0) % 256;
+        let sent = number % KEPT_EVERY == 0 || in_chunk == 0 || in_chunk == 255;
+        // The first frame without hashes follows the last one before it.
+        let known = sent || number <= unlisted_from - KEPT_EVERY;
         assert_eq!(
             store
                 .coverage_hash(&processor.descriptor, BlockNumber(number))
                 .await
                 .expect("hash"),
-            Some(hash),
+            known.then_some(hash),
             "hash of block {number}"
         );
     }
@@ -311,6 +330,7 @@ async fn a_sparse_backfill_opens_the_chunks_after_the_one_it_reduces() {
             sent: Arc::default(),
             planned: Arc::default(),
             skips_unasked: false,
+            unlisted_from: u64::MAX,
         },
         opened: Arc::default(),
         opened_at_first_frame: opened_at_first_frame.clone(),
@@ -374,6 +394,7 @@ async fn a_source_that_leaves_out_blocks_a_request_needs_is_corrupt() {
         sent: Arc::default(),
         planned: Arc::default(),
         skips_unasked: true,
+        unlisted_from: u64::MAX,
     };
     // Without a material coordinator, whose shared reads check every block
     // number, the frames reach the runtime as the source sends them.
@@ -420,6 +441,7 @@ async fn a_windowed_processor_takes_every_block() {
         sent: sent.clone(),
         planned: Arc::default(),
         skips_unasked: false,
+        unlisted_from: u64::MAX,
     };
     runtime(&store, source, &processor)
         .run(job, BUDGET, CancellationToken::new())
@@ -502,6 +524,7 @@ async fn a_sparse_block_past_its_chunk_is_never_covered() {
         sent: Arc::default(),
         planned: Arc::default(),
         skips_unasked: false,
+        unlisted_from: u64::MAX,
     });
     let error = HistoricalRuntime::new(
         store.clone(),
@@ -522,6 +545,89 @@ async fn a_sparse_block_past_its_chunk_is_never_covered() {
         None
     );
     assert!(error.to_string().contains("lies past block"), "{error}");
+}
+
+/// A [`SparseSource`] that sends nothing of blocks 65 to 256, which the chunk
+/// after them counts as left out.
+struct ShortChunk(SparseSource);
+
+#[async_trait]
+impl HistorySource for ShortChunk {
+    fn descriptor(&self) -> &SourceDescriptor {
+        self.0.descriptor()
+    }
+
+    async fn plan(&self, request: &DataRequest) -> Result<SourcePlan, SourceError> {
+        self.0.plan(request).await
+    }
+
+    async fn open(
+        &self,
+        chunk: &SourceChunk,
+        budget: SourceBudget,
+        cancellation: CancellationToken,
+    ) -> Result<BlockFrameStream, SourceError> {
+        let start = chunk.range.start().0;
+        let frames = self.0.open(chunk, budget, cancellation).await?;
+        Ok(Box::pin(frames.try_filter_map(move |mut frame| {
+            let number = frame.block.number.0;
+            if number == start && start == 257 {
+                frame.unlisted = 192;
+            }
+            let sent = number <= 64 || start > 256;
+            futures::future::ready(Ok(sent.then_some(frame)))
+        })))
+    }
+}
+
+/// The blocks a chunk ends without stay uncovered, whatever the chunk after
+/// it says was left out.
+#[tokio::test]
+async fn a_sparse_chunk_covers_no_block_of_the_one_before_it() {
+    let (inner, manifest) =
+        GeneratedHistorySource::new(SyntheticCorpusKind::Sparse, BLOCKS, 7, 256)
+            .expect("generated history");
+    let processor = SparseCounter::new();
+    let job = BackfillJob::for_processor(
+        "short-chunk",
+        processor.as_ref(),
+        ChainId(1),
+        manifest.range,
+        VerificationPolicy::CompleteCryptographic,
+    )
+    .expect("job");
+    let directory = tempfile::tempdir().expect("store directory");
+    let store = SqliteStore::open(StoreConfig::new(directory.path().join("store.sqlite")))
+        .await
+        .expect("store");
+    let source = ShortChunk(SparseSource {
+        inner,
+        sent: Arc::default(),
+        planned: Arc::default(),
+        skips_unasked: false,
+        unlisted_from: u64::MAX,
+    });
+    let error = HistoricalRuntime::new(
+        store.clone(),
+        Arc::new(source),
+        processor.clone(),
+        HistoricalRuntimeConfig {
+            max_attempts: 1,
+            ..HistoricalRuntimeConfig::default()
+        },
+    )
+    .expect("runtime")
+    .run(job, BUDGET, CancellationToken::new())
+    .await
+    .expect_err("the first chunk lacks its last blocks");
+
+    assert!(error.to_string().contains("end before block 65"), "{error}");
+    let covered = store.coverage(&processor.descriptor, manifest.range).await;
+    let covered = covered.expect("coverage");
+    assert!(
+        covered.iter().all(|range| range.end() <= BlockNumber(64)),
+        "{covered:?}"
+    );
 }
 
 /// A replay reads every block's artifact, so a processor that retains them
@@ -552,6 +658,7 @@ async fn a_processor_that_retains_artifacts_takes_every_block() {
         sent: sent.clone(),
         planned: Arc::default(),
         skips_unasked: false,
+        unlisted_from: u64::MAX,
     };
     runtime(&store, source, &processor)
         .run(job, BUDGET, CancellationToken::new())
@@ -599,6 +706,7 @@ async fn a_paused_sparse_frame_keeps_the_blocks_it_skipped() {
         sent: Arc::default(),
         planned: planned.clone(),
         skips_unasked: false,
+        unlisted_from: u64::MAX,
     };
     let runtime = runtime(&store, source, &processor);
     let mut run =

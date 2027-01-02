@@ -152,6 +152,7 @@ fn fixture_frame() -> BlockFrame {
         provenance: vec![fixture_provenance()],
         verification: fixture_verification(),
         skipped: vec![BlockHash::new([0x99; 32])],
+        unlisted: 0,
     }
 }
 

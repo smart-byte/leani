@@ -587,5 +587,6 @@ fn frame(
         }],
         verification: VerificationReport::default(),
         skipped: Vec::new(),
+        unlisted: 0,
     }
 }

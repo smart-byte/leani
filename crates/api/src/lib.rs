@@ -11610,6 +11610,7 @@ mod tests {
                     finality: Finality::Finalized,
                     publish_changes: true,
                     skipped: Vec::new(),
+                    unlisted: 0,
                 });
             }
             store

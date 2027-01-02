@@ -201,6 +201,7 @@ fn block_frame_at(number: u64, parent: BlockHash, amsterdam: bool) -> BlockFrame
         provenance: Vec::new(),
         verification: VerificationReport::default(),
         skipped: Vec::new(),
+        unlisted: 0,
     }
 }
 

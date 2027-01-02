@@ -133,6 +133,9 @@ pub(crate) type OwnerRecord = ([u8; 20], Vec<u64>);
 /// A compacted file's first source era and its source eras' content roots.
 type Sources = (u64, Vec<[u8; 32]>);
 
+/// The groups of a key unit, as [`File::groups_cached`] keeps them.
+type KeptGroups = Arc<Vec<(Group, bool)>>;
+
 /// Bytes read from a file's end when it opens: its footer, mostly.
 const PROBE_BYTES: u64 = 1 << 10;
 /// A footer longer than this is refused.
@@ -612,7 +615,75 @@ impl File {
         if let Some(groups) = cache.groups(&root, at.offset) {
             return Ok(groups);
         }
-        let mut groups = self.groups_of(&self.decoded(at, KEY_UNIT)?)?;
+        self.keep_groups(at, &self.decoded(at, KEY_UNIT)?, cache)
+    }
+
+    /// The groups of each of the key units `units` in turn, as
+    /// [`Self::groups_cached`] gives them, but taking neighbours `cache`
+    /// lacks with one read: over a mirror each read waits for a request.
+    pub(crate) fn groups_in_turn<'a>(
+        &'a self,
+        units: &'a [Child],
+        cache: &'a crate::RecordCache,
+    ) -> impl Iterator<Item = Result<KeptGroups, CorpusError>> + 'a {
+        let mut left = units;
+        let mut read = std::collections::VecDeque::new();
+        std::iter::from_fn(move || {
+            if read.is_empty() && !left.is_empty() {
+                match self.groups_ahead(left, cache) {
+                    Ok(groups) => {
+                        left = &left[groups.len()..];
+                        read.extend(groups);
+                    }
+                    Err(error) => {
+                        left = &[];
+                        return Some(Err(error));
+                    }
+                }
+            }
+            read.pop_front().map(Ok)
+        })
+    }
+
+    /// The groups of the first of `units`, and of those after it that one
+    /// read takes with it, or that `cache` holds as well.
+    fn groups_ahead(
+        &self,
+        units: &[Child],
+        cache: &crate::RecordCache,
+    ) -> Result<Vec<KeptGroups>, CorpusError> {
+        let root = alloy_primitives::B256::from(self.root);
+        let held = |unit: &Child| cache.groups(&root, unit.at.offset);
+        let cached = units.iter().map_while(held).collect::<Vec<_>>();
+        if !cached.is_empty() {
+            return Ok(cached);
+        }
+        let run = units
+            .windows(2)
+            .take_while(|pair| {
+                pair[0].at.offset + u64::from(pair[0].at.bytes) == pair[1].at.offset
+                    && held(&pair[1]).is_none()
+            })
+            .count()
+            + 1;
+        let units = &units[..run.min(units.len())];
+        let units = &units[..window_end(units, 0, WINDOW_BYTES)];
+        self.records(units, KEY_UNIT)?
+            .iter()
+            .zip(units)
+            .map(|(payload, unit)| self.keep_groups(unit.at, &self.decode(payload)?, cache))
+            .collect()
+    }
+
+    /// Parse the decoded key unit at `at` and keep its groups in `cache`.
+    fn keep_groups(
+        &self,
+        at: Location,
+        unit: &[u8],
+        cache: &crate::RecordCache,
+    ) -> Result<KeptGroups, CorpusError> {
+        let root = alloy_primitives::B256::from(self.root);
+        let mut groups = self.groups_of(unit)?;
         for (group, _) in &mut groups {
             group.preimages = Vec::new();
             group.changes.shrink_to_fit();

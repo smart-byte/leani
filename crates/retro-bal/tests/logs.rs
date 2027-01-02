@@ -377,6 +377,103 @@ async fn a_sparse_request_leaves_out_the_blocks_without_a_log_in_scope() {
     assert_eq!(next, to + 1, "the range's last block");
 }
 
+/// Eras without a log in scope are one chunk, which sends its first and last
+/// block and reads no other block's header.
+#[tokio::test]
+async fn a_sparse_request_takes_eras_without_a_log_in_scope_as_one() {
+    let directory = tempfile::tempdir().expect("directory");
+    let mut writer = LogsWriter::open(directory.path(), "mainnet", 1).expect("writer");
+    let last = 4 * BLOCKS_PER_ERA - 1;
+    let logged = 3 * BLOCKS_PER_ERA + 7;
+    for number in 0..=last {
+        let log = |address, index| Log {
+            address,
+            topics: vec![TRANSFER],
+            data: Vec::new(),
+            transaction_hash: Some(TransactionHash::new(word(number))),
+            transaction_index: 0,
+            log_index: index,
+        };
+        let mut logs = vec![log(TOKEN, 0)];
+        logs.extend((number == logged).then(|| log(POOL, 1)));
+        writer
+            .push(&LogBlock {
+                number,
+                hash: hash(number),
+                parent_hash: number.checked_sub(1).map_or(BlockHash::ZERO, hash),
+                timestamp: 1_700_000_000 + number,
+                state_root: BlockHash::ZERO,
+                logs,
+            })
+            .expect("push");
+    }
+    writer.flush().expect("flush");
+    let source =
+        LogsSource::open(SourceId::new("logs").expect("id"), directory.path(), 1).expect("source");
+    let scope = |topic| FilterScope {
+        addresses: vec![POOL],
+        topics: vec![TopicFilter {
+            position: 0,
+            alternatives: vec![topic],
+        }],
+        ..FilterScope::default()
+    };
+    let sparse = |from, to, topic| DataRequest {
+        sparse: true,
+        ..request(from, to, scope(topic))
+    };
+
+    let rare = sparse(5, last, TRANSFER);
+    let ranges = |plan: &leani_source_api::SourcePlan| {
+        let ranges = plan.chunks.iter().map(|chunk| chunk.range);
+        ranges
+            .map(|range| (range.start().0, range.end().0))
+            .collect::<Vec<_>>()
+    };
+    let end = 3 * BLOCKS_PER_ERA - 1;
+    assert_eq!(
+        ranges(&source.plan(&rare).await.expect("plan")),
+        [(5, end), (end + 1, last)]
+    );
+    assert_eq!(
+        ranges(&source.plan(&sparse(5, 5, SWAP)).await.expect("plan")),
+        [(5, 5)]
+    );
+    // A range past the first era ends inside a file.
+    let absent = frames(&source, &sparse(5, last - 3, SWAP)).await;
+    let numbers = |frames: &[BlockFrame]| {
+        let blocks = frames.iter().map(|frame| (frame.block, frame.unlisted));
+        blocks
+            .map(|(block, unlisted)| (block.number.0, unlisted))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(numbers(&absent), [(5, 0), (last - 3, last - 9)]);
+    assert_eq!(absent[1].block.hash, hash(last - 3));
+    assert_eq!(absent[1].block.parent_hash, hash(last - 4));
+    assert_eq!(frames(&source, &sparse(5, 5, SWAP)).await.len(), 1);
+
+    let budget = SourceBudget {
+        max_input_bytes: 64 << 20,
+        max_frame_bytes: 1 << 20,
+        max_frames: BLOCKS_PER_ERA,
+        max_buffered_frames: 16,
+        max_in_flight_requests: 1,
+        temporary_disk_bytes: 1,
+        max_resident_bytes: 64 << 20,
+    };
+    let mut sent = Vec::new();
+    for chunk in source.plan(&rare).await.expect("plan").chunks {
+        let stream = source.open(&chunk, budget, CancellationToken::new());
+        let stream = stream.await.expect("open");
+        sent.extend(stream.try_collect::<Vec<_>>().await.expect("frames"));
+    }
+    assert_eq!(
+        numbers(&sent),
+        [(5, 0), (end, end - 6), (end + 1, 0), (logged, 0), (last, 0)]
+    );
+    assert_eq!(logs_of(&sent).len(), 1);
+}
+
 /// A block's logs for [`a_query_ends_at_its_limits`]: one that fills a unit,
 /// so one key's take more units than a query reads at once, and in some
 /// blocks two small ones.
