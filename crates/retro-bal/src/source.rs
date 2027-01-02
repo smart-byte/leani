@@ -121,6 +121,10 @@ impl HistorySource for RetroBalSource {
         &self.descriptor
     }
 
+    fn leaves_blocks_out(&self) -> bool {
+        true
+    }
+
     async fn plan(&self, request: &DataRequest) -> Result<SourcePlan, SourceError> {
         if request.chain_id != self.descriptor.chain_id
             || !self.descriptor.capabilities.contains_all(request.required)

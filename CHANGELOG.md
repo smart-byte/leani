@@ -142,6 +142,9 @@ record, and documented RPC contracts.
 - A contract call of a processor that reads the hash of a block the chain
   state does not hold is tried again, as its other reads are. It failed as if
   the chain had no such block.
+- A backfill whose source leaves blocks out counts them as processed. When
+  another job or a live handoff takes some of its blocks meanwhile, it plans
+  the rest again, where it failed.
 - A store near `budgets.store.maximum_physical_bytes` empties its write-ahead
   log before it refuses live delivery, and gives its free pages back before it
   refuses a commit.

@@ -2069,6 +2069,7 @@ async fn a_sparse_request_sends_the_range_ends_and_the_blocks_that_change_its_sl
         .try_collect::<Vec<_>>()
         .await
         .expect("frames");
+    assert!(source.leaves_blocks_out());
     let sent = |frame: &BlockFrame| (frame.block.number.0, frame.skipped.clone());
     assert_eq!(
         frames.iter().map(sent).collect::<Vec<_>>(),

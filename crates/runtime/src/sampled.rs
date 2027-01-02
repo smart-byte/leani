@@ -165,6 +165,10 @@ impl HistorySource for SampledHeaders {
         self.inner.acquisition_metrics()
     }
 
+    fn leaves_blocks_out(&self) -> bool {
+        true
+    }
+
     /// The source's plan as one chunk: its frames are few, and each is a
     /// read of its own.
     async fn plan(&self, request: &DataRequest) -> Result<SourcePlan, SourceError> {

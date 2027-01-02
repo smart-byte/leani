@@ -6714,6 +6714,10 @@ impl leani_source_api::HistorySource for LiveLogs {
         &self.descriptor
     }
 
+    fn leaves_blocks_out(&self) -> bool {
+        self.current().leaves_blocks_out()
+    }
+
     async fn plan(
         &self,
         request: &leani_source_api::DataRequest,
@@ -16065,6 +16069,9 @@ markets = ["ETH/USDT"]
             )
         };
         let live = LiveLogs::from_logs_source(logs("matched", archive::tests::hash(9)));
+        assert!(leani_source_api::HistorySource::leaves_blocks_out(
+            live.as_ref()
+        ));
         let config: Config = toml::from_str(include_str!("../../../config/modes/full.toml"))
             .expect("uniswap config");
         let processor = ProcessorRegistry::standard()

@@ -1375,6 +1375,10 @@ impl HistorySource for LogsSource {
         &self.descriptor
     }
 
+    fn leaves_blocks_out(&self) -> bool {
+        true
+    }
+
     async fn matching_logs(
         &self,
         request: &DataRequest,

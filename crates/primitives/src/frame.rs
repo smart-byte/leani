@@ -314,10 +314,10 @@ pub struct BlockFrame {
     /// frames written before this field existed.
     #[serde(default)]
     pub skipped: Vec<BlockHash>,
-    /// How many blocks before the `skipped` ones the source sent no frame
-    /// for either and lists no hash of: coverage answers no hash inside
-    /// them. Only a sparse request's frames have any, and those are not
-    /// stored.
+    /// How many blocks right before this one the source sent no frame for
+    /// and lists no hash of: coverage answers no hash inside them. A frame
+    /// with any has no `skipped` ones. Only a sparse request's frames have
+    /// any, and those are not stored.
     #[serde(skip)]
     pub unlisted: u64,
 }
