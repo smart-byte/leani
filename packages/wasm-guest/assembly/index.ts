@@ -60,9 +60,10 @@ export abstract class Processor {
 
   /**
    * The contract calls `reduce` is likely to run on the chain's state after
-   * `block`, most likely first, so the node reads their state before the
-   * reduce: it warms up to 256. The node asks only a module that exports
-   * `leani_preload`, with `export * from "./leani/preload";`. It is a hint:
+   * `block`, most likely first, so the node runs them before the reduce: it
+   * warms up to 256. The node asks only an ordered module that exports
+   * `leani_preload`, with `export * from "./leani/preload";`: it runs the
+   * whole reduce of one that is not ordered ahead. It is a hint:
    * the node may skip it, `reduce` runs its calls either way, and a thrown
    * error skips the block's warming and fails nothing.
    */

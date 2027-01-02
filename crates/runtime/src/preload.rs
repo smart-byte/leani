@@ -1,6 +1,9 @@
 //! Bounded speculative reads between mapping and ordered reduction.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::{
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use leani_primitives::{Address, BlockFrame, BlockHash, BlockNumber};
 use leani_processor_api::{
@@ -10,6 +13,10 @@ use tokio::sync::Semaphore;
 
 use super::PRELOAD_READS;
 
+/// How long a frame may warm, once it has its slot. A processor may run
+/// its whole reduce here, and what a longer one read is held already when
+/// the reducer repeats it.
+const PRELOAD_WAIT: Duration = Duration::from_secs(60);
 const MAX_FRAME_READS: usize = 1024;
 // Most reads of calls run ahead are of state the chain already holds, and
 // a block that reads many pools takes thousands of them.
@@ -53,7 +60,8 @@ impl Budget {
             frame: Quota::new(reads),
         });
         let state = ReducedBlockChainState::new(state, frame.block.number);
-        processor.preload_chain_state(frame, &state).await;
+        let _ =
+            tokio::time::timeout(PRELOAD_WAIT, processor.preload_chain_state(frame, &state)).await;
     }
 }
 

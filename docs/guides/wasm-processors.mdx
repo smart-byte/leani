@@ -499,16 +499,17 @@ the ends of the ranges it reads and, at the head, every block. `attested()`
 makes the processor follow the head at attested blocks, whose state the
 node can prove past the archive's last block.
 
-To have the node read a block's state before its reduce, while it maps
-other blocks, name the calls `reduce` is likely to run: implement `Preload`
-and add `export_preload!` in Rust, or override `preload` and add
-`export * from "./leani/preload";` in TypeScript. It is a hint that changes
-no result, and it warms calls as they run without overrides. At a block
-the module names no calls for, the node runs the calls the last reduce
-made at its own block, unless the reduce before it made others: a module
-that asks the same contracts after every block needs no `preload`.
-The node keeps each answer for the reduce's same call after the same
-block, as `ChainCalls::preload` does for a native processor.
+In history the node runs many blocks' reduces at once, ahead of their turn,
+and applies what each wrote in block order: a reduce that waits for the
+archive does not hold up the blocks after it. The module does nothing for
+it. A reduce that reads the store, as only an `ordered()` module's may,
+waits for its turn instead, because it depends on the blocks before it. To
+run such a module's calls ahead, name the ones `reduce` is likely to make:
+implement `Preload` and add `export_preload!` in Rust, or override
+`preload` and add `export * from "./leani/preload";` in TypeScript. It is a
+hint that changes no result, for calls without overrides. The node keeps
+each answer for the reduce's same call after the same block, as
+`ChainCalls::preload` does for a native processor.
 `examples/wasm-processors/chain-calls` publishes a token's total supply and
 holders' balances after every sampled block, in both languages.
 

@@ -211,7 +211,7 @@ room for the calls it runs ahead and for wide sets of keys discovered
 during execution.
 
 The pipeline runs up to 32 preloads at once across jobs, two for each
-mapper task. A frame's preload has a five-second deadline. Its reads can
+mapper task. A frame's preload has a deadline of a minute. Its reads can
 finish while the writer commits an earlier batch. Dropping the stream
 cancels outstanding preloads.
 

@@ -72,7 +72,6 @@ const PRELOAD_LOOKAHEAD: usize = 4;
 // A warming frame mostly waits for reads.
 const PRELOAD_FRAMES_PER_MAP_TASK: usize = 2;
 const PRELOAD_READS: usize = 32;
-const PRELOAD_WAIT: Duration = Duration::from_secs(5);
 /// How long a backfill tries a batch again whose reducers' input stays
 /// unavailable before the job fails.
 const UNAVAILABLE_INPUT_BACKFILL_WAIT: Duration = Duration::from_mins(2);
@@ -3189,7 +3188,7 @@ impl HistoricalRuntime {
                         let warm = shared.warm(processor.as_ref(), &chain, material.frame());
                         tokio::select! {
                             () = cancel.cancelled() => return Err(RuntimeError::Cancelled),
-                            _ = tokio::time::timeout(PRELOAD_WAIT, warm) => {}
+                            () = warm => {}
                         }
                     }
                     item

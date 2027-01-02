@@ -139,9 +139,10 @@ impl From<postcard::Error> for Error {
     }
 }
 
-/// A processor that names the contract calls its `reduce` is likely to run
-/// after a block, so the node reads their state before the reduce and
-/// while it maps other blocks. Export it with [`export_preload`].
+/// An ordered processor that names the contract calls its `reduce` is likely
+/// to run after a block, so the node runs them before the reduce and while
+/// it maps other blocks. A processor that is not ordered needs none: the
+/// node runs its whole reduce ahead. Export it with [`export_preload`].
 pub trait Preload: Processor {
     /// The calls `reduce` is likely to run on the chain's state after
     /// `block`, most likely first: the node warms up to 256. It is a hint:

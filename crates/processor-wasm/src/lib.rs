@@ -22,6 +22,7 @@ mod host;
 pub mod scaffold;
 
 use std::{
+    collections::HashMap,
     fmt,
     sync::{Arc, Mutex, OnceLock, PoisonError},
 };
@@ -46,9 +47,9 @@ use serde::{Deserialize, Serialize};
 /// The processor kind every Wasm instance is configured as.
 pub const PROCESSOR_ID: &str = "wasm";
 
-/// Blocks above the first mapped one whose frames a backfill maps before
-/// it has reduced the first: no more than it warms ahead of the reducer.
-const FIRST_JOB_FRAMES: u64 = 128;
+/// Bytes of reduces run ahead that wait for the reducer, before dropping
+/// them all: those of a job that stopped would stay for good.
+const AHEAD_BYTES: usize = 64 << 20;
 
 /// An example module the node ships, for playgrounds, docs, and first runs.
 #[derive(Clone, Copy, Debug)]
@@ -158,7 +159,9 @@ impl Default for WasmLimits {
 /// instance.
 #[derive(Clone)]
 pub struct WasmModule {
-    module: wasmi::Module,
+    bytes: Arc<[u8]>,
+    /// The module on each engine it has started on.
+    compiled: Arc<[OnceLock<wasmi::Module>; host::ENGINES]>,
     hash: BlockHash,
     chain_state: bool,
     calls: bool,
@@ -189,14 +192,18 @@ impl WasmModule {
                 limits.module_bytes
             )));
         }
-        let module = wasmi::Module::new(&host::ENGINE, bytes)
+        let module = wasmi::Module::new(host::engine_at(0), bytes)
             .map_err(|error| module_error(format!("invalid Wasm module: {error}")))?;
         host::check_interface(&module).map_err(module_error)?;
         Ok(Self {
             chain_state: host::reads_chain_state(&module),
             calls: host::runs_calls(&module),
             preloads: host::preloads(&module),
-            module,
+            compiled: Arc::new(std::array::from_fn(|slot| {
+                let first = (slot == 0).then(|| module.clone());
+                first.map_or_else(OnceLock::new, OnceLock::from)
+            })),
+            bytes: bytes.into(),
             hash: BlockHash::new(*blake3::hash(bytes).as_bytes()),
         })
     }
@@ -206,6 +213,16 @@ impl WasmModule {
     #[must_use]
     pub const fn reads_chain_state(&self) -> bool {
         self.chain_state
+    }
+
+    /// The module on the engine `slot` names, compiled when it first starts
+    /// there.
+    fn on_engine(&self, slot: usize) -> Result<&wasmi::Module, wasmi::Error> {
+        if let Some(module) = self.compiled[slot].get() {
+            return Ok(module);
+        }
+        let module = wasmi::Module::new(host::engine_at(slot), &self.bytes)?;
+        Ok(self.compiled[slot].get_or_init(|| module))
     }
 
     /// The BLAKE3 hash of the module bytes.
@@ -243,16 +260,34 @@ struct Inner {
     /// What the module's calls read when they last ran, kept for the
     /// instance's life and made at its first block, which names the chain.
     calls: OnceLock<ChainCalls>,
-    /// The calls the last reduce ran at its own block, and whether the
-    /// reduce before it, if any, ran the same: at a block the module names
-    /// no calls to preload for, it is then expected to run them again.
-    /// `None` before the first reduce.
-    expected: Mutex<Option<(Arc<[Call]>, bool)>>,
-    /// The first block a preload saw, and whether a block was reduced: the
-    /// frames just above the first are taken for its job's and wait for
-    /// that reduce, which tells what they are expected to call.
-    first: OnceLock<BlockNumber>,
-    reduced: tokio::sync::watch::Sender<bool>,
+    ahead: Mutex<Ahead>,
+}
+
+/// What reduces run ahead of the reducer did, by block, each with the
+/// delta it ran on.
+#[derive(Debug, Default)]
+struct Ahead {
+    reduced: HashMap<BlockHash, (EncodedDelta, host::Reduced)>,
+    bytes: usize,
+}
+
+impl Ahead {
+    fn keep(&mut self, delta: EncodedDelta, reduced: host::Reduced) {
+        let bytes = delta.payload.len() + reduced.bytes();
+        if self.bytes + bytes > AHEAD_BYTES {
+            *self = Self::default();
+        }
+        self.bytes += bytes;
+        if let Some((delta, reduced)) = self.reduced.insert(delta.block.hash, (delta, reduced)) {
+            self.bytes -= delta.payload.len() + reduced.bytes();
+        }
+    }
+
+    fn take(&mut self, delta: &EncodedDelta) -> Option<host::Reduced> {
+        let (ran_on, reduced) = self.reduced.remove(&delta.block.hash)?;
+        self.bytes -= ran_on.payload.len() + reduced.bytes();
+        (ran_on == *delta).then_some(reduced)
+    }
 }
 
 impl WasmProcessor {
@@ -338,9 +373,7 @@ impl WasmProcessor {
                 projection,
                 limits,
                 calls: OnceLock::new(),
-                expected: Mutex::default(),
-                first: OnceLock::new(),
-                reduced: tokio::sync::watch::Sender::new(false),
+                ahead: Mutex::default(),
             }),
         })
     }
@@ -380,6 +413,58 @@ impl WasmProcessor {
         }
     }
 
+    fn ahead(&self) -> std::sync::MutexGuard<'_, Ahead> {
+        self.inner
+            .ahead
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Run the module's reduce of `delta`.
+    async fn run(
+        &self,
+        delta: &EncodedDelta,
+        on: host::On<'_>,
+    ) -> Result<host::Reduced, ProcessorError> {
+        let descriptor = &self.inner.descriptor;
+        let (payload, calls) = if self.inner.module.calls {
+            let (payload, rlp): (Vec<u8>, Option<Vec<u8>>) =
+                postcard::from_bytes(&delta.payload)
+                    .map_err(|error| ProcessorError::DeltaPayload(error.to_string()))?;
+            let calls = host::Calls {
+                engine: self.engine(delta.chain_id.0)?.clone(),
+                block: delta.block,
+                header: rlp.map(header_of),
+                header_required: self.inner.projection.requires_header(),
+            };
+            (payload, Some(calls))
+        } else {
+            (delta.payload.clone(), None)
+        };
+        let input = postcard::to_allocvec(&ReduceInput {
+            params: self.inner.params.clone(),
+            block: BlockRef {
+                chain_id: delta.chain_id.0,
+                number: delta.block.number.0,
+                hash: delta.block.hash.0,
+                parent_hash: delta.block.parent_hash.0,
+                timestamp: delta.block.timestamp,
+            },
+            delta: payload,
+        })
+        .map_err(|error| ProcessorError::DeltaPayload(error.to_string()))?;
+        host::reduce(
+            &self.inner.module,
+            &input,
+            &self.inner.limits,
+            descriptor.mode == ReductionMode::OrderedState,
+            descriptor.instance.as_str(),
+            calls,
+            on,
+        )
+        .await
+    }
+
     /// The instance's call engine, made at its first block of `chain_id`.
     fn engine(&self, chain_id: u64) -> Result<&ChainCalls, ProcessorError> {
         if let Some(engine) = self.inner.calls.get() {
@@ -406,37 +491,22 @@ impl Processor for WasmProcessor {
 
     async fn preload_chain_state(&self, frame: &BlockFrame, state: &dyn ChainState) {
         let inner = &self.inner;
-        if !inner.module.calls {
+        // Whatever fails here, the reducer's own run reads on demand.
+        if inner.module.preloads && inner.descriptor.mode == ReductionMode::OrderedState {
+            if let Ok(engine) = self.engine(frame.chain_id.0) {
+                let named = self.named(frame).await;
+                engine.preload_batch(state, frame, &named).await;
+            }
             return;
         }
-        // A hint: whatever fails here, the reduce reads on demand.
-        let Ok(engine) = self.engine(frame.chain_id.0) else {
+        // One reduce may read more than the calls of a frame.
+        state.hint_preload_reads(usize::MAX);
+        let Ok(delta) = self.map(frame).await else {
             return;
         };
-        let first = inner.first.get_or_init(|| frame.block.number).0;
-        let named = if inner.module.preloads {
-            self.named(frame).await
-        } else {
-            Vec::new()
-        };
-        if !named.is_empty() {
-            engine.preload_batch(state, frame, &named).await;
-            return;
-        }
-        // A frame of another job, far from the first, would wait for a
-        // reduce that tells nothing about it.
-        let above = frame.block.number.0.checked_sub(first);
-        if above.is_some_and(|above| (1..=FIRST_JOB_FRAMES).contains(&above)) {
-            let _ = inner.reduced.subscribe().wait_for(|reduced| *reduced).await;
-        }
-        let expected = inner
-            .expected
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .and_then(|(calls, repeated)| repeated.then(|| calls.clone()));
-        if let Some(calls) = expected {
-            engine.preload_batch(state, frame, &calls).await;
+        let on = host::On::Chain { state, read: false };
+        if let Ok(reduced) = self.run(&delta, on).await {
+            self.ahead().keep(delta, reduced);
         }
     }
 
@@ -500,53 +570,22 @@ impl Processor for WasmProcessor {
         {
             return Err(ProcessorError::CursorMismatch);
         }
-        let (payload, calls) = if self.inner.module.calls {
-            let (payload, rlp): (Vec<u8>, Option<Vec<u8>>) =
-                postcard::from_bytes(&delta.payload)
-                    .map_err(|error| ProcessorError::DeltaPayload(error.to_string()))?;
-            let calls = host::Calls {
-                engine: self.engine(delta.chain_id.0)?.clone(),
-                block: delta.block,
-                header: rlp.map(header_of),
-                header_required: self.inner.projection.requires_header(),
-                made: Vec::new(),
-            };
-            (payload, Some(calls))
+        let ahead = self.ahead().take(delta);
+        let reduced = if let Some(reduced) = ahead {
+            // It read the chain by block number. The store checks that the
+            // chain holds this block when a reduce asked for its state, for
+            // which it may wait on a header of its own.
+            if reduced.read_ahead {
+                let _ = transaction.chain_state();
+            }
+            reduced
         } else {
-            (delta.payload.clone(), None)
+            self.run(delta, host::On::Store(&mut *transaction)).await?
         };
-        let input = postcard::to_allocvec(&ReduceInput {
-            params: self.inner.params.clone(),
-            block: BlockRef {
-                chain_id: delta.chain_id.0,
-                number: delta.block.number.0,
-                hash: delta.block.hash.0,
-                parent_hash: delta.block.parent_hash.0,
-                timestamp: delta.block.timestamp,
-            },
-            delta: payload,
-        })
-        .map_err(|error| ProcessorError::DeltaPayload(error.to_string()))?;
-        let (changes, made) = host::reduce(
-            &self.inner.module,
-            &input,
-            &self.inner.limits,
-            descriptor.mode == ReductionMode::OrderedState,
-            descriptor.instance.as_str(),
-            calls,
-            transaction,
-        )
-        .await?;
-        if self.inner.module.calls {
-            let mut expected = self
-                .inner
-                .expected
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let repeated = expected.as_ref().is_none_or(|(last, _)| **last == *made);
-            *expected = Some((Arc::from(made.as_slice()), repeated));
-            self.inner.reduced.send_replace(true);
-        }
+        let host::Reduced {
+            writes, changes, ..
+        } = reduced;
+        host::apply(writes, transaction).await?;
         for change in &changes {
             transaction.emit(change.clone()).await?;
         }

@@ -1745,8 +1745,8 @@ async fn a_module_names_the_calls_to_warm_before_its_reduce() {
   (func (export "leani_map") (param i32 i32) (result i32) {map})
   {preload}
   (func (export "leani_reduce") (param i32 i32) (result i32) (i32.const 0)))"#,
-            manifest = BLOCK_LOCAL.replace('"', "\\\""),
-            length = BLOCK_LOCAL.len(),
+            manifest = ORDERED.replace('"', "\\\""),
+            length = ORDERED.len(),
             map = OUTPUT_NOTHING,
         ))
         .expect("wat");
@@ -1798,38 +1798,71 @@ async fn a_module_names_the_calls_to_warm_before_its_reduce() {
     );
 }
 
-/// A module that names no calls to warm has the calls its last reduce ran
-/// at its own block run ahead of the next. The frames mapped just above
-/// the first wait for the first reduce; the first, whose reduce it is, and
-/// a frame far from it do not.
+/// A mapped frame's whole reduce runs ahead of the reducer, on the chain's
+/// state alone, and the reducer applies what it did once, on the delta it
+/// ran on. What it did for a block the chain does not hold is refused, as
+/// the reducer's own run is.
 #[tokio::test]
-async fn the_calls_of_the_last_reduce_run_ahead_of_the_next() {
-    let block = call_frame();
-    let calls = call_processor(&calls_at(CALL_BLOCK, &[RETURNS]), 1, WasmLimits::default());
-    let directory = tempfile::tempdir().expect("directory");
-    let store = call_store(&directory).await;
-    let warmed = || async {
-        let chain = CallChain::default();
-        calls.preload_chain_state(&block, &chain).await;
-        chain.0.blocks_read().len()
+async fn a_reduce_run_ahead_is_applied_when_its_block_comes() {
+    use leani_processor_api::ChainState as _;
+
+    let mut block = frame(5, BlockHash::ZERO, Vec::new());
+    block.finality = Finality::Finalized;
+    let read = "(call $read (i32.const 1) (i64.const 5) (i32.const 400001)) (i32.const 0)";
+    let ahead_of = |held: [u8; 32]| {
+        let mut chain = Chain::default();
+        chain.0.storage.insert((Address::new(TOKEN), word(3)), held);
+        chain
     };
-    assert_eq!(warmed().await, 0, "no reduce to go by");
-    let at = |number| {
-        let mut frame = block.clone();
-        frame.block.number.0 = number;
-        frame
+    let read_at = |processor: WasmProcessor, block: BlockFrame| async move {
+        let directory = tempfile::tempdir().expect("directory");
+        let store = chain_store(&directory).await;
+        apply(&store, &processor, &block).await.expect("apply");
+        let changes = store
+            .changes(processor.descriptor(), ChainId(1), 0, 10)
+            .await
+            .expect("changes");
+        changes[0].change.key.clone()
     };
-    let chain = CallChain::default();
-    calls
-        .preload_chain_state(&at(CALL_BLOCK + 1_000), &chain)
+    // The store's chain holds 42 in the slot, so 43 can only come from the
+    // run ahead of it.
+    let mut held = block.clone();
+    held.block.hash = ahead_of(word(43))
+        .block_hash(BlockNumber(5))
+        .await
+        .expect("hash")
+        .expect("held");
+    let processor = chain_processor(read, WasmLimits::default());
+    processor
+        .preload_chain_state(&held, &ahead_of(word(43)))
         .await;
-    let next = at(CALL_BLOCK + 1);
-    let mut waiting = std::pin::pin!(calls.preload_chain_state(&next, &chain));
-    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    assert!(waiting.as_mut().poll(&mut context).is_pending());
-    apply(&store, &calls, &block).await.expect("apply");
-    waiting.await;
-    assert!(warmed().await > 0);
+    assert_eq!(read_at(processor.clone(), held.clone()).await, word(43));
+    assert_eq!(read_at(processor.clone(), held.clone()).await, word(42));
+    let mut other = held.clone();
+    other.block.hash = BlockHash::new([9; 32]);
+    processor
+        .preload_chain_state(&other, &ahead_of(word(43)))
+        .await;
+    let directory = tempfile::tempdir().expect("directory");
+    let fork = apply(&chain_store(&directory).await, &processor, &other).await;
+    let fork = fork.expect_err("the chain holds another block");
+    assert!(fork.contains("canonical overlap conflict"), "{fork}");
+    // A reduce that read nothing of the chain is not checked against it: the
+    // check reads a header, which history without most blocks has not read.
+    let unread = chain_processor("(i32.const 0)", WasmLimits::default());
+    unread
+        .preload_chain_state(&other, &ahead_of(word(43)))
+        .await;
+    let directory = tempfile::tempdir().expect("directory");
+    apply(&chain_store(&directory).await, &unread, &other)
+        .await
+        .expect("apply");
+    let mut later = held.clone();
+    processor
+        .preload_chain_state(&held, &ahead_of(word(43)))
+        .await;
+    later.block.timestamp += 1;
+    assert_eq!(read_at(processor, later).await, word(42));
 }
 
 /// A chain state read fails its block's reduce where a native reducer's

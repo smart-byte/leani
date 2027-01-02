@@ -102,6 +102,7 @@ record, and documented RPC contracts.
   one request, where it made one for every 256 blocks, each waiting for the
   one before it. Neighbouring units of changes come with one request of up to
   4 MiB, where each took its own.
+- Threads that run Wasm modules no longer wait for each other to start one.
 - A backfill whose processor runs contract calls runs them ahead of the
   reducer, for up to 128 mapped blocks of a job and 32 at once, on a remote
   archive and on a local one. `ChainCalls::preload` and `preload_batch`
