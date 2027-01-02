@@ -38,6 +38,10 @@ record, and documented RPC contracts.
   what is proven.
 - `state_proof_unavailable` errors say `"retryable": true` where peers or proof
   endpoints may prove the state a moment later.
+- The light client verifies finality sooner on a first start, and no longer
+  fails there when its first peers are full. It stops looking for consensus
+  peers once it knows 48 to dial, dials them in random order where every node
+  began with the same ones, and replaces each that refuses or leaves.
 
 ### Fixed
 
