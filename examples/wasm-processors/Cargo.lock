@@ -42,6 +42,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "chain-changes"
+version = "0.1.0"
+dependencies = [
+ "leani-wasm-guest",
+ "serde",
+]
+
+[[package]]
 name = "chain-reads"
 version = "0.1.0"
 dependencies = [

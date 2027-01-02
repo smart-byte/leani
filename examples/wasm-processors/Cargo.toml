@@ -7,6 +7,7 @@ members = [
   "abi-probe",
   "block-gas",
   "chain-calls",
+  "chain-changes",
   "chain-reads",
   "erc20-transfers",
   "event-decoder",

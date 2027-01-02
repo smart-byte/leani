@@ -438,6 +438,68 @@ pub enum CallOutcome {
     Failed(String),
 }
 
+/// Which changes of an account the `leani.changes` import lists.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum ChangeScope {
+    /// The account's balance, nonce and code, and every slot of its
+    /// storage.
+    Account,
+    /// One slot of the account's storage.
+    Slot(Hash),
+    /// The account's balance, nonce and code, and the slots of other
+    /// contracts the archive attributes to it, such as its balance in a
+    /// token.
+    Owned,
+}
+
+/// What the `leani.changes` import takes, postcard encoded: the changes
+/// of `address` within `scope` in blocks `from..=to`, at most `limit`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ChangesRequest {
+    pub address: Address,
+    pub scope: ChangeScope,
+    pub from: u64,
+    pub to: u64,
+    pub limit: u32,
+}
+
+/// One change of an account's state.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct StateChange {
+    pub block: u64,
+    /// Where in the block, as EIP-7928 counts: 0 before the first
+    /// transaction, then each transaction's index plus one, and one more
+    /// for what follows the last.
+    pub index: u64,
+    pub changed: Changed,
+}
+
+/// What a [`StateChange`] changed, with the value it left.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum Changed {
+    /// Big-endian wei.
+    Balance(Word),
+    Nonce(u64),
+    Code(Vec<u8>),
+    /// A slot of `contract`'s storage, big-endian.
+    Storage {
+        contract: Address,
+        slot: Hash,
+        value: Word,
+    },
+}
+
+/// What the `leani.changes` import answers, postcard encoded.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct StateChanges {
+    /// In block order, and in a block by [`StateChange::index`]: whole
+    /// blocks only.
+    pub changes: Vec<StateChange>,
+    /// The first block whose changes the limit left out, to ask on from;
+    /// `None` when the answer holds every change of the range.
+    pub next: Option<u64>,
+}
+
 /// The material to keep. An empty list matches everything.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

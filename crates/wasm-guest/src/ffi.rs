@@ -31,11 +31,12 @@
 //! | `emit` | `(kind, kind_len, key, key_len, delete, payload, payload_len)` | publish a change |
 //! | `chain` | `(read, block: i64, address, slot) -> i32` | length of what a [`ChainRead`] reads of the chain's state after `block`, or -1 for a block hash the state does not hold; `address` is 20 bytes, `slot` 32 |
 //! | `call` | `(request, request_len) -> i32` | length of a postcard `Vec<CallOutcome>`, one per call of the postcard [`CallRequest`](crate::CallRequest) |
+//! | `changes` | `(request, request_len) -> i32` | length of the postcard [`StateChanges`](crate::StateChanges) the postcard [`ChangesRequest`](crate::ChangesRequest) lists |
 //!
 //! State imports are available only in `leani_reduce`, and reads of the
 //! processor's own state only in ordered reduction. A module that imports
-//! `chain` or `call` declares that it reads chain state, which a node
-//! without an archive refuses to load.
+//! `chain`, `call` or `changes` declares that it reads chain state, which a
+//! node without an archive refuses to load.
 
 use crate::{
     Address, ChainRead, Error, Hash, MapInput, Preload, Processor, ReduceInput, Store, Word,
@@ -100,6 +101,9 @@ unsafe extern "C" {
     /// Returns the length of the encoded outcomes.
     #[link_name = "call"]
     fn host_call(request: *const u8, request_len: usize) -> i32;
+    /// Returns the length of the encoded changes.
+    #[link_name = "changes"]
+    fn host_changes(request: *const u8, request_len: usize) -> i32;
 }
 
 // Wasm32 pointers are 32 bits wide.
@@ -263,6 +267,11 @@ pub(crate) fn chain(
 pub(crate) fn call(request: &[u8]) -> Vec<u8> {
     // SAFETY: as `read`.
     take(unsafe { host_call(request.as_ptr(), request.len()) })
+}
+
+pub(crate) fn changes(request: &[u8]) -> Vec<u8> {
+    // SAFETY: as `read`.
+    take(unsafe { host_changes(request.as_ptr(), request.len()) })
 }
 
 pub(crate) fn keccak256(bytes: &[u8]) -> Hash {

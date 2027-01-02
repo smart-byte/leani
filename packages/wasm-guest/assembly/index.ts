@@ -26,14 +26,14 @@
 // instantiates it afresh for every call, so `map` is a pure function of the
 // parameters and the block. A thrown error fails the call with its message.
 
-import { Block, BlockRef, CallOutcome, ChainCall, Manifest } from "./abi";
+import { Block, BlockRef, CallOutcome, ChainCall, ChangeScope, Manifest, StateChanges } from "./abi";
 import { text, utf8 } from "./bytes";
 import * as ffi from "./ffi";
 import { Json, Jsonable } from "./json";
 import { Reader, Writer } from "./postcard";
 import { U256 } from "./u256";
 
-export { ABI_VERSION, Block, BlockRef, CallKind, CallOutcome, Capability, ChainCall, Header, Log, Manifest, Receipt, Some, Transaction, Withdrawal, endsPeriod } from "./abi";
+export { ABI_VERSION, Block, BlockRef, CallKind, CallOutcome, Capability, ChainCall, ChangeKind, ChangeScope, Header, Log, Manifest, Receipt, Some, StateChange, StateChanges, Transaction, Withdrawal, endsPeriod } from "./abi";
 export { bigEndian32, bigEndian64, concat, equal, hex, indexOf, parseHex, text, utf8 } from "./bytes";
 export { Json, JsonKind, Jsonable } from "./json";
 export { Reader, Writer } from "./postcard";
@@ -243,6 +243,26 @@ export class Store {
     const outcomes = new Array<CallOutcome>(count);
     for (let index = 0; index < count; index++) outcomes[index] = CallOutcome.read(answer);
     return outcomes;
+  }
+
+  /**
+   * The changes of `address` within `scope` in blocks `from..=to`, oldest
+   * first, on a node with an archive: the blocks an account or a slot
+   * changed in and what each change left, without reading the blocks
+   * between. `to` is the block being reduced or an earlier one. The answer
+   * holds whole blocks and at most `limit` changes, or fewer where the node
+   * bounds an answer: when its `next` names a block, ask on from it. A
+   * range past the archive's history of changes is tried again once a
+   * release holds it; one that starts before it, or a block that alone
+   * holds more than `limit` of the changes, fails the block.
+   */
+  chainChanges(address: Uint8Array, scope: ChangeScope, from: u64, to: u64, limit: u32): StateChanges {
+    if (address.length != 20) throw new Error(`an address is 20 bytes, not ${address.length}`);
+    const request = new Writer();
+    request.raw(address);
+    scope.write(request);
+    request.uint(from).uint(to).uint(limit);
+    return StateChanges.read(new Reader(ffi.changes(request.finish())));
   }
 }
 

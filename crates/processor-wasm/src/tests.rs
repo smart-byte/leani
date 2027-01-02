@@ -887,6 +887,44 @@ impl leani_processor_api::ChainState for CallChain {
         }
         Ok((number.0 == CALL_BLOCK - 1).then_some(CALL_TIMESTAMP - 12))
     }
+
+    /// Every block of the range changes the account once: its balance to
+    /// the block's number, the slot asked for to it, or of what it owns its
+    /// nonce in even blocks and its code in odd ones. An answer holds two
+    /// blocks at most.
+    async fn changes(
+        &self,
+        address: Address,
+        scope: leani_processor_api::ChangeScope,
+        blocks: leani_primitives::BlockRange,
+        limit: usize,
+    ) -> Result<leani_processor_api::StateChanges, ProcessorError> {
+        use leani_processor_api::{ChangeScope, Changed, StateChange, StateChanges};
+
+        let value = |block: u64| word(block);
+        let mut numbers = blocks.start().0..=blocks.end().0;
+        Ok(StateChanges {
+            changes: numbers
+                .by_ref()
+                .take(limit.min(2))
+                .map(|block| StateChange {
+                    block: BlockNumber(block),
+                    index: 1,
+                    changed: match scope {
+                        ChangeScope::Slot(slot) => Changed::Storage {
+                            contract: address,
+                            slot,
+                            value: value(block),
+                        },
+                        ChangeScope::Account => Changed::Balance(value(block)),
+                        ChangeScope::Owned if block % 2 == 0 => Changed::Nonce(block),
+                        ChangeScope::Owned => Changed::Code(vec![0xfe]),
+                    },
+                })
+                .collect(),
+            next: numbers.next().map(BlockNumber),
+        })
+    }
 }
 
 async fn call_store(directory: &tempfile::TempDir) -> SqliteStore {
@@ -960,15 +998,16 @@ fn call_processor(
     times: usize,
     limits: WasmLimits,
 ) -> WasmProcessor {
-    asking_processor(BLOCK_LOCAL, request, times, limits)
+    asking_processor(BLOCK_LOCAL, "call", request, times, limits)
 }
 
-/// A hand-written module of `manifest` whose `reduce` asks the host `times`
-/// times to run `request` and publishes the last answer as the key of a
-/// change of kind `o`.
+/// A hand-written module of `manifest` whose `reduce` hands `request` to
+/// the host's `import` `times` times and publishes the last answer as the
+/// key of a change of kind `o`.
 fn asking_processor(
     manifest: &str,
-    request: &leani_wasm_guest::CallRequest,
+    import: &str,
+    request: &impl serde::Serialize,
     times: usize,
     limits: WasmLimits,
 ) -> WasmProcessor {
@@ -987,7 +1026,7 @@ fn asking_processor(
   (import "leani" "output" (func $output (param i32 i32)))
   (import "leani" "take_value" (func $take_value (param i32)))
   (import "leani" "emit" (func $emit (param i32 i32 i32 i32 i32 i32 i32)))
-  (import "leani" "call" (func $call (param i32 i32) (result i32)))
+  (import "leani" "{import}" (func $call (param i32 i32) (result i32)))
   (memory (export "memory") 32)
   (data (i32.const 0) "{manifest}")
   (data (i32.const 131072) "0")
@@ -1093,6 +1132,7 @@ async fn a_call_reads_header_fields_by_the_manifest_not_the_source() {
     bare.header = Material::Missing(MissingReason::NotRequested);
     let logs_only = asking_processor(
         &BLOCK_LOCAL.replace("header", "logs"),
+        "call",
         &calls_at(CALL_BLOCK, &[BASE_FEE]),
         1,
         WasmLimits::default(),
@@ -1198,6 +1238,140 @@ async fn a_call_below_the_reduced_block_runs_at_that_blocks_time() {
     assert!(
         above.contains("is above the block being reduced"),
         "{above}"
+    );
+}
+
+/// What a hand-written module's reduce of `CALL_BLOCK` gets when it asks
+/// `times` times for the changes of an account within `scope` in blocks
+/// `from..=to`.
+async fn listed(
+    scope: leani_wasm_guest::ChangeScope,
+    (from, to): (u64, u64),
+    limit: u32,
+    times: usize,
+    limits: WasmLimits,
+) -> Result<leani_wasm_guest::StateChanges, String> {
+    let request = leani_wasm_guest::ChangesRequest {
+        address: RETURNS,
+        scope,
+        from,
+        to,
+        limit,
+    };
+    let processor = asking_processor(BLOCK_LOCAL, "changes", &request, times, limits);
+    assert!(processor.reads_chain_state());
+    let directory = tempfile::tempdir().expect("directory");
+    let store = call_store(&directory).await;
+    apply(&store, &processor, &call_frame()).await?;
+    let changes = store
+        .changes(processor.descriptor(), ChainId(1), 0, 1_000)
+        .await
+        .expect("changes");
+    Ok(postcard::from_bytes(&changes[0].change.key).expect("answer"))
+}
+
+/// A module that imports the change read lists an account's changes over
+/// a range of blocks up to the one being reduced, as a native reducer's
+/// `ChainState::changes` does: whole blocks within its limit, with the
+/// block to ask on from.
+#[tokio::test]
+async fn a_module_lists_an_accounts_changes() {
+    use leani_wasm_guest::{ChangeScope, Changed, StateChange, StateChanges};
+
+    let limits = WasmLimits::default;
+    let limited = listed(
+        ChangeScope::Account,
+        (CALL_BLOCK - 3, CALL_BLOCK),
+        2,
+        1,
+        limits(),
+    )
+    .await
+    .expect("limited");
+    assert_eq!(
+        limited,
+        StateChanges {
+            changes: [CALL_BLOCK - 3, CALL_BLOCK - 2]
+                .map(|block| StateChange {
+                    block,
+                    index: 1,
+                    changed: Changed::Balance(word(block)),
+                })
+                .to_vec(),
+            next: Some(CALL_BLOCK - 1),
+        }
+    );
+    let slot = listed(
+        ChangeScope::Slot([7; 32]),
+        (CALL_BLOCK, CALL_BLOCK),
+        9,
+        1,
+        limits(),
+    )
+    .await
+    .expect("a slot");
+    assert_eq!(
+        slot,
+        StateChanges {
+            changes: vec![StateChange {
+                block: CALL_BLOCK,
+                index: 1,
+                changed: Changed::Storage {
+                    contract: RETURNS,
+                    slot: [7; 32],
+                    value: word(CALL_BLOCK),
+                },
+            }],
+            next: None,
+        }
+    );
+    let owned = listed(
+        ChangeScope::Owned,
+        (CALL_BLOCK - 1, CALL_BLOCK),
+        9,
+        1,
+        limits(),
+    )
+    .await
+    .expect("what it owns");
+    assert_eq!(
+        owned
+            .changes
+            .into_iter()
+            .map(|change| change.changed)
+            .collect::<Vec<_>>(),
+        [Changed::Nonce(CALL_BLOCK - 1), Changed::Code(vec![0xfe])]
+    );
+}
+
+/// A change read counts as a chain state read, and fails the reduce for
+/// a range that ends above the block being reduced or runs backwards.
+#[tokio::test]
+async fn a_change_read_is_bounded_to_the_reduced_block_and_the_read_limit() {
+    use leani_wasm_guest::ChangeScope::Account;
+
+    let limits = WasmLimits::default;
+    let above = listed(Account, (CALL_BLOCK, CALL_BLOCK + 1), 9, 1, limits())
+        .await
+        .expect_err("above");
+    assert!(
+        above.contains("is above the block being reduced"),
+        "{above}"
+    );
+    let backwards = listed(Account, (CALL_BLOCK, CALL_BLOCK - 1), 9, 1, limits())
+        .await
+        .expect_err("backwards");
+    assert!(backwards.contains("are no range"), "{backwards}");
+    let bounded = WasmLimits {
+        chain_reads: 1,
+        ..WasmLimits::default()
+    };
+    let many = listed(Account, (CALL_BLOCK, CALL_BLOCK), 9, 2, bounded)
+        .await
+        .expect_err("two reads");
+    assert!(
+        many.contains("a block may make at most 1 chain state reads"),
+        "{many}"
     );
 }
 
@@ -2251,6 +2425,62 @@ async fn the_chain_reads_example_reads_chain_state_in_both_languages() {
             apply(&store, &processor, block).await.expect("apply");
         }
         assert_eq!(changes(&store, &processor).await, expected);
+    }
+}
+
+/// The changes example publishes, in Rust and in TypeScript, each change
+/// the chain's state lists for an account or a slot in a period, asking
+/// on where an answer leaves blocks out, and nothing for a block between
+/// two periods' ends.
+#[tokio::test]
+#[ignore = "builds with cargo, the wasm32-unknown-unknown target, Node.js and the compiler the SDK pins"]
+async fn the_chain_changes_example_lists_changes_in_both_languages() {
+    let hex = |bytes: &[u8]| format!("0x{}", alloy_primitives::hex::encode(bytes));
+    let finalized = |number: u64| {
+        let mut block = frame(number, BlockHash::ZERO, Vec::new());
+        block.finality = Finality::Finalized;
+        block
+    };
+    // The state answers two blocks at once: three requests for six blocks.
+    let (between, end) = (finalized(22), finalized(23));
+    let listed = |kind: &str, slot: Value| -> Vec<(u64, String, Value)> {
+        (18..=23_u64)
+            .map(|block| {
+                let change = json!({
+                    "blockNumber": block,
+                    "index": 1,
+                    "kind": kind,
+                    "slot": slot,
+                    "value": hex(&word(block)),
+                });
+                (23, "account.change".to_owned(), change)
+            })
+            .collect()
+    };
+    for (slot, expected) in [
+        (Value::Null, listed("balance", Value::Null)),
+        (
+            json!(hex(&[7; 32])),
+            listed("storage", json!(hex(&[7; 32]))),
+        ),
+    ] {
+        let params = json!({ "every": 6, "account": hex(&RETURNS), "slot": slot });
+        for module in [
+            rust_example("chain-changes"),
+            typescript_example("chain-changes"),
+        ] {
+            let processor =
+                processor_with(&module, &params, WasmLimits::default()).expect("processor");
+            assert!(processor.reads_chain_state());
+            let directory = tempfile::tempdir().expect("directory");
+            let store = call_store(&directory).await;
+            apply(&store, &processor, &between).await.expect("between");
+            assert!(changes(&store, &processor).await.is_empty());
+            apply(&store, &processor, &end)
+                .await
+                .expect("the period's end");
+            assert_eq!(changes(&store, &processor).await, expected);
+        }
     }
 }
 

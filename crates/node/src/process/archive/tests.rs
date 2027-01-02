@@ -171,6 +171,66 @@ async fn reducers_read_the_archive_as_chain_state() {
     );
 }
 
+/// A reducer lists an account's changes over a range of blocks from the
+/// archive: whole blocks up to its limit, with the block to ask on from.
+/// A range past the archive's history waits for a release.
+#[tokio::test]
+async fn reducers_list_an_accounts_changes_from_the_archive() {
+    use leani_primitives::{BlockNumber, BlockRange};
+    use leani_processor_api::{ChainState as _, ChangeScope, Changed, ProcessorError, StateChange};
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let archive =
+        Arc::new(leani_archive::Archive::open(&corpus(directory.path(), 0)).expect("archive"));
+    let chain = ArchiveChainState::opened(archive.into());
+    let account = leani_primitives::Address::new([0x55; 20]);
+    let range = |from, to| BlockRange::new(BlockNumber(from), BlockNumber(to)).expect("a range");
+    let balance = |block: u64| StateChange {
+        block: BlockNumber(block),
+        index: 1,
+        changed: Changed::Balance(alloy_primitives::U256::from(block + 1).to_be_bytes()),
+    };
+
+    let all = chain
+        .changes(account, ChangeScope::Account, range(2, 5), 10)
+        .await
+        .expect("changes");
+    assert_eq!(all.changes, (2..=5).map(balance).collect::<Vec<_>>());
+    assert_eq!(all.next, None);
+
+    let some = chain
+        .changes(account, ChangeScope::Account, range(2, 5), 2)
+        .await
+        .expect("limited");
+    assert_eq!(some.changes, [balance(2), balance(3)]);
+    assert_eq!(some.next, Some(BlockNumber(4)));
+
+    let owned = chain
+        .changes(account, ChangeScope::Owned, range(8, 9), 10)
+        .await
+        .expect("owned");
+    assert_eq!(owned.changes, [balance(8), balance(9)]);
+    let slot = chain
+        .changes(account, ChangeScope::Slot([0; 32]), range(0, 9), 10)
+        .await
+        .expect("a slot");
+    assert!(slot.changes.is_empty() && slot.next.is_none());
+
+    let past = chain
+        .changes(account, ChangeScope::Account, range(5, 10), 10)
+        .await
+        .expect_err("past the archive");
+    assert!(
+        matches!(&past, ProcessorError::Unavailable(what) if what.contains("ends at block 9")),
+        "{past}"
+    );
+    let none = chain
+        .changes(account, ChangeScope::Account, range(2, 5), 0)
+        .await
+        .expect_err("no limit");
+    assert!(matches!(none, ProcessorError::Input(_)), "{none}");
+}
+
 #[tokio::test]
 async fn a_pinned_reducer_cannot_evict_the_current_releases_windows() {
     use leani_processor_api::ChainState as _;

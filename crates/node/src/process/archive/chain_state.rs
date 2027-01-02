@@ -399,6 +399,89 @@ impl leani_processor_api::ChainState for ArchiveChainState {
         self.read(archive, move |archive| archive.block_timestamp(number.0))
             .await
     }
+
+    async fn changes(
+        &self,
+        address: leani_primitives::Address,
+        scope: leani_processor_api::ChangeScope,
+        blocks: leani_primitives::BlockRange,
+        limit: usize,
+    ) -> Result<leani_processor_api::StateChanges, leani_processor_api::ProcessorError> {
+        use leani_archive::Changed as Archived;
+        use leani_processor_api::{ChangeScope, Changed, StateChange, StateChanges};
+
+        if limit == 0 {
+            return Err(ProcessorError::Input(
+                "a read of changes takes a limit of 1 or more".to_owned(),
+            ));
+        }
+        let archive = self.archive().await?;
+        let (from, to) = (blocks.start().0, blocks.end().0);
+        let held = archive.corpus().head();
+        if to > held {
+            return Err(ProcessorError::Unavailable(format!(
+                "the archive's history of changes ends at block {held}, before block {to}: \
+                 it waits for the next archive release"
+            )));
+        }
+        let account: alloy_primitives::Address = (*address.as_array()).into();
+        // One more than the limit tells whether the limit left changes out.
+        let more = limit.saturating_add(1);
+        let mut found = self
+            .read(archive, move |archive| {
+                let stop = leani_archive::Stop::current().unwrap_or_default();
+                match scope {
+                    ChangeScope::Account => {
+                        archive.contract_diffs(account, None, from, to, more, &stop)
+                    }
+                    ChangeScope::Slot(slot) => archive.contract_diffs(
+                        account,
+                        Some(B256::new(slot)),
+                        from,
+                        to,
+                        more,
+                        &stop,
+                    ),
+                    ChangeScope::Owned => archive.activity(account, from, to, more, &stop),
+                }
+            })
+            .await?;
+        let next = (found.len() > limit)
+            .then(|| found.last().map(|last| last.block))
+            .flatten();
+        if let Some(next) = next {
+            found.retain(|change| change.block < next);
+            if found.is_empty() {
+                return Err(ProcessorError::Input(format!(
+                    "block {next} alone holds more than {limit} of the changes asked for"
+                )));
+            }
+        }
+        Ok(StateChanges {
+            changes: found
+                .into_iter()
+                .map(|change| StateChange {
+                    block: BlockNumber(change.block),
+                    index: change.index,
+                    changed: match change.changed {
+                        Archived::Balance(balance) => Changed::Balance(balance.to_be_bytes()),
+                        Archived::Nonce(nonce) => Changed::Nonce(nonce),
+                        Archived::Code(code) => Changed::Code(code.to_vec()),
+                        Archived::Slot {
+                            contract,
+                            slot,
+                            value,
+                        } => Changed::Storage {
+                            contract: leani_primitives::Address::new(contract.into_array()),
+                            slot: slot.0,
+                            value: value.to_be_bytes(),
+                        },
+                    },
+                })
+                .collect(),
+            next: next.map(BlockNumber),
+        })
+    }
 }
 
 #[cfg(test)]

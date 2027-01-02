@@ -7,7 +7,7 @@ use std::{
 
 use async_trait::async_trait;
 use leani_primitives::{
-    Address, BlockFrame, BlockHash, BlockNumber, BlockRef, ChainId, ProcessorCursor,
+    Address, BlockFrame, BlockHash, BlockNumber, BlockRange, BlockRef, ChainId, ProcessorCursor,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -171,6 +171,56 @@ impl Default for ChainAccount {
     }
 }
 
+/// Which changes [`ChainState::changes`] lists.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChangeScope {
+    /// The account's balance, nonce and code, and every slot of its
+    /// storage.
+    Account,
+    /// One slot of the account's storage.
+    Slot([u8; 32]),
+    /// The account's balance, nonce and code, and the slots of other
+    /// contracts the archive attributes to it, such as its balance in a
+    /// token.
+    Owned,
+}
+
+/// One change [`ChainState::changes`] lists.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StateChange {
+    pub block: BlockNumber,
+    /// Where in the block, as EIP-7928 counts: 0 before the first
+    /// transaction, then each transaction's index plus one, and one more
+    /// for what follows the last.
+    pub index: u64,
+    pub changed: Changed,
+}
+
+/// What a [`StateChange`] changed, with the value it left.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Changed {
+    /// Big-endian wei.
+    Balance([u8; 32]),
+    Nonce(u64),
+    Code(Vec<u8>),
+    /// A slot of `contract`'s storage, big-endian.
+    Storage {
+        contract: Address,
+        slot: [u8; 32],
+        value: [u8; 32],
+    },
+}
+
+/// What [`ChainState::changes`] answers.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct StateChanges {
+    /// In block order, and in a block by [`StateChange::index`].
+    pub changes: Vec<StateChange>,
+    /// The first block whose changes the limit left out, to ask on from;
+    /// `None` when the answer holds every change of the range.
+    pub next: Option<BlockNumber>,
+}
+
 /// Ethereum state after any block a node's archive holds, and on a node
 /// that follows its chain after the blocks it retains past the archive, for
 /// reducers that read accounts their blocks' material does not carry. The
@@ -241,6 +291,30 @@ pub trait ChainState: std::fmt::Debug + Send + Sync {
     async fn block_timestamp(&self, _number: BlockNumber) -> Result<Option<u64>, ProcessorError> {
         Ok(None)
     }
+
+    /// The changes of `address` within `scope` in `blocks`, oldest first:
+    /// at most `limit`, and only whole blocks, so a reducer finds the
+    /// blocks an account or a slot changed in without reading the others.
+    /// A provider answers from its history of changes, which may end
+    /// below the state it reads: a range past it fails with
+    /// [`ProcessorError::Unavailable`] until the history holds it.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a provider without a history of changes, for a range
+    /// that starts before it, and for a block that alone changes more
+    /// than `limit`.
+    async fn changes(
+        &self,
+        _address: Address,
+        _scope: ChangeScope,
+        _blocks: BlockRange,
+        _limit: usize,
+    ) -> Result<StateChanges, ProcessorError> {
+        Err(ProcessorError::Input(
+            "the chain state keeps no history of changes".to_owned(),
+        ))
+    }
 }
 
 /// One provider request that reported missing input during a reduction.
@@ -255,6 +329,7 @@ enum Read {
     Code(Address, BlockNumber),
     Hash(BlockNumber),
     Timestamp(BlockNumber),
+    Changes(Address, ChangeScope, BlockRange, usize),
 }
 
 impl UnavailableChainRead {
@@ -270,6 +345,9 @@ impl UnavailableChainRead {
             Read::Code(address, block) => chain.code(address, block).await.map(drop),
             Read::Hash(block) => chain.block_hash(block).await.map(drop),
             Read::Timestamp(block) => chain.block_timestamp(block).await.map(drop),
+            Read::Changes(address, scope, blocks, limit) => {
+                chain.changes(address, scope, blocks, limit).await.map(drop)
+            }
         };
         matches!(result, Err(ProcessorError::Unavailable(_)))
     }
@@ -468,6 +546,20 @@ impl ChainState for ReducedBlockChainState {
             .block_timestamp(number)
             .await
             .inspect_err(|error| self.record(error, Read::Timestamp(number)))
+    }
+
+    async fn changes(
+        &self,
+        address: Address,
+        scope: ChangeScope,
+        blocks: BlockRange,
+        limit: usize,
+    ) -> Result<StateChanges, ProcessorError> {
+        self.check_read(blocks.end()).await?;
+        self.chain
+            .changes(address, scope, blocks, limit)
+            .await
+            .inspect_err(|error| self.record(error, Read::Changes(address, scope, blocks, limit)))
     }
 }
 

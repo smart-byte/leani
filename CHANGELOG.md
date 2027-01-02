@@ -36,6 +36,15 @@ record, and documented RPC contracts.
   and run unchanged, and an instance added from a bundled template keeps its
   module and its data. `examples/wasm-processors/chain-calls` shows it in
   Rust and TypeScript.
+- A reducer lists what changed in an account over a range of blocks, from
+  the archive's history of changes: `ChainState::changes` for a native
+  processor, `chain_changes` for a Wasm one. It answers the blocks an
+  account, one storage slot, or the slots attributed to an owner changed
+  in, with the value each change left, as `leani_getContractDiffs`,
+  `leani_getStorageHistory` and `leani_getAddressActivity` do over
+  JSON-RPC. A range past the archive's last release is tried again once a
+  release holds it. `examples/wasm-processors/chain-changes` shows it in
+  Rust and TypeScript.
 
 ### Changed
 

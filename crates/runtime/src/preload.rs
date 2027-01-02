@@ -186,6 +186,17 @@ impl ChainState for Preload {
         let _slot = self.admit().await?;
         self.chain.block_timestamp(block).await
     }
+
+    async fn changes(
+        &self,
+        address: Address,
+        scope: leani_processor_api::ChangeScope,
+        blocks: leani_primitives::BlockRange,
+        limit: usize,
+    ) -> Result<leani_processor_api::StateChanges, ProcessorError> {
+        let _slot = self.admit().await?;
+        self.chain.changes(address, scope, blocks, limit).await
+    }
 }
 
 #[cfg(test)]

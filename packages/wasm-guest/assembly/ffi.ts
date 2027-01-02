@@ -58,6 +58,11 @@ declare function host_chain(read: u32, block: u64, address: usize, slot: usize):
 @external("leani", "call")
 declare function host_call(request: usize, requestLen: usize): i32;
 
+/** Returns the length of the encoded changes the postcard request lists. */
+// @ts-ignore: decorator
+@external("leani", "changes")
+declare function host_changes(request: usize, requestLen: usize): i32;
+
 /** What `leani.chain` reads of the chain's state after a block. */
 export const CHAIN_ACCOUNT: u32 = 0;
 export const CHAIN_STORAGE: u32 = 1;
@@ -114,6 +119,10 @@ export function chain(read: u32, block: u64, address: Uint8Array, slot: Uint8Arr
 
 export function call(request: Uint8Array): Uint8Array {
   return take(host_call(request.dataStart, request.length));
+}
+
+export function changes(request: Uint8Array): Uint8Array {
+  return take(host_changes(request.dataStart, request.length));
 }
 
 export function keccak(bytes: Uint8Array): Uint8Array {

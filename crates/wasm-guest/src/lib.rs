@@ -46,9 +46,10 @@ use serde::{Serialize, de::DeserializeOwned};
 pub use crate::{
     abi::{
         ABI_VERSION, Address, Block, BlockRef, CallOutcome, CallRequest, Capability, ChainCall,
-        ChainRead, Entries, Filter, Hash, Header, Log, Manifest, MapInput, MinimumFinality,
-        Receipt, ReduceInput, Reduction, Requirements, Sampling, TopicFilter, Transaction,
-        Withdrawal, Word, WriteOperation, hex, parse_hex,
+        ChainRead, ChangeScope, Changed, ChangesRequest, Entries, Filter, Hash, Header, Log,
+        Manifest, MapInput, MinimumFinality, Receipt, ReduceInput, Reduction, Requirements,
+        Sampling, StateChange, StateChanges, TopicFilter, Transaction, Withdrawal, Word,
+        WriteOperation, hex, parse_hex,
     },
     u256::U256,
 };
@@ -376,6 +377,38 @@ impl Store {
         })?;
         postcard::from_bytes(&host::call(&request)).map_err(Error::from)
     }
+
+    /// The changes of `address` within `scope` in blocks `from..=to`,
+    /// oldest first, on a node with an archive: the blocks an account or
+    /// a slot changed in and what each change left, without reading the
+    /// blocks between. `to` is the block being reduced or an earlier
+    /// one. The answer holds whole blocks and at most `limit` changes,
+    /// or fewer where the node bounds an answer: when
+    /// [`StateChanges::next`] names a block, ask on from it. A range past
+    /// the archive's history of changes is tried again once a release
+    /// holds it; one that starts before it, or a block that alone holds
+    /// more than `limit` of the changes, fails the block.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the host's answer does not decode.
+    pub fn chain_changes(
+        &mut self,
+        address: &Address,
+        scope: ChangeScope,
+        from: u64,
+        to: u64,
+        limit: u32,
+    ) -> Result<StateChanges, Error> {
+        let request = postcard::to_allocvec(&ChangesRequest {
+            address: *address,
+            scope,
+            from,
+            to,
+            limit,
+        })?;
+        postcard::from_bytes(&host::changes(&request)).map_err(Error::from)
+    }
 }
 
 /// `bytes` as the `N` the host answered with.
@@ -460,7 +493,7 @@ mod host {
     use crate::{Entries, Error};
 
     #[cfg(target_arch = "wasm32")]
-    pub(crate) use crate::ffi::{call, chain, emit, keccak256, log, read, write};
+    pub(crate) use crate::ffi::{call, chain, changes, emit, keccak256, log, read, write};
 
     pub(crate) fn scan(
         state: bool,
@@ -501,6 +534,11 @@ mod host {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn call(_: &[u8]) -> Vec<u8> {
+        outside_host()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn changes(_: &[u8]) -> Vec<u8> {
         outside_host()
     }
 

@@ -488,6 +488,24 @@ and add `export_preload!` in Rust, or override `preload` and add
 no result. `examples/wasm-processors/chain-calls` publishes a token's total
 supply and holders' balances after every sampled block, in both languages.
 
+**What changed.** On the same node, `chain_changes(address, scope, from, to,
+limit)` lists the changes of an account over a range of blocks from the
+archive's history of changes, oldest first: the blocks it changed in, where
+in each block, and the value each change left, without reading the blocks
+between. The scope is the whole account (balance, nonce, code, and every
+storage slot), one storage slot, or `Owned`: the account's own fields and
+the slots of other contracts the archive attributes to it, such as its
+balance in a token. `to` is the block being reduced or an earlier one. An
+answer holds whole blocks and at most `limit` changes, 1,024 at most; when
+its `next` names a block, ask on from there. Each request counts as one
+chain state read. The history ends at the archive's last release, behind
+the state `chain_account` reads at the head: a range past it makes the node
+[try the block again](/docs/guides/contract-calls/#when-state-is-not-there-yet)
+until a release holds it. To act on each change, call the contract at the
+change's block, which is at or below the one being reduced.
+`examples/wasm-processors/chain-changes` publishes every change of an
+account or one slot, a period at a time, in both languages.
+
 **Changes.** Publish with `emit_upsert`/`emit_delete`, or `upsert`/`remove` to
 write and publish together. A block publishes at most one change per key; the
 host keeps the last one emitted. An upsert of an existing key must carry the
@@ -514,10 +532,10 @@ Defaults, overridable per instance in `[processors.settings.limits]`:
 | `module_bytes` | 16 MiB | the module file is larger |
 | `memory_bytes` | 64 MiB | an instance grows its memory past it |
 | `fuel` | 1,000,000,000 | one describe, map, or reduce call runs about that many instructions, or copies that many bytes through the host |
-| `value_bytes` | 8 MiB | a delta, entity, state value, change payload, hash input, contract code, or the request or answer of contract calls is larger |
+| `value_bytes` | 8 MiB | a delta, entity, state value, change payload, hash input, contract code, or the request or answer of contract calls or a change read is larger |
 | `changes` | 100,000 | one block emits more changes |
 | `host_calls` | 1,000,000 | one block's reduce makes more state accesses and emits |
-| `chain_reads` | 4,096 | one block's reduce reads chain state more often |
+| `chain_reads` | 4,096 | one block's reduce reads chain state, or asks what changed, more often |
 | `chain_calls` | 1,024 | one block's reduce runs more contract calls |
 
 Fixed for every module: names of collections, namespaces, indexes, and change

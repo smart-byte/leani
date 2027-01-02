@@ -119,8 +119,8 @@ pub struct WasmLimits {
     /// itself and the module.
     pub fuel: u64,
     /// Largest delta, entity, state value, change payload, hash input,
-    /// contract code, or request for contract calls and its answer, in
-    /// bytes.
+    /// contract code, or request for contract calls or an account's changes
+    /// and its answer, in bytes.
     pub value_bytes: u64,
     /// Most changes one block may emit.
     pub changes: u64,
