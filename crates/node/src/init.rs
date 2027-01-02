@@ -116,6 +116,7 @@ pub(crate) async fn init(options: InitOptions, registry: &ProcessorRegistry) -> 
                 options.accept_checkpoint,
                 &beacon,
                 &runtime_data_dir,
+                false,
             )
             .await?,
         ),
@@ -165,13 +166,15 @@ fn checkpoint_chain(chain: &std::sync::Arc<Chain>) -> Result<Option<std::sync::A
 
 /// A checkpoint of `beacon`'s beacon chain that `quorum` providers agree on:
 /// `urls`, or else the entry's first Beacon transport and its checkpoint
-/// providers. `accept` takes a new quorum without asking.
+/// providers. `accept` takes a new quorum without asking, and `keep` keeps it
+/// in `data_dir` as [`initialize_checkpoint`] says.
 pub(crate) async fn checkpoint(
     urls: &[Url],
     quorum: usize,
     accept: bool,
     beacon: &Chain,
     data_dir: &Path,
+    keep: bool,
 ) -> Result<StarterFinalityConfig> {
     let providers = if urls.is_empty() {
         beacon
@@ -185,7 +188,8 @@ pub(crate) async fn checkpoint(
     } else {
         urls.to_vec()
     };
-    let checkpoint = initialize_checkpoint(providers, quorum, accept, data_dir).await?;
+    let keep = keep.then(|| beacon.beacon()).transpose()?;
+    let checkpoint = initialize_checkpoint(providers, quorum, accept, data_dir, keep).await?;
     Ok(StarterFinalityConfig {
         checkpoint: checkpoint.root,
         checkpoint_slot: checkpoint.slot,
@@ -223,6 +227,7 @@ async fn build(
                 options.accept_checkpoint,
                 &beacon,
                 &runtime_data_dir,
+                false,
             )
             .await?;
             Some(
