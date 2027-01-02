@@ -75,7 +75,9 @@ release's digest for deployment.
 
 The Linux archives need glibc 2.39 or newer: Ubuntu 24.04, Debian 13, Fedora
 40, RHEL 10 and its rebuilds, or a later release of these. On an older or
-musl-based distribution, run the container image or build from source.
+musl-based distribution, run the container image or build from source. They
+also need the system's CA certificates for HTTPS, which minimal images leave
+out: Debian and Ubuntu have them in `ca-certificates`.
 Select the `v0.2.0-rc.5` binary release and install the matching
 SDK with `bun add @smart-byte/leani-sdk@0.2.0-rc.5`. An install without the exact version
 resolves npm's `latest` tag, which may not match your node.

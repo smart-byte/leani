@@ -38,6 +38,10 @@ record, and documented RPC contracts.
   what is proven.
 - `state_proof_unavailable` errors say `"retryable": true` where peers or proof
   endpoints may prove the state a moment later.
+- Every HTTPS request trusts the system's CA certificates. Requests to an
+  archive, a Beacon API or an RPC endpoint trusted a list built into the
+  binary, while Xatu and AWS history already used the system's. A certificate
+  authority added to the system now works for all of them.
 
 ### Fixed
 

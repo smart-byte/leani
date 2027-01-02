@@ -24,7 +24,7 @@ leani-source-api = { path = "../source-api" }
 object_store.workspace = true
 parquet.workspace = true
 postcard.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["query"] }
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
