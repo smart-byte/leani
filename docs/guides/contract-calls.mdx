@@ -170,7 +170,7 @@ earlier files.
 Individual RPC requests can check several files in parallel.
 
 If different logs lead to different calls, a native processor can use
-`Processor::preload_chain_state` to warm a remote archive before reduction.
+`Processor::preload_chain_state` to run them ahead of the reduction.
 For example, build a `balanceOf` call from a swap recipient and pass it to
 `self.calls.preload(state, frame, &call).await` using the same `ChainCalls`
 instance as the reducer. For several independent calls, use

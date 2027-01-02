@@ -273,10 +273,10 @@ async fn a_pinned_reducer_cannot_evict_the_current_releases_windows() {
 }
 
 #[test]
-fn an_unopened_remote_archive_accepts_preload_hints() {
+fn an_archive_accepts_preload_hints_wherever_its_files_are() {
     use leani_processor_api::ChainState as _;
 
-    let wants_preload = |config| {
+    let unopened = |config| {
         let chain = ArchiveChainState::on_first_read(
             serde_json::from_value(config).expect("config"),
             leani_archive::Expected {
@@ -287,10 +287,17 @@ fn an_unopened_remote_archive_accepts_preload_hints() {
         );
         chain.wants_preload(BlockNumber(1))
     };
-    assert!(!wants_preload(serde_json::json!({"corpus":"missing"})));
-    assert!(wants_preload(serde_json::json!({
+    assert!(unopened(serde_json::json!({"corpus":"missing"})));
+    assert!(unopened(serde_json::json!({
         "remote":{"url":"http://127.0.0.1:1/", "signers":[]}
     })));
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let archive = leani_archive::Archive::open(&corpus(directory.path(), 0)).expect("archive");
+    let last = BlockNumber(archive.corpus().head());
+    let local = ArchiveChainState::opened(Arc::new(archive).into());
+    assert!(local.wants_preload(last));
+    assert!(!local.wants_preload(BlockNumber(last.0 + 1)));
 }
 
 #[tokio::test]

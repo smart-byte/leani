@@ -195,8 +195,8 @@ Native processors that declare `reads_chain_state()` can implement
 the frame, or from the delta `map` returned for it. For example, a swap
 processor can take the recipient from the log and call
 `ChainCalls::preload` for its token balance. The historical mapper can run
-this step in parallel on a remote archive after mapping and before
-acquiring the store writer. Local archives and live reductions skip it.
+this step in parallel after mapping and before acquiring the store writer.
+Live reductions skip it.
 
 Preloads may be skipped, repeated, cancelled or completed out of order.
 The supplied view refuses reads above the frame's height. The mapper keeps
