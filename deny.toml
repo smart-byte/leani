@@ -18,11 +18,12 @@ ignore = [
   # Revisit on every Helios bump.
   { id = "RUSTSEC-2026-0441", reason = "pin-utils is inherited through helios-consensus-core's wasm32-only wasmtimer, whose newest release still needs it" },
   # Unmaintained notices for every version, with no release that clears them:
-  # chrono, and humantime, which wraps it. Arrow's arrow-array, parquet and
-  # object_store and Reth's network types depend on them, so they stay in the
-  # build whatever leani's own few uses do. Revisit on every Arrow or Reth bump.
-  { id = "RUSTSEC-2026-0542", reason = "humantime wraps chrono and is inherited through Reth's network types and Arrow's parquet and object_store" },
-  { id = "RUSTSEC-2026-0543", reason = "chrono is inherited through Arrow's arrow-array, parquet and object_store, and no release clears the notice" },
+  # chrono, and humantime, which the notice calls its wrapper. Arrow's
+  # arrow-array and object_store depend on chrono, so it stays in the build
+  # whatever leani's own few uses do; humantime is leani's own alone. Revisit on
+  # every Arrow bump.
+  { id = "RUSTSEC-2026-0542", reason = "humantime parses leani's own durations, and no release clears the notice" },
+  { id = "RUSTSEC-2026-0543", reason = "chrono is inherited through Arrow's arrow-array and object_store, and no release clears the notice" },
 ]
 
 [licenses]

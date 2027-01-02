@@ -42,11 +42,18 @@ record, and documented RPC contracts.
   archive, a Beacon API or an RPC endpoint trusted a list built into the
   binary, while Xatu and AWS history already used the system's. A certificate
   authority added to the system now works for all of them.
+- `callTracer` traces of Amsterdam transactions name the gas spent on execution
+  `regularGasUsed`, as Geth and Erigon do. It was `executionGasUsed`.
 
 ### Fixed
 
 - AWS public history no longer downloads a byte range twice when a second
   reader asks for it just as the first one has kept it.
+
+### Security
+
+- Updated zstd to 0.14.6, with Zstandard 1.6.0, for CVE-2026-124851: a
+  crafted frame could disclose memory.
 
 ## [0.2.0-rc.5] - 2027-01-01
 
