@@ -155,7 +155,7 @@ impl Erc20BalanceProcessor {
                     ..FilterScope::default()
                 },
                 minimum_finality: Finality::Unattested,
-                sparse: false,
+                sparse: true,
             }],
             mode: ReductionMode::OrderedState,
             delivery_ordering: DeliveryOrdering::Canonical,
@@ -466,7 +466,7 @@ fn validate_cursor(
 mod tests {
     use leani_primitives::{ChainId, Log, TransactionHash};
     use leani_store_sqlite::{SqliteStore, StoreConfig};
-    use leani_testkit::{MemoryReducer, fixture_frame};
+    use leani_testkit::{MemoryReducer, check_sparse_history, fixture_frame};
 
     use super::*;
 
@@ -519,6 +519,7 @@ mod tests {
             .reduce(&mut reducer, &cursor(&processor, &first), &delta)
             .await
             .expect("reduce mint");
+        check_sparse_history(&processor, &first).await;
         let mut second = fixture_frame(2, first.block.hash);
         second.logs = Material::Complete(vec![transfer(token, alice, bob, 40, 0)]);
         let delta = processor.map(&second).await.expect("map transfer");

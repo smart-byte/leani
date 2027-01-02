@@ -129,11 +129,12 @@ processor, so they refuse a keyed instance. With `history_mode = "on_demand"`,
 its history comes from the `backfill` command instead, which applies an
 ordered processor's history contiguously from `start_block` upward: each range
 must start at the block after the last one applied, and the command refuses
-any other start. A finalized history commit records its blocks as one compact
-interval that lists their hashes, keyed instances included. Compaction of
-blocks the live lane applied is block-local only, so a keyed instance keeps
-one coverage row per block its live lane applies, as other ordered processors
-do.
+any other start. A finalized history commit records its blocks as compact
+intervals, keyed instances included. They list the blocks' hashes, except
+those of blocks without a matching event that the archive's logs passed over.
+Compaction of blocks the live lane applied is block-local only, so a keyed
+instance keeps one coverage row per block its live lane applies, as other
+ordered processors do.
 
 `publish = "finalized"` holds unfinalized changes in the store until
 verified finality promotes them. The stream then contains only finalized

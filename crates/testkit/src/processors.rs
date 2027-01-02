@@ -136,6 +136,38 @@ impl MemoryReducer {
     }
 }
 
+/// Checks what a [`DataRequirement::sparse`] processor promises: after
+/// `frame`, whose material it takes, a block without any changes nothing.
+///
+/// # Panics
+///
+/// Panics when the processor breaks the promise or does not make it, or
+/// takes nothing from `frame`.
+pub async fn check_sparse_history(processor: &dyn Processor, frame: &BlockFrame) {
+    let descriptor = processor.descriptor();
+    assert!(descriptor.requirements.iter().all(|needs| needs.sparse));
+    let empty = crate::fixture_frame(frame.block.number.0 + 1, frame.block.hash);
+    let mut reducer = MemoryReducer::default();
+    let mut results = Vec::new();
+    for frame in [frame, &empty] {
+        let delta = processor.map(frame).await.expect("map");
+        let cursor = ProcessorCursor {
+            processor_id: descriptor.id.to_string(),
+            processor_version: descriptor.version.to_string(),
+            chain_id: frame.chain_id,
+            block_number: frame.block.number,
+            block_hash: frame.block.hash,
+            finality: frame.finality,
+            sequence: frame.block.number.0,
+        };
+        let changes = processor.reduce(&mut reducer, &cursor, &delta).await;
+        results.push((changes.expect("reduce"), format!("{reducer:?}")));
+    }
+    assert!(!results[0].0.changes.is_empty());
+    assert!(results[1].0.changes.is_empty());
+    assert_eq!(results[0].1, results[1].1);
+}
+
 fn check_scan_limit(limit: usize) -> Result<(), ProcessorError> {
     if limit == 0 || limit > MAX_SCAN_LIMIT {
         return Err(ProcessorError::State(

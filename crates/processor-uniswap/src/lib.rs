@@ -124,7 +124,7 @@ impl UniswapLatestProcessor {
                     ..FilterScope::default()
                 },
                 minimum_finality: Finality::Unattested,
-                sparse: false,
+                sparse: true,
             }],
             mode: ReductionMode::OrderedState,
             delivery_ordering: DeliveryOrdering::Canonical,
@@ -346,6 +346,16 @@ impl Processor for UniswapObservationsProcessor {
         &self.descriptor
     }
 
+    fn known_writes(&self, delta: &EncodedDelta) -> Vec<(String, Vec<u8>)> {
+        let Ok(delta) = postcard::from_bytes::<UniswapPriceDelta>(&delta.payload) else {
+            return Vec::new();
+        };
+        let observations = delta.observations.iter();
+        observations
+            .map(|observation| (HISTORY_COLLECTION.to_owned(), history_key(observation)))
+            .collect()
+    }
+
     async fn map(&self, block: &BlockFrame) -> Result<EncodedDelta, ProcessorError> {
         map_price_delta(&self.descriptor, &self.pools, block)
     }
@@ -440,7 +450,7 @@ fn uniswap_requirement(config: &UniswapConfig) -> DataRequirement {
             ..FilterScope::default()
         },
         minimum_finality: Finality::Unattested,
-        sparse: false,
+        sparse: true,
     }
 }
 
@@ -625,7 +635,7 @@ fn validate_cursor(
 mod tests {
     use alloy_primitives::U256;
     use leani_primitives::{BlockRef, ChainId, Log};
-    use leani_testkit::{MemoryReducer, fixture_frame};
+    use leani_testkit::{MemoryReducer, check_sparse_history, fixture_frame};
 
     use super::*;
 
@@ -703,6 +713,7 @@ mod tests {
             .expect("reduce");
         assert_eq!(changes.changes.len(), 2);
         assert_eq!(processor.descriptor.mode, ReductionMode::OrderedState);
+        check_sparse_history(&processor, &frame).await;
         assert_eq!(
             processor.descriptor.delivery_ordering,
             DeliveryOrdering::Canonical
@@ -778,13 +789,16 @@ mod tests {
             observations.descriptor.delivery_ordering,
             DeliveryOrdering::BlockVersionedIdempotent
         );
-        for observation in decoded.observations {
-            assert!(
-                observation_reducer
-                    .entity(HISTORY_COLLECTION, &history_key(&observation))
-                    .is_some()
-            );
+        check_sparse_history(&observations, &frame).await;
+        let written = decoded
+            .observations
+            .iter()
+            .map(|observation| (HISTORY_COLLECTION.to_owned(), history_key(observation)))
+            .collect::<Vec<_>>();
+        for (collection, key) in &written {
+            assert!(observation_reducer.entity(collection, key).is_some());
         }
+        assert_eq!(observations.known_writes(&observation_delta), written);
         let latest: PoolPriceEntity = postcard::from_bytes(
             observation_reducer
                 .entity(OBSERVATION_LATEST_COLLECTION, &v3.0)

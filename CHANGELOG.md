@@ -106,6 +106,11 @@ record, and documented RPC contracts.
   one request, where it made one for every 256 blocks, each waiting for the
   one before it. Neighbouring units of changes come with one request of up to
   4 MiB, where each took its own.
+- `evm-events`, `erc20-balances` and both Uniswap processors pass over the
+  blocks without an event of theirs when they read history from an archive's
+  logs: the 53 `Blacklisted` events of one token in 2 million blocks took 3 s
+  where they took 6 minutes. Existing data stays valid, and other sources
+  still send every block, in reads that processors share.
 - A backfill that reads only sampled blocks (every 256 blocks or more) no
   longer reads the hashes of the blocks between them from the archive:
   coverage counts those blocks and answers no hash for them. A wide sampling
