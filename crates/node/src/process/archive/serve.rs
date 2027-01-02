@@ -35,7 +35,7 @@ pub(super) async fn live_checkpoint(
 ) -> Result<StarterFinalityConfig> {
     fs::create_dir_all(data_dir).with_context(|| format!("create {}", data_dir.display()))?;
     let chain = leani_chain::ChainRegistry::standard().get(chain)?;
-    crate::init::checkpoint(&[], 2, accept, &chain, data_dir).await
+    crate::init::checkpoint(&[], 2, accept, &chain, data_dir, true).await
 }
 
 /// The configuration `leani archive serve` runs: the defaults of its chain,

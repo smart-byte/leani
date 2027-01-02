@@ -858,11 +858,19 @@ fn subscription_markets(protocol: SubscribeProtocol, targets: &[String]) -> Resu
     }
 }
 
+/// A checkpoint that `checkpoint_quorum` of `checkpoint_urls` agree on, taken
+/// when the operator confirms it or `accept_checkpoint` does.
+///
+/// `keep`, the beacon chain of a node with an archive, keeps it in `data_dir`:
+/// the providers are asked again only once the light client can start neither
+/// from it nor from an anchor verified from it. Where they then agree on none,
+/// it stays, as the archive may name a newer start.
 pub(crate) async fn initialize_checkpoint(
     checkpoint_urls: Vec<Url>,
     checkpoint_quorum: usize,
     accept_checkpoint: bool,
     data_dir: &Path,
+    keep: Option<&leani_chain::BeaconNetwork>,
 ) -> Result<InitializedCheckpoint> {
     let checkpoint = trusted_checkpoint(
         &SubscribeOptions {
@@ -885,8 +893,9 @@ pub(crate) async fn initialize_checkpoint(
             working_directory: data_dir.to_path_buf(),
         },
         data_dir,
-        true,
-        false,
+        keep.is_none(),
+        keep.is_some(),
+        keep,
     )
     .await?;
     let beacon_api_endpoints = checkpoint
@@ -1338,6 +1347,7 @@ async fn embedded_config(
             data_dir,
             matches!(finality_kind, FinalitySourceKind::BeaconApi),
             true,
+            None,
         )
         .await?;
         // A cached anchor this node verified is replaced by a later persisted
@@ -1591,13 +1601,21 @@ async fn trusted_checkpoint(
     data_dir: &Path,
     require_beacon_api: bool,
     persist: bool,
+    archive: Option<&leani_chain::BeaconNetwork>,
 ) -> Result<CachedCheckpoint> {
     let cache_path = data_dir.join("checkpoint.json");
     let now = unix_seconds();
     let cached = read_checkpoint_cache(&cache_path);
-    if let Some(cached) = cached.clone()
-        && cached_checkpoint_is_reusable(&cached, options, require_beacon_api, now)
-    {
+    let kept = archive.zip(
+        cached
+            .as_ref()
+            .filter(|cached| named_by_providers(cached, options)),
+    );
+    let reusable = |cached: &CachedCheckpoint| match archive {
+        Some(_) => kept.is_some_and(|(network, kept)| starts_light_client(kept, network, data_dir)),
+        None => cached_checkpoint_is_reusable(cached, options, require_beacon_api, now),
+    };
+    if let Some(cached) = cached.clone().filter(reusable) {
         if cached.trust == CheckpointTrust::LocallyVerified {
             eprintln!(
                 "leani: reusing locally verified checkpoint at slot {}",
@@ -1607,7 +1625,18 @@ async fn trusted_checkpoint(
         return Ok(cached);
     }
 
-    let quorum = fetch_checkpoint_quorum(options).await?;
+    let quorum = match (fetch_checkpoint_quorum(options).await, kept) {
+        (Ok(quorum), _) => quorum,
+        (Err(error), Some((_, kept))) => {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                slot = kept.slot,
+                "the checkpoint providers agree on none: using the checkpoint kept in the data directory"
+            );
+            return Ok(kept.clone());
+        }
+        (Err(error), None) => return Err(error),
+    };
     if require_beacon_api && quorum.beacon_api_endpoints.is_empty() {
         bail!(
             "checkpoint quorum succeeded, but none of the configured providers exposes the Beacon light-client API; use --finality-source p2p or include a full Beacon API provider"
@@ -1668,20 +1697,56 @@ fn cached_checkpoint_is_reusable(
         CheckpointTrust::LocallyVerified => checkpoint_age_seconds(cached.slot, now)
             .is_some_and(|age| age <= LOCALLY_VERIFIED_CHECKPOINT_MAX_AGE.as_secs()),
         CheckpointTrust::ProviderQuorum => {
-            let configured = options
-                .checkpoint_urls
-                .iter()
-                .map(Url::as_str)
-                .collect::<HashSet<_>>();
-            cached.accepted_providers.len() >= options.checkpoint_quorum
-                && cached
-                    .accepted_providers
-                    .iter()
-                    .all(|provider| configured.contains(provider.as_str()))
+            named_by_providers(cached, options)
                 && now.saturating_sub(cached.updated_at_unix_seconds)
                     <= CHECKPOINT_CACHE_MAX_AGE.as_secs()
         }
     }
+}
+
+/// Whether a quorum of the providers of `options`, and no other, named
+/// `cached`. Each chain has its own, so a checkpoint another chain left in
+/// the data directory fails this.
+fn named_by_providers(cached: &CachedCheckpoint, options: &SubscribeOptions) -> bool {
+    cached.accepted_providers.len() >= options.checkpoint_quorum
+        && cached.accepted_providers.iter().all(|accepted| {
+            options
+                .checkpoint_urls
+                .iter()
+                .any(|provider| provider.as_str() == accepted)
+        })
+}
+
+/// Whether the light client of `network` can start from `checkpoint`, or from
+/// the anchor the node at `data_dir` last verified from it.
+fn starts_light_client(
+    checkpoint: &CachedCheckpoint,
+    network: &leani_chain::BeaconNetwork,
+    data_dir: &Path,
+) -> bool {
+    use leani_finality_beacon_api::{
+        CheckpointOrigin, DEFAULT_MAX_CHECKPOINT_AGE, FINALITY_ANCHOR_FILE, TrustedCheckpoint,
+        parse_checkpoint_root, resolve_start_anchor, verify_checkpoint_age,
+    };
+
+    let Ok(root) = parse_checkpoint_root(&checkpoint.root) else {
+        return false;
+    };
+    let now = SystemTime::now();
+    let start = resolve_start_anchor(
+        network,
+        Some(&data_dir.join(FINALITY_ANCHOR_FILE)),
+        TrustedCheckpoint {
+            root,
+            slot: Some(checkpoint.slot),
+            origin: CheckpointOrigin::Operator,
+        },
+        DEFAULT_MAX_CHECKPOINT_AGE,
+        now,
+    );
+    start.slot.is_some_and(|slot| {
+        verify_checkpoint_age(network, slot, DEFAULT_MAX_CHECKPOINT_AGE, now).is_ok()
+    })
 }
 
 fn checkpoint_age_seconds(slot: u64, now: u64) -> Option<u64> {
@@ -1709,63 +1774,74 @@ async fn fetch_checkpoint_quorum(options: &SubscribeOptions) -> Result<Checkpoin
         .context("build the checkpoint provider client")?;
     let labels =
         leani_finality_beacon_api::endpoint_labels(&options.checkpoint_urls, "--checkpoint-url");
-    let mut round = 1;
-    loop {
-        let responses = futures::future::join_all(
-            options
-                .checkpoint_urls
-                .iter()
-                .cloned()
-                .zip(labels.iter().cloned())
-                .map(|(provider, label)| fetch_checkpoint(&client, provider, label)),
+    let providers = options.checkpoint_urls.iter().cloned().zip(labels);
+    let (mut successful, mut failures) = fetch_checkpoints(&client, providers, None).await;
+    let select = |successful: &[ProviderCheckpoint], failures: &[String]| {
+        select_checkpoint_quorum(
+            successful,
+            failures.to_vec(),
+            attempted,
+            options.checkpoint_quorum,
         )
-        .await;
-        let mut successful = Vec::new();
-        let mut failures = Vec::new();
-        for (label, response) in labels.iter().zip(responses) {
-            match response {
-                Ok(response) => successful.push(response),
-                Err(error) => failures.push(format!("{label}: {error:#}")),
-            }
-        }
-        match select_checkpoint_quorum(&successful, failures, attempted, options.checkpoint_quorum)
-        {
-            Err(error) if round < CHECKPOINT_ROUNDS && finality_moved_between(&successful) => {
-                tracing::warn!(
-                    error = format!("{error:#}"),
-                    "checkpoint providers named checkpoints a finality update apart: asking again"
-                );
-                tokio::time::sleep(CHECKPOINT_ROUND_DELAY).await;
-                round += 1;
-            }
-            selected => return selected,
-        }
-    }
+    };
+    let newest = select(&successful, &failures);
+    let Some(slot) = older_slot(&successful).filter(|_| newest.is_err()) else {
+        return newest;
+    };
+    let ahead = successful
+        .extract_if(.., |response| response.slot != slot)
+        .map(|response| (response.provider, response.label))
+        .collect::<Vec<_>>();
+    let (at_slot, unanswered) = fetch_checkpoints(&client, ahead, Some(slot)).await;
+    successful.extend(at_slot);
+    failures.extend(unanswered);
+    select(&successful, &failures)
 }
 
-/// Rounds of asking the checkpoint providers while finality moves on
-/// between their answers, and the pause between rounds.
-const CHECKPOINT_ROUNDS: usize = 3;
-const CHECKPOINT_ROUND_DELAY: Duration = Duration::from_secs(12);
-/// How far apart, in slots, the checkpoints of a failed quorum may lie for
-/// it to count as finality moving on between the providers' answers: two
-/// epochs.
-const MOVING_FINALITY_SLOTS: u64 = 64;
+/// What each of `providers` answers [`fetch_checkpoint`] for `at`, and the
+/// failures by provider.
+async fn fetch_checkpoints(
+    client: &reqwest::Client,
+    providers: impl IntoIterator<Item = (Url, String)>,
+    at: Option<u64>,
+) -> (Vec<ProviderCheckpoint>, Vec<String>) {
+    let responses = join_all(providers.into_iter().map(async |(provider, label)| {
+        fetch_checkpoint(client, provider, label.clone(), at)
+            .await
+            .map_err(|error| format!("{label}: {error:#}"))
+    }))
+    .await;
+    let mut successful = Vec::new();
+    let mut failures = Vec::new();
+    for response in responses {
+        match response {
+            Ok(response) => successful.push(response),
+            Err(failure) => failures.push(failure),
+        }
+    }
+    (successful, failures)
+}
 
-/// Whether `successful` providers named different checkpoints at different
-/// slots no more than [`MOVING_FINALITY_SLOTS`] apart: finality moved on
-/// between their answers, and asking again may find them agreeing. Two roots
-/// at one slot are dissent, never finality moving on.
-fn finality_moved_between(successful: &[ProviderCheckpoint]) -> bool {
+/// How far apart, in slots, the newest checkpoints of several providers may
+/// lie for the older one to count as final for all of them: two epochs.
+const NEIGHBOURING_CHECKPOINT_SLOTS: u64 = 64;
+
+/// The slot to ask every provider about when they name different newest
+/// checkpoints: the first slot of the oldest epoch named, the only one of it
+/// a checkpoint service lists. A provider can learn of finality later than
+/// another, and while the first slot of an epoch has no block, a Beacon node
+/// names the block before it and a checkpoint service the epoch before.
+/// `None` when they agree, name two roots at one slot, which is dissent, or
+/// lie more than [`NEIGHBOURING_CHECKPOINT_SLOTS`] apart.
+fn older_slot(successful: &[ProviderCheckpoint]) -> Option<u64> {
     let named = successful
         .iter()
         .map(|response| (response.slot, response.root.as_str()))
         .collect::<BTreeSet<_>>();
     let slots = named.iter().map(|(slot, _)| *slot).collect::<BTreeSet<_>>();
-    let (Some(first), Some(last)) = (slots.first(), slots.last()) else {
-        return false;
-    };
-    named.len() > 1 && slots.len() == named.len() && last - first <= MOVING_FINALITY_SLOTS
+    let (first, last) = (*slots.first()?, *slots.last()?);
+    (named.len() > 1 && slots.len() == named.len() && last - first <= NEIGHBOURING_CHECKPOINT_SLOTS)
+        .then_some(first - first % leani_chain::SLOTS_PER_EPOCH)
 }
 
 /// The HTTP client for untrusted checkpoint providers: a bounded timeout,
@@ -1875,24 +1951,27 @@ fn select_checkpoint_quorum(
     })
 }
 
+/// The newest finalized checkpoint `provider` names, or its block at the slot
+/// `at`, which must be one it has finalized.
 async fn fetch_checkpoint(
     client: &reqwest::Client,
     provider: Url,
     label: String,
+    at: Option<u64>,
 ) -> Result<ProviderCheckpoint> {
-    let beacon_endpoint = provider_url(&provider, "eth/v1/beacon/headers/finalized")?;
+    let header_path = at.map_or_else(
+        || "eth/v1/beacon/headers/finalized".to_owned(),
+        |slot| format!("eth/v1/beacon/headers/{slot}"),
+    );
+    let beacon_endpoint = provider_url(&provider, &header_path)?;
     let beacon_response = client
         .get(beacon_endpoint.clone())
         .send()
         .await
         .map_err(reqwest::Error::without_url)?;
     if beacon_response.status().is_success() {
-        let response: BeaconHeaderResponse = read_provider_json(
-            beacon_response,
-            &provider,
-            "eth/v1/beacon/headers/finalized",
-        )
-        .await?;
+        let response: BeaconHeaderResponse =
+            read_provider_json(beacon_response, &provider, &header_path).await?;
         let root = normalized_checkpoint_root(&response.data.root)?;
         return Ok(ProviderCheckpoint {
             provider,
@@ -1921,7 +2000,9 @@ async fn fetch_checkpoint(
         .data
         .slots
         .into_iter()
-        .find(|slot| slot.block_root.is_some())
+        .find(|entry| {
+            entry.block_root.is_some() && at.is_none_or(|slot| entry.slot == slot.to_string())
+        })
         .context("checkpoint service returned no usable finalized checkpoint")?;
     let root =
         normalized_checkpoint_root(&slot.block_root.expect("usable checkpoint has a block root"))?;
@@ -5859,27 +5940,30 @@ mod tests {
         );
     }
 
-    /// Providers a finality update apart are asked again; dissent at one
-    /// slot, checkpoints far apart, or a single answer are not.
+    /// Providers a finality update apart meet at the first slot of the older
+    /// epoch; dissent at one slot, checkpoints far apart, and agreement do
+    /// not.
     #[test]
-    fn checkpoint_providers_a_finality_update_apart_are_asked_again() {
+    fn checkpoint_providers_a_finality_update_apart_meet_at_the_older_one() {
         let at = |root, slot| checkpoint_provider("https://a.example/", root, slot);
-        assert!(finality_moved_between(&[
-            at(0xaa, 11_685_408),
-            at(0xbb, 11_685_439)
-        ]));
-        assert!(finality_moved_between(&[
-            at(0xaa, 100),
-            at(0xaa, 100),
-            at(0xbb, 132)
-        ]));
-        assert!(!finality_moved_between(&[at(0xaa, 100), at(0xbb, 100)]));
-        assert!(!finality_moved_between(&[
-            at(0xaa, 100),
-            at(0xbb, 100 + 65)
-        ]));
-        assert!(!finality_moved_between(&[at(0xaa, 100), at(0xaa, 100)]));
-        assert!(!finality_moved_between(&[at(0xaa, 100)]));
+        assert_eq!(
+            older_slot(&[at(0xaa, 11_685_408), at(0xbb, 11_685_439)]),
+            Some(11_685_408)
+        );
+        assert_eq!(
+            older_slot(&[at(0xbb, 132), at(0xaa, 100), at(0xaa, 100)]),
+            Some(96)
+        );
+        for apart in [
+            vec![at(0xaa, 100), at(0xbb, 100)],
+            vec![at(0xaa, 100), at(0xbb, 100), at(0xcc, 132)],
+            vec![at(0xaa, 100), at(0xbb, 100 + 65)],
+            vec![at(0xaa, 100), at(0xaa, 100)],
+            vec![at(0xaa, 100)],
+            vec![],
+        ] {
+            assert_eq!(older_slot(&apart), None, "{apart:?}");
+        }
     }
 
     #[test]
@@ -6049,6 +6133,14 @@ mod tests {
         response: String,
         connections: usize,
     ) -> (Url, tokio::task::JoinHandle<usize>) {
+        loopback_paths(move |_| response.clone(), connections).await
+    }
+
+    /// As [`loopback_server`], with the `response` to each request's path.
+    async fn loopback_paths(
+        response: impl Fn(&str) -> String + Send + 'static,
+        connections: usize,
+    ) -> (Url, tokio::task::JoinHandle<usize>) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -6072,7 +6164,9 @@ mod tests {
                         Ok(read) => request.extend_from_slice(&buffer[..read]),
                     }
                 }
-                let _ = stream.write_all(response.as_bytes()).await;
+                let request = String::from_utf8_lossy(&request);
+                let path = request.split(' ').nth(1).unwrap_or_default();
+                let _ = stream.write_all(response(path).as_bytes()).await;
                 let _ = stream.shutdown().await;
             }
             served
@@ -6081,6 +6175,219 @@ mod tests {
             Url::parse(&format!("http://{address}/")).expect("loopback URL"),
             served,
         )
+    }
+
+    /// A checkpoint provider on 127.0.0.1 that answers `routes`, and 404 on
+    /// every other path.
+    async fn loopback_provider(
+        routes: Vec<(&'static str, Value)>,
+    ) -> (Url, tokio::task::JoinHandle<usize>) {
+        loopback_paths(
+            move |path| {
+                let (status, body) = routes
+                    .iter()
+                    .find(|(route, _)| path.trim_start_matches('/') == *route)
+                    .map_or(("404 Not Found", String::new()), |(_, body)| {
+                        ("200 OK", body.to_string())
+                    });
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            },
+            16,
+        )
+        .await
+    }
+
+    /// What a Beacon node answers for the header of the block at `slot`.
+    fn beacon_header(root_byte: u8, slot: u64) -> Value {
+        json!({"data": {
+            "root": format!("0x{}", hex::encode([root_byte; 32])),
+            "header": {"message": {"slot": slot.to_string()}},
+        }})
+    }
+
+    /// The first slot of the newest epoch had no block. A Beacon node names
+    /// the block before it, a checkpoint service the epoch before.
+    #[tokio::test]
+    async fn providers_that_name_different_epochs_agree_on_the_older_one() {
+        const OLDER: &str = "eth/v1/beacon/headers/11924128";
+        let service = || {
+            loopback_provider(vec![(
+                "checkpointz/v1/beacon/slots",
+                json!({"data": {"slots": [
+                    {"slot": "11924160", "block_root": null},
+                    {"slot": "11924128", "block_root": format!("0x{}", hex::encode([0xaa; 32]))},
+                ]}}),
+            )])
+        };
+        // A later epoch is final there, and a service lists first slots only.
+        let service_ahead = || {
+            loopback_provider(vec![(
+                "checkpointz/v1/beacon/slots",
+                json!({"data": {"slots": [
+                    {"slot": "11924192", "block_root": format!("0x{}", hex::encode([0xdd; 32]))},
+                    {"slot": "11924160", "block_root": null},
+                    {"slot": "11924128", "block_root": format!("0x{}", hex::encode([0xaa; 32]))},
+                ]}}),
+            )])
+        };
+        let node = |older_root| {
+            loopback_provider(vec![
+                (
+                    "eth/v1/beacon/headers/finalized",
+                    beacon_header(0xbb, 11_924_159),
+                ),
+                (OLDER, beacon_header(older_root, 11_924_128)),
+            ])
+        };
+
+        for service in [service().await.0, service_ahead().await.0] {
+            let urls = vec![node(0xaa).await.0, service];
+            let quorum = fetch_checkpoint_quorum(&subscribe_options(urls))
+                .await
+                .expect("both know the older checkpoint");
+            assert_eq!(quorum.slot, 11_924_128);
+            assert_eq!(quorum.root, format!("0x{}", hex::encode([0xaa; 32])));
+            assert_eq!(quorum.agreeing_providers.len(), 2);
+        }
+
+        let urls = vec![node(0xcc).await.0, service().await.0];
+        let error = fetch_checkpoint_quorum(&subscribe_options(urls))
+            .await
+            .expect_err("they name different blocks at the older slot");
+        assert!(error.to_string().contains("was not reached"), "{error:#}");
+
+        let urls = vec![node(0xaa).await.0, node(0xaa).await.0, service().await.0];
+        let quorum = fetch_checkpoint_quorum(&subscribe_options(urls))
+            .await
+            .expect("two agree on the newer checkpoint");
+        assert_eq!(quorum.slot, 11_924_159);
+    }
+
+    /// `leani archive serve` asks its providers once, and again only when the
+    /// light client could no longer start from what it kept.
+    #[tokio::test]
+    async fn a_kept_checkpoint_outlives_its_providers() {
+        let chain = leani_chain::ChainRegistry::standard()
+            .get("ethereum-mainnet")
+            .expect("Mainnet");
+        let network = chain.beacon().expect("beacon chain");
+        let day = 24 * 3_600 / MAINNET_SLOT_SECONDS;
+        let now = network.slot_at(unix_seconds());
+        let root = |byte: u8| format!("0x{}", hex::encode([byte; 32]));
+        let directory = tempfile::tempdir().expect("temporary directory");
+        // What both providers name, and nothing while they are down.
+        let named = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let provider = async || {
+            let named = named.clone();
+            loopback_paths(
+                move |_| {
+                    let named = named.lock().expect("named checkpoint");
+                    let (status, body) = named.map_or_else(
+                        || ("503 Service Unavailable", String::new()),
+                        |(root_byte, slot)| ("200 OK", beacon_header(root_byte, slot).to_string()),
+                    );
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                },
+                64,
+            )
+            .await
+            .0
+        };
+        let providers = [provider().await, provider().await];
+        let start = async |urls: &[Url], name: Option<(u8, u64)>| {
+            *named.lock().expect("named checkpoint") = name;
+            initialize_checkpoint(urls.to_vec(), 2, true, directory.path(), Some(network))
+                .await
+                .map(|checkpoint| (checkpoint.root, checkpoint.slot))
+        };
+
+        start(&providers, None).await.expect_err("nothing is kept");
+        let first = (root(0xaa), now - day);
+        let named_first = start(&providers, Some((0xaa, now - day))).await;
+        assert_eq!(named_first.expect("agreed"), first);
+        assert_eq!(start(&providers, None).await.expect("kept"), first);
+
+        // Another chain's providers did not name it.
+        let others = [provider().await, provider().await];
+        start(&others, None).await.expect_err("another chain's");
+        // What `leani subscribe` verified on its own names no provider, and so
+        // not its chain either.
+        let path = directory.path().join("checkpoint.json");
+        let agreed = read_checkpoint_cache(&path).expect("kept checkpoint");
+        let mut verified = agreed.clone();
+        verified.trust = CheckpointTrust::LocallyVerified;
+        verified.accepted_providers.clear();
+        write_checkpoint_cache(&path, &verified).expect("another chain's checkpoint");
+        start(&others, None).await.expect_err("another chain's");
+
+        // Past the age limit the providers are asked again. While they do
+        // not answer, the kept checkpoint stands for the archive to renew.
+        let mut kept = agreed;
+        kept.slot = now - 6 * day;
+        kept.updated_at_unix_seconds -= 5 * 24 * 3_600;
+        write_checkpoint_cache(&path, &kept).expect("age the checkpoint");
+        let aged = (root(0xaa), now - 6 * day);
+        assert_eq!(start(&providers, None).await.expect("still kept"), aged);
+
+        // An anchor verified from it starts the light client as well.
+        let anchor = directory
+            .path()
+            .join(leani_finality_beacon_api::FINALITY_ANCHOR_FILE);
+        leani_finality_beacon_api::persist_finality_anchor(
+            &anchor,
+            &leani_finality_beacon_api::PersistedFinalityAnchor {
+                anchor: leani_finality_beacon_api::VerifiedFinalityAnchor {
+                    beacon_slot: now - day,
+                    beacon_block_root: [0xcc; 32],
+                    execution_block_number: 26_000_000,
+                    execution_block_hash: BlockHash::new([0xdd; 32]),
+                },
+                checkpoint_root: [0xaa; 32],
+            },
+        )
+        .expect("persist anchor");
+        let newer = Some((0xbb, now - 1));
+        let anchored = start(&providers, newer).await;
+        assert_eq!(anchored.expect("kept with its anchor"), aged);
+
+        fs::remove_file(&anchor).expect("remove anchor");
+        let renewed = (root(0xbb), now - 1);
+        assert_eq!(start(&providers, newer).await.expect("renewed"), renewed);
+        assert_eq!(start(&providers, None).await.expect("kept"), renewed);
+    }
+
+    /// The light client of a node with an archive asks its peers, and the
+    /// chain's own Beacon APIs where they fail.
+    #[tokio::test]
+    async fn checkpoint_services_alone_start_an_archive_node() {
+        let chain = leani_chain::ChainRegistry::standard()
+            .get("ethereum-mainnet")
+            .expect("Mainnet");
+        let service = || {
+            loopback_provider(vec![(
+                "checkpointz/v1/beacon/slots",
+                json!({"data": {"slots": [
+                    {"slot": "11924128", "block_root": format!("0x{}", hex::encode([0xaa; 32]))},
+                ]}}),
+            )])
+        };
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let checkpoint = initialize_checkpoint(
+            vec![service().await.0, service().await.0],
+            2,
+            true,
+            directory.path(),
+            Some(chain.beacon().expect("beacon chain")),
+        )
+        .await
+        .expect("two services agree");
+        assert_eq!(checkpoint.slot, 11_924_128);
     }
 
     #[tokio::test]
@@ -6101,7 +6408,7 @@ mod tests {
             .no_proxy()
             .build()
             .expect("client");
-        let error = fetch_checkpoint(&client, origin, "loopback".to_owned())
+        let error = fetch_checkpoint(&client, origin, "loopback".to_owned(), None)
             .await
             .expect_err("redirected provider");
         assert!(format!("{error:#}").contains("redirect"), "{error:#}");
@@ -6143,7 +6450,7 @@ mod tests {
             .no_proxy()
             .build()
             .expect("client");
-        let error = fetch_checkpoint(&client, provider, "loopback".to_owned())
+        let error = fetch_checkpoint(&client, provider, "loopback".to_owned(), None)
             .await
             .expect_err("missing checkpoint");
         let rendered = format!("{error:#}");

@@ -43,6 +43,14 @@ record, and documented RPC contracts.
 
 - AWS public history no longer downloads a byte range twice when a second
   reader asks for it just as the first one has kept it.
+- `leani archive serve` keeps the checkpoint it agreed on in its data
+  directory and asks the checkpoint providers again only when the newest
+  block it verified as final is more than 5 days old. It asked at every start
+  and did not start while they disagreed.
+- Checkpoint providers that name neighbouring epochs, as they do while the
+  first slot of the newest one has no block, agree on the older checkpoint.
+  `leani init`, `leani subscribe` and `leani archive serve` used to ask three
+  times and then fail.
 
 ## [0.2.0-rc.5] - 2027-01-01
 

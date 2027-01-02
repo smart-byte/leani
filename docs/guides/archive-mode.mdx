@@ -367,8 +367,10 @@ It follows Mainnet with new blocks from execution P2P peers, finality from
 the beacon chain's light client, and `latest` the newest block it verified.
 On the first start it asks two checkpoint providers for the checkpoint the
 light client starts from, shows it and asks to trust it, unless `--yes`, and
-keeps it in the data directory. State after the archive's last block is
-proven: execution P2P peers that serve `snap/1` or `snap/2` are asked first,
+keeps it in the data directory. It asks them again only when the newest
+block it verified as final is more than five days old. State after the
+archive's last block is proven: execution P2P peers that serve `snap/1` or
+`snap/2` are asked first,
 and each `eth_getProof` endpoint `--proof-endpoint` names, none by default,
 only for a read no peer answers within half a second. An answer counts only when its
 proof leads to the block's verified state root, and the first that checks
