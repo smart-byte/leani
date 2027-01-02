@@ -318,11 +318,6 @@ async fn a_logs_corpus_answers_an_emitters_logs_across_eras() {
     );
     let past = request(from, LAST + 1, transfers.filters.scope.clone());
     assert!(source.plan(&past).await.is_err(), "past the corpus");
-    let sparse = DataRequest {
-        sparse: true,
-        ..transfers.clone()
-    };
-    assert!(source.plan(&sparse).await.is_err(), "a sparse request");
     let by_sender = request(
         from,
         to,
@@ -336,6 +331,50 @@ async fn a_logs_corpus_answers_an_emitters_logs_across_eras() {
         source.plan(&by_sender).await.is_err(),
         "a condition the corpus does not apply"
     );
+}
+
+/// A sparse request takes the blocks with a log in scope and the ends of
+/// each file's part of its range; the next frame lists the hashes of the
+/// blocks left out before it.
+#[tokio::test]
+async fn a_sparse_request_leaves_out_the_blocks_without_a_log_in_scope() {
+    let directory = tempfile::tempdir().expect("directory");
+    let source = corpus(directory.path());
+    let (from, to) = (FIRST + 10, LAST - 10);
+    let to_one = request(
+        from,
+        to,
+        FilterScope {
+            addresses: vec![TOKEN],
+            topics: vec![TopicFilter {
+                position: 2,
+                alternatives: vec![word(1)],
+            }],
+            ..FilterScope::default()
+        },
+    );
+    let sparse = DataRequest {
+        sparse: true,
+        ..to_one.clone()
+    };
+    let sent = frames(&source, &sparse).await;
+    assert_eq!(logs_of(&sent), logs_of(&frames(&source, &to_one).await));
+    assert!((sent.len() as u64) < to - from + 1, "blocks are left out");
+    assert_eq!(sent[0].block.number.0, from, "the range's first block");
+    let mut next = from;
+    for frame in &sent {
+        let number = frame.block.number.0;
+        let left_out = (next..number).map(hash).collect::<Vec<_>>();
+        assert_eq!(frame.skipped, left_out, "before block {number}");
+        // Each file's part of the range sends its first and last block.
+        let ends = [from, BLOCKS_PER_ERA - 1, BLOCKS_PER_ERA, to];
+        assert!(
+            ends.contains(&number) || !logs_of(std::slice::from_ref(frame)).is_empty(),
+            "block {number} has no log in scope"
+        );
+        next = number + 1;
+    }
+    assert_eq!(next, to + 1, "the range's last block");
 }
 
 /// A block's logs for [`a_query_ends_at_its_limits`]: one that fills a unit,
@@ -515,12 +554,13 @@ async fn a_unit_many_keys_share_is_read_once() {
     assert_eq!(logs_of(&answered.expect("answer")).len(), 1);
 }
 
-/// A file read through it counts the bytes it takes, and once they are more
-/// than `most` cancels a query, or fails when it has none.
+/// A file read through it counts its reads and the bytes they take, and once
+/// those are more than `most` cancels a query, or fails when it has none.
 #[derive(Debug)]
 struct Counted {
     file: std::fs::File,
     bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    reads: std::sync::Arc<std::sync::atomic::AtomicU64>,
     ends: Option<(u64, Option<CancellationToken>)>,
 }
 
@@ -533,6 +573,8 @@ impl leani_retro_bal::RangeRead for Counted {
         let before = self
             .bytes
             .fetch_add(buffer.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some((most, query)) = &self.ends
             && before + buffer.len() as u64 > *most
         {
@@ -565,6 +607,7 @@ fn counted(
                 std::sync::Arc::new(Counted {
                     file: std::fs::File::open(base.join(name))?,
                     bytes: counter.clone(),
+                    reads: std::sync::Arc::default(),
                     ends: ends.clone(),
                 });
             Ok(file)
@@ -637,6 +680,70 @@ async fn a_busy_emitters_logs_of_one_block_take_its_fragments_only() {
         read * 10 < file_bytes,
         "one block's logs took {read} of the corpus's {file_bytes} bytes"
     );
+}
+
+/// A walk takes the headers of its blocks with one read, however many
+/// chunks hold them: read as the walk reaches them, each chunk would wait
+/// for a request of its own over a mirror.
+#[tokio::test]
+async fn a_walk_reads_the_headers_of_its_blocks_at_once() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let mut writer = LogsWriter::open(directory.path(), "mainnet", 1).expect("writer");
+    let (first, last) = (BLOCKS_PER_ERA, BLOCKS_PER_ERA + 999);
+    for number in first..=last {
+        writer
+            .push(&LogBlock {
+                number,
+                hash: hash(number),
+                parent_hash: hash(number - 1),
+                timestamp: 1_700_000_000 + number,
+                state_root: BlockHash::ZERO,
+                logs: if number == first {
+                    logs(number)
+                } else {
+                    Vec::new()
+                },
+            })
+            .expect("push");
+    }
+    writer.flush().expect("flush");
+    let manifest = writer.manifest().clone();
+    let reads_of = async |to: u64| {
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (base, counter) = (directory.path().to_owned(), reads.clone());
+        let source = LogsSource::with_files(
+            SourceId::new("logs").expect("id"),
+            manifest.clone(),
+            directory.path().to_owned(),
+            Box::new(move |name| {
+                let file: std::sync::Arc<dyn leani_retro_bal::RangeRead> =
+                    std::sync::Arc::new(Counted {
+                        file: std::fs::File::open(base.join(name))?,
+                        bytes: std::sync::Arc::default(),
+                        reads: counter.clone(),
+                        ends: None,
+                    });
+                Ok(file)
+            }),
+            1,
+        )
+        .expect("source");
+        let scope = FilterScope {
+            addresses: vec![TOKEN],
+            ..FilterScope::default()
+        };
+        let walked = frames(&source, &request(first, to, scope)).await;
+        assert_eq!(walked.len() as u64, to - first + 1);
+        assert!(
+            walked
+                .iter()
+                .all(|frame| frame.block.hash == hash(frame.block.number.0))
+        );
+        reads.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    // The first 256 blocks are one chunk of headers, all 1,000 are four.
+    let (one_chunk, four_chunks) = (reads_of(first + 255).await, reads_of(last).await);
+    assert_eq!(four_chunks, one_chunk, "reads of the longer walk");
 }
 
 /// A query reads on only as long as it may answer with more, and not once

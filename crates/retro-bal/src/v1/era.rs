@@ -522,12 +522,7 @@ impl EraFile {
         if self.lean() {
             return Ok(None);
         }
-        let index = if let Some(index) = self.header_index.get() {
-            index
-        } else {
-            let index = self.file.header_index()?;
-            self.header_index.get_or_init(|| index)
-        };
+        let index = self.header_index()?;
         let blocks = super::write::HEADER_CHUNK_BLOCKS;
         let Some(at) = index.1.get(offset / blocks) else {
             return Ok(None);
@@ -541,6 +536,54 @@ impl EraFile {
             chunk
         };
         Ok(chunk.get(offset % blocks).copied())
+    }
+
+    fn header_index(&self) -> Result<&([u8; 32], Vec<Location>), CorpusError> {
+        if let Some(index) = self.header_index.get() {
+            return Ok(index);
+        }
+        let index = self.file.header_index()?;
+        Ok(self.header_index.get_or_init(|| index))
+    }
+
+    /// Keep in `cache` the header chunks of blocks `from..=to` and of the
+    /// block before them, taken with one read where `cache` lacks more than
+    /// one. A walk of the blocks otherwise reads each chunk as it reaches
+    /// it, and over a mirror waits for each.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the headers cannot be read.
+    pub fn load_headers(&self, from: u64, to: u64, cache: &RecordCache) -> Result<(), CorpusError> {
+        if self.lean() {
+            return Ok(());
+        }
+        let blocks = super::write::HEADER_CHUNK_BLOCKS as u64;
+        let chunk = |number: u64| {
+            usize::try_from(number.saturating_sub(self.first_block()) / blocks)
+                .unwrap_or(usize::MAX)
+        };
+        let root = self.file.root();
+        let lacks = |at: &Location| cache.header_chunk(&root, at.offset).is_none();
+        let chunks = &self.header_index()?.1;
+        let last = chunk(to).min(chunks.len().saturating_sub(1));
+        let chunks = chunks
+            .get(chunk(from.saturating_sub(1))..=last)
+            .unwrap_or_default();
+        let (Some(first), Some(last)) = (
+            chunks.iter().position(&lacks),
+            chunks.iter().rposition(&lacks),
+        ) else {
+            return Ok(());
+        };
+        if first == last {
+            return Ok(());
+        }
+        let chunks = &chunks[first..=last];
+        for (at, headers) in chunks.iter().zip(self.file.header_chunks(chunks)?) {
+            cache.insert_header_chunk(&root, at.offset, Arc::new(headers));
+        }
+        Ok(())
     }
 
     /// The hash of `number` if its header chunk is already decoded and

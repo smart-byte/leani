@@ -244,6 +244,101 @@ async fn a_sparse_backfill_maps_only_sent_blocks_and_covers_every_block() {
     }
 }
 
+/// Counts the chunks opened, and how many were by the first frame read.
+struct CountingSource {
+    inner: SparseSource,
+    opened: Arc<AtomicU64>,
+    opened_at_first_frame: Arc<AtomicU64>,
+}
+
+#[async_trait]
+impl HistorySource for CountingSource {
+    fn descriptor(&self) -> &SourceDescriptor {
+        self.inner.descriptor()
+    }
+
+    async fn plan(&self, request: &DataRequest) -> Result<SourcePlan, SourceError> {
+        self.inner.plan(request).await
+    }
+
+    async fn open(
+        &self,
+        chunk: &SourceChunk,
+        budget: SourceBudget,
+        cancellation: CancellationToken,
+    ) -> Result<BlockFrameStream, SourceError> {
+        self.opened.fetch_add(1, Ordering::Relaxed);
+        let (opened, at_first_frame) = (self.opened.clone(), self.opened_at_first_frame.clone());
+        let frames = self.inner.open(chunk, budget, cancellation).await?;
+        Ok(Box::pin(frames.inspect_ok(move |_| {
+            let _ = at_first_frame.compare_exchange(
+                0,
+                opened.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        })))
+    }
+}
+
+/// A sparse backfill opens the chunks after the one it reduces, so their
+/// source reads them meanwhile: one after another, each chunk of a walk
+/// with few frames would wait for its reads alone.
+#[tokio::test]
+async fn a_sparse_backfill_opens_the_chunks_after_the_one_it_reduces() {
+    let (inner, manifest) =
+        GeneratedHistorySource::new(SyntheticCorpusKind::Sparse, BLOCKS, 7, 256)
+            .expect("generated history");
+    let processor = SparseCounter::new();
+    let job = BackfillJob::for_processor(
+        "sparse",
+        processor.as_ref(),
+        ChainId(1),
+        manifest.range,
+        VerificationPolicy::CompleteCryptographic,
+    )
+    .expect("job");
+    let chunks = inner.plan(&job.request).await.expect("plan").chunks.len() as u64;
+    assert!(chunks > 2, "{chunks} chunks");
+    let opened_at_first_frame = Arc::new(AtomicU64::new(0));
+    let directory = tempfile::tempdir().expect("store directory");
+    let store = SqliteStore::open(StoreConfig::new(directory.path().join("store.sqlite")))
+        .await
+        .expect("store");
+    let source = CountingSource {
+        inner: SparseSource {
+            inner,
+            sent: Arc::default(),
+            planned: Arc::default(),
+            skips_unasked: false,
+        },
+        opened: Arc::default(),
+        opened_at_first_frame: opened_at_first_frame.clone(),
+    };
+    HistoricalRuntime::new(
+        store.clone(),
+        Arc::new(source),
+        processor.clone(),
+        HistoricalRuntimeConfig::default(),
+    )
+    .expect("runtime")
+    .run(job, BUDGET, CancellationToken::new())
+    .await
+    .expect("backfill");
+    assert_eq!(
+        opened_at_first_frame.load(Ordering::Relaxed),
+        chunks.min(5),
+        "chunks opened by the first frame"
+    );
+    assert_eq!(
+        store
+            .coverage(&processor.descriptor, manifest.range)
+            .await
+            .expect("coverage"),
+        vec![manifest.range]
+    );
+}
+
 #[tokio::test]
 async fn a_source_that_leaves_out_blocks_a_request_needs_is_corrupt() {
     let (inner, manifest) =

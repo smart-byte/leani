@@ -385,6 +385,13 @@ request and `leani.processors.remove` removes the processor.
 (`addresses`, `topics`, `senders`, `recipients`, `transaction_types`), and
 whether logs need their transaction hashes. Sources fetch only that.
 
+A processor with an address or topic filter whose blocks without a matching
+log change nothing declares it with `sparse()`: history may then leave those
+blocks out, which a walk over rare events mostly consists of. A node with an
+archive does so for a manifest that requires logs alone and names the
+contracts they come from. `map` and `reduce` still see some of them, the ends
+of the ranges the node reads and, at the head, every block.
+
 **What `map` sees.** Exactly the required materials and field groups, reduced
 to the filter, whatever the source delivered: a filtered archive and a full
 P2P block map alike. A log is kept when its transaction matches the

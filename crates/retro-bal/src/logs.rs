@@ -651,6 +651,7 @@ impl LogsSource {
 
     /// The frames of `range`, a chunk of `file`, the manifest's file at
     /// `index`: each block's logs that `scope` takes.
+    #[allow(clippy::too_many_lines)]
     fn send_frames(
         &self,
         partition: &Partition,
@@ -699,6 +700,8 @@ impl LogsSource {
         in_order(file, &mut logs)?;
         let mut sent = Sent { budget, bytes: 0 };
         let mut logs = logs.into_iter().peekable();
+        let mut skipped = Vec::new();
+        era.load_headers(from, to, &self.cache).map_err(unread)?;
         for number in from..=to {
             if stopped() {
                 return Err(SourceError::Cancelled);
@@ -711,7 +714,12 @@ impl LogsSource {
                 .block(number, &self.cache)
                 .map_err(unread)?
                 .ok_or_else(|| lacks_block(file, number))?;
-            let frame = self.frame(
+            // A sparse request still takes its range's first and last blocks.
+            if partition.sparse && block_logs.is_empty() && number != from && number != to {
+                skipped.push(hash);
+                continue;
+            }
+            let mut frame = self.frame(
                 file,
                 range,
                 scope,
@@ -719,6 +727,7 @@ impl LogsSource {
                 (hash, parent_hash, timestamp),
                 block_logs,
             );
+            frame.skipped = std::mem::take(&mut skipped);
             sent.add(&frame)?;
             if sender.blocking_send(frame).is_err() {
                 return Ok(());
@@ -938,11 +947,13 @@ fn in_order(file: &ManifestFile, logs: &mut [(u64, Log)]) -> Result<(), SourceEr
     }
 }
 
-/// What one chunk reads: its file and the request's scope.
+/// What one chunk reads: its file, the request's scope, and whether it may
+/// leave out blocks without a log in scope.
 #[derive(Deserialize, Serialize)]
 struct Partition {
     index: usize,
     scope: FilterScope,
+    sparse: bool,
 }
 
 impl LogsSource {
@@ -990,7 +1001,6 @@ impl LogsSource {
         if request.chain_id != self.descriptor.chain_id
             || request.required != CapabilitySet::of(Capability::Logs)
             || !request.allow_filtered
-            || request.sparse
             || !self.descriptor.finality.supports(request.minimum_finality)
             || scope.addresses.is_empty()
             || scope != applied
@@ -1340,6 +1350,7 @@ impl HistorySource for LogsSource {
             let partition = postcard::to_allocvec(&Partition {
                 index,
                 scope: scope.clone(),
+                sparse: request.sparse,
             })
             .map_err(|error| SourceError::InvalidPlan(format!("logs chunk: {error}")))?;
             chunks.push(SourceChunk {

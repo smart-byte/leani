@@ -304,6 +304,35 @@ fn a_manifest_declares_sampling_and_minimum_finality() {
     assert!(!leani_wasm_guest::Sampling::Blocks(64).ends_period(128));
 }
 
+/// A manifest's `sparse` becomes the requirement's. It needs a log filter,
+/// which says what the blocks history leaves out lack.
+#[test]
+fn a_manifest_declares_that_blocks_without_its_logs_change_nothing() {
+    let sparse = |manifest: &str| {
+        let module = host_module(manifest, OUTPUT_NOTHING, "(i32.const 0)");
+        processor_with(&module, &json!({}), WasmLimits::default())
+            .map(|processor| processor.descriptor().requirements[0].sparse)
+    };
+    let built = leani_wasm_guest::Manifest::new("host")
+        .require(leani_wasm_guest::Capability::Logs)
+        .addresses([TOKEN])
+        .sparse();
+    let declared = serde_json::to_string(&built).expect("manifest");
+    assert!(declared.contains(r#""sparse":true"#), "{declared}");
+    assert!(sparse(&declared).expect("sparse"));
+    assert!(!sparse(&declared.replace(r#","sparse":true"#, "")).expect("every block"));
+    let unfiltered = leani_wasm_guest::Manifest::new("host")
+        .require(leani_wasm_guest::Capability::Logs)
+        .sparse();
+    let refused = message(sparse(
+        &serde_json::to_string(&unfiltered).expect("manifest"),
+    ));
+    assert!(
+        refused.contains("sparse needs an address or topic filter"),
+        "{refused}"
+    );
+}
+
 #[test]
 fn the_descriptor_names_the_module_and_canonical_parameters() {
     let limits = WasmLimits::default();

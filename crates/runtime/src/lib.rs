@@ -63,6 +63,8 @@ const UNAVAILABLE_INPUT_RETRY_GROWTH: u32 = 30;
 /// How many blocks a live lane that skips sets aside at most, about three
 /// hours of Mainnet: a lane whose input stays away that long waits.
 const MAXIMUM_DEFERRED_BLOCKS: u64 = 1_024;
+/// Chunks of a sparse request opened after the one being reduced.
+const SPARSE_CHUNKS_AHEAD: usize = 4;
 // Several logs may share a slow key, with many empty frames between
 // them. Keep more frames queued than there are outstanding archive reads.
 const PRELOAD_FRAMES: usize = 8;
@@ -2918,6 +2920,15 @@ impl HistoricalRuntime {
         }
 
         startup_registration.complete();
+        // A sparse request's chunks send few frames, so the reduce of one
+        // is short next to its source's reads: the chunks after it are
+        // opened meanwhile, each holding the frames its source buffers.
+        let ahead = if request.sparse {
+            SPARSE_CHUNKS_AHEAD
+        } else {
+            0
+        };
+        let mut opened = VecDeque::new();
         while let Some((chunk, logical_range)) = planned.pop_front() {
             let completes_subscription = completes_subscription && planned.is_empty();
             let mut active_chunk = Some(
@@ -2925,11 +2936,17 @@ impl HistoricalRuntime {
                     .acquire_active_chunk(&cancellation)
                     .await?,
             );
+            let stream = match opened.pop_front() {
+                Some(stream) => stream,
+                None => source.open(&chunk, budget, cancellation.clone()).await,
+            };
+            while opened.len() < ahead
+                && let Some((next, _)) = planned.get(opened.len())
+            {
+                opened.push_back(source.open(next, budget, cancellation.clone()).await);
+            }
             let stream = HistoricalMaterialCoordinator::standalone(
-                source
-                    .open(&chunk, budget, cancellation.clone())
-                    .await
-                    .inspect_err(|_| *failed_chunk = Some(logical_range))?,
+                stream.inspect_err(|_| *failed_chunk = Some(logical_range))?,
             );
             prior_chunk_last = match self
                 .run_material_chunk(

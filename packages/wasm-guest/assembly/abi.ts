@@ -441,6 +441,7 @@ export class Manifest {
   private topicPositions: u8[] = [];
   private topicAlternatives: Array<Uint8Array[]> = [];
   private sampledBlocks: u64 = 0;
+  private sparseHistory: bool = false;
   private attestedOnly: bool = false;
 
   /** A block-local processor with no requirements yet. `name` is short and portable, the default schema prefix. */
@@ -490,6 +491,18 @@ export class Manifest {
   }
 
   /**
+   * Declare that a block without a log the address and topic filters take
+   * changes nothing in this processor: history may then leave such blocks
+   * out, which a walk over rare events mostly consists of. `reduce` still
+   * sees some of them, the ends of the ranges the node reads and, at the
+   * head, every block.
+   */
+  sparse(): Manifest {
+    this.sparseHistory = true;
+    return this;
+  }
+
+  /**
    * Take only the last block of every `blocks` blocks: history may leave
    * out the others, which must change nothing in this processor. `reduce`
    * still sees blocks that end no period and skips them with `endsPeriod`.
@@ -526,6 +539,7 @@ export class Manifest {
       .set("log_transaction_hash", this.logTransactionHash)
       .set("filter", filter);
     if (this.sampledBlocks != 0) requires.set("sampling", Json.object().set("blocks", this.sampledBlocks));
+    if (this.sparseHistory) requires.set("sparse", true);
     if (this.attestedOnly) requires.set("minimum_finality", "attested");
     return Json.object()
       .set("abi", ABI_VERSION)

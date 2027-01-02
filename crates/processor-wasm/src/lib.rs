@@ -548,6 +548,7 @@ fn requirement(
     capabilities: CapabilitySet,
     log_transaction_hash: bool,
     filter: FilterScope,
+    sparse: bool,
     attested: bool,
 ) -> DataRequirement {
     DataRequirement {
@@ -558,9 +559,7 @@ fn requirement(
             LogFieldSet::NONE
         },
         allow_filtered: true,
-        // A sampled module declares that the blocks between two samples
-        // change nothing.
-        sparse: filter.sampling.is_some(),
+        sparse,
         filter,
         minimum_finality: if attested {
             Finality::Attested

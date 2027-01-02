@@ -22,6 +22,7 @@ pub(crate) struct Projection {
     groups: CapabilitySet,
     log_transaction_hash: bool,
     filter: FilterScope,
+    sparse: bool,
     attested: bool,
 }
 
@@ -103,10 +104,16 @@ impl Projection {
         if requires.log_transaction_hash && !groups.contains(Capability::Logs) {
             return Err("log transaction hashes need logs or receipts".to_owned());
         }
+        if requires.sparse && !filter.constrains_logs() {
+            return Err("sparse needs an address or topic filter".to_owned());
+        }
         Ok(Self {
             capabilities,
             groups,
             log_transaction_hash: requires.log_transaction_hash,
+            // A sampled module declares that the blocks between two samples
+            // change nothing.
+            sparse: requires.sparse || filter.sampling.is_some(),
             filter,
             attested: requires.minimum_finality == abi::MinimumFinality::Attested,
         })
@@ -117,6 +124,7 @@ impl Projection {
             self.capabilities,
             self.log_transaction_hash,
             self.filter.clone(),
+            self.sparse,
             self.attested,
         )
     }

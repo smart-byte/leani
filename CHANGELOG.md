@@ -51,6 +51,16 @@ record, and documented RPC contracts.
   JSON-RPC. A range past the archive's last release is tried again once a
   release holds it. `examples/wasm-processors/chain-changes` shows it in
   Rust and TypeScript.
+- A Wasm processor whose blocks without a matching log change nothing
+  declares it with `sparse()` in its manifest, next to an address or topic
+  filter. History then leaves those blocks out where the manifest requires
+  logs alone and names their contracts: the archive's logs source
+  sends the blocks with a log the filter takes and the ends of each range
+  it reads, and the node opens the next four files while it reduces one.
+  It looks up which files hold such a log, up to 128 at a time, and sends a
+  run of files without one as the two blocks at its ends. In a file it reads
+  the logs of several contracts and events side by side, and no headers
+  between two blocks it sends that lie more than 512 blocks apart.
 
 ### Changed
 
@@ -74,6 +84,10 @@ record, and documented RPC contracts.
 - **Breaking for Rust integrations.** `leani_evm::Call` has two more fields,
   `value` and `overrides`. A native processor that builds one with a struct
   literal adds `..Call::default()`.
+- A walk over the archive's logs reads the headers of a file's blocks with
+  one request, where it made one for every 256 blocks, each waiting for the
+  one before it. Neighbouring units of changes come with one request of up to
+  4 MiB, where each took its own.
 
 ### Fixed
 

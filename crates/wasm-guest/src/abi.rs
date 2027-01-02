@@ -224,6 +224,17 @@ impl Manifest {
         self
     }
 
+    /// Declare that a block without a log the address and topic filters
+    /// take changes nothing in this processor: history may then leave such
+    /// blocks out, which a walk over rare events mostly consists of.
+    /// `reduce` still sees some of them, the ends of the ranges the node
+    /// reads and, at the head, every block.
+    #[must_use]
+    pub fn sparse(mut self) -> Self {
+        self.requires.sparse = true;
+        self
+    }
+
     /// Take only the last block of every `blocks` blocks: history may
     /// leave out the others, which must change nothing in this processor.
     /// `reduce` still sees blocks that end no period and skips them with
@@ -277,6 +288,10 @@ pub struct Requirements {
     /// others, which must change nothing in this processor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampling: Option<Sampling>,
+    /// History may leave out the blocks without a log the filter takes,
+    /// which must change nothing in this processor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sparse: bool,
     /// The least finality of the blocks the node hands the processor
     /// while it follows the head.
     #[serde(default, skip_serializing_if = "MinimumFinality::is_unattested")]

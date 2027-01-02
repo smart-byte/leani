@@ -826,8 +826,29 @@ impl File {
 
     /// The headers of the chunk at `at`.
     pub(crate) fn header_chunk(&self, at: Location) -> Result<Vec<Header>, CorpusError> {
-        let chunk = self.record(at, HEADER_CHUNK)?;
-        if chunk.len() % HEADER_BYTES != 0 {
+        self.headers_of(&self.record(at, HEADER_CHUNK)?)
+    }
+
+    /// The headers of each of the consecutive chunks at `at`, taken with
+    /// one read.
+    pub(crate) fn header_chunks(&self, at: &[Location]) -> Result<Vec<Vec<Header>>, CorpusError> {
+        let chunks = at
+            .iter()
+            .map(|at| Child {
+                separator: Vec::new(),
+                ordinal: 0,
+                keys: 0,
+                at: *at,
+            })
+            .collect::<Vec<_>>();
+        self.records(&chunks, HEADER_CHUNK)?
+            .iter()
+            .map(|chunk| self.headers_of(chunk))
+            .collect()
+    }
+
+    fn headers_of(&self, chunk: &[u8]) -> Result<Vec<Header>, CorpusError> {
+        if !chunk.len().is_multiple_of(HEADER_BYTES) {
             return Err(self.invalid("a header chunk holds part of a header"));
         }
         Ok(chunk
